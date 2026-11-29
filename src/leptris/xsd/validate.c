@@ -162,15 +162,18 @@ static const char* xsd_recorded_type(struct xsd_validator* v,
 }
 
 /* One TableA entry: a value that participates in ID uniqueness.
- * Attribute-carried IDs scope to the document (id010.n01: the
- * defaulted para001 and the explicit para001 on two paras conflict);
- * content-carried IDs scope to the carrier's PARENT (id003.v01:
- * sibling <id>zzz</id> twins are one denotation; id008.v02: the same
- * value under two different parents is a duplicate). */
+ * The scope is the §3.17.5.2 [binding] element: an attribute-carried
+ * ID binds its CARRIER, a content-carried ID binds the carrier's
+ * PARENT (id003.v01: sibling <id>zzz</id> twins are one denotation,
+ * and the outer node's id-one="aaa" beside its child <id>aaa</id>
+ * is the same binding element; id008.v02: the same value under two
+ * different parents is a duplicate). #2249 (id003.n01): the channels
+ * SHARE the one scope law — zzz bound by the outer node's content
+ * AND by the nested node's wildcard-admitted id-two is two binding
+ * elements, the §C.4 duplicate. */
 struct id_seen {
     char* v;
     LeptrisElement carrier;
-    int is_content;
     struct id_seen* next;
 };
 
@@ -194,7 +197,10 @@ struct id_ref {
 /* #2184: record an ID value in TableA; 1 = ok, 0 = the value
  * repeats from a different scope (the document is invalid). A repeat
  * from the SAME scope (one element's two attributes, one parent's
- * sibling content) is the same denotation — legal. */
+ * sibling content, one element's attribute beside its own child's
+ * content) is the same denotation — legal (#2249: the scope law is
+ * channel-independent — id003.n01's content-vs-wildcard-attribute
+ * duplicate must fire). */
 static int xsd_id_value_record(struct xsd_validator* v, const char* val,
                                LeptrisElement carrier, int via_content) {
     if (!v || !val || !val[0]) return 1;
@@ -209,7 +215,6 @@ static int xsd_id_value_record(struct xsd_validator* v, const char* val,
     struct id_seen** b = &v->id_buckets[h % 128];
     for (struct id_seen* n = *b; n; n = n->next) {
         if (strcmp(n->v, val) != 0) continue;
-        if (n->is_content != via_content) continue;
         if (n->carrier == scope) return 1; /* the same denotation */
         return 0; /* a different scope carried the same ID */
     }
@@ -221,7 +226,6 @@ static int xsd_id_value_record(struct xsd_validator* v, const char* val,
         return 1;
     }
     n->carrier = scope;
-    n->is_content = via_content;
     n->next = *b;
     *b = n;
     return 1;
@@ -778,6 +782,13 @@ static void validate_local_uri(struct xsd_validator* v,
                                const char* type, const char* euri,
                                const char* xsi_q, const char* fill,
                                const char* tns_hint);
+/* #2249 (§3.12.2/§4.3.1.2): does the content satisfy the FIXED value
+ * constraint? Shared by the declaration-driven route and the
+ * content-model particle route (id015.n02). */
+static int xsd_fixed_holds(struct leptris_xsd_schema* s,
+                           const char* type, const char* ns,
+                           const char* fixed, const char* text,
+                           int has_content);
 
 /* #1879: the strongest processContents among the model's wildcards
  * whose namespace grammar admits (uri) — 2 skip, 1 lax, 0 strict,
@@ -1709,6 +1720,28 @@ static void validate_children(struct xsd_validator* v,
                         stack[sp++] = p->first_child;
                 }
             }
+        }
+        /* #2249 (§3.12.2/§4.3.1.2, id015.n02): the matched particle's
+         * FIXED value constrains the child's content exactly like the
+         * declaration-driven route (stE) — non-empty content that
+         * differs violates, empty content is satisfied BY the fixed.
+         * The name-matched scan and the #2221 traced hit both land
+         * here (hitp sets pmatch); a fixed-carrying particle always
+         * carries a type, so it routes through validate_local below
+         * and never double-fires with the global-declaration route. */
+        if (pmatch && pmatch->fixed_value) {
+            const char* ctext = leptris_element_text(ce);
+            int chas = 0;
+            if (ctext)
+                for (const char* q = ctext; *q; q++)
+                    if (!isspace((unsigned char)*q)) {
+                        chas = 1;
+                        break;
+                    }
+            if (!xsd_fixed_holds(s, pmatch->type, cu, pmatch->fixed_value,
+                                 ctext, chas))
+                verrfk(v, "content-model", "element", cl,
+                       "content does not match the fixed value");
         }
         /* leptris-ruby#535 (XSD 1.0 2.6.2): xsi:type applies at every
          * assessed depth -- a child typed by the parent particle is
@@ -3022,8 +3055,13 @@ static void validate_attributes(struct xsd_validator* v,
      * wildcard-admitted second is NOT such evidence — the rs#73
      * pinned shapes keep the 1.0 verdict. A schema the author
      * explicitly pinned to 1.0 (@version / vc:maxVersion="1.0")
-     * keeps the gate whatever its table carries. */
-    if (!xsd_schema_version_11(s)) {
+     * keeps the gate whatever its table carries. #2249: a 1.1
+     * PROCESSOR (leptris_xsd_set_processor_dialect) applies the
+     * §C.4 multiple-ID posture to unmarked schemas — the 1.0 and
+     * 1.1 corpora hold opposite verdicts for the identical shape
+     * (attZ014b vs s3_3_4v02/id002), so the gate is the processor's
+     * choice, never a schema-content guess. */
+    if (!xsd_schema_version_11(s) && !xsd_processor_dialect_11(s)) {
         int id_count = 0;
         for (XsdAttrDecl* a = ta->attrs; a; a = a->next)
             if (attr_type_is_id(s, a->type)) id_count++;
@@ -3253,6 +3291,42 @@ static int xsi_type_override_fails_pos(struct leptris_xsd_schema* s,
     }
 }
 
+/* #2249 (§3.12.2/§4.3.1.2): does the element's content satisfy the
+ * FIXED value constraint? Whitespace-only content counts as empty
+ * (the §3.3.4 initial reading — empty content is satisfied BY the
+ * fixed). The float/double arm compares in the datatype's VALUE
+ * space (moxml#588/#2207 — the infinity family's spellings and the
+ * overflow forms are one value); list/union arms itemize. Shared by
+ * the declaration-driven route (stE) and the content-model particle
+ * route (id015.n02: <id>p2</id> against fixed="p1"). */
+static int xsd_fixed_holds(struct leptris_xsd_schema* s,
+                           const char* type, const char* ns,
+                           const char* fixed, const char* text,
+                           int has_content) {
+    if (!fixed) return 1;
+    if (!has_content) return 1;
+    if (!text) return 1;
+    if (strcmp(text, fixed) == 0) return 1;
+    /* moxml#588 (#2207): float/double content compares in the
+     * datatype's VALUE space — the same §4.3.1.2 rule the attribute
+     * side rides. Non-float/double terminals fall through to the
+     * typed walks below, unchanged. */
+    const char* term = fixed_terminal_builtin(s, type, ns);
+    if (fixed_terminal_is_float_double(term)) {
+        char tv[512], tf[512];
+        if (strlen(text) < sizeof(tv) && strlen(fixed) < sizeof(tf) &&
+            xsd_collapse_str(text, tv, sizeof(tv)) &&
+            xsd_collapse_str(fixed, tf, sizeof(tf)))
+            return xsd_float_double_value_equal(tv, tf);
+    }
+    const XsdSimple* ut = type ? xsd_find_simple_ns_pub(s, type, ns)
+                               : NULL;
+    if (ut && ut->deriv == XSD_SIMPLE_LIST)
+        return xsd_list_fixed_match(s, ut, ns, fixed, text);
+    if (ut) return xsd_union_fixed_match(s, ut, ns, fixed, text);
+    return 0;
+}
+
 /* decl_override: the CALLER's ns-free declaration find (the content
  * model child loop's leptris#1958 semantics) — NULL = resolve here. */
 static void validate_element_decl(struct xsd_validator* v,
@@ -3312,37 +3386,8 @@ static void validate_element_decl(struct xsd_validator* v,
                     break;
                 }
         if (d->fixed) {
-            int match = !has_content || strcmp(text, d->fixed) == 0;
-            if (!match) {
-                /* moxml#588 (#2207): float/double content compares
-                 * in the datatype's VALUE space — the same §4.3.1.2
-                 * rule the attribute side rides (the infinity
-                 * family's spellings and the overflow forms are one
-                 * value). Non-float/double terminals fall through
-                 * to the typed walks below, unchanged. */
-                const char* term =
-                    fixed_terminal_builtin(s, d->type, d->ns);
-                if (fixed_terminal_is_float_double(term)) {
-                    char tv[512], tf[512];
-                    const char* tp = text ? text : "";
-                    if (strlen(tp) < sizeof(tv) &&
-                        strlen(d->fixed) < sizeof(tf) &&
-                        xsd_collapse_str(tp, tv, sizeof(tv)) &&
-                        xsd_collapse_str(d->fixed, tf, sizeof(tf)))
-                        match = xsd_float_double_value_equal(tv, tf);
-                }
-            }
-            if (!match) {
-                const XsdSimple* ut =
-                    d->type ? xsd_find_simple_ns_pub(s, d->type, d->ns)
-                            : NULL;
-                if (ut && ut->deriv == XSD_SIMPLE_LIST)
-                    match = xsd_list_fixed_match(s, ut, d->ns, d->fixed,
-                                                 text);
-                else if (ut)
-                    match = xsd_union_fixed_match(s, ut, d->ns, d->fixed,
-                                                  text);
-            }
+            int match = xsd_fixed_holds(s, d->type, d->ns, d->fixed,
+                                        text, has_content);
             if (!match)
                 verrfk(v, "content-model", "element", local,
                    "content does not match the fixed value");

@@ -298,6 +298,12 @@ int xsd_type_derives_from(struct leptris_xsd_schema* s,
  * whatever 1.1-only syntax it carries. */
 int xsd_schema_pinned_10(struct leptris_xsd_schema* s);
 
+/* #2249: the 1.1 PROCESSOR posture from the dial
+ * (leptris_xsd_set_processor_dialect) — armed for unmarked schemas,
+ * never for schemas explicitly pinned to 1.0 (the author's
+ * versioning contract wins). */
+int xsd_processor_dialect_11(struct leptris_xsd_schema* s);
+
 /* #2183: the schema document's directory (file compile) — the
  * assertion lane anchors fn:doc's relative URIs here. */
 const char* xsd_schema_base_dir(struct leptris_xsd_schema* s);
