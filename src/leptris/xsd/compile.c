@@ -154,6 +154,21 @@ struct leptris_xsd_schema {
      * semantics for unmarked schemas, but a schema the author pinned
      * to 1.0 keeps the 1.0 rules (the attZ014 inverse). */
     int version_pinned_10;
+    /* #2249: the PROCESSOR dialect dial (leptris_xsd_set_processor_
+     * dialect). The 1.0 and 1.1 corpora hold OPPOSITE verdicts for
+     * the same unmarked shape (one declared ID + an anyAttribute
+     * admitting an ID-typed global: the 1.0 suite's attZ014b pins it
+     * invalid via the one-ID gate, the 1.1 suite's s3_3_4v02/id002
+     * pin it valid) — no schema-content key separates the lanes, so
+     * the discriminator is the PROCESSOR. The dial selects the 1.1
+     * processor posture for unmarked schemas: the §C.4 multiple-ID
+     * law applies (wildcard-admitted ID-typed globals join the
+     * bookkeeping, the 1.0 one-ID-per-element gate stands down). A
+     * schema the author pinned to 1.0 keeps the gate even under the
+     * dial (the explicit versioning contract, the #2184 posture).
+     * Default 0: every caller that does not opt in — the 1.0 corpus,
+     * the CLI — validates exactly as before. */
+    int processor_dialect_11;
     /* #2149: the schema carries xs:alternative chains — 1.1 syntax
      * that appears on schemas marked version="1.0" (23 of the 24 cta
      * schemas). Asserts inside such a schema belong to the CTA
@@ -10822,6 +10837,30 @@ static XsdCm* xsd_capture_complex_model(struct leptris_xsd_schema* s,
                 }
             have_text_type:
                 attrs = xsd_capture_attr_rows(s, dq, 0);
+                /* #2249 (id002.xsd): the simpleContent derivation's
+                 * OWN attribute wildcard — xs:anyAttribute is legal
+                 * on a simpleContent extension/restriction (the
+                 * id002 shape: one declared ID use + a lax wildcard
+                 * admitting the global ID-typed id-two). The
+                 * complexContent branch captures its derivation's
+                 * wildcard below; the simpleContent branch silently
+                 * dropped it, so every undeclared attribute on such
+                 * a type failed the strict walk. A simple-type base
+                 * carries no attribute wildcard, so no eager-base
+                 * union rides this capture (the complexContent one). */
+                if (!any_attr_ns && !any_attr_not_qname &&
+                    !any_attr_not_ns) {
+                    XsdAttrWc eff;
+                    if (xsd_capture_attr_wc(s, dq, &eff)) {
+                        any_attr_ns = eff.ns;
+                        any_attr_not_qname = eff.not_qname;
+                        any_attr_not_ns = eff.not_ns;
+                        free(any_attr_unit_ns);
+                        any_attr_unit_ns = eff.unit_ns;
+                    } else {
+                        free(eff.unit_ns);
+                    }
+                }
                 /* XSD 1.1: asserts nested under the simpleContent
                  * derivation (test4.xsd: the alternative-selected
                  * simpleContent type asserts $value mod 2 = 0) —
@@ -11234,6 +11273,16 @@ int xsd_schema_version_11(struct leptris_xsd_schema* s) {
  * schema pinned to the 1.0 dialect. */
 int xsd_schema_pinned_10(struct leptris_xsd_schema* s) {
     return s ? s->version_pinned_10 : 0;
+}
+
+/* #2249: the 1.1 PROCESSOR posture from the dial — effective only
+ * for schemas the author did not explicitly pin to 1.0 (@version /
+ * vc:maxVersion="1.0"): the explicit versioning contract wins over
+ * the caller's processor choice (the #2184 pinned-1.0 posture). The
+ * dial changes exactly one validation posture — the wildcard-
+ * admitted ID / one-ID-per-element law — nothing else. */
+int xsd_processor_dialect_11(struct leptris_xsd_schema* s) {
+    return s && s->processor_dialect_11 && !s->version_pinned_10;
 }
 
 XsdGroupDef* xsd_find_group(struct leptris_xsd_schema* s,
@@ -13704,6 +13753,17 @@ LEPTRIS_API int leptris_xsd_validate(LeptrisXsdSchema schema,
     if (prev) xsd_validator_free(prev);
     s->validator = v;
     return r;
+}
+
+/* #2249: the processor-dialect dial (see leptris.h). The flag rides
+ * the schema; validation reads it through
+ * xsd_processor_dialect_11(). */
+LEPTRIS_API int leptris_xsd_set_processor_dialect(
+    LeptrisXsdSchema schema, int dialect_11) {
+    struct leptris_xsd_schema* s = (struct leptris_xsd_schema*)schema;
+    if (!s) return -1;
+    s->processor_dialect_11 = dialect_11 ? 1 : 0;
+    return 0;
 }
 
 LEPTRIS_API const char* leptris_xsd_version(LeptrisXsdSchema schema) {

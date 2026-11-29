@@ -968,6 +968,30 @@ LEPTRIS_API int leptris_xsd_content_valid(
 LEPTRIS_API int leptris_xsd_validate(LeptrisXsdSchema schema,
                                      LeptrisDocument doc);
 /**
+ * Select the PROCESSOR dialect a schema validates under (#2249).
+ *
+ * The engine's default posture follows the schema's own version
+ * markers: an unmarked schema validates under the 1.0 rules — the
+ * 1.0 corpus's attZ014a/b pins (one ID-typed attribute per
+ * element). A 1.1 PROCESSOR validating the same unmarked schemas
+ * applies the 1.1 rules instead: the XSD 1.1 §C.4 multiple-ID
+ * posture (wildcard-admitted attributes whose global declaration is
+ * ID-typed join the ID bookkeeping; the 1.0 one-ID-per-element
+ * gate stands down). This is the only posture the dial changes.
+ *
+ * A schema the author explicitly pinned to 1.0 (@version="1.0" or
+ * vc:maxVersion="1.0") keeps the 1.0 gate under the 1.1 dial — the
+ * author's versioning contract wins over the caller's choice.
+ *
+ * @param schema     schema handle from a compile call
+ * @param dialect_11 nonzero = the 1.1 processor posture; 0 restores
+ *                   the default (schema-marker-driven) posture
+ * @return 0 on success, -1 for a NULL schema. Affects subsequent
+ *         leptris_xsd_validate runs on this schema.
+ */
+LEPTRIS_API int leptris_xsd_set_processor_dialect(
+    LeptrisXsdSchema schema, int dialect_11);
+/**
  * Effective XSD version of a compiled schema ("1.1" or "1.0").
  *
  * "1.1" when the schema root carries @version="1.1" — the engine
