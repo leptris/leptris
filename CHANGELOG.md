@@ -4,8 +4,11 @@
 
 ### Fixed
 
-- release every walk-arena chunk — the #2246 per-call plan-walk leak (descriptor)
+- **release every walk-arena chunk — the #2246 per-call plan-walk leak (descriptor).** The #1670 result bump arena forked its chunk chain: three different head variables (`dp_cur_arena`, the per-value arena, the ops-lane ATTR arena) prepended chunks to one list while `leptris_plan_result_free` walked only the branch the root captured — every result larger than one 16KB chunk leaked ~one result tree per call. Measured on the issue's 1MB shape: **6.86 MB/cycle → 0.74** (allocator warm-up drift, plateaus); `leaks(1)` 4766 allocations/100MB → **0**. The fix is the single-head law (both growth sites allocate through the window head; every window close captures the advanced head and re-anchors the root) with zero behavior change to walk results. This is what was OOM-killing long-running consumers — the owner's serialbench ruby legs have been dying since 2026-11-26 (Linux glibc retains the freed pages; macOS returns them, which is why the C harness looked clean on small fixtures).
 
+- **The permanent gate**: `test/memory/test_plan_leak.cpp` — three RED-first 200-op gates (walk, fused materialize, packed build) with a pinned **160 KB/op** RSS bound and per-cycle result asserts, so this class can never silently return (the pre-fix baselines are in the file comment). Full suite 2710 green; floors untouched (XSD 1.1 = 2206/2206 — 100%, XSD 1.0 = 1046/1056).
+
+The bindings ride in lockstep (gem 1.9.455.0, PyPI 1.9.455.0, npm 0.1.92 — the npm build also carries the wasm parity face from leptris-ts#105: canonicalize, diff, and the descriptor plan walk on the wasm lane).
 
 
 ## [1.9.454] - 2026-11-29
