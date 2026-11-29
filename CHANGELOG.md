@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.9.454] - 2026-11-29
+
+<!-- Edit this section with the actual release notes. -->
+<!-- See https://keepachangelog.com for format guidance. -->
+
+### Changed
+
+- (describe changes here)
+
+
 ## [1.9.453] - 2026-11-29
 
 The last engine-side law of the XSD 1.1 campaign: the official W3C floor moves **2200 → 2202 / 2206 (99.8%)**, XML Schema 1.0 holds **1046/1056 (99.1%)**. The four remaining rows are owner-decision only — 100% is now a decision, not an implementation gap.
