@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.9.455] - 2026-11-29
+
+### Fixed
+
+- release every walk-arena chunk — the #2246 per-call plan-walk leak (descriptor)
+
+
+
 ## [1.9.454] - 2026-11-29
 
 **XSD 1.1: 2206/2206 — 100% of the official W3C suite.** The campaign that began six days ago at 1439/2206 (65.2%) ends with every row green. XML Schema 1.0 holds its pinned **1046/1056 (99.1%)** — both corpora are now correct per their own processor version.
