@@ -71,6 +71,16 @@ TEST(XsdConformance11, ManifestExpectationsMatch) {
 
         LeptrisStatus st = (LeptrisStatus)0;
         LeptrisXsdSchema s = leptris_xsd_compile_file(spath.c_str(), &st);
+        /* #2249: this harness IS the 1.1 PROCESSOR — every manifest
+         * row comes from a testGroup version="1.1". The engine's
+         * default posture follows the schema's own markers (an
+         * unmarked schema validates under the 1.0 rules — the
+         * 1.0 corpus's attZ014a/b pins); the dial applies the 1.1
+         * §C.4 multiple-ID posture to those same unmarked schemas.
+         * A schema the author pinned to 1.0 keeps the 1.0 gate even
+         * under the dial. */
+        if (s != (LeptrisXsdSchema)0)
+            leptris_xsd_set_processor_dialect(s, 1);
         bool ok;
         if (std::strcmp(expect, "schema-error") == 0) {
             /* the suite says the schema itself is invalid: the engine
@@ -486,11 +496,30 @@ TEST(XsdConformance11, ManifestExpectationsMatch) {
  * evidence, xsi:nil's boolean lexical, the xsi-attribute law, and
  * the wildcard-slot per-child attribution — the trace rides
  * #2240): **2171/2206** — 1282 valid / 601 invalid / 288
- * schema-error (measured 2026-11-28). */
-    EXPECT_GE(pass, 2171) << "conformance floor regressed - re-measure the union";
-    EXPECT_GE(pass_valid, 1282);
-    EXPECT_GE(pass_invalid, 601);
-    EXPECT_GE(pass_schema_error, 288);
+ * schema-error (measured 2026-11-28). Raised by #2249 (the
+ * processor-dialect law closing the final four reds: the 1.0 and
+ * 1.1 corpora hold OPPOSITE verdicts for the identical unmarked
+ * shape — one declared ID + an anyAttribute admitting an ID-typed
+ * global — attZ014b pins it invalid, s3_3_4v02/id002 pin it valid,
+ * so no schema-content key can separate the lanes and the
+ * discriminator is the PROCESSOR; leptris_xsd_set_processor_dialect
+ * is the dial and this harness validates every row as a 1.1
+ * processor while the 1.0 harness keeps the default bit-for-bit).
+ * The wave rides three dialect-neutral engine fixes: the
+ * simpleContent derivation's own xs:anyAttribute capture (id002's
+ * lax wildcard was silently dropped, so id-two failed the strict
+ * walk), the §3.17.5.2 channel-independent binding scope in the ID
+ * bookkeeping (id003.n01's zzz bound by the outer node's content
+ * AND the nested node's wildcard-admitted id-two is the §C.4
+ * duplicate), and the §3.12.2 fixed-value constraint on the
+ * content-model particle route (id015.n02's <id>p2</id> against
+ * fixed="p1"). **2206/2206 — the suite is GREEN**: 1293 valid /
+ * 610 invalid / 303 schema-error (measured 2026-11-29 on the
+ * 0e91f5a1 base; the 1.0 corpus held 1046/1056 exactly). */
+    EXPECT_GE(pass, 2206) << "conformance floor regressed - re-measure the union";
+    EXPECT_GE(pass_valid, 1293);
+    EXPECT_GE(pass_invalid, 610);
+    EXPECT_GE(pass_schema_error, 303);
     RecordProperty("pass_valid", std::to_string(pass_valid));
     RecordProperty("pass_invalid", std::to_string(pass_invalid));
     RecordProperty("pass_schema_error", std::to_string(pass_schema_error));
