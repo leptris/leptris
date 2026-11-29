@@ -79,7 +79,18 @@ struct leptris_plan_result {
  * leptris_plan_walk / leptris_plan_result_build, so the ~48 mint
  * sites route through the same dp_strdup_n / calloc call shapes
  * without per-site threading. Non-result lanes (plan capture,
- * serialization) run outside the window and keep malloc. */
+ * serialization) run outside the window and keep malloc.
+ *
+ * #2246 SINGLE-HEAD LAW: dp_arena_alloc prepends a new chunk and
+ * advances ONLY the head variable it was handed. Every in-window
+ * allocation MUST go through dp_cur_arena (directly, or via the
+ * `dp_cur_arena ? &dp_cur_arena : &owner->arena` fallback in the
+ * growth sites) — a prepend through any other arena pointer forks
+ * the chunk chain, and chunks reachable only from a subtree
+ * value's arena field are unreachable from the root the wholesale
+ * release walks: ~one result tree leaked per call. The window
+ * closes by capturing the (advanced) dp_cur_arena as the true
+ * chain head and re-anchoring the root value at it. */
 struct dp_arena {
     struct dp_arena* next;
     size_t used, cap;
@@ -170,9 +181,21 @@ static int dp_value_push(struct leptris_plan_result* parent,
         struct leptris_plan_result** grown;
         if (parent->arena) {
             /* #1670: arena-backed growth — the old block stays in
-             * its chunk until the wholesale release. */
+             * its chunk until the wholesale release.
+             * #2246: grow through the WINDOW head, never through
+             * parent->arena. dp_arena_alloc prepends chunks and
+             * advances only the head variable it was handed; a
+             * prepend through parent->arena forks the chunk chain,
+             * and chunks reachable only from a child value's arena
+             * field are never freed by the root's wholesale
+             * release. Inside a window dp_cur_arena is non-NULL
+             * whenever parent->arena is (mints happen in-window),
+             * so the chain stays single-headed and the walk root's
+             * re-anchor covers every chunk. */
             grown = (struct leptris_plan_result**)
-                dp_arena_alloc(&parent->arena, cap * sizeof(*grown));
+                dp_arena_alloc(dp_cur_arena ? &dp_cur_arena
+                                            : &parent->arena,
+                               cap * sizeof(*grown));
             if (!grown) return 0;
             memcpy(grown, parent->kids,
                    parent->kid_count * sizeof(*grown));
@@ -1366,14 +1389,27 @@ LEPTRIS_API LeptrisPlanResult leptris_plan_walk(LeptrisDocument doc, LeptrisElem
     dp_cur_arena = arena;
     struct leptris_plan_result* r =
         dp_walk_element(ctx, &plan->plans[0], plan);
+    /* #2246: dp_arena_alloc prepends chunks and advances only the
+     * head variable it was handed, so dp_cur_arena no longer points
+     * at the chunk the walk STARTED with — it points at the newest
+     * chunk, whose ->next chain spans every chunk the walk minted.
+     * Capture it before restoring the thread-local: it is the only
+     * handle that releases the whole walk. (r->arena holds the
+     * mint-time chunk, whose chain stops at the first fork.) */
+    struct dp_arena* head = dp_cur_arena;
     dp_cur_arena = saved;
     if (!r) {
-        dp_arena_free_all(arena);
+        dp_arena_free_all(head ? head : arena);
         if (status) *status = LEPTRIS_ERROR_MEMORY;
         return NULL;
     }
-    /* The walk root owns the chunks; subtree handles ride them. */
-    if (r->arena == arena) r->arena_owner = 1;
+    /* The walk root owns the chunks; subtree handles ride them.
+     * #2246: anchor the root at the TRUE chain head unconditionally
+     * — the wholesale release in leptris_plan_result_free then
+     * covers every chunk the walk minted, not just the ones the
+     * root's own growth prepended. */
+    r->arena = head ? head : arena;
+    r->arena_owner = 1;
     return r;
 }
 
@@ -2164,15 +2200,21 @@ static struct leptris_plan_result* plan_result_build_windowed(
             char** gu;
             if (el->arena) {
                 /* #1670: arena growth — alloc new, copy, waste old
-                 * until the wholesale release. */
+                 * until the wholesale release.
+                 * #2246: through the WINDOW head (see dp_value_push)
+                 * — a prepend through el->arena forks the chunk
+                 * chain and leaks every chunk the root cannot
+                 * reach. */
+                struct dp_arena** head =
+                    dp_cur_arena ? &dp_cur_arena : &el->arena;
                 gn = (char**)dp_arena_alloc(
-                    &el->arena, (el->attr_count + 1) * sizeof(char*));
+                    head, (el->attr_count + 1) * sizeof(char*));
                 gv = (char**)dp_arena_alloc(
-                    &el->arena, (el->attr_count + 1) * sizeof(char*));
+                    head, (el->attr_count + 1) * sizeof(char*));
                 gp = (char**)dp_arena_alloc(
-                    &el->arena, (el->attr_count + 1) * sizeof(char*));
+                    head, (el->attr_count + 1) * sizeof(char*));
                 gu = (char**)dp_arena_alloc(
-                    &el->arena, (el->attr_count + 1) * sizeof(char*));
+                    head, (el->attr_count + 1) * sizeof(char*));
                 if (gn) memcpy(gn, el->attr_names,
                                el->attr_count * sizeof(char*));
                 if (gv) memcpy(gv, el->attr_values,
@@ -2299,13 +2341,18 @@ LEPTRIS_API LeptrisPlanResult leptris_plan_result_build(
     dp_cur_arena = arena;
     struct leptris_plan_result* r =
         plan_result_build_windowed(plan, ops, count, status, arena);
+    /* #2246: capture the true chain head before restoring (see
+     * leptris_plan_walk). */
+    struct dp_arena* head = dp_cur_arena;
     dp_cur_arena = saved_arena;
     if (!r) {
-        dp_arena_free_all(arena);
+        dp_arena_free_all(head ? head : arena);
         return NULL;
     }
-    /* The build root owns the chunks. */
-    if (r->arena == arena) r->arena_owner = 1;
+    /* The build root owns the chunks (#2246: anchor at the true
+     * head so the wholesale release covers every minted chunk). */
+    r->arena = head ? head : arena;
+    r->arena_owner = 1;
     return (LeptrisPlanResult)r;
 }
 
@@ -2381,13 +2428,17 @@ LEPTRIS_API LeptrisPlanResult leptris_plan_result_build_packed(
     dp_cur_arena = arena;
     struct leptris_plan_result* r =
         plan_result_build_windowed(plan, ops, op_count, status, arena);
+    /* #2246: capture the true chain head before restoring (see
+     * leptris_plan_walk). */
+    struct dp_arena* head = dp_cur_arena;
     dp_cur_arena = saved_arena;
     free(ops);
     if (!r) {
-        dp_arena_free_all(arena);
+        dp_arena_free_all(head ? head : arena);
         return NULL;
     }
-    if (r->arena == arena) r->arena_owner = 1;
+    r->arena = head ? head : arena;
+    r->arena_owner = 1;
     return (LeptrisPlanResult)r;
 }
 
