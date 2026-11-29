@@ -270,7 +270,8 @@ target_compile_definitions(test_xsd11_wild_all PRIVATE
 # pinned xsd11-cases corpus.
 leptris_add_test(test_xsd11_multid xsd/test_xsd11_multid.cpp)
 target_compile_definitions(test_xsd11_multid PRIVATE
-    LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
+    LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases"
+    LEPTRIS_XSD_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/libxml2-cases")
 target_compile_definitions(test_rng PRIVATE
     LEPTRIS_RNG_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rng/include-cases")
 leptris_add_test(test_rng_corpus rng/test_rng_corpus.cpp)
