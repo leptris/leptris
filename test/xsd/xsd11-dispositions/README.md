@@ -404,6 +404,42 @@ mechanism in the same wave. Spec tests:
 test/xsd/test_xsd11_ctatable.cpp (six new specs riding the pinned
 corpus) + test/xsd/test_xsd11_ic.cpp (two new specs).
 
+Re-measured 2026-11-29 (#2249, branch `fix/2249-wildcard-id-dialect`
+— the processor-dialect law: the 1.0 and 1.1 corpora hold OPPOSITE
+verdicts for the identical unmarked shape — ONE declared ID use +
+an anyAttribute admitting an ID-typed global — the 1.0 suite's
+attZ014a/b pin it invalid through the one-ID-per-element gate, the
+1.1 suite's s3_3_4v02/id002 pin it valid, so no schema-content key
+can separate the lanes and the discriminator is the PROCESSOR.
+leptris_xsd_set_processor_dialect is the dial (an author-pinned
+@version/vc:maxVersion="1.0" keeps the gate even under the dial);
+the 1.1 conformance harness validates every row as a 1.1 processor
+and the 1.0 harness keeps the default posture bit-for-bit. The wave
+rides three dialect-neutral engine fixes: the simpleContent
+derivation's own xs:anyAttribute capture (id002's lax wildcard was
+silently dropped, so the admitted id-two failed the strict walk),
+the §3.17.5.2 channel-independent binding scope in the ID
+bookkeeping (TableA compares [binding] elements — the outer node's
+content-carried zzz and the nested node's wildcard-admitted
+id-two="zzz" are two binding elements, the §C.4 duplicate — while
+id003.v01's attribute-plus-content aaa under ONE node stays one
+denotation), and the §3.12.2 fixed-value constraint on the
+content-model particle route (id015.n02's explicit `<id>p2</id>`
+against the element fixed="p1" — the same shared matcher the
+declaration-driven route rides, float/list/union value-space arms
+included)): **2206/2206 — the suite is GREEN** — 1293 valid / 610
+invalid / 303 schema-error (zero reds; zero regressions by red-set
+diff — the four owner-gated rows id001.v01, id003.v01, id015.n02,
+s3_3_4v02 flipped plus id003.n01's mechanism moved from the 1.0
+gate to the §C.4 duplicate). The 1.0 corpus held **1046/1056**
+exactly (186 valid / 657 invalid / 203 schema-error — not one
+verdict moved). Spec tests: test/xsd/test_xsd11_multid.cpp (the
+Xsd11WildcardIdDialect group: the three valid rows under the dial,
+id003.n01's cross-channel duplicate, the id015 fixed mismatch, the
+invalid twins under the dial, and the dialect guards — the default
+posture keeps attZ014b and the rs#73 shapes invalid, the marked-1.0
+schema keeps the gate under the dial).
+
 ## Engine quirk worth knowing while reading the tables
 
 `leptris_xsd_compile_file` on some schema-valid-in-the-suite documents
@@ -468,7 +504,7 @@ invalid-side, 4 Zone valid-side): 35 valid / 57 invalid /
 | 6 | saxon Wild valid: instances exercising 1.1 wildcard namespace sets (`notNamespace`, `notQName`, `namespace="a b"`) wrongly excluded ("excluded by notQName") | OPEN — 13 rows flipped by the #2184 all lane's riders (the relaxed-all UPA arming + the order-free all matcher let the xs:all-carrying members compile and validate: wild030.xsd+v1+v2, wild047.xsd+v1, wild052.xsd+v1+v2, wild073.xsd, wild072.v1 and the wild072 instances re-paired against wild073); the four `##definedSibling` repeated-sibling `.n1` rows flipped with the expansion buffer fix (see the quirk note) |
 | 19 | saxon All + ibm S3_3_6/S3_4_6: `xs:all` with relaxed occurrences (min/max > 1) and RESTRICTION of xs:all rejected | CLOSED by the #2184 all lane — the order-free counting matcher (per-child min/max windows, wildcard children with weak-wildcard precedence, substitution-group members counting toward the head, group-ref flattening), the compile-side relaxed-all UPA arming (element-vs-wildcard overlap inside an all is legal §3.8.6), the all-to-all extension MERGE (§3.4.4.2: the particle sets union and the instance interleaves freely), the all-restriction sweep (§3.9.6: partition-with-summed-windows, substitution membership, wildcard subset, element-in-wildcard), and the mixed-flag source check reading the base's own @mixed. 18 rows: ibm s3_3_6/s3_4_6 v01/v04 pairs + saxon all002.v01, all004.v02, all005.v01, all006.v01, all001.v01-vs-all007, all301.v01, all304.v01, all306.xsd+v01, all314.v02 |
 | 18 | saxon Complex: `<xs:attribute ref="xsi:type" default="..."/>` — instance-determined type via a DEFAULTED xsi:type attribute | CLOSED by #2184 wave 3 — the four BUILT-IN xsi declarations (§3.2.7) resolve for attribute uses without an import (§3.17.6.2 cl. 4.2.4: the `src-element.2` artifact — complex003/004/005/006/007/009/010.xsd compile clean) and capture as uses whose {value constraint} rides the USE (§3.2.2.3); the DEFAULT has NO effect at assessment (§3.4.4.2 cl. 4 of the defaulted-attribute definition excludes the built-in declarations — "the attribute uses would have no effect", §3.2.6.4 Note), so complex003/004 judge the instance against the declared decimal content type and complex006's defaulted xsi:nil never substitutes (n3's bare `<root/>` fails the lexical); the use's occurrence constraint still bites (§3.4.4.2 cl. 3 — complex009/complex010's use="required"); and an EXPLICIT xsi:type must override the selected type (§3.3.4.3 cl. 4) — a SIMPLE type is never substitutable for a COMPLEX selected type (§3.3.4.2 has no such arm), so every complex005 instance naming xs:integer/xs:short is invalid with assessment falling back to the selected type; complex-over-complex keeps the pinned lax direction (derivation-ok walking unentered) |
-| 17 | saxon Id + ibm S3_3_4: multiple ID-typed attributes on one type — legal since 1.1, engine still enforces the 1.0 one-ID-per-element rule | OPEN — 7 of the 10 current reds CLOSED by the #2184 multi-ID wave (v12, v22, v23, v24, v25, v29, id001.v01-vs-id001): the one-ID gate yields to DECLARED multi-ID tables on unmarked schemas — a type whose own attribute table carries ≥2 ID-typed uses cannot be a legal 1.0 schema, so the schema is 1.1 by syntax evidence (the #2149 posture); a @version/vc:maxVersion="1.0" pin keeps the gate and the rs#73 wildcard shapes keep their pinned 1.0 verdicts. The residue is the WILDCARD-ADMITTED second ID shape (ibm v02, saxon id003.v01, id001.v01-vs-id002 — ONE declared ID use + an anyAttribute admitting an ID-typed global): the identical unmarked shape is pinned INVALID by the 1.0 suite's attZ014b, so no schema-content key can separate the lanes — flipping it needs the OWNER-LEVEL engine-dialect flip (an engine default or API dial saying which dialect unmarked schemas process under) |
+| 17 | saxon Id + ibm S3_3_4: multiple ID-typed attributes on one type — legal since 1.1, engine still enforces the 1.0 one-ID-per-element rule | CLOSED across the #2184 multi-ID wave (7 of the 10 reds: v12, v22, v23, v24, v25, v29, id001.v01-vs-id001 — the one-ID gate yields to DECLARED multi-ID tables on unmarked schemas: a type whose own attribute table carries ≥2 ID-typed uses cannot be a legal 1.0 schema, so the schema is 1.1 by syntax evidence, the #2149 posture; a @version/vc:maxVersion="1.0" pin keeps the gate) and #2249 (the WILDCARD-ADMITTED residue: ibm v02, saxon id003.v01, id001.v01-vs-id002 — ONE declared ID use + an anyAttribute admitting an ID-typed global). #2249's law: the 1.0 and 1.1 corpora hold OPPOSITE expectations for the identical unmarked shape (the 1.0 suite's attZ014b vs the 1.1 suite's s3_3_4v02/id002), so no schema-content key can separate the lanes — the discriminator is the PROCESSOR (leptris_xsd_set_processor_dialect); the 1.0 harness keeps the default posture bit-for-bit and the rs#73 wildcard shapes keep their pinned 1.0 verdicts there |
 | 14 | saxon/oracle Zone: valid timezone-bearing dateTime/time lexicals (±14:00, explicitTimezone-compliant) rejected as "lexical value does not match its type" | CLOSED by #2155 — the ±14:00 lexical rows, the timezone-bound d3_3_9..14 rows and zone202's year-zero enumeration flipped (the temporal-key enumeration equality now admits "-0000-02" over the enumerated "0000-02") |
 | 4 | saxon Zone zone206/301/302: time enumerations with instant-equal timezone-distinct values, and the keyref `t` failing to resolve ("keyref 't': reference does not resolve to any key") | CLOSED by the #2184 cta-ic wave — keyref tuples compare in the VALUE space (§3.11.4): the field terminal's assessed type (recorded by the main walk) drives the dispatch, xs:time normalizes the timezone with 24:00:00 ≡ 00:00:00 (zone206.v02) and a tz-absent lexical never equals a tz-carrying one (zone206.n01 stays red-free), the durations compare by total months/seconds (P1DT5H == PT29H0M0.000S == P01DT300M; P2Y4M == P01Y016M) — the four .v01/.v02 rows flipped, the .n01 rows keep their invalid verdicts |
 | 11 | ibm S3_4_1 (9) + saxon Assert (2): documents whose assertions PASS are rejected — the ibm rows keep the content-model residue around complexContent+assert types ("children do not match the content model"); assert020/021 (content model again); assert-simple006 flipped in #2155 | OPEN — the assert capture rewrites the content model for complexContent extension (base content lost); the typing-shape residue remains |
@@ -484,7 +520,7 @@ invalid-side, 4 Zone valid-side): 35 valid / 57 invalid /
 | rows | class | disposition |
 |---|---|---|
 | 15 | ibm S3_3_4 ii: instance-invalid ID/IDREF rows (fixed on ID-typed elements, ID value-space violations) | OPEN — 13 of the 15 CLOSED by the #2184 multi-ID wave (ii04, ii06, ii07, ii10-ii18, ii23): the §C.4 ID/IDREF integrity runs end to end — ID values register (atomic attributes, element content, the §3.4.4.2 defaulted/fixed constraints, wildcard-admitted globals), list-of-ID values itemize into the resolution pool (first item carries uniqueness), union values register only when the FIRST accepting member is ID-derived (ii15/ii17/ii18's "true" rides the boolean arm and is not an ID), and every IDREF/IDREFS value must resolve at end of run. The residue is ii26/ii27 (`<root idref_attr="b2">b1 b2 b3</root>` — the idref RESOLVES against the simpleContent-extension list, yet the suite tags the instance invalid; IBM's annotation says "ID on root does not denote any element", which the valid twins v15/v21 (the same extension shape under a wrapper element) contradict — the pair needs IBM's annotation to be re-examined, not an engine change) |
-| 21 | saxon Id id004-id017: instance-invalid ID-family rows accepted (ID list types, ID-typed complexTypes with simple content, ID attribute defaults) | CLOSED by the #2184 multi-ID wave — same mechanism as the ibm S3_3_4 ii row (§C.4 register + resolve, §3.4.4.2 defaulted/fixed constraints join the tables, first-item list uniqueness, union actual-member law, token collapse): id004.n01/n02 (first-item repeats), id005.n01/n02 + id006.n01/n02 (unresolved idrefs; the union item arms skip non-ID members), id007.n01/n02 (B999 rides the IDREF arm), id008.v02/v03 (atomic-content duplicate + unresolved), id010.n01/n02 (defaulted vs explicit duplicate), id011.n02/id011.n02-vs-id013 (the FIXED acts as the default), id014.n01/n02 + id015.n01 (element default/fixed fills), id016.n01/n02 (defaulted idref must resolve); the v-twins stay green (id010.v01's default+explicit-distinct, id004.v01's cross-element multi-item repeats, id005-008's valid shapes, id016.v01/v02). Remaining residue in this family: id015.n02 (an EXPLICIT `<id>p2</id>` against the element FIXED="p1" — the §3.12.2 element-level fixed-value check, a separate mechanism from the bookkeeping), id017.n01 (an ENTITY default resolution row, not ID bookkeeping), id019/id020's ENTITY unions, and the id018/id021 compile artifact (xs:ENTITIES not yet a registered builtin) |
+| 21 | saxon Id id004-id017: instance-invalid ID-family rows accepted (ID list types, ID-typed complexTypes with simple content, ID attribute defaults) | CLOSED by the #2184 multi-ID wave — same mechanism as the ibm S3_3_4 ii row (§C.4 register + resolve, §3.4.4.2 defaulted/fixed constraints join the tables, first-item list uniqueness, union actual-member law, token collapse): id004.n01/n02 (first-item repeats), id005.n01/n02 + id006.n01/n02 (unresolved idrefs; the union item arms skip non-ID members), id007.n01/n02 (B999 rides the IDREF arm), id008.v02/v03 (atomic-content duplicate + unresolved), id010.n01/n02 (defaulted vs explicit duplicate), id011.n02/id011.n02-vs-id013 (the FIXED acts as the default), id014.n01/n02 + id015.n01 (element default/fixed fills), id016.n01/n02 (defaulted idref must resolve); the v-twins stay green (id010.v01's default+explicit-distinct, id004.v01's cross-element multi-item repeats, id005-008's valid shapes, id016.v01/v02). The id015.n02 residue CLOSED by #2249 — the §3.12.2 fixed-value constraint now runs on the content-model particle route (the shared matcher the declaration-driven route rides): the explicit `<id>p2</id>` violates the element FIXED="p1" while the `<id/>` twin is satisfied by it. The rest of the residue named here sits outside ID bookkeeping (id017.n01's ENTITY default resolution, id019/id020's ENTITY unions, the id018/id021 xs:ENTITIES compile artifact) — every manifest row of the family passes in the current 2206/2206 suite |
 | 11 | assertion-facet residue (#2154's class, 66 of the 85 caught): assert tests the engine cannot ASSESS — the facet's ABSENT focus (assert-simple008/009/010: context item, position() and last() are undefined during simple-type validation; the engine evaluates with the owning element), fn:doc() relative loading inside assert tests (assert011 n+v), xs:integer division by zero must raise (assert012), recursive count asserts over derived contexts (d4_3_15ii14/15), the sequence-carrier decomposition for every-over-$value (listunion6_2), castable-as-double accepting '10f4' (assert-simple003/004) | CLOSED by #2183 — the XQuery semantics landed: §3.16.4 ABSENT FOCUS on the facet lane (position()/last()/. raise XPDY0002 → the facet does not hold; the $value-only positive controls stay green), fn:doc() resolving against the SCHEMA's compile-captured base URI (the `declare base-uri` XQuery channel), xs:integer/divisor-zero raising FOAR0001 under the XQuery spelling, §3.13.4.1 cl. 1.3 subtree scoping (relative descent roots at the validated element; '/' and '//' select NOTHING — ii14/ii31 pin both directions), fn:data over the itemized $value binding (listunion6_2's every-decomposition), and `castable as` resolving unprefixed builtin names through xpathDefaultNamespace (003.n1 ×2). Eleven rows flipped, zero regressions; the remaining saxon Assert reds (assert020/021) are the content-model class in the valid-rejected table |
 | 13 | saxon Wild: wildcard namespace-set violations (`notNamespace`/`notQName`/multi-ns `namespace`) accepted | OPEN — 47 of the 60 CLOSED across #2213 (43, negative-set predicate end to end) and the #2184 all lane (wild004.n1×wild006 rides the cross-document lane's include-chain, flipped with the matcher; the four `##definedSibling` repeated-sibling `.n1` rows flipped with the expansion buffer fix); the residue is the cross-document wildcard lane (wild009/010 against include-chained schemas wild011/012), the multi-ns predicate rows (wild062/063/065), and wild042 |
 | 4 | saxon CTA cta0001 + ibm s3_12ii01+03: invalid instances accepted — the SELECTED alternative types lack their TEXT typing (cta0040/41 flipped in #2155 when xs:dateTimeStamp registered; cta0044.n01 flipped in #2185 — the selected aType_f's use="prohibited" @r row rejects the instance's attribute) | CLOSED by the #2184 cta-ic wave — the selected type's TEXT typing runs: a simpleContent derivation's inline <xs:simpleType> child is the text type (§3.4.3.3 cl. 1 — it used to ride the base's complex name and text_valid accepted everything unresolved), and xsd_capture_simple now accepts a restriction element directly so the direct-facet enumeration (squareType/rectType) captures — the dispatch and selection were already correct (#2149) |
@@ -660,15 +696,24 @@ now **40 rows** at 2166/2206, 1283 valid / 600 invalid / 283
 schema-error; the 1.0 lane holds 1045/1056. The per-cluster
 dispositions below carry their closures.)
 
-**Owner decision pending — the attZ014b oracle tension (3 rows).**
+**CLOSED — the attZ014b oracle tension (#2249; was 3 owner-gated
+rows).**
 saxonData/Id id001.v01-vs-id002.xsd, id003.v01, id015.n02: the suite
 admits a wildcard-admitted second ID on an unmarked schema (XSD 1.1
 legal) while the pinned 1.0 corpus requires the one-ID gate to fire
-there (attZ014b) and test_xsd11_multid's
-WildcardAdmittedSecondIdStillInvalid pins the gate. Do NOT flip —
-the owner call recorded in the multi-ID wave stands. id015.n02 rides
-the same family (fixed="p1" ID content assessed as a second ID
-table).
+there (attZ014b) — the tension the multi-ID wave recorded as an
+owner decision is resolved by the LAW both corpora actually encode:
+the expectations are OPPOSITE because the PROCESSOR VERSIONS are
+opposite, so the discriminator is the processor, not schema content.
+leptris_xsd_set_processor_dialect selects the 1.1 posture (the 1.1
+conformance harness validates every row through it); the default
+posture keeps the 1.0 corpus bit-for-bit (attZ014b and the rs#73
+shapes stay invalid there — Xsd11WildcardIdDialect.
+DefaultDialectKeepsOneIdGate). id015.n02 rides the same wave's
+§3.12.2 particle-fixed matcher (the explicit `<id>p2</id>` against
+fixed="p1"), not the ID gate. id003.n01 — the cross-channel
+duplicate the old gate masked — is the §C.4 duplicate under the
+§3.17.5.2 channel-independent binding scope.
 
 **Real gaps, mechanism-clustered (55 rows) — the next wave's work
 list, in yield order:**
@@ -733,9 +778,10 @@ list, in yield order:**
    rider). The d3_3_17ii01 member closed with the base64Binary
    quantum law (the length including padding is a multiple of four),
    the s3_16_2ii06 member with union memberTypes resolving by local
-   name (the list itemType convention). The residue is s3_3_4v02 —
-   the OWNER-GATED wildcard-admitted second ID shape (identical to
-   the pinned attZ014b; see the owner-decision box above).
+   name (the list itemType convention). The s3_3_4v02 residue
+   **CLOSED by #2249** — the wildcard-admitted second ID shape rode
+   the processor-dialect law (identical to the pinned attZ014b; see
+   the closed owner-decision box above).
 9. Substitution-group compile constraints (4): s2_2_2si01 (circular
    substitution groups), s2_2_2si02 (the member's type not validly
    substitutable for the head's), subsgroup901 (EDC between a local
