@@ -2,13 +2,16 @@
 
 ## [1.9.454] - 2026-11-29
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
+**XSD 1.1: 2206/2206 — 100% of the official W3C suite.** The campaign that began six days ago at 1439/2206 (65.2%) ends with every row green. XML Schema 1.0 holds its pinned **1046/1056 (99.1%)** — both corpora are now correct per their own processor version.
 
-### Changed
+### Added
+- `leptris_xsd_set_processor_dialect` — the processor-dialect dial. The W3C corpus holds opposite expectations for the same schema shape under different processor versions (the 1.0 corpus's attribute-wildcard tests vs the 1.1 suite's multiple-ID family); the engine previously validated both with a single ID-registration posture. The dial arms the 1.1 reading — wildcard-admitted ID-typed globals join the ID table with duplicate detection (§C.4) — for unmarked schemas; an explicit 1.0 pin (`@version`/`vc:minVersion`) still wins, so the 1.0 corpus keeps its verdicts bit-for-bit. The 1.1 conformance harness validates as a 1.1 processor.
 
-- (describe changes here)
+### Fixed
+- Three dialect-neutral defects the ground truth surfaced while disarming the gate (#2249): the simpleContent derivation's own `xs:anyAttribute` was silently dropped at capture; the ID binding scope now follows §3.17.5.2's one-law across content-vs-attribute channels (TableA skipped cross-channel conflicts); and §3.12.2 fixed-value constraints are enforced on the particle route (`xsd_fixed_holds`), not only on the attribute route.
 
+### Floors
+XSD 1.1: **2206/2206 — 100%** (pin raised 2171 → 2206 with exact sub-pins 1293/610/303; families 296/296, 125/125, 87/87, 205/205, 1493/1493). XSD 1.0: **1046/1056 (99.1%)**, unchanged — attZ014a/b guards green. XPath 1.0: 438/438. libxslt: 205/205. Full suite 2707 green; RNG corpus guard green; leak check clean. The campaign closes (#2181): six days, 767 rows flipped, every corpus row accounted for in `test/xsd/xsd11-dispositions/README.md`.
 
 ## [1.9.453] - 2026-11-29
 
