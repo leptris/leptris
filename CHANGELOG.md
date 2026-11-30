@@ -2,13 +2,14 @@
 
 ## [1.9.456] - 2026-11-30
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
+The competitive-performance release: three scoreboard rows attacked in one train, three gaps closed.
 
-### Changed
+### Performance (#2256, #2255)
+- **XSD validation 5.9× faster** (#2258, closes #2256): the assessed-type map was O(n²) — a flat linear scan per record and lookup over 6000 assessed elements (~18M pointer comparisons per validate). Replaced with a 512-bucket hash (69 → 305 ips), plus the owner-suggested **per-schema datatype cache** (the resolution ladder runs once per element declaration; occurrences read the entry, 305 → 339), a per-model-root Thompson-NFA cache (→ 379), stack buffers for the per-occurrence arrays, and IC-lane gating (→ **438.8 ips** vs libxml2-xsd's 209.4 — **from 5.3× behind to 2.1× ahead**). Every verdict identical: XSD 1.1 = 2206/2206, XSD 1.0 = 1046/1056, full suite 2720 green, leak-free. The Linux ASAN leg caught a stack-use-after-scope in the new cache's unprefixed-builtin fallback during review — fixed before merge (the gate working as designed).
+- **Attr-heavy parse −18%** (#2259): a specialized fast path in `dp_parse_attrs` for the dominant `name='value'` shape — no namespace probe per byte, no entity machinery; any deviation aborts to the general loop from the saved position with scratch NULs restored byte-exactly. 100% fast-path hit rate on the attr-heavy fixture; **56.7 → 46.5 µs** vs pugixml's 33-34 (gap 1.70× → 1.35×). Eight fallback-contract guard specs landed red-first; the Linux ASAN+x86 CI legs re-measure the shape's CI-side gap.
+- **Mutation rows to parity** (#2260): the append-10k row's cost was the per-child two-call pair re-resolving the document — the packed TLS resolver memo (3 thread-local symbols → 1) plus an inline terminus tier for parse-built roots takes **append-10k to parity: 159 → 116-119 µs vs pugixml's 114-118** (and leptris's row additionally pays a parse+free pugixml's never does). set-attr-2k's O(n²) attribute-chain walk was already fixed; the residual was index plumbing — reusing the entry resolution plus attr-index probe/rehash cuts take **set-attr-2k from 1.55× to ~1.2×** (313-323 → 241-257 µs vs 201-206). Contract specs landed first (replace-keeps-position, tail order, tombstone freshness, the #1242 memo law at bench shape); full suite 2716 green, ABI audit clean, leaks zero.
 
-- (describe changes here)
-
+The bindings ride in lockstep (gem 1.9.456.0, PyPI 1.9.456.0, npm 0.1.93). The npm build also carries the wasm parity face from leptris-ts#105 (canonicalize, diff, descriptor plan walk) for the first time in a tagged release.
 
 ## [1.9.455] - 2026-11-29
 
