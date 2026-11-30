@@ -77,6 +77,10 @@ extern void xsd_resolve_qname_inst(LeptrisElement e, const char* qname,
                                    char* uri, size_t urisz, char* local,
                                    size_t localsz);
 
+/* #2256: the assessed-type map's bucket count (chaining hash keyed
+ * by element pointer — the record/lookup paths are O(1)). */
+#define XSD_TYPE_REC_BUCKETS 512
+
 /* ---- error list ---------------------------------------------------- */
 
 struct xsd_validator {
@@ -111,19 +115,34 @@ struct xsd_validator {
      * against (validate_local_uri is the chokepoint) — the keyref
      * tuple comparison reads the field terminal's type from here to
      * compare in the VALUE space (zone206-302). Names are owned
-     * copies; the element pointers are borrowed DOM refs. */
-    struct ic_type_rec* type_recs;
-    size_t type_rec_n, type_rec_cap;
+     * copies; the element pointers are borrowed DOM refs. #2256:
+     * the map is a chaining hash keyed by the element pointer — the
+     * flat array scanned linearly on every record and lookup, which
+     * made validation O(n^2) over the instance's element count (the
+     * users fixture spent ~80% of its validate wall clock in the
+     * scan). */
+    struct ic_type_rec* type_buckets[XSD_TYPE_REC_BUCKETS];
+    size_t type_rec_n;
 };
 
 struct ic_type_rec {
     LeptrisElement e;
     char* type;
+    struct ic_type_rec* next;
 };
 
 /* #2184: a string copy helper for the map above (declared before
  * its first use at the record sites). */
 static char* xsd_dup_str(const char* s);
+
+/* The bucket for one element pointer (allocation alignment dropped;
+ * the multiplicative constant spreads the rest). */
+static size_t xsd_type_rec_bucket(LeptrisElement e) {
+    uintptr_t p = (uintptr_t)e;
+    p ^= p >> 9;
+    return (size_t)((p * (uintptr_t)2654435761u) %
+                    XSD_TYPE_REC_BUCKETS);
+}
 
 /* #2184: record the assessed type of one element (last write
  * wins). */
@@ -131,22 +150,25 @@ static void xsd_record_element_type(struct xsd_validator* v,
                                     LeptrisElement elem,
                                     const char* type) {
     if (!v || !elem || !type || !type[0]) return;
-    for (size_t i = 0; i < v->type_rec_n; i++)
-        if (v->type_recs[i].e == elem) {
-            free(v->type_recs[i].type);
-            v->type_recs[i].type = xsd_dup_str(type);
-            return;
-        }
-    if (v->type_rec_n == v->type_rec_cap) {
-        size_t nc = v->type_rec_cap ? v->type_rec_cap * 2 : 64;
-        struct ic_type_rec* nr = (struct ic_type_rec*)realloc(
-            v->type_recs, nc * sizeof(*nr));
-        if (!nr) return;
-        v->type_recs = nr;
-        v->type_rec_cap = nc;
+    struct ic_type_rec** head =
+        &v->type_buckets[xsd_type_rec_bucket(elem)];
+    for (struct ic_type_rec* r = *head; r; r = r->next) {
+        if (r->e != elem) continue;
+        free(r->type);
+        r->type = xsd_dup_str(type);
+        return;
     }
-    v->type_recs[v->type_rec_n].e = elem;
-    v->type_recs[v->type_rec_n].type = xsd_dup_str(type);
+    struct ic_type_rec* r =
+        (struct ic_type_rec*)malloc(sizeof(*r));
+    if (!r) return;
+    r->type = xsd_dup_str(type);
+    if (!r->type) {
+        free(r);
+        return;
+    }
+    r->e = elem;
+    r->next = *head;
+    *head = r;
     v->type_rec_n++;
 }
 
@@ -156,8 +178,10 @@ static void xsd_record_element_type(struct xsd_validator* v,
 static const char* xsd_recorded_type(struct xsd_validator* v,
                                      LeptrisElement elem) {
     if (!v || !elem) return NULL;
-    for (size_t i = 0; i < v->type_rec_n; i++)
-        if (v->type_recs[i].e == elem) return v->type_recs[i].type;
+    for (struct ic_type_rec* r =
+             v->type_buckets[xsd_type_rec_bucket(elem)];
+         r; r = r->next)
+        if (r->e == elem) return r->type;
     return NULL;
 }
 
@@ -4264,10 +4288,18 @@ void xsd_validator_free(struct xsd_validator* v) {
         }
     }
     /* #2184: the assessed-type records (§3.11.4 value-space
-     * comparison) */
-    for (size_t i = 0; i < v->type_rec_n; i++)
-        free(v->type_recs[i].type);
-    free(v->type_recs);
+     * comparison) — #2256: walked through the buckets. */
+    for (size_t b = 0;
+         b < sizeof(v->type_buckets) / sizeof(v->type_buckets[0]);
+         b++) {
+        struct ic_type_rec* r = v->type_buckets[b];
+        while (r) {
+            struct ic_type_rec* rn = r->next;
+            free(r->type);
+            free(r);
+            r = rn;
+        }
+    }
     {
         struct id_ref* n = v->id_pool;
         while (n) {
