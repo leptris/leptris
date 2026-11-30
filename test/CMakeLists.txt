@@ -167,6 +167,12 @@ target_compile_definitions(test_rs35_regression PRIVATE
 leptris_add_test(test_i1957_1958 xsd/test_i1957_1958.cpp)
 target_compile_definitions(test_i1957_1958 PRIVATE
     LEPTRIS_XSD_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/libxml2-cases")
+# leptris-rs#92: the block="restriction"/union xsi:type substitution
+# regression — W3C XSD 1.0 msData/Element rows the 449..456 wave
+# false-rejects (oracle: the suite's pinned verdicts).
+leptris_add_test(test_rs92_regression xsd/test_rs92_regression.cpp)
+target_compile_definitions(test_rs92_regression PRIVATE
+    LEPTRIS_XSD_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/libxml2-cases")
 # #2221: same-named global/local element declarations — the
 # content-model walk types each child by the particle it matched
 # (position-exact), not the first same-named particle anywhere.
