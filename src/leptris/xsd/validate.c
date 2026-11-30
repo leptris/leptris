@@ -3360,10 +3360,29 @@ static int xsi_type_override_fails_pos(struct leptris_xsd_schema* s,
     {
         char xfull[300];
         const char* xname = xlocal;
-        if ((!xuri || !xuri[0] ||
-             strcmp(xuri, "http://www.w3.org/2001/XMLSchema") == 0)) {
+        if (xuri &&
+            strcmp(xuri, "http://www.w3.org/2001/XMLSchema") == 0) {
+            /* prefixed into the XSD namespace: the builtin spelling */
             if (snprintf(xfull, sizeof(xfull), "xs:%s", xlocal) <
                 (int)sizeof(xfull))
+                xname = xfull;
+        } else if (!xuri || !xuri[0]) {
+            /* leptris-rs#92 (§3.3.4.2): an UNPREFIXED name canonizes
+             * to the builtin spelling ONLY when a builtin of that
+             * name exists AND no schema type of the same name shadows
+             * it — otherwise it names the SCHEMA's local type
+             * (elemT058's R-A), and the derivation below must walk
+             * xsd_type_derives_from's local-type lanes rather than the
+             * builtin one ("a builtin never derives from a local
+             * type" false-rejects every local restriction). True bare
+             * builtins re-canonize inside xsd_type_derives_from (its
+             * own xsd_builtin_exists hop), so dropping the
+             * unconditional canon changes nothing for them. */
+            if (snprintf(xfull, sizeof(xfull), "xs:%s", xlocal) <
+                    (int)sizeof(xfull) &&
+                xsd_builtin_exists(xfull) &&
+                !xsd_find_simple_pub(s, xlocal) &&
+                !xsd_find_complex(s, xlocal))
                 xname = xfull;
         }
         int resolved_sel = 0;
@@ -3386,6 +3405,21 @@ static int xsi_type_override_fails_pos(struct leptris_xsd_schema* s,
                 : xsd_find_simple_pub(s, sname);
         if (sel_sm && xsd_union_member_path(s, sel_sm, xname, 0))
             return 0; /* substitutable through a facet-free path */
+        /* leptris-rs#92 (§2.2.4 substitutability, elemT071): a type
+         * DERIVED FROM a union member substitutes for the declared
+         * union too — the same reading cos-ct-type-substitutable pins
+         * (xsd_alt_substitutable's union arm). The derivation
+         * DIRECTION keeps the pinned facet law red: simple016.n01's
+         * date is dt's BASE, never its derivation, so it stays
+         * outside while elemT071's R-A (restricted from member A)
+         * walks in. */
+        if (sel_sm && sel_sm->deriv == XSD_SIMPLE_UNION) {
+            for (size_t i = 0; i < sel_sm->member_count; i++)
+                if (sel_sm->members[i] &&
+                    xsd_type_derives_from(s, xname,
+                                          sel_sm->members[i]))
+                    return 0;
+        }
         if (!xsd_type_derives_from(s, xname, sname) && !strict) {
             /* the cast arm (§3.16.6.4): every value of the nominated
              * atomic's space casts to the string family (the
