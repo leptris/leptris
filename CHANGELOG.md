@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.9.457] - 2026-11-30
+
+### Fixed
+
+- xsi:type substitution - unprefixed local names stop canonizing to builtins; unions admit member derivations (xsd)
+
+
+
 ## [1.9.456] - 2026-11-30
 
 The competitive-performance release: three scoreboard rows attacked in one train, three gaps closed.
