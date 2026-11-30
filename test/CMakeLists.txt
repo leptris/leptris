@@ -156,6 +156,7 @@ leptris_add_test(test_compact    dom/test_compact.cpp)
 leptris_add_test(test_digest     dom/test_digest.cpp)
 leptris_add_test(test_intern_names dom/test_intern_names.cpp)
 leptris_add_test(test_mut_append_contracts dom/test_mut_append_contracts.cpp)
+leptris_add_test(test_mut_set_attr_contracts dom/test_mut_set_attr_contracts.cpp)
 leptris_add_test(test_rng        rng/test_rng.cpp)
 leptris_add_test(test_xsd_compile xsd/test_xsd_compile.cpp)
 target_compile_definitions(test_xsd_compile PRIVATE
