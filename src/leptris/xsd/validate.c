@@ -1513,35 +1513,58 @@ static void validate_children(struct xsd_validator* v,
              leptris_node_first_child(leptris_element_as_node(elem));
          c; c = leptris_node_next_sibling(c))
         if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT) n++;
-    const char** names = NULL;
-    const char** uris = NULL;
-    size_t i = 0;
-    if (n > 0) {
+    /* #2256: the per-occurrence child arrays ride stack buffers for
+     * small instances — five heap round-trips per element (names,
+     * uris, the oc/wc traces, the particle trace) dominated the
+     * residual malloc profile. Larger instances keep the heap path. */
+    const char* s_names[64];
+    const char* s_uris[64];
+    unsigned char s_oc[64];
+    unsigned char s_wc[64];
+    XsdCm* s_hit[64];
+    const char** names;
+    const char** uris;
+    unsigned char* oc_attr;
+    unsigned char* wc_attr;
+    XsdCm** hit;
+    int heap_arrays = 0;
+    if (n == 0) {
+        /* moxml#464-adjacent false-valid: the early return on !n let an
+         * empty instance pass ANY content model — required particles
+         * never failed. Zero children still walks: the NFA accepts the
+         * empty string only when every particle reaches accept with
+         * min == 0. names/uris stay NULL (never dereferenced at n==0). */
+        names = NULL;
+        uris = NULL;
+        oc_attr = NULL;
+        wc_attr = s_wc;
+        hit = NULL;
+    } else if (n <= sizeof(s_oc)) {
+        memset(s_uris, 0, n * sizeof(s_uris[0]));
+        memset(s_oc, 0, n);
+        memset(s_wc, 0, n);
+        memset(s_hit, 0, n * sizeof(s_hit[0]));
+        names = s_names;
+        uris = s_uris;
+        oc_attr = s_oc;
+        wc_attr = s_wc;
+        hit = s_hit;
+    } else {
+        heap_arrays = 1;
         names = (const char**)malloc(n * sizeof(char*));
         uris = (const char**)calloc(n, sizeof(char*));
-        if (!names || !uris) {
+        oc_attr = (unsigned char*)calloc(n, 1);
+        wc_attr = (unsigned char*)calloc(n, 1);
+        hit = (XsdCm**)calloc(n, sizeof(*hit));
+        if (!names || !uris || !oc_attr || !wc_attr || !hit) {
             free(names);
             free(uris);
+            free(oc_attr);
+            free(wc_attr);
+            free(hit);
             return;
         }
     }
-    for (LeptrisNodeRef c =
-             leptris_node_first_child(leptris_element_as_node(elem));
-         c; c = leptris_node_next_sibling(c)) {
-        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT)
-            continue;
-        LeptrisElement ce = (LeptrisElement)c;
-        const char* local = NULL, *prefix = NULL, *uri = NULL;
-        leptris_element_expanded_name(ce, &local, &prefix, &uri);
-        names[i] = local ? local : "";
-        uris[i] = uri;
-        i++;
-    }
-    /* moxml#464-adjacent false-valid: the early return on !n let an
-     * empty instance pass ANY content model — required particles
-     * never failed. Zero children still walks: the NFA accepts the
-     * empty string only when every particle reaches accept with
-     * min == 0. names/uris stay NULL (never dereferenced at n==0). */
     /* #2151: the attribution trace — children attributed to the open
      * content (oc_attr[i]) type by the wildcard's processContents
      * instead of the name-matched particle (open047.v3: the second
@@ -1551,34 +1574,20 @@ static void validate_children(struct xsd_validator* v,
      * particle-first), so a declared particle after a wildcard span
      * still governs its own instance. */
     int oc_from = -1;
-    unsigned char* oc_attr = NULL;
-    if (n > 0) {
-        oc_attr = (unsigned char*)calloc(n, 1);
-        if (!oc_attr) {
-            free(names);
-            free(uris);
-            return;
-        }
-    }
-    unsigned char* wc_attr = (unsigned char*)calloc(n ? n : 1, 1);
-    if (!wc_attr) {
-        free(names);
-        free(uris);
-        free(oc_attr);
-        return;
-    }
-    /* #2221: the NFA trace — WHICH particle consumed each child
-     * (position-exact typing; the first-name-match DFS below stays
-     * as the fallback for untraced walks). */
-    XsdCm** hit = NULL;
-    if (n > 0) {
-        hit = (XsdCm**)calloc(n, sizeof(*hit));
-        if (!hit) {
-            free(names);
-            free(uris);
-            free(oc_attr);
-            free(wc_attr);
-            return;
+    {
+        size_t i = 0;
+        for (LeptrisNodeRef c =
+                 leptris_node_first_child(
+                     leptris_element_as_node(elem));
+             c; c = leptris_node_next_sibling(c)) {
+            if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT)
+                continue;
+            LeptrisElement ce = (LeptrisElement)c;
+            const char* local = NULL, *prefix = NULL, *uri = NULL;
+            leptris_element_expanded_name(ce, &local, &prefix, &uri);
+            names[i] = local ? local : "";
+            uris[i] = uri;
+            i++;
         }
     }
     int ok = xsd_content_valid(s, model, xsd_target_ns(s), names, uris,
@@ -1595,16 +1604,20 @@ static void validate_children(struct xsd_validator* v,
          * consuming validator decides), the same posture as the
          * compile-time guard. The element's content check is skipped
          * and the walk continues; under-report, never false-report. */
-        free(names);
-        free(uris);
-        free(oc_attr);
-        free(wc_attr);
-        free(hit);
+        if (heap_arrays) {
+            free(names);
+            free(uris);
+            free(oc_attr);
+            free(wc_attr);
+            free(hit);
+        }
         return;
     }
     if (ok) {
-        free(names);
-        free(uris);
+        if (heap_arrays) {
+            free(names);
+            free(uris);
+        }
     } else {
         /* Name the culprit: libxml2 names the offending child once
          * and recovers; the unnamed form cascaded ambiguously
@@ -1651,8 +1664,10 @@ static void validate_children(struct xsd_validator* v,
                  culprit ? culprit : "");
         verrf_atk(v, elem, "content-model", local, "element", local,
                   msg);
-        free(names);
-        free(uris);
+        if (heap_arrays) {
+            free(names);
+            free(uris);
+        }
     }
     /* recurse: the parent's matched particle declaration governs its
      * instance element — Element Locally Valid (Complex Type), XSD 1.0
@@ -2048,9 +2063,11 @@ static void validate_children(struct xsd_validator* v,
          * strict and lax alike admit undeclared names (the pinned
          * moxml#460 notQName semantics — tier-1 lax direction) */
     }
-    free(oc_attr);
-    free(wc_attr);
-    free(hit);
+    if (heap_arrays) {
+        free(oc_attr);
+        free(wc_attr);
+        free(hit);
+    }
 }
 
 /* $value binds typed: a numeric-derived simple type binds the
@@ -3471,7 +3488,15 @@ static void validate_element_decl(struct xsd_validator* v,
      * empty per the §3.3.4 initial reading). */
     const char* fill = NULL;
     {
-        const char* text = leptris_element_text(elem);
+        /* #2256: the text is only MATERIALIZED when a value
+         * constraint can read it — with neither a fixed nor a
+         * default declared, the block cannot emit an error nor set
+         * fill, but the read concatenated (and allocated) every
+         * occurrence's subtree text. */
+        const char* text =
+            (d->fixed || d->default_value)
+                ? leptris_element_text(elem)
+                : NULL;
         int has_content = 0;
         if (text)
             for (const char* q = text; *q; q++)
@@ -4431,14 +4456,19 @@ int xsd_validator_run(struct xsd_validator* v, LeptrisDocument doc) {
     validate_element(v, v->s, root, 0);
 
     /* slice 6: identity constraints — collect (pass 1), resolve
-     * keyrefs (pass 2). */
-    XsdKeyTable* keys = NULL;
-    XsdKeyTable* refs = NULL;
-    ic_walk(v, v->s, root, &keys, &refs, 1);
-    ic_walk(v, v->s, root, &keys, &refs, 2);
-    resolve_keyrefs(v, v->s, keys, refs);
-    tables_free(keys);
-    tables_free(refs);
+     * keyrefs (pass 2). #2256: a schema that declares NO identity
+     * constraints skips the walk entirely — both passes re-walked
+     * the whole instance tree per validate run to find nothing (the
+     * tables stay empty, resolve_keyrefs and tables_free no-op). */
+    if (xsd_schema_has_ics(v->s)) {
+        XsdKeyTable* keys = NULL;
+        XsdKeyTable* refs = NULL;
+        ic_walk(v, v->s, root, &keys, &refs, 1);
+        ic_walk(v, v->s, root, &keys, &refs, 2);
+        resolve_keyrefs(v, v->s, keys, refs);
+        tables_free(keys);
+        tables_free(refs);
+    }
 
     /* #2184 §C.4: the IDREF half of the bookkeeping — every recorded
      * IDREF/IDREFS value resolves against the run's ID table.
