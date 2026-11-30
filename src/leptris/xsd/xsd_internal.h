@@ -327,6 +327,10 @@ typedef struct xsd_group_def {
 /* XSD 1.1 (xs:schema @version="1.1") gates 1.1 enforcement. */
 int xsd_schema_version_11(struct leptris_xsd_schema* s);
 
+/* #2256: does the schema declare any identity constraint? (The
+ * validation run skips its two collection passes when not.) */
+int xsd_schema_has_ics(struct leptris_xsd_schema* s);
+
 /* #2184 (§3.4.4.3 dynamic EDC): is `derived` validly derived from
  * `base`? Builtin ladders, local simple chains, complex chains;
  * unresolved names stay posture (1). */

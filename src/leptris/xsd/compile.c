@@ -11292,6 +11292,14 @@ int xsd_schema_version_11(struct leptris_xsd_schema* s) {
     return s ? s->version_11 : 0;
 }
 
+/* #2256: does the schema declare any identity constraint? The
+ * validation walk skips its two constraint-collection passes when
+ * not — an unconstrained schema paid two full instance walks per
+ * validate run to find nothing. */
+int xsd_schema_has_ics(struct leptris_xsd_schema* s) {
+    return s && s->element_ics != NULL;
+}
+
 /* #2184: the author's explicit 1.0 pin (@version="1.0" /
  * vc:maxVersion="1.0") — syntax evidence never relaxes a rule the
  * schema pinned to the 1.0 dialect. */
