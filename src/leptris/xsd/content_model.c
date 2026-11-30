@@ -652,6 +652,101 @@ static int all_oc_interleave(XsdCm* all, XsdCm* w,
     return 0;
 }
 
+/* ---- #2256: the per-model automaton cache -------------------------- *
+ *
+ * The Thompson build (occurrence expansion + the interleave
+ * self-loops) is a pure function of the model tree, which is frozen
+ * once the compile-side folds have run. The cache hangs off the
+ * model root (XsdCm.nfa_cache), so every occurrence of the position
+ * and every validate run reuses one automaton instead of rebuilding
+ * it per element. The trace build (no_oc) is built lazily — only
+ * models carrying an open content ever need it. The cache frees
+ * with the schema (xsd_cm_nfa_dispose from the XsdCm free walk). */
+typedef struct {
+    CmNfa n;        /* the main build, oc loops applied */
+    CmNfa p;        /* the no_oc trace build (lazy) */
+    int p_valid;    /* p holds a usable build */
+    int bound_fail; /* the analytic bound crossed XSD_CM_NFA_MAX:
+                     * every call reports -2 (the #1894 posture) */
+} XsdCmNfaCache;
+
+void xsd_cm_nfa_dispose(void* cache) {
+    XsdCmNfaCache* c = (XsdCmNfaCache*)cache;
+    if (!c) return;
+    free(c->n.trans);
+    free(c->p.trans);
+    free(c);
+}
+
+/* The (cached) automaton for one model root. */
+static XsdCmNfaCache* cm_nfa_cache(struct leptris_xsd_schema* s,
+                                   XsdCm* model) {
+    if (model->nfa_cache) return (XsdCmNfaCache*)model->nfa_cache;
+    XsdCmNfaCache* c = (XsdCmNfaCache*)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    /* #1894: bound the expansion analytically BEFORE building — a
+     * pathological occurrence product (nested finite maxOccurs)
+     * rejects in microseconds instead of growing the automaton until
+     * the process dies. The verdict is stable: cache the flag. */
+    {
+        size_t bound = 0;
+        if (cm_bound_over(s, model, &bound, 0)) {
+            c->bound_fail = 1;
+            model->nfa_cache = c;
+            return c;
+        }
+    }
+    CmNfa* n = &c->n;
+    n->s = s;
+    n->start = nfa_state(n);
+    n->accept = nfa_state(n);
+    cm_build_occurrence(n, model, n->start, n->accept);
+    if (n->overflow) {
+        c->bound_fail = 1;
+        model->nfa_cache = c;
+        return c;
+    }
+    /* XSD 1.1 interleave open content (§3.4.4.3 cl. 3): S is an
+     * interleave of the model-valid subsequence and the wildcard
+     * span — after an absorbed span the model must RESUME wherever
+     * it was, so every state with an outgoing symbol transition
+     * carries a wildcard self-loop (the junction loops in
+     * cm_build_children alone cannot re-enter a half-consumed
+     * particle group: a/x1/b against (a+, b?) must accept). */
+    if (model->open_any && model->oc_mode == 2) {
+        size_t base = n->count;
+        for (size_t i = 0; i < base; i++)
+            if (n->trans[i].symbol >= 0)
+                oc_loop(n, model, n->trans[i].from);
+        if (n->overflow) {
+            c->bound_fail = 1;
+            model->nfa_cache = c;
+            return c;
+        }
+    }
+    model->nfa_cache = c;
+    return c;
+}
+
+/* The trace build for the open-content attribution: particle-only
+ * (no_oc), lazily built on the first traced occurrence. */
+static CmNfa* cm_nfa_trace(struct leptris_xsd_schema* s, XsdCm* model,
+                           XsdCmNfaCache* c) {
+    if (c->p_valid) return &c->p;
+    memset(&c->p, 0, sizeof(c->p));
+    c->p.s = s;
+    c->p.no_oc = 1;
+    c->p.start = nfa_state(&c->p);
+    c->p.accept = nfa_state(&c->p);
+    cm_build_occurrence(&c->p, model, c->p.start, c->p.accept);
+    if (c->p.overflow) {
+        c->bound_fail = 1;
+        return NULL;
+    }
+    c->p_valid = 1;
+    return &c->p;
+}
+
 int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                       const char* target_ns, const char* const* names,
                       const char* const* ns_uris, size_t count,
@@ -680,41 +775,19 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
         return all_root_valid(s, model, target_ns, names, ns_uris,
                               count);
     }
-    CmNfa n;
-    memset(&n, 0, sizeof(n));
-    n.s = s;
-    n.start = nfa_state(&n);
-    n.accept = nfa_state(&n);
-    /* #1894: bound the expansion analytically BEFORE building — a
-     * pathological occurrence product (nested finite maxOccurs)
-     * rejects in microseconds instead of growing the automaton until
-     * the process dies. */
-    {
-        size_t bound = 0;
-        if (cm_bound_over(s, model, &bound, 0)) return -2;
-    }
-    cm_build_occurrence(&n, model, n.start, n.accept);
-    if (n.overflow) {
-        free(n.trans);
-        return -2;
-    }
-    /* XSD 1.1 interleave open content (§3.4.4.3 cl. 3): S is an
-     * interleave of the model-valid subsequence and the wildcard
-     * span — after an absorbed span the model must RESUME wherever
-     * it was, so every state with an outgoing symbol transition
-     * carries a wildcard self-loop (the junction loops in
-     * cm_build_children alone cannot re-enter a half-consumed
-     * particle group: a/x1/b against (a+, b?) must accept). */
-    if (model->open_any && model->oc_mode == 2 && !n.overflow) {
-        size_t base = n.count;
-        for (size_t i = 0; i < base; i++)
-            if (n.trans[i].symbol >= 0)
-                oc_loop(&n, model, n.trans[i].from);
-        if (n.overflow) {
-            free(n.trans);
-            return -2;
-        }
-    }
+    /* #2256: the compiled automaton lives with the model — built
+     * once per schema position, reused by every occurrence and every
+     * validate run (libxml2 compiles the content automaton into the
+     * schema; the walk below is read-only on it). The build is a
+     * pure function of the model tree, which is frozen after the
+     * compile-side folds. */
+    XsdCmNfaCache* c = cm_nfa_cache(s, model);
+    if (!c) return 0; /* OOM: non-matching, the build-fail posture */
+    if (c->bound_fail) return -2;
+    CmNfa* n = &c->n;
+    /* the #1894 analytic bound and the #2151 interleave self-loops
+     * are part of the cached build (cm_nfa_cache); the run below is
+     * read-only on the automaton. */
 
     /* #2151: the attribution trace (§3.4.4.3 cl. 2.3/3.3). Children
      * attributed to the open content type by the wildcard's
@@ -728,42 +801,25 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
         if (oc_from) *oc_from = -1;
         if (oc_attr && count) memset(oc_attr, 0, count);
         if (model->open_any && model->oc_mode) {
-            CmNfa p;
-            memset(&p, 0, sizeof(p));
-            p.s = s;
-            p.no_oc = 1;
-            p.start = nfa_state(&p);
-            p.accept = nfa_state(&p);
-            {
-                size_t bound = 0;
-                if (cm_bound_over(s, model, &bound, 0)) {
-                    free(n.trans);
-                    return -2;
-                }
-            }
-            cm_build_occurrence(&p, model, p.start, p.accept);
-            if (p.overflow) {
-                free(n.trans);
-                free(p.trans);
-                return -2;
-            }
+            CmNfa* p = cm_nfa_trace(s, model, c);
+            if (!p) return -2;
             StateSet plive;
             memset(&plive, 0, sizeof(plive));
-            ss_add(&plive, p.start);
-            ss_close(&plive, &p);
+            ss_add(&plive, p->start);
+            ss_close(&plive, p);
             int died = -1;
-            for (size_t c = 0; c < count; c++) {
+            for (size_t ci = 0; ci < count; ci++) {
                 StateSet next;
                 memset(&next, 0, sizeof(next));
-                const char* uri = ns_uris ? ns_uris[c] : NULL;
+                const char* uri = ns_uris ? ns_uris[ci] : NULL;
                 /* greedy particle-first (§3.4.4.3 cl. 3.3): when a
                  * model particle can match the child, the child is
                  * the particle's instance — the wildcard span may
                  * not claim it (open025.n1's mis-typed second <i>). */
                 int hit_any = 0;
                 for (size_t i = 0; i < plive.count; i++) {
-                    for (size_t t = 0; t < p.count; t++) {
-                        CmTrans* tr = &p.trans[t];
+                    for (size_t t = 0; t < p->count; t++) {
+                        CmTrans* tr = &p->trans[t];
                         if (tr->from != plive.states[i] ||
                             tr->symbol == -1)
                             continue;
@@ -772,11 +828,11 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                         if (q->kind == XSD_CM_ELEMENT) {
                             const char* pns = q->ns;
                             int named =
-                                (strcmp(q->name, names[c]) == 0);
+                                (strcmp(q->name, names[ci]) == 0);
                             if (!named && s) {
                                 const XsdElementDecl* m =
                                     xsd_substitute_member(
-                                        s, names[c], q->name);
+                                        s, names[ci], q->name);
                                 if (m) {
                                     named = 1;
                                     if (m->ns) pns = m->ns;
@@ -794,7 +850,7 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                                     : (!child_ns ||
                                        (s && !oc_open &&
                                         !xsd_find_element_child_ns(
-                                            s, names[c], uri)));
+                                            s, names[ci], uri)));
                             hit = named && pns_ok;
                         } else if (q->kind == XSD_CM_ANY) {
                             if (any_ns_matches(q, uri,
@@ -807,7 +863,7 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                                                     : target_ns) &&
                                 !(q->not_qname &&
                                   cm_not_qname_hits(q->not_qname, s,
-                                                    names[c], uri)))
+                                                    names[ci], uri)))
                                 hit = 1;
                         }
                         if (hit) {
@@ -819,7 +875,7 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                 if (hit_any) {
                     free(plive.states);
                     plive = next;
-                    ss_close(&plive, &p);
+                    ss_close(&plive, p);
                     continue;
                 }
                 free(next.states);
@@ -830,21 +886,21 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                  * the wildcard) applies. */
                 if (model->oc_mode == 2 &&
                     oc_wildcard_admits(s, model->open_any, uri,
-                                       names[c],
+                                       names[ci],
                                        model->open_any->any_unit_tns
                                            ? model->open_any->any_unit_tns
                                            : target_ns)) {
-                    if (oc_attr) oc_attr[c] = 1;
-                    if (oc_from && *oc_from < 0) *oc_from = (int)c;
+                    if (oc_attr) oc_attr[ci] = 1;
+                    if (oc_from && *oc_from < 0) *oc_from = (int)ci;
                     continue;
                 }
-                died = (int)c;
+                died = (int)ci;
                 break;
             }
             if (died < 0) {
                 int paccept = 0;
                 for (size_t i = 0; i < plive.count; i++)
-                    if (plive.states[i] == p.accept) paccept = 1;
+                    if (plive.states[i] == p->accept) paccept = 1;
                 if (!paccept) died = (int)count;
             }
             if (died >= 0 && model->oc_mode == 1) {
@@ -861,14 +917,13 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
              * the walk's own attribution stands (the absorbed prefix
              * stays attributed, the killer child is governed). */
             free(plive.states);
-            free(p.trans);
         }
     }
 
     StateSet live;
     memset(&live, 0, sizeof(live));
-    ss_add(&live, n.start);
-    ss_close(&live, &n);
+    ss_add(&live, n->start);
+    ss_close(&live, n);
 
     /* #2221: the per-child particle trace — WHICH particle consumed
      * each child (XSD 1.0 §3.9.3: assessment binds the instance
@@ -892,8 +947,8 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
         XsdCm* elem_hit = NULL;
         XsdCm* wild_hit = NULL;
         for (size_t i = 0; i < live.count; i++) {
-            for (size_t t = 0; t < n.count; t++) {
-                CmTrans* tr = &n.trans[t];
+            for (size_t t = 0; t < n->count; t++) {
+                CmTrans* tr = &n->trans[t];
                 if (tr->from != live.states[i] || tr->symbol == -1)
                     continue;
                 XsdCm* p = tr->particle;
@@ -908,9 +963,9 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                     const char* pns = p->ns;
                     int named = (strcmp(p->name, names[c]) == 0);
                     int direct = named;
-                    if (!named && n.s) {
+                    if (!named && n->s) {
                         const XsdElementDecl* m =
-                            xsd_substitute_member(n.s, names[c],
+                            xsd_substitute_member(n->s, names[c],
                                                   p->name);
                         if (m) {
                             named = 1;
@@ -947,9 +1002,9 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                         }
                     } else {
                         pns_ok = !child_ns ||
-                                 (n.s && !oc_open &&
+                                 (n->s && !oc_open &&
                                   !xsd_find_element_child_ns(
-                                      n.s, names[c], uri));
+                                      n->s, names[c], uri));
                     }
                     if (named && pns_ok) {
                         ss_add(&next, tr->to);
@@ -984,7 +1039,7 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                      * names; prefixed QNames are deferred (they need
                      * instance-side prefix resolution). */
                     if (p->not_qname &&
-                        cm_not_qname_hits(p->not_qname, n.s,
+                        cm_not_qname_hits(p->not_qname, n->s,
                                           names[c], uri))
                         continue;
                     ss_add(&next, tr->to);
@@ -1006,17 +1061,13 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
             hit_particle[c] = elem_hit ? elem_hit : wild_hit;
         free(live.states);
         live = next;
-        ss_close(&live, &n);
-        if (live.count == 0) {
-            free(n.trans);
-            return 0;
-        }
+        ss_close(&live, n);
+        if (live.count == 0) return 0;
     }
 
     int accept = 0;
     for (size_t i = 0; i < live.count; i++)
-        if (live.states[i] == n.accept) accept = 1;
+        if (live.states[i] == n->accept) accept = 1;
     free(live.states);
-    free(n.trans);
     return accept;
 }

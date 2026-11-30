@@ -307,6 +307,11 @@ typedef struct xsd_cm {
      * Populated lazily by the validation walk on CM_ELEMENT
      * particles — group/wildcard nodes never carry entries. */
     XsdTypeRes* type_cache;
+    /* #2256: the compiled content automaton (content_model.c-owned
+     * XsdCmNfaCache, dispose via xsd_cm_nfa_dispose) — built once
+     * per model root at first validation, reused by every
+     * occurrence and every validate run. Model roots only. */
+    void* nfa_cache;
 } XsdCm;
 
 
@@ -347,6 +352,10 @@ const char* xsd_schema_base_dir(struct leptris_xsd_schema* s);
  * forward references need no capture order. */
 XsdGroupDef* xsd_find_group(struct leptris_xsd_schema* s,
                             const char* name);
+
+/* #2256: free a model root's compiled content automaton (the
+ * XsdCm.nfa_cache payload). content_model.c owns the layout. */
+void xsd_cm_nfa_dispose(void* cache);
 
 /* XSD 1.1 (#1075 tier 2): one xs:alternative on an element
  * declaration — the test plus the type it selects. test == NULL
