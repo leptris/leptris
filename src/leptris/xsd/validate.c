@@ -794,18 +794,67 @@ static int xsd_list_fixed_match(struct leptris_xsd_schema* s,
 static void validate_element_decl(struct xsd_validator* v,
                                   struct leptris_xsd_schema* s,
                                   LeptrisElement elem, int depth,
-                                  const XsdElementDecl* decl_override);
+                                  XsdElementDecl* decl_override);
 static void validate_local(struct xsd_validator* v,
                            struct leptris_xsd_schema* s,
                            LeptrisElement elem, const char* local,
                            const char* type, const char* fill,
-                           const char* tns_hint);
+                           const char* tns_hint,
+                           XsdTypeRes** tcache);
 static void validate_local_uri(struct xsd_validator* v,
                                struct leptris_xsd_schema* s,
                                LeptrisElement elem, const char* local,
                                const char* type, const char* euri,
                                const char* xsi_q, const char* fill,
-                               const char* tns_hint);
+                               const char* tns_hint,
+                               XsdTypeRes** tcache);
+/* #2256: the per-schema type-resolution cache — the compiled
+ * (complex type, attribute rows, assessment class) for one element
+ * declaration or particle, keyed by the instance namespace. A miss
+ * falls straight through to the ladder; the first occurrence fills
+ * the slot and every later occurrence reads it. */
+static XsdTypeRes* xsd_type_cache_get(XsdTypeRes* head,
+                                      const char* euri) {
+    int no_uri = !euri || !euri[0];
+    for (XsdTypeRes* e = head; e; e = e->next) {
+        if (no_uri) {
+            if (!e->uri) return e;
+            continue;
+        }
+        if (e->uri && strcmp(e->uri, euri) == 0) return e;
+    }
+    return NULL;
+}
+
+static XsdTypeRes* xsd_type_cache_put(XsdTypeRes** head,
+                                      const char* euri, int kind,
+                                      XsdCm* ct,
+                                      const XsdTypeAttrs* rows,
+                                      const char* spell) {
+    XsdTypeRes* e = (XsdTypeRes*)calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    if (euri && euri[0]) {
+        e->uri = xsd_dup_str(euri);
+        if (!e->uri) {
+            free(e);
+            return NULL;
+        }
+    }
+    e->kind = kind;
+    e->ct = ct;
+    e->rows = rows;
+    if (spell) {
+        e->spell = xsd_dup_str(spell);
+        if (!e->spell) {
+            free(e->uri);
+            free(e);
+            return NULL;
+        }
+    }
+    e->next = *head;
+    *head = e;
+    return e;
+}
 /* #2249 (§3.12.2/§4.3.1.2): does the content satisfy the FIXED value
  * constraint? Shared by the declaration-driven route and the
  * content-model particle route (id015.n02). */
@@ -1682,6 +1731,8 @@ static void validate_children(struct xsd_validator* v,
          * decides whether it is needed. */
         const char* ltype = NULL;
         const char* lfill = NULL;
+        XsdCm* lmatch = NULL; /* #2256: the lenient candidate's
+                               * cache slot rides the particle */
         if (hitp && hitp->kind == XSD_CM_ELEMENT &&
             (hitp->type || hitp->alternatives)) {
             /* #2221: the traced particle governs — position-exact,
@@ -1733,6 +1784,7 @@ static void validate_children(struct xsd_validator* v,
                             lfill = p->fixed_value
                                         ? p->fixed_value
                                         : p->default_value;
+                            lmatch = p;
                         }
                     }
                     if (p->kind == XSD_CM_GROUP_REF) {
@@ -1799,7 +1851,7 @@ static void validate_children(struct xsd_validator* v,
                               "selected type definition");
                 } else {
                     validate_local_uri(v, s, ce, cl, xlocal, xuri, cxsi,
-                                       pfill, NULL);
+                                       pfill, NULL, NULL);
                 }
             } else if (wc_admitted) {
                 /* #2184 (§3.8.6 weak-wildcard assessment): the
@@ -1821,10 +1873,15 @@ static void validate_children(struct xsd_validator* v,
                      * the facet-free union member path (wild066). */
                     weak_wildcard_governing_check(v, s, ce, cl, cu,
                                                   ptype, wcd);
-                    validate_element_decl(v, s, ce, 0, wcd);
+                    /* #2256: the accessor's const view is dropped —
+                     * the walk writes the decl's type-cache slot. */
+                    validate_element_decl(v, s, ce, 0,
+                                          (XsdElementDecl*)wcd);
                 } else if (ltype) {
                     validate_local(v, s, ce, cl, ltype, lfill,
-                                   ct ? ct->ns : NULL);
+                                   ct ? ct->ns : NULL,
+                                   lmatch ? &lmatch->type_cache
+                                          : NULL);
                 }
                 /* no declaration claims the name: tier-1 lax (the
                  * pinned moxml#460 posture) */
@@ -1853,7 +1910,10 @@ static void validate_children(struct xsd_validator* v,
                     v->cta_exempt_n =
                         cta_alt ? cta_alt->test_attr_n : 0;
                     validate_local(v, s, ce, cl, eff ? eff : ptype,
-                                   pfill, ct ? ct->ns : NULL);
+                                   pfill, ct ? ct->ns : NULL,
+                                   (!eff && pmatch)
+                                       ? &pmatch->type_cache
+                                       : NULL);
                     v->cta_exempt = prev_exempt;
                     v->cta_exempt_n = prev_n;
                 }
@@ -1902,7 +1962,7 @@ static void validate_children(struct xsd_validator* v,
                                 v, s, ce, cl, xlocal, xuri, wxsi,
                                 pw->fixed_value ? pw->fixed_value
                                                 : pw->default_value,
-                                ct ? ct->ns : NULL);
+                                ct ? ct->ns : NULL, NULL);
                         }
                     } else {
                         /* alternative-only particle: the selected
@@ -1920,7 +1980,8 @@ static void validate_children(struct xsd_validator* v,
                         } else {
                             validate_local_uri(v, s, ce, cl, xlocal,
                                                xuri, wxsi, NULL,
-                                               ct ? ct->ns : NULL);
+                                               ct ? ct->ns : NULL,
+                                               NULL);
                         }
                     }
                 }
@@ -1967,13 +2028,19 @@ static void validate_children(struct xsd_validator* v,
                               "governing declaration's");
                 }
                 }
-                validate_element_decl(v, s, ce, 0, cd);
+                /* #2256: the const accessor's view is dropped here —
+                 * the schema owns the decl and this walk WRITES the
+                 * decl's type-cache slot through it. */
+                validate_element_decl(v, s, ce, 0,
+                                      (XsdElementDecl*)cd);
             } else if (ltype) {
                 /* nothing global claims the namespaced child —
                  * the unqualified particle's type governs
                  * (wp.xsd corpus posture) */
                 validate_local(v, s, ce, cl, ltype, lfill,
-                               ct ? ct->ns : NULL);
+                               ct ? ct->ns : NULL,
+                               lmatch ? &lmatch->type_cache
+                                      : NULL);
             }
             }
         }
@@ -3356,16 +3423,19 @@ static int xsd_fixed_holds(struct leptris_xsd_schema* s,
 static void validate_element_decl(struct xsd_validator* v,
                                   struct leptris_xsd_schema* s,
                                   LeptrisElement elem, int depth,
-                                  const XsdElementDecl* decl_override) {
+                                  XsdElementDecl* decl_override) {
     if (depth > 64) return;
     const char* local = NULL, *prefix = NULL, *uri = NULL;
     leptris_element_expanded_name(elem, &local, &prefix, &uri);
     if (!local) return;
     const char* guri = NULL;
     leptris_element_expanded_name(elem, NULL, NULL, &guri);
-    const XsdElementDecl* d =
+    /* #2256: mutable — the walk writes the decl's type-cache slot
+     * (the accessor's const return is cast at the two feeds). */
+    XsdElementDecl* d =
         decl_override ? decl_override
-                      : xsd_find_element_ns(s, local, guri);
+                      : (XsdElementDecl*)xsd_find_element_ns(
+                            s, local, guri);
     if (!d) {
         /* strict: the instance uses an element the schema never
          * declared (a local particle would have typed it) */
@@ -3458,7 +3528,7 @@ static void validate_element_decl(struct xsd_validator* v,
                       "definition");
         } else {
             validate_local_uri(v, s, elem, local, xlocal, xuri, xsi_q,
-                               fill, NULL);
+                               fill, NULL, NULL);
             return;
         }
     }
@@ -3481,8 +3551,15 @@ static void validate_element_decl(struct xsd_validator* v,
         v->cta_exempt =
             cta_alt ? cta_alt->test_attrs : NULL;
         v->cta_exempt_n = cta_alt ? cta_alt->test_attr_n : 0;
+        /* #2256: the declaration's own type ref rides the decl's
+         * cache slot — a CTA-selected type is dynamic, so only the
+         * declared-type fallback caches (the slot key is the (ref,
+         * hint) pair the ladder actually ran with). */
         validate_local(v, s, elem, local, eff_type, fill,
-                       d->ns);
+                       d->ns,
+                       (!eff_type || eff_type == d->type)
+                           ? &d->type_cache
+                           : NULL);
         v->cta_exempt = prev_exempt;
         v->cta_exempt_n = prev_n;
     }
@@ -3495,23 +3572,26 @@ static void validate_local(struct xsd_validator* v,
                            struct leptris_xsd_schema* s,
                            LeptrisElement elem, const char* local,
                            const char* type, const char* fill,
-                           const char* tns_hint);
+                           const char* tns_hint,
+                           XsdTypeRes** tcache);
 static void validate_local_uri(struct xsd_validator* v,
                                struct leptris_xsd_schema* s,
                                LeptrisElement elem, const char* local,
                                const char* type, const char* euri,
                                const char* xsi_q, const char* fill,
-                               const char* tns_hint);
+                               const char* tns_hint,
+                               XsdTypeRes** tcache);
 
 static void validate_local(struct xsd_validator* v,
                            struct leptris_xsd_schema* s,
                            LeptrisElement elem, const char* local,
                            const char* type, const char* fill,
-                           const char* tns_hint) {
+                           const char* tns_hint,
+                           XsdTypeRes** tcache) {
     const char* euri = NULL;
     leptris_element_expanded_name(elem, NULL, NULL, &euri);
     validate_local_uri(v, s, elem, local, type, euri, NULL, fill,
-                       tns_hint);
+                       tns_hint, tcache);
 }
 
 static void validate_local_uri(struct xsd_validator* v,
@@ -3519,22 +3599,81 @@ static void validate_local_uri(struct xsd_validator* v,
                                LeptrisElement elem, const char* local,
                                const char* type, const char* euri,
                                const char* xsi_q, const char* fill,
-                               const char* tns_hint) {
+                               const char* tns_hint,
+                               XsdTypeRes** tcache) {
     if (!type) return;
+    static const XsdTypeAttrs k_no_attrs;
     /* #2184 §3.11.4: the assessed type rides the element for the
      * identity-constraint value-space comparison (the keyref field
      * terminal looks it up). */
     xsd_record_element_type(v, elem, type);
-    /* leptris#1958: the DECLARING unit's targetNamespace binds the
-     * type reference first — a no-targetNamespace declaration's
-     * unprefixed type must resolve to ITS OWN unit's component, not
-     * the importing namespace's same-name type (schF1). The
-     * instance-ns reference ladder remains the fallback (OOXML:
-     * wp:extent -> a:CT_PositiveSize2D — #1687). */
-    XsdCm* ct = tns_hint ? xsd_find_complex_ns(s, type, tns_hint) : NULL;
-    if (!ct && (!euri || !euri[0]))
-        ct = xsd_find_complex_ns_free_first(s, type);
-    if (!ct) ct = xsd_find_complex_ref(s, type, euri);
+    /* #2256: the compiled resolution for THIS schema position
+     * (declaration or particle) under THIS instance namespace — the
+     * ladder runs once per (slot, uri), occurrences read the entry.
+     * The ladder is a pure function of (type, tns_hint, euri): the
+     * slot owns the first two, the entry key carries the third. */
+    XsdTypeRes* tr = tcache ? xsd_type_cache_get(*tcache, euri) : NULL;
+    XsdCm* ct = NULL;
+    const XsdTypeAttrs* rows = NULL;
+    int tr_class;
+    const char* spell = NULL;
+    if (tr) {
+        tr_class = tr->kind;
+        ct = tr->ct;
+        rows = tr->rows;
+        spell = tr->spell;
+    } else {
+        /* leptris#1958: the DECLARING unit's targetNamespace binds the
+         * type reference first — a no-targetNamespace declaration's
+         * unprefixed type must resolve to ITS OWN unit's component, not
+         * the importing namespace's same-name type (schF1). The
+         * instance-ns reference ladder remains the fallback (OOXML:
+         * wp:extent -> a:CT_PositiveSize2D — #1687). */
+        ct = tns_hint ? xsd_find_complex_ns(s, type, tns_hint) : NULL;
+        if (!ct && (!euri || !euri[0]))
+            ct = xsd_find_complex_ns_free_first(s, type);
+        if (!ct) ct = xsd_find_complex_ref(s, type, euri);
+        /* the assessment class the tail dispatches on — resolved once
+         * here, cached with the entry */
+        if (ct) {
+            tr_class = XSD_TR_COMPLEX;
+            rows = xsd_find_type_attrs_ns(s, type, euri);
+            if (!rows) rows = xsd_find_type_attrs(s, type);
+            /* the k_no_attrs fallback stays at the USE site: the
+             * nilled branch passes raw rows (NULL = no strict walk),
+             * the main branch runs the #2182 zero-row strict walk */
+        } else if (strcmp(type, "anyType") == 0 ||
+                   strcmp(type, "xs:anyType") == 0 ||
+                   strcmp(type, "anySimpleType") == 0 ||
+                   strcmp(type, "xs:anySimpleType") == 0) {
+            tr_class = XSD_TR_URTYPE;
+        } else if (strncmp(type, "xs:", 3) == 0 ||
+                   xsd_find_simple_pub(s, type)) {
+            tr_class = XSD_TR_SIMPLE;
+            spell = type;
+        } else {
+            /* libxml2-compat (#1691 ns1_0/seq-dubl-elem1): an UNPREFIXED
+             * type reference whose local name matches a built-in
+             * datatype resolves to it (type='string', type='base64Binary'
+             * in namespaced schemas). Per QName rules the name is
+             * namespace-less; the strict ladder correctly fails it —
+             * this fallback is the oracle's reading, and only fires when
+             * the name IS a builtin (anything else stays loud below). */
+            char builtin[256];
+            if (type[0] != ':' &&
+                snprintf(builtin, sizeof(builtin), "xs:%s", type) <
+                    (int)sizeof(builtin) &&
+                xsd_builtin_known(builtin)) {
+                tr_class = XSD_TR_SIMPLE;
+                spell = builtin;
+            } else {
+                tr_class = XSD_TR_UNRESOLVED;
+            }
+        }
+        if (tcache)
+            xsd_type_cache_put(tcache, euri, tr_class, ct, rows,
+                               spell);
+    }
     /* XSD 1.0 §2.7/§3.3.3 (leptris-rs#26, particlesIa002/
      * QFE1700g2): a NILLED element must have neither character nor
      * element content — the content model is not applied (the nil
@@ -3576,30 +3715,22 @@ static void validate_local_uri(struct xsd_validator* v,
                    "is nilled");
             break;
         }
-        if (ct) {
-            const XsdTypeAttrs* nrows =
-                xsd_find_type_attrs_ns(s, type, euri);
-            if (!nrows) nrows = xsd_find_type_attrs(s, type);
-            validate_attributes(v, s, elem, nrows, ct);
+        if (tr_class == XSD_TR_COMPLEX) {
+            /* raw rows: NULL = the walk stays silent (the pinned
+             * nilled-branch posture — no #2182 zero-row strict walk) */
+            validate_attributes(v, s, elem, rows, ct);
         } else {
-            static const XsdTypeAttrs k_no_attrs;
             validate_attributes(v, s, elem, &k_no_attrs, NULL);
         }
         return;
     }
-    if (ct) {
-        const XsdTypeAttrs* rows =
-            xsd_find_type_attrs_ns(s, type, euri);
-        if (!rows) rows = xsd_find_type_attrs(s, type);
-        if (!rows) {
-            /* #2182: an attribute-less complexType runs the strict
-             * walk with zero declared rows — anything not
-             * xsi-admitted is invalid (the open044.n1 shape: the
-             * included doc's bare alpha rejects xml:lang). */
-            static const XsdTypeAttrs k_no_attrs;
-            rows = &k_no_attrs;
-        }
-        validate_attributes(v, s, elem, rows, ct);
+    if (tr_class == XSD_TR_COMPLEX) {
+        /* #2182: NULL rows (both lookups missed) run the strict walk
+         * with zero declared rows — anything not xsi-admitted is
+         * invalid (the open044.n1 shape: the included doc's bare
+         * alpha rejects xml:lang). */
+        validate_attributes(v, s, elem, rows ? rows : &k_no_attrs,
+                            ct);
         validate_children(v, s, elem, ct);
         /* XSD 1.1 §3.13.6: {assertions} accumulate down the
          * derivation chain — t3 extending t2 restricting t1 runs
@@ -3664,48 +3795,21 @@ static void validate_local_uri(struct xsd_validator* v,
     /* the ur-types accept any content and any attributes — no
      * constraints at all (include2_0's xsd:anyType particle carries
      * a qualified attribute the strict walk would reject) */
-    if (strcmp(type, "anyType") == 0 ||
-        strcmp(type, "xs:anyType") == 0 ||
-        strcmp(type, "anySimpleType") == 0 ||
-        strcmp(type, "xs:anySimpleType") == 0)
-        return;
+    if (tr_class == XSD_TR_URTYPE) return;
 
     /* simple-typed element: attributes face the strict walk (no
-     * declared rows), text must be lexically valid */
-    if (strncmp(type, "xs:", 3) == 0 ||
-        xsd_find_simple_pub(s, type)) {
-        static const XsdTypeAttrs k_no_attrs;
+     * declared rows), text must be lexically valid. spell is the
+     * cached assessment spelling (the raw ref, or the #1691
+     * unprefixed-builtin "xs:local" form). */
+    if (tr_class == XSD_TR_SIMPLE) {
         validate_attributes(v, s, elem, &k_no_attrs, NULL);
         const char* text = leptris_element_text(elem);
         if (!text) text = "";
         if (fill && !*text) text = fill;
-        if (text_valid(v, s, type, text, euri, "element", local,
+        if (text_valid(v, s, spell, text, euri, "element", local,
                        elem))
-            xsd_id_bookkeep(v, s, type, euri, text, elem, 1);
+            xsd_id_bookkeep(v, s, spell, euri, text, elem, 1);
         return;
-    }
-    /* libxml2-compat (#1691 ns1_0/seq-dubl-elem1): an UNPREFIXED
-     * type reference whose local name matches a built-in datatype
-     * resolves to it (type='string', type='base64Binary' in
-     * namespaced schemas). Per QName rules the name is
-     * namespace-less; the strict ladder correctly fails it — this
-     * fallback is the oracle's reading, and only fires when the
-     * name IS a builtin (anything else stays loud below). */
-    if (type[0] != ':') {
-        char builtin[256];
-        if (snprintf(builtin, sizeof(builtin), "xs:%s", type) <
-                (int)sizeof(builtin) &&
-            xsd_builtin_known(builtin)) {
-            static const XsdTypeAttrs k_no_attrs;
-            validate_attributes(v, s, elem, &k_no_attrs, NULL);
-            const char* text = leptris_element_text(elem);
-            if (!text) text = "";
-            if (fill && !*text) text = fill;
-            if (text_valid(v, s, builtin, text, euri, "element",
-                           local, elem))
-                xsd_id_bookkeep(v, s, builtin, euri, text, elem, 1);
-            return;
-        }
     }
     /* neither complex nor simple nor builtin: the schema is
      * incomplete — loud, never a silent accept (#1615 class) */
