@@ -162,6 +162,36 @@ typedef enum {
  * the alternative chain (#2149) */
 typedef struct xsd_alternative XsdAlternative;
 
+struct xsd_type_attrs; /* forward: the rows a cache entry resolves */
+
+/* #2256: one entry of the per-schema type-resolution cache — the
+ * compiled answer of the (type ref, declaring-unit hint, instance
+ * namespace) ladder for ONE element declaration or particle. The
+ * validator resolves each schema position's type once; every
+ * occurrence reads the entry (libxml2's posture: the type
+ * assignment lives in the schema, not the walk). uri == NULL keys
+ * the no-namespace instance; spell is the string the simple/builtin
+ * branch assesses (an owned copy — the unprefixed-builtin fallback
+ * assesses "xs:local", not the raw ref). Entries free with the
+ * schema. */
+typedef struct xsd_type_res {
+    char* uri; /* owned; NULL = the no-uri key */
+    int kind;  /* XSD_TR_* below */
+    struct xsd_cm* ct; /* COMPLEX: the resolved model root */
+    const struct xsd_type_attrs* rows; /* COMPLEX: resolved rows,
+                            * never NULL (k_no_attrs resolved) */
+    char* spell; /* SIMPLE: the assessed type spelling (owned) */
+    struct xsd_type_res* next;
+} XsdTypeRes;
+
+/* The cached resolution class. */
+enum {
+    XSD_TR_COMPLEX = 0, /* ct + rows drive the walk */
+    XSD_TR_URTYPE,      /* anyType/anySimpleType: accept everything */
+    XSD_TR_SIMPLE,      /* spell drives the lexical + strict-attr walk */
+    XSD_TR_UNRESOLVED   /* the loud per-element error */
+};
+
 typedef struct xsd_cm {
     XsdCmKind kind;
     char* name;   /* CM_ELEMENT: child element local name */
@@ -272,6 +302,11 @@ typedef struct xsd_cm {
      * OVERRIDDEN document's defaults). */
     int defattr_apply;
     int defattr_unit;
+    /* #2256: the per-occurrence type resolutions cache (keyed by
+     * the instance namespace; schema-owned, freed with the node).
+     * Populated lazily by the validation walk on CM_ELEMENT
+     * particles — group/wildcard nodes never carry entries. */
+    XsdTypeRes* type_cache;
 } XsdCm;
 
 
@@ -363,6 +398,10 @@ typedef struct xsd_element_decl {
      * first head for the legacy chain walks. */
     char** sub_heads;
     size_t sub_head_count;
+    /* #2256: the type-resolution cache for the declaration's own
+     * type ref (the root walk and the wildcard-resolved route) —
+     * the same lazy per-schema entry list the particles carry. */
+    XsdTypeRes* type_cache;
     struct xsd_element_decl* next;
 } XsdElementDecl;
 

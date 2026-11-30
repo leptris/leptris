@@ -457,6 +457,17 @@ static void xsd_cm_free(XsdCm* cm) {
         free(cm->text_ext_base);
         free(cm->fixed_value);
         free(cm->default_value);
+        /* #2256: the particle's type-resolution cache entries */
+        {
+            XsdTypeRes* tc = cm->type_cache;
+            while (tc) {
+                XsdTypeRes* tn = tc->next;
+                free(tc->uri);
+                free(tc->spell);
+                free(tc);
+                tc = tn;
+            }
+        }
         free(cm);
         cm = next;
     }
@@ -9583,6 +9594,17 @@ LEPTRIS_API void leptris_xsd_free(LeptrisXsdSchema schema) {
         for (size_t h = 0; h < d->sub_head_count; h++)
             free(d->sub_heads[h]);
         free(d->sub_heads);
+        /* #2256: the declaration's type-resolution cache entries */
+        {
+            XsdTypeRes* tc = d->type_cache;
+            while (tc) {
+                XsdTypeRes* tn = tc->next;
+                free(tc->uri);
+                free(tc->spell);
+                free(tc);
+                tc = tn;
+            }
+        }
         free(d);
         d = dn;
     }
