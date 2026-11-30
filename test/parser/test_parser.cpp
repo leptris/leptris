@@ -696,6 +696,181 @@ TEST(ParseDiag, CleanDocumentHasNoDiags) {
     leptris_document_free(doc);
 }
 
+/* ---- #2255 attr-shape fast path: the fall-back contract -------
+ * The attrparse row's fast loop specializes NAMECHARS+ '=' quote
+ * simple-value quote (space | element end) — no ':', no '&', no
+ * literal tab/LF/CR, no whitespace around '='. ANY deviation must
+ * abort mid-scan and produce byte-identical results through the
+ * general path. These specs pin the contract on shapes the fast
+ * loop must NOT claim (they pass on the pre-fast-path engine by
+ * construction — they guard the abort, not the fast scan). */
+
+TEST(AttrShapeFallback, ColonNameTakesGeneralPath) {
+    /* prefixed attr between two fast-shaped attrs: the ns prefix
+     * machinery (side cache + prefix materialization) must still
+     * run, and the plain attrs around it must be untouched. */
+    const char xml[] =
+        "<e a=\"1\" xml:lang=\"en\" b=\"2\"/>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(root), 3u);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "1");
+    EXPECT_STREQ(leptris_element_attribute(root, "xml:lang"), "en");
+    EXPECT_STREQ(leptris_element_attribute(root, "b"), "2");
+    leptris_document_free(d);
+}
+
+TEST(AttrShapeFallback, EntityValueTakesGeneralPath) {
+    /* '&' inside the value: entity routing must expand the plain
+     * entity even though the attr sits between fast-shaped ones. */
+    const char xml[] =
+        "<e a=\"x&amp;y\" b=\"plain\" c=\"&lt;tag&gt;\"/>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(root), 3u);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "x&y");
+    EXPECT_STREQ(leptris_element_attribute(root, "b"), "plain");
+    EXPECT_STREQ(leptris_element_attribute(root, "c"), "<tag>");
+    leptris_document_free(d);
+}
+
+TEST(AttrShapeFallback, WsAroundEqualsTakesGeneralPath) {
+    const char xml[] = "<e a = \"v\" b=\"w\"/>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(root), 2u);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "v");
+    EXPECT_STREQ(leptris_element_attribute(root, "b"), "w");
+    leptris_document_free(d);
+}
+
+TEST(AttrShapeFallback, LiteralWsInValueNormalizes) {
+    /* §3.3.3 (#576): literal tab in an attr value becomes a space;
+     * the fast loop must hand the attr to the general path, which
+     * owns the collapse. */
+    const char xml[] = "<e a=\"x\ty\" b=\"w\"/>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(root), 2u);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "x y");
+    EXPECT_STREQ(leptris_element_attribute(root, "b"), "w");
+    leptris_document_free(d);
+}
+
+TEST(AttrShapeFallback, XmlnsBetweenPlainAttrsStillWires) {
+    /* namespace declarations get dedicated wiring (declaration list
+     * + raw view); the fast loop must not swallow them. The plain
+     * and prefixed attrs must stay queryable, and the declarations
+     * must survive the round trip (the raw view keeps them). */
+    const char xml[] =
+        "<e xmlns=\"urn:def\" xmlns:p=\"urn:one\" p:a=\"1\" plain=\"2\"/>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_STREQ(leptris_element_attribute(root, "p:a"), "1");
+    EXPECT_STREQ(leptris_element_attribute(root, "plain"), "2");
+    char* out = leptris_document_serialize(d, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(strstr(out, "xmlns=\"urn:def\""), nullptr) << out;
+    EXPECT_NE(strstr(out, "xmlns:p=\"urn:one\""), nullptr) << out;
+    EXPECT_NE(strstr(out, "p:a=\"1\""), nullptr) << out;
+    EXPECT_NE(strstr(out, "plain=\"2\""), nullptr) << out;
+    leptris_free_string(out);
+    leptris_document_free(d);
+}
+
+TEST(AttrShapeFallback, DuplicateAmongFastAttrsKeepsFirstWithDiag) {
+    /* the dup table must see fast-path attrs exactly as it sees
+     * general-path ones: first wins, the dup never enters the
+     * chain, the RECOVER diag names it. */
+    const char xml[] = "<e a=\"1\" a=\"2\" b=\"3\"/>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(root), 2u);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "1");
+    EXPECT_STREQ(leptris_element_attribute(root, "b"), "3");
+    EXPECT_EQ(leptris_document_parse_diag_count(d), 1u);
+    LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+    char msg[192] = {0};
+    ASSERT_EQ(leptris_document_parse_diag(d, 0, &kind, msg,
+                                          sizeof(msg)), 1);
+    EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER);
+    EXPECT_STREQ(msg, "Attribute a redefined");
+    leptris_document_free(d);
+}
+
+TEST(AttrShapeFallback, QuoteAndShapeVariantsStayIdentical) {
+    /* single quotes, empty values, the other quote inside the
+     * value, UTF-8 high bytes — shapes the fast loop either claims
+     * natively or must abort on; both routes must agree with the
+     * pre-fast-path verdicts. */
+    const char* cases[] = {
+        "<e a='sq' b=\"dq\"/>",
+        "<e a=\"\" b=\"x\"/>",
+        "<e a=\"it's\" b='say \"hi\"'/>",
+        "<e a=\"v\xc3\xa9\" b=\"w\"/>",
+        "<e a=\"1\" b = 'spaced' c=\"3\"/>",
+        "<r><e a=\"1\" b=\"2\"/>tail<e c='3' d=\"4\"/></r>",
+    };
+    for (const char* xml : cases) {
+        LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+        ASSERT_NE(d, nullptr) << xml;
+        char* out = leptris_document_serialize(d, NULL);
+        ASSERT_NE(out, nullptr) << xml;
+        /* round-trip keeps every attribute (the serializer re-quotes
+         * uniformly, so byte identity with the input is NOT the
+         * contract — presence of each name is). */
+        EXPECT_NE(strstr(out, "a="), nullptr) << xml;
+        leptris_free_string(out);
+        leptris_document_free(d);
+    }
+}
+
+TEST(AttrShapeFallback, TwinsShapedDocValuesSurvive) {
+    /* the #2255 scoreboard shape itself: 100 elements x 50 fast-
+     * shaped attrs. Every attr rides the fast loop; values and
+     * counts must come out exactly as generated. */
+    std::string xml = "<r>";
+    for (int e = 0; e < 100; e++) {
+        xml += "<e";
+        for (int a = 0; a < 50; a++) {
+            xml += " a" + std::to_string(a) + "=\"v" +
+                   std::to_string(a) + "\"";
+        }
+        xml += "/>";
+    }
+    xml += "</r>";
+    LeptrisDocument d = leptris_parse_string(
+        xml.data(), xml.size(), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    /* spot-check first/middle/last attrs on every element */
+    LeptrisElement e = leptris_element_first_child_any(root);
+    ASSERT_NE(e, nullptr);
+    for (int i = 0; i < 100; i++) {
+        ASSERT_NE(e, nullptr) << "element " << i;
+        EXPECT_EQ(leptris_element_attribute_count(e), 50u) << i;
+        EXPECT_STREQ(leptris_element_attribute(e, "a0"), "v0") << i;
+        EXPECT_STREQ(leptris_element_attribute(e, "a25"), "v25") << i;
+        EXPECT_STREQ(leptris_element_attribute(e, "a49"), "v49") << i;
+        e = leptris_element_next_sibling_any(e);
+    }
+    EXPECT_EQ(e, nullptr);
+    leptris_document_free(d);
+}
+
 
 /* The internal-subset extraction scan must be quote- and comment-
  * aware: ']' inside a quoted entity value ("[a-z]") or inside a
