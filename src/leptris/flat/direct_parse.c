@@ -599,7 +599,12 @@ static int dp_dup_seen_or_add(DParser* p, uint32_t dh) {
  * terminated in-place by the caller). Skips name interning and
  * value pool_strdup entirely — direct_parse path excludes entity
  * inputs, so has_entities is always 0. */
-static inline int dp_add_attr_inline(DParser* p, LeptrisElement elem,
+/* #2255: ALWAYS_INLINE is load-bearing now that the fast loop adds a
+ * second call site — with two sites clang demoted the add to an
+ * out-of-line function and every attribute paid a real call/prologue
+ * again (the exact cost #1842 inlined away: the twin loop measured
+ * +9% wall clock with the add out-of-line). */
+static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement elem,
                                       char* name, char* val,
                                       uint64_t name_len_hash,
                                       size_t val_len, uint32_t ws_amp,
@@ -1114,6 +1119,152 @@ static LEPTRIS_NOINLINE int dp_parse_attrs(DParser* p,
                (p->attr_dup_mask + 1) * sizeof(uint32_t));
     p->attr_dup_used = 0;
     p->cur_elem_cache = NULL;
+    /* #2255 attr-shape fast path: the attrparse profile put 92.7% of
+     * the parse in this function on the twins shape (100 elements x
+     * 50 attrs), so the dominant pattern gets a specialized loop.
+     *
+     * The claimed shape: NAMECHARS+ '=' quote simple-value quote
+     * followed by a space or the element end — no ':' in the name
+     * (no ns prefix machinery), no '&' in the value (no entity
+     * routing), no literal tab/LF/CR (no §3.3.3 collapse), no
+     * whitespace around '=' (machine-generated style, exactly the
+     * twins/bench_matrix generators and the DOM-attr corpus at
+     * large). Everything else — the scans, the dup table, the add
+     * wiring — behaves identically to the general loop below; the
+     * dup hash fold and dp_add_attr_inline are the SAME code.
+     *
+     * Fall-back contract (pinned by the AttrShapeFallback specs):
+     * any deviation aborts mid-scan to the general loop FROM THE
+     * ATTR START (p->pos never moved during the scan). The general
+     * loop re-scans the same attribute, so every NUL the fast path
+     * already wrote into the scratch (name end, closing quote) is
+     * RESTORED to its exact original byte first — a stale NUL at
+     * name_end would reclassify the delimiter and turn a valid
+     * attribute into a parse error. */
+    for (;;) {
+        /* Head: skip the separator/leading whitespace inline (the
+         * caller enters with p->pos on the space after '<e', and the
+         * previous iteration leaves it on the byte after the value
+         * NUL — the separator). The steady-state iteration then pays
+         * one load + one test on the name byte itself. */
+        char* a0 = p->pos;
+        unsigned k0 = leptris_chartype_table[(unsigned char)a0[0]];
+        if (DP_UNLIKELY(k0 & CT_WS)) {
+            do {
+                a0++;
+                k0 = leptris_chartype_table[(unsigned char)a0[0]];
+            } while (k0 & CT_WS);
+        }
+        if (DP_UNLIKELY(!(k0 & DP_CT_NAME_CHAR))) {
+            break; /* element end / ws / malformed: general dispatch */
+        }
+        /* Name scan — one chartype load per byte, no 4-wide unroll
+         * scaffolding and no per-byte ':' probe. The sentinel NUL
+         * fails DP_CT_NAME_CHAR, so an input that ends mid-name
+         * lands here with a non-'=' class and aborts below. */
+        char* s = a0 + 1;
+        unsigned k;
+        for (;;) {
+            k = leptris_chartype_table[(unsigned char)s[0]];
+            if (DP_UNLIKELY(!(k & DP_CT_NAME_CHAR))) break;
+            s++;
+        }
+        /* '=' must IMMEDIATELY follow the name. Whitespace around
+         * '=', '>' , '/' and every malformed delimiter abort to the
+         * general loop, which owns those shapes. */
+        if (DP_UNLIKELY(!(k & CT_ATTR_EQ))) break;
+        char* name_end = s;
+        s++; /* consume '=' */
+        *name_end = '\0'; /* name NUL, same site as the general loop */
+        unsigned qk = leptris_chartype_table[(unsigned char)s[0]];
+        if (DP_UNLIKELY(!(qk & CT_ATTR_QUOTE))) {
+            *name_end = '='; /* restore the name NUL */
+            break;
+        }
+        char quote = s[0];
+        const unsigned char* vtab =
+            (quote == '"') ? dp_val_stop_dq : dp_val_stop_sq;
+        char* v0 = s + 1;
+        char* v = v0;
+        /* Value scan — the same stop tables as the general probe,
+         * sentinel-bounded (probe_slack is always 1 on this path),
+         * but with a single exit test: ONLY the closing quote may
+         * stop the run. '&' (class 2), literal ws (class 3) and the
+         * sentinel/embedded NUL (class 4) all abort, so a claimed
+         * value is provably free of every flag the add path needs. */
+        while (!vtab[(unsigned char)*v]) v++;
+        if (DP_UNLIKELY(vtab[(unsigned char)*v] != 1)) {
+            *name_end = '='; /* restore the name NUL */
+            break;
+        }
+        char* val_end = v;
+        *v = '\0'; /* closing quote -> value NUL, same site as general */
+        v++;       /* general's p->pos++ past the NUL */
+        /* xmlns prefilter — the identical short-circuit compare the
+         * general loop pays; a declaration aborts to the general
+         * loop's dedicated wiring. */
+        size_t name_len = (size_t)(name_end - a0);
+        if (DP_UNLIKELY(name_len >= 5 && a0[0] == 'x' &&
+                        a0[1] == 'm' && a0[2] == 'l' &&
+                        a0[3] == 'n' && a0[4] == 's')) {
+            *name_end = '=';
+            *val_end = quote;
+            break;
+        }
+        /* Dup hash + ':' detection. The FNV fold is byte-for-byte
+         * the general loop's computation (seed ^ b0, *M, ^ b1, *M,
+         * ...). Placement is measured: BEFORE the value scan (the
+         * general loop's relative order) measured 57.0 vs 55.0 µs —
+         * in this loop the fold's live registers across the value
+         * scan cost more than the OOO overlap saves; AFTER the value
+         * scan the fold lands in the load-up to dp_add_attr_inline.
+         * The ':' compare rides the same fold: a colon is the one
+         * deviation the name scan cannot see, and ':' at ANY
+         * position — including the first byte, which XML
+         * NameStartChar allows — aborts to the general loop's
+         * prefixed-attr machinery. With SKIP_DUP_DETECTION the same
+         * loop runs hash-free so colon detection survives the
+         * ablation lane. */
+        uint32_t dh = 2166136261u;
+        if ((p->skip_flags & LEPTRIS_PARSE_SKIP_DUP_DETECTION) == 0) {
+            for (const char* h = a0; h < name_end; h++) {
+                if (DP_UNLIKELY(*h == ':')) {
+                    *name_end = '=';
+                    *val_end = quote;
+                    goto slow_path;
+                }
+                dh ^= (unsigned char)*h;
+                dh *= 16777619u;
+            }
+        } else {
+            for (const char* h = a0; h < name_end; h++)
+                if (DP_UNLIKELY(*h == ':')) {
+                    *name_end = '=';
+                    *val_end = quote;
+                    goto slow_path;
+                }
+        }
+        {
+            /* The add is the general loop's own call — the attr
+             * carve, the dup table, the wiring and the raw journal
+             * are shared code, so a claimed attr differs from a
+             * general-path attr in NOTHING but the scan that found
+             * it. flags = 0 is exact: no '&', no literal ws, and
+             * attr_colon = NULL because no ':' survived the fold. */
+            int arc = dp_add_attr_inline(
+                p, elem, a0, v0,
+                (uint64_t)name_len | ((uint64_t)dh << 32),
+                (size_t)(val_end - v0), 0, NULL);
+            if (DP_UNLIKELY(arc < 0)) return -1;
+        }
+        /* p->pos lands on the byte after the value NUL — the
+         * separator space or the element end; the head classifies it
+         * next iteration. A '>' / '/' stop byte fails the head test
+         * once per element and lets the general loop stamp attr_count
+         * and return. */
+        p->pos = v;
+    }
+slow_path:
     /* Sentinel-terminated (parse endgame, third application): buf[len]
      * is NUL and NUL fails every classification below — not '>', not
      * '/', not '=' , not a quote, not IS_NAME_START. Each former
