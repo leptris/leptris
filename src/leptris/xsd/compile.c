@@ -457,6 +457,8 @@ static void xsd_cm_free(XsdCm* cm) {
         free(cm->text_ext_base);
         free(cm->fixed_value);
         free(cm->default_value);
+        /* #2256: the compiled content automaton (model roots) */
+        if (cm->nfa_cache) xsd_cm_nfa_dispose(cm->nfa_cache);
         /* #2256: the particle's type-resolution cache entries */
         {
             XsdTypeRes* tc = cm->type_cache;
