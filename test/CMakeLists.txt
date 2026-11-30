@@ -170,6 +170,9 @@ target_compile_definitions(test_i1957_1958 PRIVATE
 # content-model walk types each child by the particle it matched
 # (position-exact), not the first same-named particle anywhere.
 leptris_add_test(test_2221_local_shadow xsd/test_2221_local_shadow.cpp)
+# #2256: the users-fixture verdict pins — the per-schema type-cache
+# lever must not change a single verdict (cold + warm reuse paths).
+leptris_add_test(test_2256_user_pins xsd/test_2256_user_pins.cpp)
 # #2148: the XSD 1.1 baseline lane — oracle is the pinned w3c/xsdtests
 # suite metadata (see xsd/xsd11-cases/MANIFEST.tsv header).
 leptris_add_test(test_xsd11_conformance xsd/test_xsd11_conformance.cpp)
