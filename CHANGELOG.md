@@ -4,8 +4,9 @@
 
 ### Fixed
 
-- xsi:type substitution - unprefixed local names stop canonizing to builtins; unions admit member derivations (xsd)
+- **xsi:type substitution false-rejects — the consumer regression from the 1.9.449..456 window** (#2262; found by lutaml-xsd's ride battery, which dropped from 39/39 to 37/39 across the trains, leptris-rs#92). Two defects in the #2184 substitutability arm: (1) an unprefixed xsi:type LOCAL name was canonized to the "xs:" builtin spelling unconditionally, so schema-local types walked the builtin derivation lane where a builtin can never derive from a local type (elemT058: restriction-under-block="extension", extension-under-block="restriction", and the same-type-under-block="#all" identity arm, which §3.3.4 cl. 3.2.2 admits before the gate); (2) the union substitutability check admitted only DIRECT member name matches, never a type derived from a member (elemT071). Canonization now fires only for true builtins with no shadowing schema type; the union arm walks `xsd_type_derives_from` per member — the same reading cos-ct-type-substitutable already pins. Every campaign verdict holds: **XSD 1.1 = 2206/2206 (100%)**, XSD 1.0 = **1046/1056**, full suite 2734 green, and the ride battery returns to 39/39 with this train.
 
+The bindings ride in lockstep (gem 1.9.457.0, PyPI 1.9.457.0, npm 0.1.94).
 
 
 ## [1.9.456] - 2026-11-30
