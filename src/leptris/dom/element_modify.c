@@ -1615,11 +1615,15 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
             attr_set_entities(existing, 0);
         }
     } else {
-        /* Get the memory pool from the document */
-        LeptrisMemoryPool* pool = NULL;
-        if (leptris_element_get_document(elem) && leptris_element_get_pool(elem)) {
-            pool = leptris_element_get_pool(elem);
-        } else {
+        /* #2255 set-attr: the entry resolution above IS the doc —
+         * the old pool probe re-climbed get_document and
+         * get_pool->get_document twice more per new attribute
+         * (~19% of the profiled row: three redundant resolver walks
+         * on the two-thousand-distinct-names shape). get_pool is
+         * exactly set_doc->pool-or-NULL, so the same decision falls
+         * out of the value already in hand. */
+        LeptrisMemoryPool* pool = set_doc ? set_doc->pool : NULL;
+        if (!pool) {
             /* CRITICAL: No pool available - cannot allocate attributes without memory pool */
             return LEPTRIS_ERROR_MEMORY;
         }
