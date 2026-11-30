@@ -9,18 +9,9 @@
 #ifndef LEPTRIS_INTERNAL_H
 #define LEPTRIS_INTERNAL_H
 
-/* Internal entry points must not leak into the shared-library ABI.
- * Windows already hides them (no __declspec(dllexport)) and macOS
- * build flags hide non-exported globals, but plain ELF keeps
- * default visibility — leptris_set_error escaped into the Linux
- * dynamic table while being absent from the PE exports, which no
- * cross-platform FFI mirror can attach against (#1197 release
- * cascade). */
-#if defined(_WIN32) || !(defined(__GNUC__) || defined(__clang__))
-#define LEPTRIS_LOCAL
-#else
-#define LEPTRIS_LOCAL __attribute__((visibility("hidden")))
-#endif
+/* LEPTRIS_LOCAL (internal-linkage marker) lives in common/port.h,
+ * next to its sibling LEPTRIS_THREAD_LOCAL — both are portability
+ * markers, and dom/ headers that never see this file use it too. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -475,6 +466,13 @@ struct leptris_attr_index {
     struct leptris_attr_index_entry* slots;
     size_t cap;   /* power of two */
     size_t used;
+    /* #2255 set-attr: the element whose attrs this index last
+     * bulk-registered. Registration is permanent per element (attr
+     * removal tombstones entries, the (elem,0) sentinel stays), so a
+     * lookup on the SAME element skips the sentinel re-probe
+     * attr_index_register pays per call. Single-threaded by the
+     * document-ownership contract. */
+    struct leptris_element* last_registered;
 };
 
 /* Per-document element-name intern table (#2132 phase 2). Struct and

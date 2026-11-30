@@ -1423,6 +1423,7 @@ static struct leptris_attr_index* attr_index_get(struct leptris_document* doc) {
         }
         doc->attr_index->cap = ATTR_INDEX_INIT_CAP;
         doc->attr_index->used = 0;
+        doc->attr_index->last_registered = NULL; /* malloc: not zeroed */
     }
     return doc->attr_index;
 }
@@ -1454,6 +1455,11 @@ static void attr_index_rehash(struct leptris_attr_index* ix) {
     struct leptris_attr_index_entry* ns = (struct leptris_attr_index_entry*)
         calloc(ncap, sizeof(struct leptris_attr_index_entry));
     if (!ns) return; /* stay at old size; probe loop tolerates it */
+    /* #2255: the occupancy count falls out of the move loop — the
+     * old post-pass re-scanned every slot of the new table (O(cap)
+     * over freshly calloc'd, cache-cold memory) to recompute a
+     * number the loop already knows. */
+    size_t moved = 0;
     for (size_t i = 0; i < ix->cap; i++) {
         struct leptris_attr_index_entry e = ix->slots[i];
         if (!e.elem && !e.attr) continue;
@@ -1461,14 +1467,12 @@ static void attr_index_rehash(struct leptris_attr_index* ix) {
         size_t j = attr_index_slot(e.elem, e.name_hash, ncap);
         while (ns[j].elem || ns[j].attr) j = (j + 1) & (ncap - 1);
         ns[j] = e;
+        moved++;
     }
     free(ix->slots);
     ix->slots = ns;
     ix->cap = ncap;
-    ix->used = 0;
-    for (size_t i = 0; i < ncap; i++) {
-        if (ns[i].elem || ns[i].attr) ix->used++;
-    }
+    ix->used = moved;
 }
 
 static void attr_index_put(struct leptris_attr_index* ix, LeptrisElement elem,
@@ -1492,14 +1496,15 @@ static void attr_index_put(struct leptris_attr_index* ix, LeptrisElement elem,
 /* Bulk-register every attr of `elem` plus the (elem, 0) sentinel so
  * later probes are authoritative. Falls back silently (index stays
  * partial) only on allocation failure — callers must then use the
- * list walk. */
-static void attr_index_register(struct leptris_document* doc,
-                                struct leptris_attr_index* ix,
-                                LeptrisElement elem) {
+ * list walk. Returns 1 when the element is registered (the sentinel
+ * is in place), 0 when the registration could not land. */
+static int attr_index_register(struct leptris_document* doc,
+                               struct leptris_attr_index* ix,
+                               LeptrisElement elem) {
     struct leptris_attribute* dummy;
     int found;
     size_t slot = attr_index_probe(ix, elem, 0, &dummy, &found);
-    if (found || slot == (size_t)-1) return;
+    if (found || slot == (size_t)-1) return found;
     attr_index_put(ix, elem, 0, NULL, slot);
     struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
     while (a) {
@@ -1510,6 +1515,7 @@ static void attr_index_register(struct leptris_document* doc,
         }
         a = leptris_attr_next(a);
     }
+    return 1;
 }
 
 /* O(1) duplicate check with lazy registration. Returns the existing
@@ -1523,7 +1529,17 @@ static struct leptris_attribute* attr_index_lookup(
     *insert_slot = (size_t)-1;
     struct leptris_attr_index* ix = attr_index_get(doc);
     if (!ix) return NULL;
-    attr_index_register(doc, ix, elem);
+    /* #2255 set-attr: registration is permanent per element (removal
+     * tombstones leave the (elem,0) sentinel), so the same element
+     * back-to-back — the programmatic-builder shape, and the whole
+     * set-attr bench row — skips the register re-probe entirely.
+     * A registration that failed to land (allocation failure) must
+     * not memoize: the index stays partial and the next call has to
+     * retry the sentinel probe (and the caller keeps walking). */
+    if (ix->last_registered != elem) {
+        if (attr_index_register(doc, ix, elem))
+            ix->last_registered = elem;
+    }
     struct leptris_attribute* hit = NULL;
     int found;
     size_t slot = attr_index_probe(ix, elem, name_hash, &hit, &found);
@@ -1558,7 +1574,11 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
      * NULL index (alloc failure) falls back to the list walk. */
     size_t set_name_len = leptris_cstr_len16(name);
     uint32_t set_name_hash = 0;
-    struct leptris_document* set_doc = leptris_element_get_document(elem);
+    /* #2255: the mutation tier — identical answers to get_document,
+     * and the builder shape (the bench row's parse-built root
+     * terminus) answers inline from the packed memo. */
+    struct leptris_document* set_doc =
+        leptris_element_get_document_mutation(elem);
     struct leptris_attr_index* set_ix = NULL;
     size_t set_slot = (size_t)-1;
     struct leptris_attribute* existing;

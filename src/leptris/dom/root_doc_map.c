@@ -124,9 +124,15 @@ static size_t bucket_index(LeptrisElement root) {
  * bucket-array walk is not — consecutive queries in a transform
  * hit the same root, so one pointer compare replaces the hash
  * bucket chain. One TLS access total (the memo pair), and the
- * 1M-loop sentinel becomes a plain NULL check. */
-static LEPTRIS_THREAD_LOCAL LeptrisElement g_memo_root;
-static LEPTRIS_THREAD_LOCAL struct leptris_document* g_memo_doc;
+ * 1M-loop sentinel becomes a plain NULL check.
+ *
+ * #2255: the three __thread variables are ONE packed struct
+ * (root_doc_map.h) — each distinct TLS symbol paid a TLV descriptor
+ * resolution per access; fields of one symbol share the base. The
+ * struct is defined here (non-static, hidden visibility) so the
+ * inline mutation tiers in root_doc_map.h read the same memo. */
+LEPTRIS_LOCAL LEPTRIS_THREAD_LOCAL struct leptris_root_doc_memo
+    g_leptris_root_doc_memo = {NULL, NULL, 0};
 
 /* #1242 strike-12: the memo was keyed on the root ADDRESS alone.
  * The iterparse yield path primes it with a subtree root the
@@ -147,30 +153,28 @@ static LEPTRIS_THREAD_LOCAL struct leptris_document* g_memo_doc;
  * instead of by allocator luck. */
 /* Global: a mutation on ANY thread must invalidate EVERY thread's
  * memo snapshot (the TLS counter let a foreign document death go
- * unseen — leptris-ruby#321). Portability per arena.c's lock
- * precedent: __atomic on GCC/Clang, _Interlocked on MSVC. */
-static uint64_t g_rootmap_generation;
-static LEPTRIS_THREAD_LOCAL uint64_t g_memo_generation;
+ * unseen — leptris-ruby#321). Defined here (non-static, hidden
+ * visibility); root_doc_map.h holds the acquire load inline. */
+LEPTRIS_LOCAL uint64_t g_leptris_rootmap_generation;
 
 #if defined(_MSC_VER)
 #include <intrin.h>
-static uint64_t rootmap_generation_load(void) {
-    return _InterlockedCompareExchange64(&g_rootmap_generation, 0, 0);
-}
 #if defined(_M_X64) || defined(_M_ARM) || defined(_M_ARM64)
 static uint64_t rootmap_generation_bump(void) {
-    return _InterlockedIncrement64(&g_rootmap_generation) - 1;
+    return _InterlockedIncrement64(&g_leptris_rootmap_generation) - 1;
 }
 #else
 /* _InterlockedIncrement64 has no x86 intrinsic (the symbol does not
  * resolve under MSVC targeting Win32 — LNK2001); cmpxchg8b covers the
- * 64-bit add there. GCC/Clang i686 never reaches this branch. */
+ * 64-bit add there. GCC/Clang i686 never reaches this branch. The
+ * acquire load lives inline in root_doc_map.h. */
 static uint64_t rootmap_generation_bump(void) {
-    uint64_t cur = _InterlockedCompareExchange64(&g_rootmap_generation, 0, 0);
+    uint64_t cur = _InterlockedCompareExchange64(
+        &g_leptris_rootmap_generation, 0, 0);
     for (;;) {
         uint64_t want = cur + 1;
         uint64_t prev = _InterlockedCompareExchange64(
-            &g_rootmap_generation, want, cur);
+            &g_leptris_rootmap_generation, want, cur);
         if (prev == cur)
             return want;
         cur = prev;
@@ -178,11 +182,9 @@ static uint64_t rootmap_generation_bump(void) {
 }
 #endif
 #else
-static uint64_t rootmap_generation_load(void) {
-    return __atomic_load_n(&g_rootmap_generation, __ATOMIC_ACQUIRE);
-}
 static uint64_t rootmap_generation_bump(void) {
-    return __atomic_add_fetch(&g_rootmap_generation, 1, __ATOMIC_ACQ_REL);
+    return __atomic_add_fetch(&g_leptris_rootmap_generation, 1,
+                              __ATOMIC_ACQ_REL);
 }
 #endif
 
@@ -240,9 +242,9 @@ void leptris_root_doc_register(LeptrisElement root, struct leptris_document* doc
  * per-thread and never torn down either). A dying thread now has
  * only its memo to drop. */
 void leptris_root_doc_drain_thread_caches(void) {
-    g_memo_root = NULL;
-    g_memo_doc = NULL;
-    g_memo_generation = rootmap_generation_load();
+    g_leptris_root_doc_memo.root = NULL;
+    g_leptris_root_doc_memo.doc = NULL;
+    g_leptris_root_doc_memo.generation = leptris_rootmap_generation_load();
 }
 
 void leptris_root_doc_unregister(LeptrisElement root) {
@@ -258,9 +260,9 @@ void leptris_root_doc_unregister(LeptrisElement root) {
      * the generation covers the prime-then-churn interleaving the
      * address match cannot see. */
     rootmap_generation_bump();
-    if (g_memo_root == root) {
-        g_memo_root = NULL;
-        g_memo_doc = NULL;
+    if (g_leptris_root_doc_memo.root == root) {
+        g_leptris_root_doc_memo.root = NULL;
+        g_leptris_root_doc_memo.doc = NULL;
     }
     LEPTRIS_MUTEX_LOCK(&g_root_doc_lock);
     size_t idx = bucket_index(root);
@@ -313,9 +315,9 @@ size_t leptris_root_doc_unregister_doc(struct leptris_document* doc) {
         /* #1242: a swept root address must not survive in the memo
          * even when the memo's doc differs (a previously poisoned
          * pair). */
-        if (g_memo_root == e->root) {
-            g_memo_root = NULL;
-            g_memo_doc = NULL;
+        if (g_leptris_root_doc_memo.root == e->root) {
+            g_leptris_root_doc_memo.root = NULL;
+            g_leptris_root_doc_memo.doc = NULL;
         }
         size_t idx = bucket_index(e->root);
         RootDocEntry** pp = &g_root_doc_buckets[idx];
@@ -375,18 +377,18 @@ void leptris_root_doc_memo_prime(LeptrisElement root,
         LEPTRIS_MUTEX_UNLOCK(&g_root_doc_lock);
         return;
     }
-    uint64_t gen = rootmap_generation_load();
+    uint64_t gen = leptris_rootmap_generation_load();
     LEPTRIS_MUTEX_UNLOCK(&g_root_doc_lock);
-    g_memo_root = root;
-    g_memo_doc = doc;
-    g_memo_generation = gen;
+    g_leptris_root_doc_memo.root = root;
+    g_leptris_root_doc_memo.doc = doc;
+    g_leptris_root_doc_memo.generation = gen;
 }
 
 void leptris_root_doc_memo_invalidate(const struct leptris_document* doc) {
-    if (g_memo_doc == doc) {
+    if (g_leptris_root_doc_memo.doc == doc) {
         rootmap_generation_bump();
-        g_memo_root = NULL;
-        g_memo_doc = NULL;
+        g_leptris_root_doc_memo.root = NULL;
+        g_leptris_root_doc_memo.doc = NULL;
     }
 }
 
@@ -394,8 +396,10 @@ void leptris_root_doc_memo_invalidate(const struct leptris_document* doc) {
  * when the memo is generation-stale (primed before a map
  * mutation), even if the pair fields still hold values. */
 LeptrisElement leptris_root_doc_memo_root_for_tests(void) {
-    if (g_memo_generation != rootmap_generation_load()) return NULL;
-    return g_memo_root;
+    if (g_leptris_root_doc_memo.generation !=
+        leptris_rootmap_generation_load())
+        return NULL;
+    return g_leptris_root_doc_memo.root;
 }
 
 struct leptris_document* leptris_element_get_document(LeptrisElement elem) {
@@ -425,12 +429,12 @@ struct leptris_document* leptris_element_get_document(LeptrisElement elem) {
      * hottest site in the create+append profile). Bisect note: the
      * fused name pass is reverted — this push isolates the TLS
      * hoist against the macos small-doc parse-ratio guard. */
-    LeptrisElement memo_root = g_memo_root;
+    LeptrisElement memo_root = g_leptris_root_doc_memo.root;
     /* #1242: the memo hit requires the prime-time generation to
      * match — a map mutation since the prime means the primed
      * root may be freed and its address recycled, so the pair is
      * untrustworthy regardless of the address match. */
-    uint64_t memo_generation = g_memo_generation;
+    uint64_t memo_generation = g_leptris_root_doc_memo.generation;
     for (;;) {
         /* #1189: a namebp-carrying element is UNATTACHED by
          * definition - its document lives statelessly in the name
@@ -439,9 +443,9 @@ struct leptris_document* leptris_element_get_document(LeptrisElement elem) {
          * allocator made the memo hit with a stale document
          * before the authoritative namebp was consulted. */
         if (cur == memo_root &&
-            memo_generation == rootmap_generation_load() &&
+            memo_generation == leptris_rootmap_generation_load() &&
             !leptris_elem_has_namebp(cur))
-            return g_memo_doc;
+            return g_leptris_root_doc_memo.doc;
         LeptrisElement parent = leptris_elem_parent(cur);
         if (!parent) break;
         cur = parent;
@@ -473,12 +477,12 @@ struct leptris_document* leptris_element_get_document(LeptrisElement elem) {
         for (RootDocEntry* e = g_root_doc_buckets[ridx]; e; e = e->next) {
             if (e->root == cur) { d = e->doc; break; }
         }
-        now = rootmap_generation_load();
+        now = leptris_rootmap_generation_load();
         LEPTRIS_MUTEX_UNLOCK(&g_root_doc_lock);
         if (d) {
-            g_memo_root = cur;
-            g_memo_doc = d;
-            g_memo_generation = now;
+            g_leptris_root_doc_memo.root = cur;
+            g_leptris_root_doc_memo.doc = d;
+            g_leptris_root_doc_memo.generation = now;
             return d;
         }
     }
