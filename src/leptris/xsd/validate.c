@@ -3642,6 +3642,11 @@ static void validate_local_uri(struct xsd_validator* v,
     const XsdTypeAttrs* rows = NULL;
     int tr_class;
     const char* spell = NULL;
+    /* #2256 ASAN: the #1691 unprefixed-builtin fallback assembles
+     * "xs:<local>" in this buffer — spell points at it and the SIMPLE
+     * dispatch reads it AFTER the fallback block closes, so the buffer
+     * lives at function scope (256B frame cost, no heap, no leak). */
+    char builtin_sp[256];
     if (tr) {
         tr_class = tr->kind;
         ct = tr->ct;
@@ -3684,13 +3689,12 @@ static void validate_local_uri(struct xsd_validator* v,
              * namespace-less; the strict ladder correctly fails it —
              * this fallback is the oracle's reading, and only fires when
              * the name IS a builtin (anything else stays loud below). */
-            char builtin[256];
             if (type[0] != ':' &&
-                snprintf(builtin, sizeof(builtin), "xs:%s", type) <
-                    (int)sizeof(builtin) &&
-                xsd_builtin_known(builtin)) {
+                snprintf(builtin_sp, sizeof(builtin_sp), "xs:%s", type) <
+                    (int)sizeof(builtin_sp) &&
+                xsd_builtin_known(builtin_sp)) {
                 tr_class = XSD_TR_SIMPLE;
-                spell = builtin;
+                spell = builtin_sp;
             } else {
                 tr_class = XSD_TR_UNRESOLVED;
             }
