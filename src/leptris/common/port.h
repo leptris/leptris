@@ -117,6 +117,19 @@ static __inline int leptris_port_ctz(uint32_t mask) {
 #  define LEPTRIS_THREAD_LOCAL __thread
 #endif
 
+/* ---- Internal linkage marker ------------------------------------------ */
+/* Internal entry points must not leak into the shared-library ABI.
+ * Windows already hides them (no __declspec(dllexport)) and macOS
+ * build flags hide non-exported globals, but plain ELF keeps default
+ * visibility — leptris_set_error escaped into the Linux dynamic table
+ * while being absent from the PE exports, which no cross-platform FFI
+ * mirror can attach against (#1197 release cascade). */
+#if defined(_WIN32) || !(defined(__GNUC__) || defined(__clang__))
+#  define LEPTRIS_LOCAL
+#else
+#  define LEPTRIS_LOCAL __attribute__((visibility("hidden")))
+#endif
+
 /* ---- Mutex (TODO.concurrency/08) -------------------------------------- */
 /* SRWLock (MSVC) and pthread_mutex both have static initializers, so
  * a process-global guarded by these needs no runtime init. */

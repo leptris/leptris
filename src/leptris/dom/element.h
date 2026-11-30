@@ -536,27 +536,11 @@ static inline struct leptris_document* leptris_elem_namebp_doc(
     return ((struct leptris_document* const*)elem_name(e))[-1];
 }
 
-/* #2132 mutcycle: the mutation entry points resolve the parent's
- * document once per operation, and the builder-loop shape (create-
- * then-append under an unattached-at-root namebp element) always
- * answers through get_document's own first tier — the R3 fast-out.
- * The out-of-line call plus the double name decode cost ~11% of the
- * row. This inline answers EXACTLY that tier — same condition, same
- * answer — and delegates to the full resolver for everything else.
- * Answers are identical by construction: the condition below is
- * copied from leptris_element_get_document's fast-out (name_off
- * non-zero is elem_name non-NULL: decode_inline returns NULL only
- * for the 0 offset), so callers observe no behavior change. */
-static inline struct leptris_document* leptris_element_get_document_mutation(
-    LeptrisElement elem) {
-    if (elem &&
-        ((LeptrisNodeRef)elem)->type == LEPTRIS_NODE_TYPE_ELEMENT &&
-        (elem->header.flags & LEPTRIS_NAMEBP_FLAG) &&
-        elem->name_off != 0 &&
-        elem->parent_off == 0)
-        return ((struct leptris_document* const*)elem_name(elem))[-1];
-    return leptris_element_get_document(elem);
-}
+/* #2132 mutcycle + #2255: the mutation entry points resolve the
+ * parent's document through leptris_element_get_document_mutation —
+ * the inline tiers (namebp slot answer, packed terminus memo hit)
+ * live with the memo they read, in root_doc_map.h, included below. */
+
 
 /* Compute 16-bit FNV-1a hash of an element name string. Used
  * together with elem->name_hash for fast pre-filtering in child-
@@ -1233,5 +1217,7 @@ void leptris_element_count_subtree(LeptrisElement elem, LeptrisSubtreeStats* sta
 
 #define LEPTRIS_ELEMENT_AS_NODE(elem) \
     ((LeptrisNode*)(elem))
+
+#include "root_doc_map.h" /* leptris_element_get_document_mutation tiers */
 
 #endif /* LEPTRIS_DOM_ELEMENT_H */
