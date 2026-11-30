@@ -69,7 +69,12 @@ extern LEPTRIS_LOCAL uint64_t g_leptris_rootmap_generation;
 #if defined(_MSC_VER)
 #include <intrin.h>
 static inline uint64_t leptris_rootmap_generation_load(void) {
-    return _InterlockedCompareExchange64(&g_leptris_rootmap_generation, 0, 0);
+    /* MSVC's interlocked intrinsics are typed to __int64; C++ mode
+     * makes the uint64_t* -> volatile __int64* conversion a hard
+     * error (C2664) — the explicit casts are load-bearing here
+     * (this inline compiles into C++ TUs via element.h). */
+    return (uint64_t)_InterlockedCompareExchange64(
+        (volatile __int64*)&g_leptris_rootmap_generation, 0, 0);
 }
 #else
 static inline uint64_t leptris_rootmap_generation_load(void) {
