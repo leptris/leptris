@@ -2656,13 +2656,25 @@ static int attr_type_is_id(struct leptris_xsd_schema* s,
  * its namespace; an unqualified row keeps the pinned #1586 leniency
  * for the qualified spelling (a prefixed attribute with the row's
  * local name still declares it — the OOXML wire posture). */
-static int attr_row_admits(const XsdAttrDecl* a, const char* local,
-                           const char* qn, const char* auri) {
+static int attr_row_name_matches(const XsdAttrDecl* a, const char* local,
+                                 const char* qn, const char* auri) {
     if (strcmp(a->name, local) != 0 && strcmp(a->name, qn) != 0)
         return 0;
     if (a->ns && a->ns[0])
         return auri && strcmp(auri, a->ns) == 0;
     return 1;
+}
+
+static int attr_row_admits(const XsdAttrDecl* a, const char* local,
+                           const char* qn, const char* auri) {
+    /* leptris-rs#97 (XSD 1.0 §3.2.2): a use="prohibited" row
+     * "corresponds to nothing at all" — it never declares the
+     * attribute for the strict walk. The instance attribute falls to
+     * the wildcard (addB034.v/addB136.v: prohibited beside
+     * anyAttribute ##local lax → valid) or fails the walk undeclared
+     * (attruse_0_2: prohibited with no wildcard → invalid). */
+    if (a->prohibited) return 0;
+    return attr_row_name_matches(a, local, qn, auri);
 }
 
 /* ---- #2184: the ID/IDREF bookkeeping ------------------------------- */
@@ -2972,6 +2984,21 @@ static void validate_attributes(struct xsd_validator* v,
     if (!ta) return;
     /* declared rows: present? value typed? */
     for (XsdAttrDecl* a = ta ? ta->attrs : NULL; a; a = a->next) {
+        /* leptris-rs#97 (XSD 1.0 §3.2.2 / §3.4.2 Note): a local
+         * <attribute use="prohibited"> "corresponds to nothing at
+         * all" — it contributes no attribute use, so this row never
+         * governs an instance attribute. The #2185 present-rejection
+         * here false-rejected the suite's addB034.v/addB136.v shapes
+         * (prohibited beside anyAttribute ##local lax, expected
+         * valid): with the row out of the way the attribute falls to
+         * the wildcard, and where no wildcard admits it the strict
+         * walk below rejects it as undeclared (attruse_0_2 keeps its
+         * pinned invalid verdict through that route). In an EXTENSION
+         * the folded base use with the same expanded name governs
+         * unchanged — the base row rides from_base=1 in the same
+         * table and still matches (the derivation-ok-extension_0
+         * twin stays valid). */
+        if (a->prohibited) continue;
         /* leptris-ruby#679: the row's {target namespace} decides
          * which instance attribute can satisfy it (§3.2.3). A
          * qualified-form row matches only an attribute IN its
@@ -3016,31 +3043,6 @@ static void validate_attributes(struct xsd_validator* v,
                                 constraint, elem, 0);
             continue;
         }
-        /* #2185: use="prohibited" removes the attribute from the
-         * type's {attribute uses} (XSD 1.0 §3.4.2) — an instance
-         * attribute the row names is rejected (attruse_0_2). In an
-         * EXTENSION the prohibited row contributes nothing: the
-         * folded base use with the same expanded name governs (the
-         * derivation-ok-extension_0 twin — its instance carries the
-         * attribute and stays valid), so a same-name co-row makes
-         * this row inert. */
-        if (a->prohibited) {
-            int inert = 0;
-            for (const XsdAttrDecl* b = ta->attrs; b && !inert;
-                 b = b->next) {
-                if (b == a || !b->name || !a->name) continue;
-                int bn = b->ns && b->ns[0];
-                int an = a->ns && a->ns[0];
-                if (strcmp(b->name, a->name) != 0 || bn != an) continue;
-                if (bn && strcmp(b->ns, a->ns) != 0) continue;
-                inert = 1;
-            }
-            if (!inert) {
-                verrf_atk(v, elem, "attribute-use", a->name,
-                          "attribute", a->name, "prohibited but present");
-                continue;
-            }
-        }
         /* #2184: ID/IDREF bookkeeping rides a lexically VALID value —
          * TableA uniqueness plus the resolution pool (§C.4). */
         if (text_valid(v, s, a->type, val, ta ? ta->ns : NULL,
@@ -3069,11 +3071,28 @@ static void validate_attributes(struct xsd_validator* v,
         for (XsdAttrDecl* a = ta ? ta->attrs : NULL; a && !declared;
              a = a->next)
             if (attr_row_admits(a, local, qn, auri)) declared = 1;
+        /* leptris-rs#97 (XSD 1.0 §3.4.2 cl. 3.2, the RESTRICTION
+         * {attribute uses} mapping): a restriction whose <attribute>
+         * spells use="prohibited" EXCLUDES the base's same-name use
+         * from the derived {attribute uses}. The #1923
+         * chain-admission posture below must not resurrect it from
+         * any generation (cta0044.n01: aType_f prohibits r, the base
+         * aType declares it — the instance carrying r stays invalid).
+         * An EXTENSION never excludes (cos-ct-extends.1.2 keeps every
+         * base use in the table — its folded from_base row admits
+         * directly above, and the prohibited co-row contributes
+         * nothing). */
+        int excluded = 0;
+        for (XsdAttrDecl* a = ta ? ta->attrs : NULL; a && !excluded;
+             a = a->next)
+            if (a->prohibited && attr_row_name_matches(a, local, qn,
+                                                       auri))
+                excluded = 1;
         /* leptris#1923 (oracle parity with libxml2): the restriction
          * chain's declared attributes stay visible for strict
          * admission — a RESTRICTION that narrows the base's rows
          * still admits what the base declared (ctE019). */
-        if (!declared && chain_ct) {
+        if (!declared && !excluded && chain_ct) {
             const XsdCm* anc = chain_ct;
             for (int hops = 0; anc && anc->res_base && hops < 8;
                  hops++) {
