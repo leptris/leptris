@@ -540,6 +540,33 @@ typedef struct xsd_attrgroup_def {
      * naming a LATER-registered group resolves (document-order
      * capture used to leave level-2 members unexpanded). */
     LeptrisElement elem;
+    /* #2266/#2267: the declaring unit's targetNamespace — the
+     * PHYSICAL root attribute, captured at REGISTRATION while the
+     * declaring document is alive — and the registering unit's id.
+     * The schema-SET face frees each member document right after
+     * its capture (the contract promises no document liveness at
+     * post-pass time), so the late defaultAttributes resolution
+     * reads this stash instead of walking g->elem: the FILE face
+     * keeps its entry document + retained sub-documents alive for
+     * the whole compile, which is the only reason the lookup-time
+     * DOM walk ever worked. elem_live mirrors whether g->elem may
+     * still be walked (the owning unit's document is alive — the
+     * FILE face never clears it, the SET face clears it when the
+     * member document is freed). */
+    char* ns;
+    int unit;
+    unsigned char elem_live;
+    /* #2266/#2267: the group's effective attribute wildcard (the
+     * §3.10.6.3 gather over its own xs:anyAttribute and inner
+     * groups'), captured ONCE at phase-2 while the declaring
+     * document is alive. The late defaultAttributes pass folds the
+     * stash instead of re-gathering through g->elem (freed member
+     * documents in the SET face). */
+    char* wc_ns;
+    char* wc_unit_ns;
+    char* wc_not_ns;
+    char* wc_not_qname;
+    unsigned char wc_captured;
     struct xsd_attrgroup_def* next;
 } XsdAttrGroupDef;
 
