@@ -196,6 +196,14 @@ target_compile_definitions(test_xsd11_cta PRIVATE
 leptris_add_test(test_xsd11_ctatable xsd/test_xsd11_ctatable.cpp)
 target_compile_definitions(test_xsd11_ctatable PRIVATE
     LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
+# #2266 (lutaml/moxml#622): the CTA family through the schema SET
+# face — the set compile must arm the same per-document version +
+# 1.1-syntax evidence the entry-root scan arms (the alternative-
+# carrying schemas' assert capture) and hold every pinned verdict
+# through leptris_xsd_compile_set.
+leptris_add_test(test_xsd11_cta_set xsd/test_xsd11_cta_set.cpp)
+target_compile_definitions(test_xsd11_cta_set PRIVATE
+    LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
 # leptris-ruby#679: targetNamespace qualification on validated
 # documents (root resolution + attribute form).
 leptris_add_test(test_xsd_ns_qualification xsd/test_xsd_ns_qualification.cpp)

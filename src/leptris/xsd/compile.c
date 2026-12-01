@@ -14013,7 +14013,50 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
         if (i == 0) {
             main_tns = doc_tns;
             s->target_ns = xsd_strdup(doc_tns);
+            /* #2266/#2267: the FIRST member is the set's main unit —
+             * its @version reading is the schema's, exactly the entry
+             * root's contract in the single-document compile (the
+             * version scan in xsd_compile_impl's preamble). Without
+             * it the set face ran every member as a 1.0 processor:
+             * no version_11 gates, no pinned-1.0 exits. */
+            const char* ver =
+                leptris_element_attribute(root, "version");
+            const char* vmin = leptris_element_attribute_ns(
+                root, "http://www.w3.org/2007/XMLSchema-versioning",
+                "minVersion");
+            const char* vmax = leptris_element_attribute_ns(
+                root, "http://www.w3.org/2007/XMLSchema-versioning",
+                "maxVersion");
+            int is11 = (ver && strcmp(ver, "1.1") == 0) ||
+                       (vmin && strcmp(vmin, "1.1") == 0);
+            if (vmax && strcmp(vmax, "1.0") == 0) is11 = 0;
+            s->version_11 = is11;
+            s->version_pinned_10 =
+                (ver && strcmp(ver, "1.0") == 0) ||
+                (vmax && strcmp(vmax, "1.0") == 0);
         }
+        /* #2266/#2267: the per-document 1.1-syntax evidence walk —
+         * the same four scans the single-document compile runs on
+         * its entry root (and the include chase re-arms per unit).
+         * The set face never ran them, so a compiled set behaved as
+         * if the syntax were absent: openContent stayed
+         * UNCAPTURED (compile.c's complexType gate keys on
+         * version_11 || saw_open_content — the consumer's
+         * xsd_set open001 suffix repro rejected every wildcard-
+         * carrying instance: "children do not match the content
+         * model"), the alternative-carrying schemas' assert capture
+         * stayed disarmed (test3_2's inline alternative type lost
+         * its xs:assert — the CTA consumer family), and the
+         * relaxed-all arming keyed on nothing. OR-re-arm mirrors
+         * the include chase: once any member shows the syntax, it
+         * is armed for the whole set. */
+        if (!s->saw_alternative)
+            s->saw_alternative = xsd_doc_has_alternative(root, 0);
+        if (!s->saw_assert) s->saw_assert = xsd_doc_has_assert(root, 0);
+        if (!s->saw_open_content)
+            s->saw_open_content = xsd_doc_has_open_content(root, 0);
+        if (!s->saw_relaxed_all)
+            s->saw_relaxed_all = xsd_doc_has_relaxed_all(root, 0);
         /* Per-unit tns during checks + capture; the visited-set
          * seeds each member so import chains close (the import in
          * g.xsd would otherwise re-capture f.xsd mid-set). */
@@ -14034,6 +14077,28 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
                 continue;
             }
             xsd_visited_add(s, canon);
+            /* #2266/#2267: each member is its own unit. The FILE
+             * face pre-registers its entry document as unit 0, so
+             * the include/override/redefine chase pushes continue
+             * from 1; the set face never registered its members,
+             * and the chase's first push COLLIDED with unit 0 — the
+             * main unit's id — fusing every member's per-unit
+             * scoping (the defaultAttributes application keys on
+             * the unit pair: open044/open045's override/redefine
+             * rows leaked the group onto the other document's
+             * types). Same registration block as the chase. */
+            if (s->unit_count < s->unit_cap ||
+                (s->units = (char**)realloc(
+                     s->units,
+                     (s->unit_cap ? s->unit_cap * 2 : 8) *
+                         sizeof(char*)))) {
+                if (!s->unit_cap) s->unit_cap = 8;
+                char* un = xsd_strdup(canon);
+                if (un) {
+                    s->units[s->unit_count++] = un;
+                    s->current_unit = (int)s->unit_count - 1;
+                }
+            }
             int bad = xsd_check_structure(s, root, 0) != 0 ||
                       xsd_check_derivation(s, root) != 0 ||
                       xsd_check_refs(s, root) != 0 ||
@@ -14054,7 +14119,38 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
         s->base_dir = saved;
     }
     xsd_resolve_extension_bases(s);
+    /* #2184 §3.10.2: expand ##definedSibling tokens into the
+     * concrete sibling names — after the fold, when the spliced
+     * base particles are in place. */
+    xsd_wc_expand_defined_sibling_pass(s);
+    /* #2266/#2267: the open-content derivation pass (inheritance,
+     * wildcard union, the cos-ct-extends ladder, the restriction
+     * subset checks) — the set face skipped it, so a derived type
+     * silently lost its base's open content and its own (open027/
+     * open031's extension rows and open047's wildcard-union row
+     * rejected their wildcard-matched instances through the
+     * consumer's xsd_set face). The capture may already have
+     * flagged an error (the src-ct class): surfacing it here is
+     * what turns the check into a rejection, mirroring the
+     * single-document compile. */
+    if (s->oc_failed || xsd_oc_finalize(s) != 0) {
+        if (status) *status = LEPTRIS_ERROR_PARSE;
+        return s;
+    }
     xsd_resolve_pending_attr_refs(s);
+    xsd_canon_builtin_refs(s);
+    /* #2182 §3.4.2.5: default attribute groups — every unit's
+     * @defaultAttributes list resolves, then the groups' uses
+     * append to each applying type's table with the
+     * c-props-correct.4 duplicate check. The set face skipped the
+     * pass, so every @defaultAttributes use went unapplied and the
+     * defaulted-in wildcard attributes read as violations
+     * (open201/202/205/035/044). A broken ref or a duplicate use
+     * fails the SCHEMA. */
+    if (xsd_apply_default_attrs(s) != 0) {
+        if (status) *status = LEPTRIS_ERROR_PARSE;
+        return s;
+    }
     /* #2156: same post-capture constraint resolution for the
      * include/import chase path. */
     if (xsd_resolve_ic_refs(s) != 0) {
