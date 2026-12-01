@@ -510,8 +510,55 @@ void xpath_context_init_from_document(XPathContext* context) {
 #else
 #define LEPTRIS_XPATH_TLS_CACHE 1
 #endif
+/* One parked synthetic node: the node keeps its payload readable
+ * (defined-dead), the ring slot remembers the original kind for the
+ * destroy. */
+typedef struct ParkedSynth {
+    void* node;
+    LeptrisNodeType kind;
+} ParkedSynth;
+
+/* #2265: the graveyard is CAPPED. The serialbench ruby xml legs
+ * accumulated ~190MB of parked nodes PER xslt30 apply — the XSLT 3.0
+ * iterate param accumulation rebuilds the carried sequence every
+ * item, disposing the previous value's synthetic nodes each pass
+ * (O(n^2) disposals per transform) — and the lot had no ceiling, so
+ * the long-lived benchmark process grew until the 7-16GB Linux CI
+ * runners OOMed (~6 minutes into the xml benchmark; the TLS root
+ * keeps the lot reachable, so LSan and leaks(1) both report clean —
+ * the same blindness that masked #2246). Cap the lot at the shield's
+ * working-set scale: the newest SYNTH_PARK_CAP disposals stay parked
+ * exactly as 1.9.428+ (the alias shield, dispose contract
+ * unchanged); the entry that falls off the ring — the OLDEST parked
+ * node, whose alias window is long closed — pays the pre-428 real
+ * free, sound under the same commit's ownership-flag law (the five
+ * eager-flag sites moved to synth-append branches). Per-thread
+ * ceiling: 4096 slots x 24B + payload ~= 500KB. */
+#define SYNTH_PARK_CAP 4096
+
+/* The real free, shared by the ring-eviction dispose and the
+ * thread-exit drain (one body, one law). */
+static void synth_node_destroy(void* node, LeptrisNodeType kind) {
+    if (kind == LEPTRIS_NODE_ATTRIBUTE) {
+        LeptrisAttributeNode* attr = (LeptrisAttributeNode*)node;
+        LEPTRIS_FREE(attr->name);
+        LEPTRIS_FREE(attr->value);
+        LEPTRIS_FREE(attr->namespace_uri);
+        LEPTRIS_FREE(attr);
+    } else if (kind == LEPTRIS_NODE_NAMESPACE) {
+        LeptrisNamespaceNode* ns = (LeptrisNamespaceNode*)node;
+        LEPTRIS_FREE(ns->prefix);
+        LEPTRIS_FREE(ns->uri);
+        LEPTRIS_FREE(ns);
+    } else {
+        XPathTextNode* t = (XPathTextNode*)node;
+        LEPTRIS_FREE(t->content);
+        LEPTRIS_FREE(t);
+    }
+}
+
 /* TLS consolidation (#682 lever 2): one thread-local object for
- * all four free-list variables. Each separate __thread variable
+ * all free-list variables. Each separate __thread variable
  * costs its own tlv_get_addr thunk per access; members of a single
  * struct share one hoisted address per function. */
 static LEPTRIS_THREAD_LOCAL struct {
@@ -519,8 +566,15 @@ static LEPTRIS_THREAD_LOCAL struct {
     size_t nodeset_count;
     struct leptris_xpath_result* result_head;
     size_t result_count;
-    void* synth_parked_head;
-    size_t synth_parked_count;
+    /* #2265: the synthetic graveyard is a bounded RING of disposed
+     * owned nodes — the newest SYNTH_PARK_CAP disposals stay
+     * readable (defined dead); the entry that falls off the ring is
+     * destroyed for real (pre-428 law). The ring array is allocated
+     * on first park — threads that never dispose synth nodes never
+     * pay for it. */
+    ParkedSynth* park_ring;
+    size_t park_head;   /* oldest occupied slot */
+    size_t park_count;
 } g_xpath_tls;
 
 
@@ -530,15 +584,6 @@ static LEPTRIS_THREAD_LOCAL struct {
  * slot while on the free-list (smaller than adding a real next field
  * to the struct). */
 #define XPATH_RESULT_FREE_LIST_CAP 32
-
-/* One parked synthetic node: the node keeps its payload readable
- * (defined-dead), the wrapper remembers the original kind for the
- * drain. */
-typedef struct ParkedSynth {
-    struct ParkedSynth* next;
-    void* node;
-    LeptrisNodeType kind;
-} ParkedSynth;
 
 XPathNodeSet* xpath_nodeset_new(void) {
     return xpath_nodeset_new_with_capacity(XPATH_NODESET_INLINE_CAPACITY);
@@ -564,29 +609,18 @@ void leptris_xpath_drain_thread_caches(void) {
     g_xpath_tls.result_count = 0;
     /* The parked synthetic nodes (LEPTRIS_NODE_XPATH_PARKED): the
      * thread is exiting — no consumer can still reach them. */
-    while (g_xpath_tls.synth_parked_head) {
-        ParkedSynth* p = (ParkedSynth*)g_xpath_tls.synth_parked_head;
-        g_xpath_tls.synth_parked_head = p->next;
-        if (p->kind == LEPTRIS_NODE_ATTRIBUTE) {
-            LeptrisAttributeNode* attr = (LeptrisAttributeNode*)p->node;
-            LEPTRIS_FREE(attr->name);
-            LEPTRIS_FREE(attr->value);
-            LEPTRIS_FREE(attr->namespace_uri);
-            LEPTRIS_FREE(attr);
-        } else if (p->kind == LEPTRIS_NODE_NAMESPACE) {
-            LeptrisNamespaceNode* ns = (LeptrisNamespaceNode*)p->node;
-            LEPTRIS_FREE(ns->prefix);
-            LEPTRIS_FREE(ns->uri);
-            LEPTRIS_FREE(ns);
-        } else {
-            XPathTextNode* t = (XPathTextNode*)p->node;
-            LEPTRIS_FREE(t->content);
-            LEPTRIS_FREE(t);
+    if (g_xpath_tls.park_ring) {
+        for (size_t i = 0; i < g_xpath_tls.park_count; i++) {
+            size_t idx =
+                (g_xpath_tls.park_head + i) % SYNTH_PARK_CAP;
+            ParkedSynth* p = &g_xpath_tls.park_ring[idx];
+            synth_node_destroy(p->node, p->kind);
         }
-        LEPTRIS_FREE(p);
-        g_xpath_tls.synth_parked_count--;
+        LEPTRIS_FREE(g_xpath_tls.park_ring);
+        g_xpath_tls.park_ring = NULL;
     }
-    g_xpath_tls.synth_parked_count = 0;
+    g_xpath_tls.park_head = 0;
+    g_xpath_tls.park_count = 0;
 }
 
 XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
@@ -650,7 +684,14 @@ XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
  * still held it; the axis step read freed memory). The dispose now
  * PARKS (LEPTRIS_NODE_XPATH_PARKED + the thread-local graveyard,
  * drained at thread exit): repeat-dispose and any late read see a
- * defined dead node instead of freed memory. */
+ * defined dead node instead of freed memory.
+ *
+ * #2265: the graveyard is a bounded ring (SYNTH_PARK_CAP) — see the
+ * cap comment at the TLS block. The incoming node ALWAYS parks (the
+ * dispose contract is unchanged: repeat-dispose stays the parked
+ * no-op); when the ring is full the OLDEST parked entry is evicted
+ * into synth_node_destroy, the pre-428 real free, sound under the
+ * ownership-flag law this shield was never meant to replace. */
 void xpath_nodeset_dispose_node(void* node) {
     if (!node) return;
     int ty = (int)XPATH_NODE_TYPE(node);
@@ -658,13 +699,33 @@ void xpath_nodeset_dispose_node(void* node) {
     if (ty != LEPTRIS_NODE_ATTRIBUTE && ty != LEPTRIS_NODE_NAMESPACE &&
         ty != LEPTRIS_NODE_TEXT)
         return;
-    ParkedSynth* p = (ParkedSynth*)LEPTRIS_ALLOC(ParkedSynth);
-    if (!p) return;   /* un-parked: the node stays alive, leak over UAF */
-    p->node = node;
-    p->kind = (LeptrisNodeType)ty;
-    p->next = (ParkedSynth*)g_xpath_tls.synth_parked_head;
-    g_xpath_tls.synth_parked_head = p;
-    g_xpath_tls.synth_parked_count++;
+    if (!g_xpath_tls.park_ring) {
+        g_xpath_tls.park_ring =
+            LEPTRIS_ALLOC_N(ParkedSynth, SYNTH_PARK_CAP);
+        if (!g_xpath_tls.park_ring)
+            return;   /* un-parked: the node stays alive, leak over UAF */
+        memset(g_xpath_tls.park_ring, 0,
+               sizeof(ParkedSynth) * SYNTH_PARK_CAP);
+    }
+    if (g_xpath_tls.park_count == SYNTH_PARK_CAP) {
+        /* Ring full: the OLDEST parked node leaves the shield (its
+         * alias window is long closed) and this node takes its slot
+         * as the newest. */
+        ParkedSynth* slot = &g_xpath_tls.park_ring[g_xpath_tls.park_head];
+        synth_node_destroy(slot->node, slot->kind);
+        slot->node = node;
+        slot->kind = (LeptrisNodeType)ty;
+        g_xpath_tls.park_head =
+            (g_xpath_tls.park_head + 1) % SYNTH_PARK_CAP;
+    } else {
+        size_t tail =
+            (g_xpath_tls.park_head + g_xpath_tls.park_count) %
+            SYNTH_PARK_CAP;
+        ParkedSynth* slot = &g_xpath_tls.park_ring[tail];
+        slot->node = node;
+        slot->kind = (LeptrisNodeType)ty;
+        g_xpath_tls.park_count++;
+    }
     XPATH_NODE_TYPE(node) = LEPTRIS_NODE_XPATH_PARKED;
 }
 
