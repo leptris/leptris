@@ -173,6 +173,13 @@ target_compile_definitions(test_i1957_1958 PRIVATE
 leptris_add_test(test_rs92_regression xsd/test_rs92_regression.cpp)
 target_compile_definitions(test_rs92_regression PRIVATE
     LEPTRIS_XSD_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/libxml2-cases")
+# leptris-rs#97: the attribute-prohibition false-reject — W3C XSD 1.0
+# msData/additional rows (addB034.v/addB136.v, prohibited + anyAttribute
+# ##local lax expected valid) the #2185 present-rejection flips red
+# (oracle: the suite's pinned verdicts).
+leptris_add_test(test_rs97_regression xsd/test_rs97_regression.cpp)
+target_compile_definitions(test_rs97_regression PRIVATE
+    LEPTRIS_XSD_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/libxml2-cases")
 # #2221: same-named global/local element declarations — the
 # content-model walk types each child by the particle it matched
 # (position-exact), not the first same-named particle anywhere.

@@ -74,9 +74,14 @@ side rejects an attribute a governing prohibited row names.
 - 3 restriction-attr1 grid rows: derived optional vs base required
   — rejected (2.1.1).
 - 1 attruse_0_2: a prohibited use present in the instance is
-  rejected at validate (`validate_attributes`; an extension's
-  same-name base co-row keeps the union semantics — the twin's
-  instance stays valid).
+  invalid — corrected by leptris-rs#97 (XSD 1.0 §3.2.2: the
+  prohibited spelling "corresponds to nothing at all", so the row
+  contributes no attribute use and the strict walk rejects the
+  attribute as UNDECLARED where no wildcard admits it; a wildcard
+  beside the row admits instead — the suite's addB034.v/addB136.v
+  family, #2185's original present-rejection false-rejected them).
+  An extension's same-name base co-row keeps the union semantics —
+  the twin's instance stays valid.
 
 ## Retired by #2156 (the xsd11-ic-extensions rider, for the record)
 
