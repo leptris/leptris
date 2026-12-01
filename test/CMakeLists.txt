@@ -248,6 +248,15 @@ target_compile_definitions(test_xsd11_override PRIVATE
 leptris_add_test(test_xsd11_opencontent xsd/test_xsd11_opencontent.cpp)
 target_compile_definitions(test_xsd11_opencontent PRIVATE
     LEPTRIS_XSD11_OPENCONTENT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-opencontent")
+# #2267 (lutaml/moxml#625): openContent mode="suffix" (and the
+# default/interleave lanes) through the schema SET face — the set
+# compile must arm the openContent evidence, scope members per unit,
+# and run the semantic derivation/default-attribute passes, so the
+# pinned Open rows hold verdict-identical through
+# leptris_xsd_compile_set.
+leptris_add_test(test_xsd11_opencontent_set xsd/test_xsd11_opencontent_set.cpp)
+target_compile_definitions(test_xsd11_opencontent_set PRIVATE
+    LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
 # #2182: default attribute groups (XSD 1.1 §3.4.2.5) — the suite
 # fixtures for the family ride the pinned xsd11-cases corpus.
 leptris_add_test(test_xsd11_defattr xsd/test_xsd11_defattr.cpp)
