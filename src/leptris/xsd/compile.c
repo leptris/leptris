@@ -8082,6 +8082,14 @@ static int xsd_override_body_empty(LeptrisElement e) {
 
 static XsdAttrDecl* xsd_capture_attr_rows(
     struct leptris_xsd_schema* s, LeptrisElement container, int depth);
+/* #2266/#2267: capture the group's effective attribute wildcard ONCE,
+ * while the declaring document is alive (defined below, next to
+ * xsd_capture_attr_wc; the phase-2 pass calls it for every def). */
+static void xsd_attr_group_capture_wc(struct leptris_xsd_schema* s,
+                                      XsdAttrGroupDef* g);
+/* defined beside the wildcard canon helpers (used by the late
+ * defaultAttributes fold) */
+static int xsd_wc_empty(const XsdAttrWc* m);
 /* #1880: top-level attributeGroup definitions are captured in a
  * PRE-PASS — the symbol space is order-free, but the ref expansion
  * in xsd_capture_attr_rows looks up s->attr_groups at capture time,
@@ -8097,6 +8105,15 @@ static void xsd_register_attr_group_def(struct leptris_xsd_schema* s,
     if (!g) return;
     g->name = xsd_strdup(nm);
     g->elem = n;
+    /* #2266/#2267: read the declaring unit's PHYSICAL
+     * targetNamespace NOW, while the registering document is alive
+     * — the same physical-only read (s == NULL: no chameleon
+     * override) the late defaultAttributes lookup used to make
+     * through g->elem, which dangles once the SET face frees its
+     * member documents. */
+    g->ns = xsd_capture_unit_tns(NULL, n);
+    g->unit = s ? s->current_unit : 0;
+    g->elem_live = 1;
     g->next = s->attr_groups;
     s->attr_groups = g;
 }
@@ -8597,9 +8614,17 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
         if (xsd_override_gate(s, local, (LeptrisElement)n)) continue;
         xsd_register_attr_group_def(s, (LeptrisElement)n, nm);
     }
-    for (XsdAttrGroupDef* g = s->attr_groups; g; g = g->next)
-        if (!g->attrs && g->elem)
+    /* #2266/#2267: the retry walks g->elem — only while the
+     * declaring document is still alive (the SET face frees member
+     * documents as it goes; their defs' rows were final at their
+     * own capture window). The wildcard stash captures here too:
+     * the late defaultAttributes pass folds the stash instead of
+     * re-gathering through g->elem. */
+    for (XsdAttrGroupDef* g = s->attr_groups; g; g = g->next) {
+        if (!g->attrs && g->elem && g->elem_live)
             g->attrs = xsd_capture_attr_rows(s, g->elem, 0);
+        xsd_attr_group_capture_wc(s, g);
+    }
     /* #2182 §3.4.2.5: capture THIS document's @defaultAttributes
      * list (a whitespace-separated QName list, document order).
      * Each QName resolves against the xs:schema element's in-scope
@@ -9614,6 +9639,11 @@ LEPTRIS_API void leptris_xsd_free(LeptrisXsdSchema schema) {
     while (ag) {
         XsdAttrGroupDef* agn = ag->next;
         free(ag->name);
+        free(ag->ns);
+        free(ag->wc_ns);
+        free(ag->wc_unit_ns);
+        free(ag->wc_not_ns);
+        free(ag->wc_not_qname);
         XsdAttrDecl* a = ag->attrs;
         while (a) {
             XsdAttrDecl* an2 = a->next;
@@ -11435,9 +11465,13 @@ static void xsd_resolve_pending_attr_refs(struct leptris_xsd_schema* s) {
 
 /* Resolve one @defaultAttributes QName against the merged schema's
  * attributeGroup definitions. The group's namespace is the
- * declaring document's targetNamespace (read through its retained
- * element). ns == NULL never matches (an unresolvable ref — the
- * caller fails the schema), ns == "" matches a no-tns unit. */
+ * declaring document's targetNamespace — STASHED on the def at
+ * registration (#2266/#2267: the SET face frees its member
+ * documents right after their capture, so the lookup must never
+ * walk g->elem; the FILE face's liveness made the old lookup-time
+ * DOM walk work by accident of ordering). ns == NULL never matches
+ * (an unresolvable ref — the caller fails the schema), ns == ""
+ * matches a no-tns unit. */
 static XsdAttrGroupDef* xsd_find_attr_group_qname(
     struct leptris_xsd_schema* s, const char* local, const char* ns) {
     if (!local) return NULL;
@@ -11447,8 +11481,7 @@ static XsdAttrGroupDef* xsd_find_attr_group_qname(
          * schema's s->target_ns at this point is whichever unit the
          * find runs for, not the group's declaring unit (#2184; the
          * capture-time stampers are the chameleon-aware readers) */
-        char* gns =
-            g->elem ? xsd_capture_unit_tns(NULL, g->elem) : NULL;
+        const char* gns = g->ns;
         int match;
         if (!ns)
             match = 0;
@@ -11456,7 +11489,6 @@ static XsdAttrGroupDef* xsd_find_attr_group_qname(
             match = !gns || !gns[0];
         else
             match = gns && strcmp(gns, ns) == 0;
-        free(gns);
         if (match) return g;
     }
     return NULL;
@@ -11500,9 +11532,16 @@ static int xsd_defattr_apply_group(struct leptris_xsd_schema* s,
                                    XsdTypeAttrs* ta,
                                    XsdAttrGroupDef* g,
                                    const char* tname) {
+    /* #2266/#2267: the lazy recapture walks g->elem — only while
+     * the declaring document is alive (the SET face's late pass
+     * runs after every member document is freed; the rows are
+     * whatever the capture-time phase-2 left, NULL for an empty
+     * group). */
     XsdAttrDecl* rows =
         g->attrs ? xsd_copy_attr_rows(g->attrs, 0)
-                 : xsd_capture_attr_rows_ex(s, g->elem, 0, g);
+                 : (g->elem_live
+                        ? xsd_capture_attr_rows_ex(s, g->elem, 0, g)
+                        : NULL);
     for (XsdAttrDecl* r = rows; r; r = r->next) {
         int skip = 0;
         for (XsdAttrDecl* e = ta->attrs; e && !skip; e = e->next) {
@@ -11586,18 +11625,34 @@ static int xsd_defattr_apply_group(struct leptris_xsd_schema* s,
     }
     /* the group's xs:anyAttribute rides the default (open044):
      * #2184 — UNION the gathered group wildcard into the type's
-     * effective wildcard (§3.4.2.4 appends the group's uses) */
+     * effective wildcard (§3.4.2.4 appends the group's uses).
+     * #2266/#2267: the wildcard is captured at phase-2 (the
+     * declaring document alive) and folded from the stash — the
+     * SET face's late pass runs after every member document is
+     * freed, so g->elem must not be walked; the DOM capture below
+     * only serves a def that never reached a phase-2 (elem_live). */
     {
         XsdAttrWc gw;
-        if (xsd_capture_attr_wc(s, g->elem, &gw)) {
-            xsd_wc_fold_union_locals(&ta->any_attr_ns,
-                                     &ta->any_attr_not_qname,
-                                     &ta->any_attr_not_ns,
-                                     &ta->any_attr_unit_ns, &gw);
-            free(gw.ns);
-            free(gw.unit_ns);
-            free(gw.not_ns);
-            free(gw.not_qname);
+        if (g->wc_captured || !g->elem_live) {
+            memset(&gw, 0, sizeof(gw));
+            gw.ns = g->wc_ns;
+            gw.unit_ns = g->wc_unit_ns;
+            gw.not_ns = g->wc_not_ns;
+            gw.not_qname = g->wc_not_qname;
+            if (!xsd_wc_empty(&gw))
+                xsd_wc_fold_union_locals(
+                    &ta->any_attr_ns, &ta->any_attr_not_qname,
+                    &ta->any_attr_not_ns, &ta->any_attr_unit_ns, &gw);
+        } else {
+            if (xsd_capture_attr_wc(s, g->elem, &gw)) {
+                xsd_wc_fold_union_locals(
+                    &ta->any_attr_ns, &ta->any_attr_not_qname,
+                    &ta->any_attr_not_ns, &ta->any_attr_unit_ns, &gw);
+                free(gw.ns);
+                free(gw.unit_ns);
+                free(gw.not_ns);
+                free(gw.not_qname);
+            }
         }
     }
     return 0;
@@ -12694,7 +12749,11 @@ static void xsd_wc_gather(struct leptris_xsd_schema* s,
             XsdAttrGroupDef* g = s->attr_groups;
             for (; g; g = g->next)
                 if (strcmp(g->name, ref) == 0) break;
-            if (g && g->elem)
+            /* #2266/#2267: only a def whose declaring document is
+             * still alive may be walked — the SET face frees member
+             * documents as it goes, and a same-named def from an
+             * earlier member must not serve a later gather. */
+            if (g && g->elem && g->elem_live)
                 xsd_wc_gather(s, g->elem, depth + 1, members,
                               tail);
         }
@@ -12723,6 +12782,26 @@ static int xsd_capture_attr_wc(struct leptris_xsd_schema* s,
         return 0;
     }
     return 1;
+}
+
+/* #2266/#2267: capture the group's effective attribute wildcard
+ * ONCE, while g->elem's document is alive (phase-2, per capture
+ * root). The late defaultAttributes pass folds this stash instead
+ * of re-gathering through g->elem — the SET face frees member
+ * documents right after their capture, so the late DOM walk was a
+ * use-after-free. Takes ownership of the canon strings on success
+ * (freed with the schema). */
+static void xsd_attr_group_capture_wc(struct leptris_xsd_schema* s,
+                                      XsdAttrGroupDef* g) {
+    if (!g || g->wc_captured) return;
+    g->wc_captured = 1;
+    if (!g->elem || !g->elem_live) return;
+    XsdAttrWc eff;
+    if (!xsd_capture_attr_wc(s, g->elem, &eff)) return;
+    g->wc_ns = eff.ns;
+    g->wc_unit_ns = eff.unit_ns;
+    g->wc_not_ns = eff.not_ns;
+    g->wc_not_qname = eff.not_qname;
 }
 
 /* Fold the BASE wildcard into the four locals the capture driver
@@ -14077,6 +14156,7 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
                 continue;
             }
             xsd_visited_add(s, canon);
+            int member_unit = -1;
             /* #2266/#2267: each member is its own unit. The FILE
              * face pre-registers its entry document as unit 0, so
              * the include/override/redefine chase pushes continue
@@ -14097,6 +14177,7 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
                 if (un) {
                     s->units[s->unit_count++] = un;
                     s->current_unit = (int)s->unit_count - 1;
+                    member_unit = s->current_unit;
                 }
             }
             int bad = xsd_check_structure(s, root, 0) != 0 ||
@@ -14113,6 +14194,21 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
                 if (status) *status = LEPTRIS_ERROR_PARSE;
                 return s;
             }
+            /* #2266/#2267: this member's document dies NOW — the
+             * set contract keeps no member DOM alive past its own
+             * iteration (the FILE face's entry document + retained
+             * sub-documents live to teardown, which is the only
+             * ordering the FILE-face late passes ever relied on).
+             * The member's own defs lose their DOM-walk rights; defs
+             * registered during a retained include/import/override
+             * sub-capture carry a different unit id and stay live.
+             * The late defaultAttributes pass reads the registration
+             * -time stashes (g->ns) and the captured rows only.
+             * member_unit < 0 (the unit registration OOM'd) clears
+             * everything — the conservative direction. */
+            for (XsdAttrGroupDef* g = s->attr_groups; g; g = g->next)
+                if (member_unit < 0 || g->unit == member_unit)
+                    g->elem_live = 0;
         }
         leptris_document_free(doc);
         free(base_dir);
