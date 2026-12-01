@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+## [1.9.458] - 2026-12-01
+
+### Fixed
+
+- the schema-set late defaultAttributes pass stops walking member DOM (#2266/#2267 CI) (xsd)
+- schema-set compile runs the per-document version + 1.1-evidence preamble (#2266) (xsd)
+- cap the synthetic dispose graveyard - the #2265 serialbench xslt30 balloon (xpath)
+- a prohibited attribute row corresponds to nothing at all - stop false-rejecting the wildcard-admitted shapes (leptris-rs#97) (xsd)
+
+
+
 ## [1.9.457] - 2026-11-30
 
 ### Fixed
