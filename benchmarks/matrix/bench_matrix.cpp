@@ -423,9 +423,26 @@ static void bench_serialize(Library& lib, const Fixture& attr_heavy,
 
 // -- Mutation (leptris + pugixml) --
 
+// The append-10k row compares DOM-BUILD capability: pugixml's shape is
+// ONE root.append_child("c") call per child, so leptris's primary row
+// drives the capability-equivalent fused face
+// (leptris_element_create_child — #2255). The two-call pair
+// (element_create + element_append_child) stays as a second variant so
+// both builder shapes stay visible on the scoreboard.
+
 static void bench_mutation(Library& lib, int iters) {
     if (lib.name == "leptris") {
         lib.add(run_bench("mutation_append_10k", "mutation", "append-10k", 0, iters,
+            [&]() {
+                LeptrisStatus st = (LeptrisStatus)0;
+                LeptrisDocument d = leptris_parse_string("<r/>", 4, &st);
+                LeptrisElement root = leptris_document_root(d);
+                for (int i = 0; i < 10000; i++) {
+                    leptris_element_create_child(root, "c");
+                }
+                leptris_document_free(d);
+            }));
+        lib.add(run_bench("mutation_append_10k_twocall", "mutation", "append-10k", 0, iters,
             [&]() {
                 LeptrisStatus st = (LeptrisStatus)0;
                 LeptrisDocument d = leptris_parse_string("<r/>", 4, &st);
