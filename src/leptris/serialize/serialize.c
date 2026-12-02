@@ -230,20 +230,45 @@ static const unsigned char leptris_escape_table[256] = {
 static char* emit_escaped_inline(char* out, const char* content,
                                  size_t len, int attr_mode) {
     unsigned mode = attr_mode ? 3u : 1u;
+    size_t i = 0;
     /* Control characters escape as numeric references: attributes
      * escape \t \n \r (attribute-value normalization would eat
      * them); text escapes \r (newline translation). libxslt-
      * verified behavior. Rare: pre-scan and take the plain path
      * when absent so the SIMD hot loop is untouched. */
     int has_ctrl = 0;
-    for (size_t k = 0; k < len; k++) {
-        char c = content[k];
-        if (c == '\r' || (attr_mode && (c == '\t' || c == '\n'))) {
-            has_ctrl = 1;
-            break;
+    if (attr_mode || len < ESCAPE_SIMD_RUN) {
+        /* Short spans and attribute values: the scalar pre-scan is
+         * cheaper than dispatching the vector finds (three finds
+         * cost ~60ns of dispatch — the same trade the ESCAPE_SIMD_RUN
+         * threshold marks for the run scan). */
+        for (size_t k = 0; k < len; k++) {
+            char c = content[k];
+            if (c == '\r' || (attr_mode && (c == '\t' || c == '\n'))) {
+                has_ctrl = 1;
+                break;
+            }
         }
+    } else {
+        /* Long text span: decide ctrl-vs-plain with the same vector
+         * machinery the run loop uses instead of a scalar per-byte
+         * pass — the byte loop was the serializer's single largest
+         * cost on entity-free text (a 2MB span scanned at ~1 byte
+         * per cycle before any SIMD ran). One scan_run pass answers
+         * "any of & < >" (first '&' position, plus whether < or >
+         * occur anywhere — when '&' is absent its flags cover the
+         * whole span); one find answers \r. When all miss, the span
+         * is ordinary: one memcpy, done. */
+        int saw_lt = 0, saw_gt = 0;
+        ptrdiff_t amp = leptris_text_scan_run(content, len, '&',
+                                              '<', '>', &saw_lt, &saw_gt);
+        ptrdiff_t cr = leptris_text_find(content, len, '\r');
+        if (amp < 0 && !saw_lt && !saw_gt && cr < 0) {
+            memcpy(out, content, len);
+            return out + len;
+        }
+        has_ctrl = (cr >= 0);
     }
-    size_t i = 0;
     if (has_ctrl) {
         while (i < len) {
             char c = content[i];
