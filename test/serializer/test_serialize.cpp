@@ -166,6 +166,90 @@ TEST(SerializeRoundTrip, HugeTextContentStaysAttachedToParent) {
     leptris_document_free(doc);
 }
 
+// ---------------------------------------------------------------------------
+// Long-span text emission (the ESCAPE_SIMD_RUN regime, >= 256 bytes).
+//
+// Spans at or above the SIMD run threshold decide ctrl-vs-plain with
+// the vector machinery (find3 for & < >, find for \r) instead of the
+// scalar per-byte pre-scan; a span with neither does one bulk memcpy.
+// Each scan outcome pins byte-identical output against the regimes
+// the old scalar pre-scan served.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Parse `body` as the text child of <r>, serialize compact, return
+// the bytes (or NULL on parse failure — ASSERT upstream).
+char* serialize_root_text(const std::string& body) {
+    const std::string xml = "<r>" + body + "</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    if (!doc) return NULL;
+    char* out = leptris_document_serialize(doc, nullptr);
+    leptris_document_free(doc);
+    return out;
+}
+
+}  // namespace
+
+TEST(SerializeRoundTrip, LongSpanPlainTextRoundTripsVerbatim) {
+    // Varied ordinary bytes (the text-heavy bench shape) over the
+    // SIMD threshold: one bulk memcpy, no escapes, byte-identical.
+    const std::string body(1000, 'x');
+    char* out = serialize_root_text(body);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, ("<r>" + body + "</r>").c_str());
+    leptris_free_string(out);
+}
+
+TEST(SerializeRoundTrip, LongSpanSpecialsAtBothEndsEscape) {
+    // '&' in the first SIMD chunk, '<' and '>' in the last (spelled
+    // as char refs so they parse into the text): the run loop must
+    // escape every hit and bulk-copy the ordinary runs between them.
+    const std::string body =
+        std::string("&amp;") + std::string(900, 'm') +
+        std::string("&lt;") + std::string(900, 'n') +
+        std::string("&gt;");
+    char* out = serialize_root_text(body);
+    ASSERT_NE(out, nullptr);
+    const std::string want = "<r>&amp;" + std::string(900, 'm') +
+                             "&lt;" + std::string(900, 'n') + "&gt;</r>";
+    EXPECT_STREQ(out, want.c_str());
+    leptris_free_string(out);
+}
+
+TEST(SerializeRoundTrip, LongSpanCarriageReturnSpellsNumericRef) {
+    // A char-ref CR survives parse into the text (literal CRs would
+    // be line-normalized away) and must re-spell as &#13; — the ctrl
+    // outcome of the long-span scan. The rest of the span is
+    // ordinary: the ctrl loop still bulk-emits it.
+    const std::string body =
+        std::string(500, 'p') + "&#13;" + std::string(500, 'q');
+    char* out = serialize_root_text(body);
+    ASSERT_NE(out, nullptr);
+    const std::string want = "<r>" + std::string(500, 'p') + "&#13;" +
+                             std::string(500, 'q') + "</r>";
+    EXPECT_STREQ(out, want.c_str());
+    leptris_free_string(out);
+}
+
+TEST(SerializeRoundTrip, LongSpanCtrlAndSpecialsMixedEscape) {
+    // Both scan outcomes fire: an '&' run mid-span AND a CR later.
+    // The ctrl branch owns the whole emission (entities spelled,
+    // CR as numeric ref) and the bytes must match the short-span
+    // path's output exactly.
+    const std::string body =
+        std::string(300, 'm') + "&amp;" + std::string(300, 'n') +
+        "&#13;" + std::string(300, 'o');
+    char* out = serialize_root_text(body);
+    ASSERT_NE(out, nullptr);
+    const std::string want = "<r>" + std::string(300, 'm') + "&amp;" +
+                             std::string(300, 'n') + "&#13;" +
+                             std::string(300, 'o') + "</r>";
+    EXPECT_STREQ(out, want.c_str());
+    leptris_free_string(out);
+}
+
 TEST(SerializeOptions, IndentsWithGivenSpaces) {
     const char xml[] = "<r><a><b>x</b></a></r>";
     LeptrisStatus st = LEPTRIS_OK;
