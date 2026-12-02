@@ -59,7 +59,8 @@ typedef struct {
 static void pugi_xpath_eval(void* ctx) {
     pugi_xpath_ctx_t* c = (pugi_xpath_ctx_t*)ctx;
     pugi::xml_document doc;
-    doc.load_buffer(c->xml, c->len);
+    doc.load_buffer(c->xml, c->len,
+        pugi::parse_default | pugi::parse_ws_pcdata);
 
     pugi::xpath_query q(c->query);
     if (!q) return;

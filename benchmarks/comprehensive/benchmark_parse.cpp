@@ -171,14 +171,14 @@ static Stats benchmark_pugixml_parse(const char* xml, size_t len, int iterations
     // Warmup
     for (int i = 0; i < 3; i++) {
         pugi::xml_document doc;
-        doc.load_buffer(xml, len);
+        doc.load_buffer(xml, len, pugi::parse_default | pugi::parse_ws_pcdata);
     }
 
     // Measure
     for (int i = 0; i < iterations; i++) {
         uint64_t start = Timer::now_ns();
         pugi::xml_document doc;
-        doc.load_buffer(xml, len);
+        doc.load_buffer(xml, len, pugi::parse_default | pugi::parse_ws_pcdata);
         uint64_t end = Timer::now_ns();
 
         times_ns.push_back(end - start);

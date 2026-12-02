@@ -284,7 +284,8 @@ static void bench_dom_parse(Library& lib, const std::vector<Fixture>& fixtures,
             lib.add(run_bench(id, "DOM parse", fx.label.c_str(), len, iters,
                 [&]() {
                     pugi::xml_document doc;
-                    doc.load_buffer(data, len);
+                    doc.load_buffer(data, len,
+                        pugi::parse_default | pugi::parse_ws_pcdata);
                 }));
         }
 #endif
@@ -390,7 +391,8 @@ static void bench_serialize(Library& lib, const Fixture& attr_heavy,
 #ifdef HAVE_PUGIXML
         else if (lib.name == "pugixml") {
             pugi::xml_document doc;
-            doc.load_buffer(data, len);
+            doc.load_buffer(data, len,
+                pugi::parse_default | pugi::parse_ws_pcdata);
             struct Sink : pugi::xml_writer {
                 std::string out;
                 void write(const void* d, size_t sz) override {
@@ -528,7 +530,8 @@ static void bench_xpath(Library& lib, const Fixture& catalog, int iters) {
 #ifdef HAVE_PUGIXML
         else if (lib.name == "pugixml") {
             pugi::xml_document doc;
-            doc.load_buffer(data, len);
+            doc.load_buffer(data, len,
+                pugi::parse_default | pugi::parse_ws_pcdata);
             lib.add(run_bench(id, "XPath", queries[q], len, iters,
                 [&]() {
                     pugi::xpath_query qy(queries[q]);

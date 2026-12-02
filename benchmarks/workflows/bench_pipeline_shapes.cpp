@@ -438,7 +438,9 @@ int shape_extract_libxml2(const char* xml, size_t len) {
 #ifdef HAVE_PUGIXML
 int shape_metanorma_pugixml(const char* xml, size_t len) {
     pugi::xml_document doc;
-    if (!doc.load_buffer(xml, len)) return 1;
+    if (!doc.load_buffer(xml, len,
+            pugi::parse_default | pugi::parse_ws_pcdata))
+        return 1;
     pugi::xpath_node_set terms =
         doc.select_nodes("//standard/clause/terms/term");
     if (terms.empty()) return 1;
@@ -465,7 +467,9 @@ int shape_metanorma_pugixml(const char* xml, size_t len) {
 
 int shape_config_pugixml(const char* xml, size_t len) {
     pugi::xml_document doc;
-    if (!doc.load_buffer(xml, len)) return 1;
+    if (!doc.load_buffer(xml, len,
+            pugi::parse_default | pugi::parse_ws_pcdata))
+        return 1;
     static const char* ASSERTS[] = {
         "//service[@host]",
         "count(//service[not(@port)])",
@@ -497,7 +501,9 @@ int shape_config_pugixml(const char* xml, size_t len) {
 
 int shape_feed_pugixml(const char* xml, size_t len) {
     pugi::xml_document doc;
-    if (!doc.load_buffer(xml, len)) return 1;
+    if (!doc.load_buffer(xml, len,
+            pugi::parse_default | pugi::parse_ws_pcdata))
+        return 1;
     pugi::xpath_node_set entries = doc.select_nodes("//feed/entry");
     if (entries.empty()) return 1;
     for (pugi::xpath_node en : entries) {
@@ -517,7 +523,9 @@ int shape_feed_pugixml(const char* xml, size_t len) {
 
 int shape_extract_pugixml(const char* xml, size_t len) {
     pugi::xml_document doc;
-    if (!doc.load_buffer(xml, len)) return 1;
+    if (!doc.load_buffer(xml, len,
+            pugi::parse_default | pugi::parse_ws_pcdata))
+        return 1;
     pugi::xpath_node_set sel =
         doc.select_nodes("//records/record[@status='active']");
     if (sel.empty()) return 1;

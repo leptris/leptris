@@ -29,7 +29,8 @@ static void bench(const char* label, const char* xml, size_t n, int iters=30) {
     }
     double pt=1e18;
     for(int r=0;r<iters;r++){
-        double t0=now_us(); pugi::xml_document pd; pd.load_buffer(xml,n);
+        double t0=now_us(); pugi::xml_document pd;
+        pd.load_buffer(xml,n,pugi::parse_default|pugi::parse_ws_pcdata);
         double dt=now_us()-t0; if(dt<pt)pt=dt;
     }
     printf("%-28s %6zuKB leptris=%8.1fus pugi=%8.1fus ratio=%.2fx  (leptris %.2f GB/s)\n",

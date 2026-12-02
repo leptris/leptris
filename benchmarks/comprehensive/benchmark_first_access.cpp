@@ -148,7 +148,8 @@ static Stats benchmark_pugixml_first_access(int iterations) {
     for (int i = 0; i < iterations; i++) {
         // Parse (in-place modification, strings ready)
         pugi::xml_document doc;
-        doc.load_buffer(test_xml, len);
+        doc.load_buffer(test_xml, len,
+            pugi::parse_default | pugi::parse_ws_pcdata);
         pugi::xml_node root = doc.child("root");
 
         // MEASURE: First access operations
