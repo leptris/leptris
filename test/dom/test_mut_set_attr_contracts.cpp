@@ -203,6 +203,55 @@ TEST(MutationSetAttr, RemoveThenResetAppendsFreshAtTail) {
     leptris_document_free(doc);
 }
 
+// Parse-built chains cross the walk→index threshold on the element's
+// FIRST set_attribute: that call bulk-registers every parse-created
+// attr into the doc-level index (possibly pre-sizing the table from
+// the chain length). The registration must answer exactly like the
+// walk it replaces: a new name appends at the tail, a parse-created
+// name replaces in place, and the chain order is untouched.
+TEST(MutationSetAttr, ParseBuiltLargeChainRegistersAndAnswersExactly) {
+    std::string xml = "<r";
+    char buf[32];
+    for (int i = 0; i < 100; i++) {
+        snprintf(buf, sizeof(buf), " k%d='v%d'", i, i);
+        xml += buf;
+    }
+    xml += "/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+
+    /* Replace a parse-created mid-chain name (first set_attribute on
+     * the element — this is the call that bulk-registers). */
+    ASSERT_EQ(leptris_element_set_attribute(root, "k50", "X"), LEPTRIS_OK);
+    /* Then append a fresh name at the tail. */
+    ASSERT_EQ(leptris_element_set_attribute(root, "zz", "Z"), LEPTRIS_OK);
+
+    EXPECT_EQ(leptris_element_attribute_count(root), 101u);
+    EXPECT_STREQ(leptris_element_attribute(root, "k50"), "X");
+    EXPECT_STREQ(leptris_element_attribute(root, "zz"), "Z");
+    EXPECT_STREQ(leptris_element_attribute(root, "k0"), "v0");
+    EXPECT_STREQ(leptris_element_attribute(root, "k99"), "v99");
+
+    /* Order: k50 stays at position 50; zz sits at position 100. */
+    int pos = 0;
+    int k50_pos = -1, zz_pos = -1;
+    for (LeptrisAttribute a = leptris_element_first_attribute(root); a;
+         a = leptris_attribute_next(a), pos++) {
+        const char* nm = leptris_attribute_get_name(a);
+        if (strcmp(nm, "k50") == 0) k50_pos = pos;
+        if (strcmp(nm, "zz") == 0) zz_pos = pos;
+    }
+    EXPECT_EQ(k50_pos, 50);
+    EXPECT_EQ(zz_pos, 100);
+    EXPECT_EQ(pos, 101);
+
+    leptris_document_free(doc);
+}
+
 // ---------------------------------------------------------------------------
 // Builder-shape document resolution (the memo layers under get_document)
 // ---------------------------------------------------------------------------
