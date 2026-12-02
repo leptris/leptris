@@ -126,6 +126,7 @@ int32_t leptris_compact_int32_encode_doc(void* base, void* target,
  * overflow table (compact.c keeps the authoritative definition; the
  * value is INT32_MIN). */
 #define LEPTRIS_INT32_OVERFLOW_SENTINEL_H ((int32_t)(-2147483647 - 1))
+
 /* int32 sentinel for a non-NULL static "" pointer (#1285 slice 4b).
  * Text content can be set to the empty string from far-away
  * read-only storage (xsl:strip-space field writes); encoding that
