@@ -140,9 +140,20 @@ typedef struct {
      * OPEN ADDRESSED (power-of-two slots, linear probe, 0 = empty),
      * O(1) expected per attr. The old append+linear-scan array was
      * O(N) per attr / O(N²) per element (the 100-attr wide case
-     * measured 38 ns/attr). Pool-backed growth; reset per element by
-     * zeroing the live slots. */
+     * measured 38 ns/attr). Pool-backed growth; reset per element.
+     *
+     * #2255: the reset is a GENERATION stamp, not a memset — slots
+     * carry their birth generation in attr_dup_gens[i]; a slot whose
+     * generation != attr_dup_gen is dead and probes treat it as
+     * empty exactly like the memset did (same probe order, same
+     * insertion points). The 64-byte per-element memset was ~1.5% of
+     * the attr-heavy row (5000 elements x 16 slots). gen wraps at
+     * 256: a stale slot whose generation collides with the live one
+     * only acts occupied-with-wrong-hash — the probe walks past it
+     * and the memcmp chain confirm stays authoritative. */
     uint32_t* attr_dup_slots;
+    uint8_t* attr_dup_gens;
+    uint8_t attr_dup_gen;
     size_t attr_dup_used;
     size_t attr_dup_mask;
     /* Bulk text-node block (round 8): leptris_text_create_borrowed
@@ -552,42 +563,55 @@ static LEPTRIS_ALWAYS_INLINE struct leptris_ns_cache* dp_elem_cache(
  * returns 0 (dup detection is best-effort, first-wins unchanged). */
 static int dp_dup_seen_or_add(DParser* p, uint32_t dh) {
     if (DP_UNLIKELY(!p->attr_dup_slots)) {
-        p->attr_dup_slots = (uint32_t*)leptris_pool_alloc(
-            p->pool, 16 * sizeof(uint32_t));
-        if (!p->attr_dup_slots) return 0;
-        memset(p->attr_dup_slots, 0, 16 * sizeof(uint32_t));
+        /* One block: slot words first, generation bytes after — the
+         * probe touch pattern is slot+gen adjacent per probe step. */
+        uint8_t* blk = (uint8_t*)leptris_pool_alloc(
+            p->pool, 16 * (sizeof(uint32_t) + 1));
+        if (!blk) return 0;
+        p->attr_dup_slots = (uint32_t*)(void*)blk;
+        p->attr_dup_gens = blk + 16 * sizeof(uint32_t);
+        memset(blk, 0, 16 * (sizeof(uint32_t) + 1));
         p->attr_dup_mask = 15;
         p->attr_dup_used = 0;
+        /* attr_dup_gen was already bumped for this element by
+         * dp_parse_attrs (starts at 1, never 0 mid-element); the
+         * zeroed gens make every slot stale. */
     } else if ((p->attr_dup_used + 1) * 8 >= (p->attr_dup_mask + 1) * 7) {
         /* ×2 growth (was ×8): a 16-attr element hit the 14-slot
          * threshold inside a 16-slot table, so EVERY such doc paid a
          * 512B alloc + memset + full rehash on its first element, and
          * every later element memset 512B. 32 slots (load ≤50% at 16
          * attrs) keeps the probe at ~1 step; wide elements still grow
-         * geometrically. */
+         * geometrically. Only THIS generation's entries rehash —
+         * stale generations drop, keeping the table at the widest
+         * element. */
         size_t ncap = (p->attr_dup_mask + 1) * 2;
-        uint32_t* nt = (uint32_t*)leptris_pool_alloc(
-            p->pool, ncap * sizeof(uint32_t));
-        if (!nt) return 0;
-        memset(nt, 0, ncap * sizeof(uint32_t));
+        uint8_t* blk = (uint8_t*)leptris_pool_alloc(
+            p->pool, ncap * (sizeof(uint32_t) + 1));
+        if (!blk) return 0;
+        uint32_t* nt = (uint32_t*)(void*)blk;
+        uint8_t* ng = blk + ncap * sizeof(uint32_t);
+        memset(blk, 0, ncap * (sizeof(uint32_t) + 1));
         for (size_t j = 0; j <= p->attr_dup_mask; j++) {
+            if (p->attr_dup_gens[j] != p->attr_dup_gen) continue;
             uint32_t h = p->attr_dup_slots[j];
-            if (h) {
-                size_t k = h & (ncap - 1);
-                while (nt[k]) k = (k + 1) & (ncap - 1);
-                nt[k] = h;
-            }
+            size_t k = h & (ncap - 1);
+            while (ng[k]) k = (k + 1) & (ncap - 1);
+            nt[k] = h;
+            ng[k] = p->attr_dup_gen;
         }
         p->attr_dup_slots = nt;
+        p->attr_dup_gens = ng;
         p->attr_dup_mask = ncap - 1;
     }
     if (dh == 0) dh = 1;
     size_t i = dh & p->attr_dup_mask;
-    while (p->attr_dup_slots[i]) {
+    while (p->attr_dup_gens[i] == p->attr_dup_gen) {
         if (p->attr_dup_slots[i] == dh) return 1;
         i = (i + 1) & p->attr_dup_mask;
     }
     p->attr_dup_slots[i] = dh;
+    p->attr_dup_gens[i] = p->attr_dup_gen;
     p->attr_dup_used++;
     return 0;
 }
@@ -744,14 +768,21 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
         if (DP_LIKELY(p->attr_dup_slots) &&
             DP_LIKELY((p->attr_dup_used + 1) * 8 <
                       (p->attr_dup_mask + 1) * 7)) {
+            /* #2255: generation-stamped probe — a slot from an
+             * earlier element is dead; the memset the reset used to
+             * pay is gone. Same probe order: the walk stops at the
+             * first slot whose generation differs (or 0, never
+             * allocated this generation), which is exactly where the
+             * memset'd table's first zero slot sat. */
             uint32_t dh = name_hash ? name_hash : 1;
             size_t i = dh & p->attr_dup_mask;
-            while (p->attr_dup_slots[i]) {
+            while (p->attr_dup_gens[i] == p->attr_dup_gen) {
                 if (p->attr_dup_slots[i] == dh) { seen = 1; break; }
                 i = (i + 1) & p->attr_dup_mask;
             }
             if (!seen) {
                 p->attr_dup_slots[i] = dh;
+                p->attr_dup_gens[i] = p->attr_dup_gen;
                 p->attr_dup_used++;
             }
         } else {
@@ -1113,10 +1144,19 @@ static LEPTRIS_NOINLINE int dp_parse_attrs(DParser* p,
     /* Round 9: reset the open-addressed dup table in place — 0 marks
      * an empty slot. 16 slots = one 64-byte memset on the common
      * path; a table grown by a wide element costs a proportional
-     * memset, still linear (vs the O(N) scans it replaces). */
-    if (p->attr_dup_slots)
-        memset(p->attr_dup_slots, 0,
-               (p->attr_dup_mask + 1) * sizeof(uint32_t));
+     * memset, still linear (vs the O(N) scans it replaces).
+     *
+     * #2255: the memset is gone — the reset is a generation bump.
+     * Slots carry their birth generation (attr_dup_gens); probes
+     * treat any other generation as empty, byte-identical in effect
+     * to the memset but without touching memory. gen must never be
+     * 0 (0 = never-used slot in a fresh block): the bump wraps to 1
+     * through a one-time table re-zero at 256 elements. */
+    if (++p->attr_dup_gen == 0) {
+        p->attr_dup_gen = 1;
+        if (p->attr_dup_slots)
+            memset(p->attr_dup_gens, 0, p->attr_dup_mask + 1);
+    }
     p->attr_dup_used = 0;
     p->cur_elem_cache = NULL;
     /* #2255 attr-shape fast path: the attrparse profile put 92.7% of
@@ -1672,10 +1712,14 @@ static inline LeptrisTextNode* dp_text_create(DParser* p,
      * parse-carved text unstamped forever (nothing re-stamps at
      * attach), so a DETACHED subtree's text could not resolve its
      * document for mutations. */
+    /* #2255: the encode rides the inline _doc fast path — the
+     * out-of-line compact.c call was one of the two hot frames of
+     * the pretty-ws/text-shape profiles (every carved text node
+     * paid a real call for a subtraction). */
     tn->owner_doc_off =
-        p->doc ? leptris_compact_int32_encode_doc(tn, p->doc,
-                                                  &tn->owner_doc_off,
-                                                  p->doc)
+        p->doc ? leptris_compact_int32_encode_doc_inline(tn, p->doc,
+                                                         &tn->owner_doc_off,
+                                                         p->doc)
                : 0;
     return tn;
 }
@@ -1887,8 +1931,24 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
     /* Round 10: the owning pool struct carves the arena head. */
     size_t pool_bytes =
         (sizeof(LeptrisMemoryPool) + 15u) & ~(size_t)15u;
+    /* #2255 parse-family: the per-element ns_cache and the raw-attr
+     * journal (issue #635) are allocated from the SAME pool during
+     * the parse (dp_ensure_cache / dp_raw_attr). They were missing
+     * from this sizing, so attr-bearing documents exhausted the span
+     * mid-parse and every overflow paid a tracked arena-extension
+     * block: one malloc for the tracking node + the recycle walk,
+     * twice more at destroy — the attr-heavy-5k profile put ~7% of
+     * the row in malloc/free machinery. Bound them by the same
+     * census-derived estimates the blocks above use (attrs ≤
+     * quote_count/2 + 64, elements ≤ lt_count + 8). */
+    size_t nsc_bytes = (est_elems * sizeof(struct leptris_ns_cache) + 15u)
+        & ~(size_t)15u;
+    size_t raw_bytes =
+        ((quote_count / 2 + 64) * sizeof(struct leptris_raw_attr) + 15u)
+        & ~(size_t)15u;
     size_t arena_size = elem_bytes + elem_pad + attr_bytes + text_room
-        + slack + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes;
+        + slack + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes
+        + nsc_bytes + raw_bytes;
     LeptrisArena* arena = leptris_arena_create(arena_size);
     if (!arena) return NULL;   /* nothing owned yet */
     LeptrisMemoryPool* pool = leptris_pool_create_arena_backed(arena, 1);
@@ -2066,6 +2126,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
     p.attr_cursor = attr_block;
     p.attr_end = attr_block + attr_capacity;
     p.attr_dup_slots = NULL;
+    p.attr_dup_gens = NULL;
+    p.attr_dup_gen = 0;   /* dp_parse_attrs bumps to 1 before any probe */
     p.attr_dup_used = 0;
     p.attr_dup_mask = 0;
     p.text_cursor = text_block;
@@ -2154,6 +2216,54 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                 if (q >= p.end) break;
                 if (*q == '<') { p.pos = q; continue; }
             }
+            /* #2255 pretty-ws lane: in keep-ws mode (the default —
+             * pugixml DOM parity), a whitespace-only run between two
+             * elements is one TEXT node, and pretty-printed
+             * documents are WALLS of these runs (the row's 150k
+             * indent nodes). The generic path below pays the full
+             * scan_run SIMD setup, the '&'/'\r' flag machinery, the
+             * recover fold, and the entity-dispatch ladder for a
+             * 2-6 byte run. This lane scalar-scans the ws, and when
+             * the run is provably ws-only and ends at real markup
+             * (or the buffer end), carves + wires the node directly.
+             *
+             * Everything else falls through to the generic path:
+             * DROP_WS mode (handled above), CR-bearing runs (§2.11
+             * collapse changes ownership), a '<' that opens no
+             * markup (recover folds it into the run), and runs with
+             * '&' (no '&amp;' can appear in a ws-only run — checked
+             * by construction: the scan accepts only the four ws
+             * bytes). */
+            if (!ho_drop_ws_text &&
+                (*p.pos == ' ' || *p.pos == '\t' || *p.pos == '\n' ||
+                 *p.pos == '\r')) {
+                char* q = p.pos + 1;
+                while (q < p.end) {
+                    char c = *q;
+                    if (c == ' ' || c == '\t' || c == '\n') { q++; continue; }
+                    break;
+                }
+                /* q sits on '<', non-ws content, or p.end. CR cannot
+                 * be classified here (§2.11): bail to the generic
+                 * path so the collapse ownership stays exact. */
+                if (q >= p.end || (*q == '<' && !ho_recover)) {
+                    if (q < p.end && q[1] != '!' && q[1] != '?' &&
+                        q[1] != '/' && !IS_NAME_START(q[1]))
+                        goto generic_text;
+                    char* text_start = p.pos;
+                    LeptrisTextNode* wtn = dp_text_create(
+                        &p, text_start, (size_t)(q - text_start));
+                    if (!wtn) goto generic_text;
+                    wtn->base.line = ho_line_offsets_ok
+                        ? (uint32_t)(text_start - p.buf) + 1u : 0u;
+                    if (!wtn->base.frozen) wtn->base.frozen = 1;
+                    dp_wire_child(&p, p.open_stack[p.depth - 1],
+                                  (LeptrisNode*)wtn);
+                    p.pos = q;
+                    continue;
+                }
+            }
+        generic_text:;
             /* Text content — one-pass scan (#1842): leptris_text_
              * scan_run finds '<' AND flags '&'/'\r' in a single SIMD
              * pass, replacing the 48-byte inline loop plus up to
@@ -2443,11 +2553,16 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                 leptris_chartype_table[(unsigned char)*p.pos];
             int self_closing;
             if (elem_delim & (CT_ATTR_GT | CT_ATTR_SLASH)) {
-                p.current_elem_last_attr = NULL;
-                p.current_elem_last_ns = NULL;
-                p.raw_last = NULL;
-                p.cur_elem_cache = NULL;
-                p.attr_dup_used = 0;   /* no adds: stale slots unprobed */
+                /* #2255: the per-element parser fields are NOT reset
+                 * here — dp_parse_attrs resets every one of them at
+                 * entry (current_elem_last_attr/ns, raw_last,
+                 * cur_elem_cache, attr_dup_used), and this path never
+                 * adds an attribute, so the stale values are dead.
+                 * Five stores per no-attribute element were ~7% of
+                 * the pretty-ws profile (150k bare <a/> elements).
+                 * cur_attr_count needs no reset either: the fast-out
+                 * never reads it, and attr_count of a bare element is
+                 * zero from the carve-time bulk zeroing. */
                 if (elem_delim & CT_ATTR_GT) {
                     p.pos++;
                     self_closing = 0;

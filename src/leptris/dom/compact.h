@@ -126,7 +126,6 @@ int32_t leptris_compact_int32_encode_doc(void* base, void* target,
  * overflow table (compact.c keeps the authoritative definition; the
  * value is INT32_MIN). */
 #define LEPTRIS_INT32_OVERFLOW_SENTINEL_H ((int32_t)(-2147483647 - 1))
-
 /* int32 sentinel for a non-NULL static "" pointer (#1285 slice 4b).
  * Text content can be set to the empty string from far-away
  * read-only storage (xsl:strip-space field writes); encoding that
@@ -154,6 +153,25 @@ static inline int32_t leptris_compact_int32_encode_inline(
      * inline). */
     if (d < INT32_MIN || d >= INT32_MAX)
         return leptris_compact_int32_encode(base, target, field_addr);
+    return (int32_t)d;
+}
+
+/* #2255 parse-family: inline fast path for the DOC-TAGGED encode —
+ * the parse loop stamps owner_doc_off per carved text/comment/PI
+ * node and every stamp paid the out-of-line compact.c call (a plain
+ * subtraction + range check). Semantics identical to
+ * leptris_compact_int32_encode_doc: the boundary uses `>` (not
+ * `>=` — INT32_MAX is legal raw here, unlike the _inline form where
+ * it collides with the EMPTY sentinel) and out-of-range deltas fall
+ * back to the shared doc-tagged overflow registration. */
+static inline int32_t leptris_compact_int32_encode_doc_inline(
+    void* base, void* target, const int32_t* field_addr,
+    struct leptris_document* doc) {
+    if (!target) return 0;
+    ptrdiff_t d = (char*)target - (char*)base;
+    if (d < INT32_MIN || d > INT32_MAX)
+        return leptris_compact_int32_encode_doc(base, target, field_addr,
+                                                doc);
     return (int32_t)d;
 }
 
