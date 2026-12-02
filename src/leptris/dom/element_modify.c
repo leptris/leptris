@@ -1369,7 +1369,15 @@ LeptrisStatus leptris_element_set_text(LeptrisElement elem, const char* text) {
 /* struct leptris_attr_index_entry / _index: leptris_internal.h
  * (document_free releases the table). */
 
-#define ATTR_INDEX_INIT_CAP 16u
+/* #2255 set-attr row measurement (paired bench_matrix, 2026-12-02):
+ * the probe is load-sensitive — the 2000-distinct-names build shape
+ * at load 0.24 probes ~1.0 slot, at load 0.49 ~1.5-2 (each visited
+ * slot a random line in the table). Starting at 8192 entries
+ * (192KB, calloc — untouched lines never fault and the bench's own
+ * RSS column is flat at every cap tried) holds that load with ZERO
+ * growth rehashes for the row shape; bigger builds ride the ×4
+ * put-gate below, and parse-built chains pre-size in register. */
+#define ATTR_INDEX_INIT_CAP 8192u
 
 /* Walk-first threshold: elements at or below this attr count use the
  * hash-prefiltered list walk for the duplicate check instead of the
@@ -1450,8 +1458,8 @@ static size_t attr_index_probe(struct leptris_attr_index* ix,
     return (size_t)-1; /* full (cannot happen: rehash keeps load < 0.7) */
 }
 
-static void attr_index_rehash(struct leptris_attr_index* ix) {
-    size_t ncap = ix->cap * 2;
+static void attr_index_rehash_to(struct leptris_attr_index* ix,
+                                 size_t ncap) {
     struct leptris_attr_index_entry* ns = (struct leptris_attr_index_entry*)
         calloc(ncap, sizeof(struct leptris_attr_index_entry));
     if (!ns) return; /* stay at old size; probe loop tolerates it */
@@ -1475,6 +1483,10 @@ static void attr_index_rehash(struct leptris_attr_index* ix) {
     ix->used = moved;
 }
 
+static void attr_index_rehash(struct leptris_attr_index* ix) {
+    attr_index_rehash_to(ix, ix->cap * 2);
+}
+
 static void attr_index_put(struct leptris_attr_index* ix, LeptrisElement elem,
                            uint32_t name_hash,
                            struct leptris_attribute* attr, size_t slot) {
@@ -1490,7 +1502,17 @@ static void attr_index_put(struct leptris_attr_index* ix, LeptrisElement elem,
     e->elem = elem;
     e->name_hash = name_hash;
     e->attr = attr;
-    if (ix->used * 10 >= ix->cap * 7) attr_index_rehash(ix);
+    if (ix->used * 10 >= ix->cap * 7) {
+        /* Grow PAST the doubling — to the power of two holding ~4x
+         * the current occupancy — so a monotonic build (the set-attr
+         * bench shape) crosses half the rehash cycles. Each cycle
+         * callocs a fresh table and re-moves every entry; the load
+         * stays under the 0.7 gate either way, and the table stays
+         * bounded at 4x occupancy. */
+        size_t want = ix->cap * 2;
+        while (want < (ix->used + 1) * 4) want <<= 1;
+        attr_index_rehash_to(ix, want);
+    }
 }
 
 /* Bulk-register every attr of `elem` plus the (elem, 0) sentinel so
@@ -1505,6 +1527,25 @@ static int attr_index_register(struct leptris_document* doc,
     int found;
     size_t slot = attr_index_probe(ix, elem, 0, &dummy, &found);
     if (found || slot == (size_t)-1) return found;
+    /* Bulk registration knows the chain length: pre-size the table
+     * once to hold the whole chain rehash-free instead of paying the
+     * grow-by-doubling chain on the insert pass (each put rehash
+     * callocs a fresh table and re-moves every entry). (n + 1
+     * sentinel) entries at the 0.7 load gate need cap > 1.4n — the
+     * 2x round-up covers it. */
+    size_t n = 0;
+    for (struct leptris_attribute* a =
+             leptris_element_get_first_attribute(elem); a;
+         a = leptris_attr_next(a)) n++;
+    size_t want = ix->cap;
+    while (want < (n + 1) * 2) want <<= 1;
+    if (want != ix->cap) {
+        attr_index_rehash_to(ix, want);
+        /* The pre-size moved the table: the sentinel slot above is
+         * stale. Re-probe for the (elem, 0) insertion point. */
+        slot = attr_index_probe(ix, elem, 0, &dummy, &found);
+        if (found || slot == (size_t)-1) return found;
+    }
     attr_index_put(ix, elem, 0, NULL, slot);
     struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
     while (a) {
@@ -1658,7 +1699,9 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
             return LEPTRIS_ERROR_MEMORY;
         }
 
-        size_t nlen = strlen(name);
+        /* set_name_len (resolved above for the dup probe) IS this
+         * name's length — no second strlen on the insert path. */
+        size_t nlen = set_name_len;
         char* name_storage = mut_str_carve(set_doc, name, nlen);
         if (!name_storage) {
             name_storage = (char*)leptris_pool_alloc(pool, nlen + 1);
