@@ -4215,10 +4215,35 @@ static int dp_input_encoding_ok(const char* s, size_t len) {
  * (the attrparse row's 9.3%). The internal sizing falls back to
  * len-derived upper bounds with the existing per-node overflow
  * fallbacks, and the fused copy carries the census + UTF-8 gate
- * (direct_parse_internal, census_in_copy=1). Larger documents keep
- * the exact-count path: their reservation stays census-lean, and
- * the pass is noise at that scale. */
-#define DP_CENSUS_COPY_MAX_LEN (128u * 1024u)
+ * (direct_parse_internal, census_in_copy=1).
+ *
+ * #2255 parse-family: the ceiling rises from 128 KB to 512 KB and
+ * the bounds gain caps — the catalog-5000 shape (358 KB) spent HALF
+ * its parse-side CPU in the standalone census (the kernel is
+ * compute-bound at ~8 GB/s; element-heavy mid-size documents are
+ * where the pass stops being noise). Capped estimates keep the
+ * span lean for the class: element estimates stop at 32K (a 512 KB
+ * document of bare 4-byte elements overflows the block into the
+ * existing pool fallback — correct, just slower per node), quotes
+ * at 64K. The class 128-512 KB previously paid census-lean
+ * reservations; the caps trade a bounded reservation increase
+ * (worst case ~4 MB of untouched block tails on this window) for
+ * the whole-pass removal. Larger documents keep the exact-count
+ * path. */
+#define DP_CENSUS_COPY_MAX_LEN (512u * 1024u)
+#define DP_CENSUS_COPY_LT_CAP (32u * 1024u)
+#define DP_CENSUS_COPY_DQ_CAP (64u * 1024u)
+
+/* Bounded-lane sizing bounds: exact upper bounds under 96 KB (lt ≤
+ * len/3, quotes ≤ len), capped above that so mid-size spans stay
+ * census-lean. */
+static LEPTRIS_ALWAYS_INLINE void dp_bounded_lane_bounds(
+    size_t len, size_t* lt_est, size_t* dq_est) {
+    size_t lt = len / 3 + 16;
+    if (lt > DP_CENSUS_COPY_LT_CAP) lt = DP_CENSUS_COPY_LT_CAP;
+    *lt_est = lt;
+    *dq_est = len < DP_CENSUS_COPY_DQ_CAP ? len : DP_CENSUS_COPY_DQ_CAP;
+}
 
 struct leptris_document* direct_parse(const char* xml, size_t len) {
     if (!xml || len == 0) return NULL;
@@ -4227,9 +4252,12 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
          * bytes (`<a/>`), RECOVER fragments ≥ 3; quotes ≤ len (each
          * pair lives inside a ≥4-byte attribute); amp/valws start
          * conservative (copy budget + pristine carve armed) until
-         * the fused census refines them. */
+         * the fused census refines them. #2255: capped above 96 KB
+         * (see the lane comment). */
+        size_t lt_est, dq_est;
+        dp_bounded_lane_bounds(len, &lt_est, &dq_est);
         return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0,
-                                     len / 3 + 16, len, 0, 1, 1, 1);
+                                     lt_est, dq_est, 0, 1, 1, 1);
     }
     size_t lt_count, dq_count, sq_count;
     int saw_high = 0;
@@ -4264,6 +4292,8 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
         !(parse_flags & (LEPTRIS_PARSE_KEEP_ENTITY_REFS |
                          LEPTRIS_PARSE_DTDATTR));
     if (len <= DP_CENSUS_COPY_MAX_LEN && !il_maybe) {
+        size_t lt_est, dq_est;
+        dp_bounded_lane_bounds(len, &lt_est, &dq_est);
         return direct_parse_internal((char*)xml, len,
                                      parse_flags & (LEPTRIS_PARSE_SKIP_DUP_DETECTION |
                                          LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS),
@@ -4276,7 +4306,7 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                          ? 1 : 0,
                                      (parse_flags & LEPTRIS_PARSE_RECOVER)
                                          ? 1 : 0,
-                                     len / 3 + 16, len, 0, 1, 1, 1);
+                                     lt_est, dq_est, 0, 1, 1, 1);
     }
     size_t lt_count, dq_count, sq_count;
     int saw_high = 0;
