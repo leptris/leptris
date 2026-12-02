@@ -59,7 +59,8 @@ static void leptris_parse_fresh(void* ctx) {
 static void pugixml_parse_fresh(void* ctx) {
     leptris_ctx_t* c = (leptris_ctx_t*)ctx;
     pugi::xml_document doc;
-    doc.load_buffer(c->xml, c->len);
+    doc.load_buffer(c->xml, c->len,
+        pugi::parse_default | pugi::parse_ws_pcdata);
     pugi::xml_node root = doc.root().first_child();
     for (int i = 0; i < 10; i++) {
         pugi::xml_node child = root.append_child("child");
@@ -232,7 +233,8 @@ static void leptris_write_parsed(void* ctx) {
 static void pugixml_write_parsed(void* ctx) {
     write_parsed_ctx_t* w = (write_parsed_ctx_t*)ctx;
     pugi::xml_document doc;
-    doc.load_buffer(w->xml, w->len);
+    doc.load_buffer(w->xml, w->len,
+        pugi::parse_default | pugi::parse_ws_pcdata);
     pugi::xml_node root = doc.first_child();
     char value[32];
     for (int i = 0; i < w->n_writes; i++) {

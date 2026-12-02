@@ -98,7 +98,8 @@ Stats bench_pugixml(const std::string& xml, int iterations) {
     for (int i = 0; i < iterations; i++) {
         auto t0 = std::chrono::high_resolution_clock::now();
         pugi::xml_document doc;
-        doc.load_buffer(xml.data(), xml.size());
+        doc.load_buffer(xml.data(), xml.size(),
+            pugi::parse_default | pugi::parse_ws_pcdata);
         auto t1 = std::chrono::high_resolution_clock::now();
         double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         samples.push_back(us);

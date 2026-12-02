@@ -267,7 +267,8 @@ int main(void) {
                 for (int i = 0; i < N_PARSE; i++) {
                     pugi::xml_document d;
                     pugi::xml_parse_result res =
-                        d.load_buffer((void*)xml.data(), xml.size());
+                        d.load_buffer((void*)xml.data(), xml.size(),
+                            pugi::parse_default | pugi::parse_ws_pcdata);
                     if (!res) return 8;
                     for (pugi::xml_node c = d.first_child().first_child();
                          c; c = c.next_sibling()) {

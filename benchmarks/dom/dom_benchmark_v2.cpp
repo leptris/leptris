@@ -53,7 +53,8 @@ static void bench_leptris_parse(const char* xml, size_t len) {
 
 static void bench_pugixml_parse(const char* xml, size_t len) {
     pugi::xml_document doc;
-    doc.load_buffer(xml, len);
+    doc.load_buffer(xml, len,
+        pugi::parse_default | pugi::parse_ws_pcdata);
 }
 
 // ============================================================================
@@ -93,7 +94,8 @@ static void bench_leptris_child_access(const char* xml, size_t len) {
 static void bench_pugixml_child_access(const char* xml, size_t len) {
     // Parse ONCE
     pugi::xml_document doc;
-    doc.load_buffer(xml, len);
+    doc.load_buffer(xml, len,
+        pugi::parse_default | pugi::parse_ws_pcdata);
     pugi::xml_node root = doc.root().first_child();
 
     // Warmup
@@ -153,7 +155,8 @@ static void bench_leptris_attribute_access(const char* xml, size_t len) {
 
 static void bench_pugixml_attribute_access(const char* xml, size_t len) {
     pugi::xml_document doc;
-    doc.load_buffer(xml, len);
+    doc.load_buffer(xml, len,
+        pugi::parse_default | pugi::parse_ws_pcdata);
     pugi::xml_node root = doc.root().first_child();
 
     // Warmup
@@ -223,7 +226,8 @@ static int walk_pugixml(pugi::xml_node node) {
 
 static void bench_pugixml_tree_walk(const char* xml, size_t len) {
     pugi::xml_document doc;
-    doc.load_buffer(xml, len);
+    doc.load_buffer(xml, len,
+        pugi::parse_default | pugi::parse_ws_pcdata);
     pugi::xml_node root = doc.root().first_child();
 
     // Warmup

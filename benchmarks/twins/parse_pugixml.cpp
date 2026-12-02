@@ -21,7 +21,7 @@ static double bench(const char*xml,size_t n,int reps){
     for(int r=0;r<reps;r++){
         double t0=now_us();
         pugi::xml_document doc;
-        doc.load_string(xml,pugi::parse_default|pugi::parse_ws_pcdata_single);
+        doc.load_string(xml,pugi::parse_default|pugi::parse_ws_pcdata);
         double t1=now_us();
         if(t1-t0<best)best=t1-t0;
     }

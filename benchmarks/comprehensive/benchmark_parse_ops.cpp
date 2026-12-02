@@ -138,7 +138,8 @@ static uint64_t workflow_parse_and_read_simple() {
     start = Timer::now_ns();
     {
         pugi::xml_document doc;
-        doc.load_buffer(test_xml, strlen(test_xml));
+        doc.load_buffer(test_xml, strlen(test_xml),
+            pugi::parse_default | pugi::parse_ws_pcdata);
         pugi::xml_node root = doc.child("root");
         pugi::xml_node header = root.child("header");
         pugi::xml_node title = header.child("title");
@@ -187,7 +188,8 @@ static void leptris_workflow_attribute_query() {
 
 static void pugixml_workflow_attribute_query() {
     pugi::xml_document doc;
-    doc.load_buffer(test_xml, strlen(test_xml));
+    doc.load_buffer(test_xml, strlen(test_xml),
+        pugi::parse_default | pugi::parse_ws_pcdata);
     pugi::xml_node root = doc.child("root");
     pugi::xml_node data = root.child("data");
 
@@ -231,7 +233,8 @@ static void leptris_workflow_tree_traversal() {
 
 static void pugixml_workflow_tree_traversal() {
     pugi::xml_document doc;
-    doc.load_buffer(test_xml, strlen(test_xml));
+    doc.load_buffer(test_xml, strlen(test_xml),
+        pugi::parse_default | pugi::parse_ws_pcdata);
 
     int node_count = 0;
     struct walker {
@@ -345,7 +348,8 @@ int main(int argc, char** argv) {
 
     Stats pugixml_simple = benchmark_pugixml_parse_ops([]() {
         pugi::xml_document doc;
-        doc.load_buffer(test_xml, strlen(test_xml));
+        doc.load_buffer(test_xml, strlen(test_xml),
+            pugi::parse_default | pugi::parse_ws_pcdata);
         pugi::xml_node title = doc.child("root").child("header").child("title");
         const char* text = title.child_value();
         (void)text;

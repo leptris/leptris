@@ -110,7 +110,8 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 5; r++) {
                 double a = now_us();
                 xml_document xdoc;
-                xml_parse_result res = xdoc.load_buffer(doc, len);
+                xml_parse_result res = xdoc.load_buffer(doc, len,
+                    parse_default | parse_ws_pcdata);
                 double b = now_us();
                 if (!res) { printf("PUGIXML FAILED: %s\n", res.description()); return 1; }
                 if (b - a < pbest) pbest = b - a;

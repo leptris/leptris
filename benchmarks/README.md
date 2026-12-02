@@ -65,10 +65,23 @@ cd build/benchmarks
 ## Benchmark Design Principles
 
 1. **Fair Comparison**: Same XML, same operations, same iterations
-2. **Realistic Workloads**: Representative of actual usage patterns
-3. **Statistical Rigor**: Multiple runs, calculate mean/stddev/min/max
-4. **Apples-to-Apples**: Measure equivalent operations only
-5. **MECE Structure**: Each benchmark has single, clear purpose
+2. **Same Tree Shape (THE COMPARISON LAW)**: when benchmarking against
+   pugixml, ALWAYS parse with `pugi::parse_default |
+   pugi::parse_ws_pcdata`. pugixml's default DISCARDS whitespace-only
+   text nodes, so an unflagged comparison lets pugixml skip building
+   the nodes leptris must build — the row then measures a tree-shape
+   handicap, not parser efficiency (on indented documents that is a
+   ~2x node-count handicap, which is not a real gap). Every pugixml
+   parse in this directory carries the flag; the only exceptions are
+   rows whose OUTPUT LABEL says so (e.g. `DROP_WS` diagnostics, which
+   exist to show the delta explicitly, never as a scoreboard claim).
+   The same principle applies to any competitor option that changes
+   the DOM content: configure the competitor to build the SAME tree,
+   then compare speed.
+3. **Realistic Workloads**: Representative of actual usage patterns
+4. **Statistical Rigor**: Multiple runs, calculate mean/stddev/min/max
+5. **Apples-to-Apples**: Measure equivalent operations only
+6. **MECE Structure**: Each benchmark has single, clear purpose
 
 ## DOM Benchmarks
 

@@ -115,7 +115,8 @@ static void measure_pugixml_memory() {
     size_t baseline = get_current_memory();
 
     pugi::xml_document doc;
-    doc.load_buffer(test_xml, strlen(test_xml));
+    doc.load_buffer(test_xml, strlen(test_xml),
+        pugi::parse_default | pugi::parse_ws_pcdata);
     size_t post_parse = get_current_memory();
 
     pugi::xml_node root = doc.child("root");
