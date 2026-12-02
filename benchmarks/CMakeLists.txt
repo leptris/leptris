@@ -111,8 +111,13 @@ leptris_add_benchmark(bench_doc_lifecycle  dom/bench_document_lifecycle.c utils.
 endif()
 
 # Full-feature matrix: leptris vs pugixml vs libxml2 (YAML + HTML report).
+# The fused append row compiles in its own TU (bench_matrix_fused.cpp):
+# the mutation rows are tight ~120 µs loops whose measured time swings
+# double-digit percent with the TU's link-layout dice — one TU per row
+# family keeps a new row's codegen from re-rolling the others'.
 if(PUGIXML_AVAILABLE AND LIBXML2_AVAILABLE)
-    leptris_add_benchmark(bench_matrix CXX matrix/bench_matrix.cpp)
+    leptris_add_benchmark(bench_matrix CXX matrix/bench_matrix.cpp
+        matrix/bench_matrix_fused.cpp)
     target_compile_definitions(bench_matrix PRIVATE
         HAVE_PUGIXML=1 HAVE_LIBXML2=1
         LEPTRIS_BENCH_VERSION="${PROJECT_VERSION}")
@@ -125,7 +130,8 @@ if(PUGIXML_AVAILABLE AND LIBXML2_AVAILABLE)
     target_include_directories(bench_matrix PRIVATE ${LIBXML2_INCLUDE_DIR})
     target_link_libraries(bench_matrix PRIVATE ${LIBXML2_LIBRARY})
 elseif(PUGIXML_AVAILABLE)
-    leptris_add_benchmark(bench_matrix CXX matrix/bench_matrix.cpp)
+    leptris_add_benchmark(bench_matrix CXX matrix/bench_matrix.cpp
+        matrix/bench_matrix_fused.cpp)
     target_compile_definitions(bench_matrix PRIVATE HAVE_PUGIXML=1
         LEPTRIS_BENCH_VERSION="${PROJECT_VERSION}")
     if(PUGIXML_TARGET)

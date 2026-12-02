@@ -21,6 +21,8 @@
 
 #include "../common/bench_time.h"
 
+#include "bench_rows.h"  /* BenchResult/Library/run_bench — shared core */
+
 #include <leptris.h>
 #include <leptris/sax/sax.h>
 
@@ -35,14 +37,6 @@
 
 // ----------------------------------------------------------------------------
 // Helpers
-
-static double now_us() {
-    return bench_wall_us();
-}
-
-static size_t current_rss_kb() {
-    return (size_t)bench_rss_current_kb();
-}
 
 static char* slurp(const char* path, size_t* len) {
     FILE* f = fopen(path, "rb");
@@ -124,70 +118,7 @@ static Fixture gen_catalog(int n_items) {
 }
 
 // ----------------------------------------------------------------------------
-// Result recording
-
-struct BenchResult {
-    std::string id;
-    std::string feature;
-    std::string input;
-    size_t size_bytes;
-    int iterations;
-    double latency_us_min;
-    double latency_us_median;
-    double throughput_mbs;       // 0 if not applicable
-    double cpu_user_ms;
-    double cpu_sys_ms;
-    size_t memory_peak_kb;
-    int applicable;
-};
-
-struct Library {
-    std::string name;
-    std::string version;
-    std::vector<BenchResult> results;
-    void add(const BenchResult& r) { results.push_back(r); }
-};
-
-template<typename F>
-BenchResult run_bench(const char* id, const char* feature, const char* input,
-                      size_t size_bytes, int iterations, F&& fn) {
-    BenchResult r = {};
-    r.id = id;
-    r.feature = feature;
-    r.input = input;
-    r.size_bytes = size_bytes;
-    r.iterations = iterations;
-    r.applicable = 1;
-
-    // Warm-up
-    fn();
-
-    std::vector<double> times;
-    times.reserve(iterations);
-    BenchCpuSplit cpu_before, cpu_after;
-    bench_cpu_split_us(&cpu_before);
-    size_t rss_before = current_rss_kb();
-
-    for (int i = 0; i < iterations; i++) {
-        double t0 = now_us();
-        fn();
-        times.push_back(now_us() - t0);
-    }
-
-    bench_cpu_split_us(&cpu_after);
-    size_t rss_after = current_rss_kb();
-
-    std::sort(times.begin(), times.end());
-    r.latency_us_min = times.front();
-    r.latency_us_median = times[times.size() / 2];
-    r.cpu_user_ms = (cpu_after.user_us - cpu_before.user_us) / 1000.0;
-    r.cpu_sys_ms = (cpu_after.sys_us - cpu_before.sys_us) / 1000.0;
-    r.memory_peak_kb = rss_after > rss_before ? rss_after - rss_before : 0;
-    r.throughput_mbs = (size_bytes > 0 && r.latency_us_min > 0.001)
-        ? size_bytes / r.latency_us_min / 1000.0
-        : 0.0;
-    return r;
-}
+// Result recording — BenchResult/Library/run_bench live in bench_rows.h
 
 // ----------------------------------------------------------------------------
 // YAML output
@@ -423,25 +354,19 @@ static void bench_serialize(Library& lib, const Fixture& attr_heavy,
 
 // -- Mutation (leptris + pugixml) --
 
-// The append-10k row compares DOM-BUILD capability: pugixml's shape is
-// ONE root.append_child("c") call per child, so leptris's primary row
-// drives the capability-equivalent fused face
-// (leptris_element_create_child — #2255). The two-call pair
-// (element_create + element_append_child) stays as a second variant so
-// both builder shapes stay visible on the scoreboard.
+// The append-10k family compares DOM-BUILD capability. The primary row
+// (mutation_append_10k) drives the fused single-call face — the
+// capability-equivalent of pugixml's one root.append_child("c") per
+// child — and lives in its own TU (bench_matrix_fused.cpp) so its
+// codegen cannot re-roll the other rows' link-layout dice. The
+// two-call pair stays as a second variant so both builder shapes stay
+// visible on the scoreboard.
+
+void bench_mutation_fused_row(Library& lib, int iters);
 
 static void bench_mutation(Library& lib, int iters) {
     if (lib.name == "leptris") {
-        lib.add(run_bench("mutation_append_10k", "mutation", "append-10k", 0, iters,
-            [&]() {
-                LeptrisStatus st = (LeptrisStatus)0;
-                LeptrisDocument d = leptris_parse_string("<r/>", 4, &st);
-                LeptrisElement root = leptris_document_root(d);
-                for (int i = 0; i < 10000; i++) {
-                    leptris_element_create_child(root, "c");
-                }
-                leptris_document_free(d);
-            }));
+        bench_mutation_fused_row(lib, iters);
         lib.add(run_bench("mutation_append_10k_twocall", "mutation", "append-10k", 0, iters,
             [&]() {
                 LeptrisStatus st = (LeptrisStatus)0;

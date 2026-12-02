@@ -35,6 +35,8 @@ build-test/
 bench_*
 !benchmarks/matrix/
 !benchmarks/matrix/bench_matrix.cpp
+!benchmarks/matrix/bench_rows.h
+!benchmarks/matrix/bench_matrix_fused.cpp
 !benchmarks/parse/
 !benchmarks/parse/bench_parse_ab.cpp
 !benchmarks/modification/
