@@ -4217,22 +4217,23 @@ static int dp_input_encoding_ok(const char* s, size_t len) {
  * fallbacks, and the fused copy carries the census + UTF-8 gate
  * (direct_parse_internal, census_in_copy=1).
  *
- * #2255 parse-family: the ceiling rises from 128 KB to 512 KB and
+ * #2255 parse-family: the ceiling rises from 128 KB to 1 MB and
  * the bounds gain caps — the catalog-5000 shape (358 KB) spent HALF
  * its parse-side CPU in the standalone census (the kernel is
  * compute-bound at ~8 GB/s; element-heavy mid-size documents are
- * where the pass stops being noise). Capped estimates keep the
- * span lean for the class: element estimates stop at 32K (a 512 KB
- * document of bare 4-byte elements overflows the block into the
- * existing pool fallback — correct, just slower per node), quotes
- * at 64K. The class 128-512 KB previously paid census-lean
- * reservations; the caps trade a bounded reservation increase
- * (worst case ~4 MB of untouched block tails on this window) for
- * the whole-pass removal. Larger documents keep the exact-count
- * path. */
-#define DP_CENSUS_COPY_MAX_LEN (512u * 1024u)
-#define DP_CENSUS_COPY_LT_CAP (32u * 1024u)
-#define DP_CENSUS_COPY_DQ_CAP (64u * 1024u)
+ * where the pass stops being noise) and attr-heavy-5k (546 KB,
+ * 100k quotes) paid ~13%. The caps keep TOUCHED memory lean: block
+ * tails beyond the carved count are never written (chunked elem
+ * zeroing touches as carved), so the caps trade address space, not
+ * RSS — peak-RSS measured DOWN on all three shapes. A document
+ * whose real counts exceed the caps overflows the block into the
+ * existing in-arena pool fallback — correct, just slower per node.
+ * Beyond 1 MB the exact-count path keeps reservations truly lean
+ * (multi-MB documents are sparse enough that the pass IS noise
+ * again). */
+#define DP_CENSUS_COPY_MAX_LEN (1024u * 1024u)
+#define DP_CENSUS_COPY_LT_CAP (256u * 1024u)
+#define DP_CENSUS_COPY_DQ_CAP (256u * 1024u)
 
 /* Bounded-lane sizing bounds: exact upper bounds under 96 KB (lt ≤
  * len/3, quotes ≤ len), capped above that so mid-size spans stay
