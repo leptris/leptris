@@ -2235,8 +2235,12 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * by construction: the scan accepts only the four ws
              * bytes). */
             if (!ho_drop_ws_text &&
-                (*p.pos == ' ' || *p.pos == '\t' || *p.pos == '\n' ||
-                 *p.pos == '\r')) {
+                (*p.pos == ' ' || *p.pos == '\t' || *p.pos == '\n')) {
+                /* NOTE: '\r' is deliberately NOT a lane entry byte —
+                 * a CR-bearing run must take the generic path where
+                 * §2.11 collapses it into a pool-owned LF copy. A CR
+                 * appearing LATER in the run also breaks the scan
+                 * below (q lands on it, not on '<'), bailing out. */
                 char* q = p.pos + 1;
                 while (q < p.end) {
                     char c = *q;
