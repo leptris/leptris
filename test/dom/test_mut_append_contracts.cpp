@@ -34,6 +34,7 @@
 
 #include <string.h>
 
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -439,6 +440,178 @@ TEST(MutCreateChild, FusedFaceMatchesPairFace) {
     // NULL/foreign-bail faces
     EXPECT_EQ(leptris_element_create_child(NULL, "x"), nullptr);
     EXPECT_EQ(leptris_element_create_child(root, NULL), nullptr);
+    leptris_document_free(d);
+}
+
+// The fused face returns a fully usable element: attributes set on the
+// return value before any other call must land on the attached node.
+TEST(MutCreateChild, ReturnedElementIsTheAttachedNode) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    LeptrisElement e = leptris_element_create_child(root, "cell");
+    ASSERT_NE(e, nullptr);
+    ASSERT_EQ(leptris_element_set_attribute(e, "i", "7"), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(root), 1u);
+    EXPECT_STREQ(leptris_element_attribute(e, "i"), "7");
+    char* xml = leptris_document_serialize(d, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<root><cell i=\"7\"/></root>");
+    leptris_free_string(xml);
+    leptris_document_free(d);
+}
+
+// The tail cache is direct-mapped by parent address (#682): interleaved
+// parents must each keep their own child order through the fused face,
+// never splice onto the other parent's tail.
+TEST(MutCreateChild, InterleavedParentsKeepPerParentOrder) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement a = leptris_element_create(d, "a");
+    LeptrisElement b = leptris_element_create(d, "b");
+    ASSERT_EQ(leptris_document_set_root(d, a), LEPTRIS_OK);
+    // b stays detached but doc-owned — the pair face accepts that; the
+    // fused face must too.
+    for (int i = 0; i < 64; i++) {
+        char n[8];
+        snprintf(n, sizeof n, "a%d", i);
+        ASSERT_NE(leptris_element_create_child(a, n), nullptr);
+        snprintf(n, sizeof n, "b%d", i);
+        ASSERT_NE(leptris_element_create_child(b, n), nullptr);
+    }
+    ASSERT_EQ(leptris_element_child_count(a), 64u);
+    ASSERT_EQ(leptris_element_child_count(b), 64u);
+    int i = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(a); c;
+         c = leptris_element_next_sibling_any(c), i++) {
+        char n[8];
+        snprintf(n, sizeof n, "a%d", i);
+        EXPECT_STREQ(leptris_element_name(c), n);
+    }
+    EXPECT_EQ(i, 64);
+    i = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(b); c;
+         c = leptris_element_next_sibling_any(c), i++) {
+        char n[8];
+        snprintf(n, sizeof n, "b%d", i);
+        EXPECT_STREQ(leptris_element_name(c), n);
+    }
+    EXPECT_EQ(i, 64);
+    leptris_document_free(d);
+}
+
+// #1220 through the fused face: an EMPTY child list must win over any
+// cached tail slot — after remove_children, the next create_child is
+// the sole child (first AND last), never spliced onto a stale chain.
+TEST(MutCreateChild, EmptyListBeatsStaleTailSlot) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    for (int i = 0; i < 8; i++)
+        ASSERT_NE(leptris_element_create_child(root, "gen1"), nullptr);
+    ASSERT_EQ(leptris_element_child_count(root), 8u);
+    ASSERT_EQ(leptris_element_remove_children(root), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(root), 0u);
+    LeptrisElement e = leptris_element_create_child(root, "gen2");
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(leptris_element_child_count(root), 1u);
+    EXPECT_EQ(leptris_element_first_child_any(root), e);
+    char* xml = leptris_document_serialize(d, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<root><gen2/></root>");
+    leptris_free_string(xml);
+    leptris_document_free(d);
+}
+
+// Names past the 254-byte intern gate take the pooled fallback; the
+// returned element must still be attached, named, and doc-resolvable.
+TEST(MutCreateChild, LongNameFallsBackAndStaysResolvable) {
+    std::string long_name(300, 'x');
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    LeptrisElement e =
+        leptris_element_create_child(root, long_name.c_str());
+    ASSERT_NE(e, nullptr);
+    EXPECT_STREQ(leptris_element_name(e), long_name.c_str());
+    EXPECT_EQ(leptris_element_parent(e), root);
+    EXPECT_EQ(leptris_element_get_document(e), d);
+    char* xml = leptris_document_serialize(d, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_NE(strstr(xml, long_name.c_str()), nullptr);
+    leptris_free_string(xml);
+    leptris_document_free(d);
+}
+
+// #2132 phase 2 shares ONE interned name slot across same-name
+// children. A rename must never mutate those shared bytes in place —
+// it re-points the renamed element only; every sibling keeps its name.
+TEST(MutCreateChild, RenameSharedSlotChildLeavesSiblingsIntact) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    std::vector<LeptrisElement> kids;
+    for (int i = 0; i < 16; i++) {
+        LeptrisElement e = leptris_element_create_child(root, "c");
+        ASSERT_NE(e, nullptr);
+        kids.push_back(e);
+    }
+    ASSERT_EQ(leptris_element_set_name(kids[0], "renamed"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_name(kids[0]), "renamed");
+    for (int i = 1; i < 16; i++)
+        EXPECT_STREQ(leptris_element_name(kids[i]), "c");
+    char* xml = leptris_document_serialize(d, NULL);
+    ASSERT_NE(xml, nullptr);
+    // exactly one renamed row, the rest untouched
+    const char* p = xml;
+    int renamed = 0, plain = 0;
+    while ((p = strstr(p, "<renamed/>")) != NULL) { renamed++; p++; }
+    p = xml;
+    while ((p = strstr(p, "<c/>")) != NULL) { plain++; p++; }
+    EXPECT_EQ(renamed, 1);
+    EXPECT_EQ(plain, 15);
+    leptris_free_string(xml);
+    leptris_document_free(d);
+}
+
+// Name interning is IDENTICAL to the two-call pair's: both faces share
+// the document's one intern table (doc->name_intern), serialize
+// identically, and a detached (removed) fused child still resolves its
+// document exactly like a pair-built one (the namebp backpointer law
+// the pair's create path stamps).
+TEST(MutCreateChild, InterningIdenticalToPairFace) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "r");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    // Both faces interleave into ONE document — one shared intern
+    // table must serve both without corrupting either face's rows.
+    for (int i = 0; i < 25; i++) {
+        LeptrisElement p1 = leptris_element_create(d, "k");
+        ASSERT_NE(p1, nullptr);
+        ASSERT_EQ(leptris_element_append_child(root, p1), LEPTRIS_OK);
+        LeptrisElement p2 = leptris_element_create_child(root, "k");
+        ASSERT_NE(p2, nullptr);
+        EXPECT_EQ(leptris_element_parent(p2), root);
+    }
+    EXPECT_EQ(leptris_element_child_count(root), 50u);
+    char* xml = leptris_document_serialize(d, NULL);
+    ASSERT_NE(xml, nullptr);
+    const char* p = xml;
+    int hits = 0;
+    while ((p = strstr(p, "<k/>")) != NULL) { hits++; p++; }
+    EXPECT_EQ(hits, 50);
+    leptris_free_string(xml);
+    // Detached fused child still resolves its document (namebp law).
+    LeptrisElement last = leptris_element_create_child(root, "k");
+    ASSERT_NE(last, nullptr);
+    ASSERT_EQ(leptris_element_remove_child(root, last), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_get_document(last), d);
+    EXPECT_EQ(leptris_element_child_count(root), 50u);
     leptris_document_free(d);
 }
 
