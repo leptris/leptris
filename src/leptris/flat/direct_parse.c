@@ -447,6 +447,58 @@ static LEPTRIS_ALWAYS_INLINE void dp_scan_name(DParser* p) {
     dp_scan_name_p(&p->pos);
 }
 
+/* Close-tag name scan (#2255 catalog row): the extent walk also
+ * reports the FIRST ':' of the name, so the prefix strip below rides
+ * the bytes the scan already touched. The strip's own byte loop over
+ * every close name was ~6% of the catalog-5000 parse (10k closes x
+ * 4-5 bytes) — its "open element was prefixed" guard
+ * (`open_name[-1] == '\0'`) has been ALWAYS true since #1285 slice 4
+ * NUL-terminates every '<' at the dispatch (the byte before every
+ * open name is now that NUL, prefixed or not), so the loop ran for
+ * every close tag. Same result as that loop: the first colon, or
+ * NULL when the name carries none. First-wins is kept by the
+ * `colon ? colon :` selects — a later group never overwrites an
+ * earlier hit. */
+static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_colon(char* s,
+                                                      const char** colon_out) {
+    const char* colon = NULL;
+    for (;;) {
+        char c = s[0];
+        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) break;
+        c = s[1];
+        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
+            if (s[0] == ':') colon = s;
+            s += 1;
+            break;
+        }
+        c = s[2];
+        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
+            const char* k = (s[0] == ':') ? s
+                          : (s[1] == ':') ? s + 1 : NULL;
+            colon = colon ? colon : k;
+            s += 2;
+            break;
+        }
+        c = s[3];
+        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
+            const char* k = (s[0] == ':') ? s
+                          : (s[1] == ':') ? s + 1
+                          : (s[2] == ':') ? s + 2 : NULL;
+            colon = colon ? colon : k;
+            s += 3;
+            break;
+        }
+        const char* k = (s[0] == ':') ? s
+                      : (s[1] == ':') ? s + 1
+                      : (s[2] == ':') ? s + 2
+                      : (s[3] == ':') ? s + 3 : NULL;
+        colon = colon ? colon : k;
+        s += 4;
+    }
+    *colon_out = colon;
+    return s;
+}
+
 /* Compile-time offset tables for next_sibling and parent_off
  * across all node types. Eliminates the type-dispatched switch in
  * dp_wire_child — one array lookup + one store replaces 5-way branch.
@@ -2631,9 +2683,11 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
         else if (next == '/') {
             /* Close tag. */
             p.pos += 2;
-            /* Scan name (includes prefix:local). */
+            /* Scan name (includes prefix:local); the scan reports the
+             * first ':' for the prefix strip below (#2255). */
             char* close_start = p.pos;
-            dp_scan_name(&p);
+            const char* colon;
+            p.pos = dp_scan_name_colon(p.pos, &colon);
             size_t close_len = p.pos - close_start;
             dp_skip_ws(&p);
             if (p.pos >= p.end || *p.pos != '>') goto fail;
@@ -2649,29 +2703,12 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                 ? (size_t)open->name_len : strlen(open_name);
             const char* close_local = close_start;
             size_t close_local_len = close_len;
-            /* Strip the close tag's prefix ONLY when the open element
-             * was prefixed. Exact, allocation-independent test: the
-             * open tag's colon was NUL-terminated in-place, so
-             * name[-1] is that NUL for prefixed names and '<'
-             * for unprefixed ones (element names directly follow '<').
-             * An unprefixed open closed by a prefixed name already
-             * fails the length compare below — same result as the old
-             * unconditional scan, without the per-element memchr call
-             * (a libc call for a 1-6 byte span — the TODO 174 law). */
-            const char* colon = NULL;
-            if (open_name[-1] == '\0') {
-                if (close_len < 16) {
-                    for (const char* c = close_start;
-                         c < close_start + close_len; c++) {
-                        if (*c == ':') { colon = c; break; }
-                    }
-                } else {
-                    colon = (const char*)memchr(close_start, ':', close_len);
-                }
-            }
+            /* Strip the close tag's prefix when it carries one — the
+             * colon position came out of the fused name scan (the
+             * former per-close byte loop / memchr is gone). */
             if (colon) {
                 close_local = colon + 1;
-                close_local_len = close_len - (colon + 1 - close_start);
+                close_local_len = close_len - (size_t)(colon + 1 - close_start);
             }
             if (open_len != close_local_len) goto close_mismatch;
             /* Masked 64-bit compare for short names — one load
