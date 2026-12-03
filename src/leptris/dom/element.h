@@ -502,6 +502,12 @@ int leptris_elem_pos_lookup(const struct leptris_document* doc,
 
 struct leptris_document* leptris_element_get_document(LeptrisElement elem);
 
+/* #2278: the base URI of a node — the document URI resolved through
+ * every xml:base on the root-to-node chain (XML Base; element_query.c).
+ * A malloc'd string (free()); "" when the document carries no URI and
+ * no xml:base applies. */
+char* leptris_node_base_uri(LeptrisNodeRef nd);
+
 /* #487: the KIND-SAFE document resolver for non-element nodes
  * (text/cdata/comment/pi) — reads each struct's own owner_doc
  * field instead of element-form views. get_document routes

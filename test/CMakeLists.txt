@@ -322,6 +322,13 @@ leptris_add_test(test_xsd11_multid xsd/test_xsd11_multid.cpp)
 target_compile_definitions(test_xsd11_multid PRIVATE
     LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases"
     LEPTRIS_XSD_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/libxml2-cases")
+# #2278: the saxonData/CTA base-URI pair — cta0021 (byte-identical
+# instances, the verdict decided by the document URI parse_file
+# records) and cta0024 (the {test}'s static base URI is the SCHEMA
+# document's URI); the fixtures ride the pinned xsd11-cases corpus.
+leptris_add_test(test_xsd11_base_uri xsd/test_xsd11_base_uri.cpp)
+target_compile_definitions(test_xsd11_base_uri PRIVATE
+    LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
 target_compile_definitions(test_rng PRIVATE
     LEPTRIS_RNG_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/rng/include-cases")
 leptris_add_test(test_rng_corpus rng/test_rng_corpus.cpp)
@@ -356,6 +363,11 @@ leptris_add_test(test_xpath      xpath/test_xpath.cpp)
 leptris_add_test(test_exslt       xpath/test_exslt.cpp)
 leptris_add_test(test_compiled   xpath/test_compiled.cpp)
 leptris_add_test(test_xpath_conf xpath/test_xpath_conformance.cpp)
+# #2278: documents carry a base/document URI — leptris_parse_file
+# stamps it, leptris_document_set_uri supplies it, and fn:base-uri()/
+# fn:document-uri()/fn:static-base-uri() answer from it (the xml:base
+# chain; the static base URI's fn:doc resolution).
+leptris_add_test(test_base_uri xpath/test_base_uri.cpp)
 leptris_add_test(test_bytecode_vm xpath/test_bytecode_vm.cpp)
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 if(LEPTRIS_ENABLE_DUCET)

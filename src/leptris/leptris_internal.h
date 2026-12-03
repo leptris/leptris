@@ -159,6 +159,13 @@ struct leptris_document {
      * invalidation on both sides. */
     void* sch_state;
     char* encoding;                 /* UTF-8 assumed, but store if specified */
+    /* #2278: the document's URI — the resolved path for
+     * leptris_parse_file, the caller's URL for the in-memory setter
+     * (leptris_document_set_uri), NULL for a string parse. The root
+     * of every fn:base-uri()/fn:document-uri() answer and the
+     * standalone engine's static base URI (dom/leptris_node_base_uri,
+     * xpath/functions_ext31.c). Document-owned (LEPTRIS_FREE). */
+    char* doc_uri;
     /* Issue #580: the document node's child chain (see the comment
      * above) — LeptrisNodeRef comment/PI nodes + the root element. */
     void* doc_children_head;

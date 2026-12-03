@@ -136,7 +136,7 @@ TEST(XsdConformance11, ManifestExpectationsMatch) {
         }
     }
     fclose(f);
-    EXPECT_EQ(total, 2206) << "corpus shrank — regenerate the manifest";
+    EXPECT_EQ(total, 2211) << "corpus shrank — regenerate the manifest";
     RecordProperty("pass", std::to_string(pass));
     RecordProperty("fail", std::to_string(fail));
     printf(
@@ -515,10 +515,28 @@ TEST(XsdConformance11, ManifestExpectationsMatch) {
  * content-model particle route (id015.n02's <id>p2</id> against
  * fixed="p1"). **2206/2206 — the suite is GREEN**: 1293 valid /
  * 610 invalid / 303 schema-error (measured 2026-11-29 on the
- * 0e91f5a1 base; the 1.0 corpus held 1046/1056 exactly). */
-    EXPECT_GE(pass, 2206) << "conformance floor regressed - re-measure the union";
-    EXPECT_GE(pass_valid, 1293);
-    EXPECT_GE(pass_invalid, 610);
+ * 0e91f5a1 base; the 1.0 corpus held 1046/1056 exactly). Raised by
+ * #2278 (documents carry a base/document URI: leptris_parse_file
+ * records the resolved path, leptris_document_set_uri supplies one
+ * for the in-memory shape, fn:base-uri() resolves the xml:base chain
+ * over it, fn:document-uri() answers it, and fn:static-base-uri()
+ * answers the XQuery prolog's `declare base-uri` — the XSD lane
+ * compiles each {test} with the HOST schema document's URI, XSD 1.1
+ * §3.13.4.1): the two saxonData/CTA testGroups on
+ * version="full-xpath-in-CTA" whose verdicts hinge on the URI are
+ * ADOPTED — 5 hand-added manifest rows (the generator's version=1.1
+ * selector skips them as testGroup_not_1_1; see the manifest header):
+ * cta0021 (byte-identical instances, the verdict decided by the
+ * loaded-from path — v01 valid / n01 invalid), cta0024 (its schema
+ * row + instanceTest cta0024.v01 loading cta0023.v01.xml, valid —
+ * static-base-uri() ends with 'cta0024.xsd'). Red-first on main:
+ * cta0021.v01 and cta0024.v01 were false-invalid (2209/2211 with the
+ * rows in). **2211/2211 — GREEN**: 1297 valid / 611 invalid / 303
+ * schema-error (measured 2026-12-03 on the 2491f8e5 base). Spec
+ * tests test/xsd/test_xsd11_base_uri.cpp + test/xpath/test_base_uri.cpp. */
+    EXPECT_GE(pass, 2211) << "conformance floor regressed - re-measure the union";
+    EXPECT_GE(pass_valid, 1297);
+    EXPECT_GE(pass_invalid, 611);
     EXPECT_GE(pass_schema_error, 303);
     RecordProperty("pass_valid", std::to_string(pass_valid));
     RecordProperty("pass_invalid", std::to_string(pass_invalid));

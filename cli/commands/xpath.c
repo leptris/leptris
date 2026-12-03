@@ -274,6 +274,12 @@ static cli_result_t xpath_execute(int argc, char** argv) {
         result = CLI_ERROR_PARSE;
         goto cleanup;
     }
+    /* #2278: the command reads the file itself, so the document it
+     * parses from memory names its origin explicitly — base-uri()/
+     * document-uri()/static-base-uri() answer the loaded-from path
+     * (stdin carries none). Public API only; the URI is copied. */
+    if (strcmp(opts->input_file, "-") != 0)
+        leptris_document_set_uri(doc, opts->input_file);
 
     /* Evaluate XPath expression */
     xpath_result = leptris_xpath_eval(

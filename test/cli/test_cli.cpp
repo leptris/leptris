@@ -195,6 +195,24 @@ TEST(CliXpath, AttributePredicate) {
     EXPECT_NE(r.out.find("b2"), std::string::npos);
 }
 
+TEST(CliXpath, FileInputNamesItsBaseUri) {
+    /* #2278: a document loaded from a file answers base-uri()/
+     * document-uri() with the loaded-from path; stdin has none. */
+    const char* src_dir = cli_source_dir();
+    std::string fixture = src_dir && src_dir[0]
+        ? std::string(src_dir) + "/test/fixtures/basic.xml"
+        : "../test/fixtures/basic.xml";
+    auto r = run_cli({"xpath", fixture, "ends-with(base-uri(/), 'basic.xml')"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_NE(r.out.find("true"), std::string::npos);
+    r = run_cli({"xpath", fixture, "base-uri(/) = document-uri(/)"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_NE(r.out.find("true"), std::string::npos);
+    r = run_cli({"xpath", "-", "concat('[', base-uri(/), ']')"}, "<r/>");
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_NE(r.out.find("[]"), std::string::npos);
+}
+
 // ---- format ---------------------------------------------------------------
 
 TEST(CliFormat, AppliesIndent) {

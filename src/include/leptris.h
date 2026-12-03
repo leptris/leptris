@@ -1194,6 +1194,10 @@ LEPTRIS_API char* leptris_load_file(const char* filepath, size_t* out_size);
  * Parse XML file directly
  *
  * Convenience function that loads a file and parses it as XML.
+ * The resolved path (absolute, lexically normalized) is recorded as
+ * the document URI (#2278) — read back with leptris_document_uri();
+ * it is what fn:base-uri()/fn:document-uri()/fn:static-base-uri()
+ * answer for the document's nodes.
  *
  * @param filepath Path to XML file to parse
  * @param status Output status code (can be NULL)
@@ -1349,6 +1353,40 @@ LEPTRIS_API LeptrisStatus leptris_document_set_encoding(
     LeptrisDocument doc, const char* encoding);
 LEPTRIS_API LeptrisStatus leptris_document_set_standalone(
     LeptrisDocument doc, int standalone);
+
+/**
+ * Document URI (#2278) — the document's base/document URI.
+ *
+ * leptris_parse_file() records the resolved path (absolute,
+ * lexically normalized) as the document URI; an in-memory parse
+ * (leptris_parse_string and friends) carries NONE until the caller
+ * sets one with leptris_document_set_uri() — the libxml2
+ * xmlReadMemory(buf, size, url, ...) / Nokogiri Document.parse(
+ * string, url) shape. Plain path/URL form, exactly as supplied.
+ *
+ * This is the document-uri property fn:document-uri() answers and
+ * the root fn:base-uri() resolves xml:base against; it is also the
+ * standalone XPath engine's static base URI.
+ *
+ * @param doc Document
+ * @return The URI string, or NULL when the document has none
+ *
+ * Memory: String is owned by the document (lives until
+ *         leptris_document_free). Do not free.
+ */
+LEPTRIS_API const char* leptris_document_uri(LeptrisDocument doc);
+
+/**
+ * Set the document URI (#2278) — see leptris_document_uri().
+ *
+ * @param doc Document
+ * @param uri  The URI as supplied (copied); NULL or "" CLEARS it
+ * @return LEPTRIS_OK, LEPTRIS_ERROR_NULL_ARG, or LEPTRIS_ERROR_MEMORY
+ *
+ * Memory: The string is copied; the caller keeps its own.
+ */
+LEPTRIS_API LeptrisStatus leptris_document_set_uri(
+    LeptrisDocument doc, const char* uri);
 
 /**
  * Un-set the XML declaration (#1229): the document stops being

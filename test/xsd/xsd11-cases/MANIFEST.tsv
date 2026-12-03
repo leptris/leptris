@@ -13,8 +13,20 @@
 #   multi_document_schemaTest        13
 #   status_not_accepted              2
 #   testGroup_not_1_1                4741
-# family rows: assertions=296  core=1493  cta=125  openContent=205  override=87
-# files copied: 2071
+# family rows: assertions=296  core=1493  cta=130  openContent=205  override=87
+# files copied: 2076
+# adopted (leptris#2278, hand-added — the generator's version=1.1
+#   selector skips them as testGroup_not_1_1): the two saxonData/CTA
+#   testGroups on version="full-xpath-in-CTA" whose verdicts hinge on
+#   the base/document URI — cta0021 (byte-identical instances, the
+#   verdict decided by the path each loads from via
+#   ends-with(base-uri(.), 'cta0021.v01.xml')) and cta0024 (the
+#   {test}'s static base URI is the SCHEMA document's —
+#   ends-with(static-base-uri(), 'cta0024.xsd'); its instanceTest
+#   cta0024.v01 loads cta0023.v01.xml, the suite's own cross-group
+#   document). The conditional <expected validity="..." version=...>
+#   resolves to the full-xpath-in-CTA arm: this engine evaluates full
+#   XPath in CTA {test}s. 5 rows.
 -	ibmData/instance_invalid/D4_3_15/d4_3_15ii01.xsd	valid	assertions
 ibmData/instance_invalid/D4_3_15/d4_3_15ii01.xml	ibmData/instance_invalid/D4_3_15/d4_3_15ii01.xsd	invalid	assertions
 -	ibmData/instance_invalid/D4_3_15/d4_3_15ii02.xsd	valid	assertions
@@ -1908,6 +1920,11 @@ saxonData/CTA/cta0014.n01.xml	saxonData/CTA/cta0015.xsd	invalid	cta
 saxonData/CTA/cta0014.n02.xml	saxonData/CTA/cta0015.xsd	invalid	cta
 saxonData/CTA/cta0014.v01.xml	saxonData/CTA/cta0015.xsd	valid	cta
 saxonData/CTA/cta0014.v02.xml	saxonData/CTA/cta0015.xsd	valid	cta
+-	saxonData/CTA/cta0021.xsd	valid	cta
+saxonData/CTA/cta0021.n01.xml	saxonData/CTA/cta0021.xsd	invalid	cta
+saxonData/CTA/cta0021.v01.xml	saxonData/CTA/cta0021.xsd	valid	cta
+-	saxonData/CTA/cta0024.xsd	valid	cta
+saxonData/CTA/cta0023.v01.xml	saxonData/CTA/cta0024.xsd	valid	cta
 -	saxonData/CTA/cta0040.xsd	valid	cta
 saxonData/CTA/cta0040.n01.xml	saxonData/CTA/cta0040.xsd	invalid	cta
 saxonData/CTA/cta0040.v01.xml	saxonData/CTA/cta0040.xsd	valid	cta

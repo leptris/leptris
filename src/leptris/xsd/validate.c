@@ -1300,8 +1300,30 @@ static const char* xsd_cta_select(struct xsd_validator* v,
      * xsd_cta_context_doc) — whether or not E inherits an attribute. */
     LeptrisElement ctx = elem;
     LeptrisDocument tdoc = (LeptrisDocument)0;
-    if (has_test)
+    if (has_test) {
         tdoc = xsd_cta_context_doc(elem, ih_src, ih_qn, ih_val, ih_n, &ctx);
+        /* #2278: the rebuilt context stands in for E, and the {test}'s
+         * context node is E — so its base URI must be E's (§3.12.4;
+         * cta0021 decides on ends-with(base-uri(.), 'cta0021.v01.xml')).
+         * The scratch document takes the URI E INHERITS (the instance's
+         * document URI through the ancestor xml:base chain); E's own
+         * xml:base rides onto the rebuilt element with its attributes
+         * and resolves over it exactly as in the instance. */
+        if (tdoc) {
+            LeptrisElement pe = leptris_node_parent(
+                leptris_element_as_node(elem));
+            char* inherited = pe ? leptris_node_base_uri((LeptrisNodeRef)pe)
+                                 : NULL;
+            if (!inherited) {
+                const char* u = v->doc ? leptris_document_uri(v->doc) : NULL;
+                inherited = strdup(u ? u : "");
+            }
+            if (inherited) {
+                leptris_document_set_uri(tdoc, inherited);
+                free(inherited);
+            }
+        }
+    }
 
     const char* sel = NULL;
     for (XsdAlternative* alt = chain; alt; alt = alt->next) {
@@ -2372,27 +2394,17 @@ static int assertion_ebv(struct xsd_validator* v,
     if (!f->tried) {
         f->tried = 1;
         size_t pl = f->ns_prolog ? strlen(f->ns_prolog) : 0;
-        /* #2183: the facet's static base URI — fn:doc in the test
-         * resolves relative URIs against the SCHEMA document's
-         * directory (the capture side carries no schema) */
-        const char* base_dir = xsd_schema_base_dir(s);
-        int have_base = base_dir && base_dir[0] &&
-                        !strchr(base_dir, '"');
-        size_t bl = have_base ? strlen(base_dir) + 32 : 0;
+        /* #2183/#2278: the facet's static base URI rides the
+         * CAPTURED prolog (xsd_capture_ns_prolog stamps `declare
+         * base-uri` with the host element's base URI — the schema
+         * document's own location); nothing is appended here. */
         size_t tl = f->test ? strlen(f->test) : 0;
-        char* wrapped = (char*)malloc(pl + bl + tl + 64);
+        char* wrapped = (char*)malloc(pl + tl + 64);
         if (wrapped) {
             size_t o = 0;
             if (pl) {
                 memcpy(wrapped + o, f->ns_prolog, pl);
                 o += pl;
-                wrapped[o++] = ' ';
-            }
-            if (have_base) {
-                int w = snprintf(wrapped + o, bl,
-                                 "declare base-uri \"%s/\";",
-                                 base_dir);
-                if (w > 0 && (size_t)w < bl) o += (size_t)w;
                 wrapped[o++] = ' ';
             }
             {

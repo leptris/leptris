@@ -43,6 +43,7 @@
 #include "../dom/pi.h"
 #include "../memory/pool.h"
 #include "../encoding/encoding.h"
+#include "../common/uri_base.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -542,125 +543,13 @@ static CycleNode* cycle_new(const char* path, CycleNode* next) {
 /* ---- TODO.assemble 03: xml:base (RFC 3986) ------------------------------
  *
  * The effective base of an element = merge(inherited_base, this
- * element's xml:base). merge_uri implements RFC 3986 §5.2 for the
- * cases hrefs actually exercise: absolute refs replace; scheme-
- * relative ("//host/x") keeps the scheme; root-relative ("/x")
- * keeps scheme+authority; otherwise the reference rides the base's
- * path directory with dot-segments removed. */
-static int uri_is_absolute(const char* s) {
-    for (const char* p = s; *p; p++) {
-        if (*p == ':') return p != s;
-        if (*p == '/' || *p == '?' || *p == '#') return 0;
-    }
-    return 0;
-}
-
-static void copy_dir_of(char* out, size_t out_size, const char* uri) {
-    const char* slash = strrchr(uri, '/');
-    if (!slash) {
-        out[0] = 0;
-        return;
-    }
-    size_t bl = (size_t)(slash - uri);
-    if (bl >= out_size) bl = out_size - 1;
-    memcpy(out, uri, bl);
-    out[bl] = 0;
-}
-
-static void remove_dot_segments(char* path) {
-    /* Rebuild the path segment by segment, dropping "." segments and
-     * popping ".." against the last emitted one (RFC 3986 §5.2.4 for
-     * the path-only form — no query/fragment here). */
-    char tmp[8192];
-    size_t tl = strlen(path);
-    if (tl >= sizeof(tmp)) return; /* oversized: leave as-is */
-    memcpy(tmp, path, tl + 1);
-
-    char* out = path;
-    size_t out_len = 0;
-    const char* r = tmp;
-    int absolute = (*r == '/');
-    if (absolute) r++;
-
-    while (*r) {
-        const char* seg = r;
-        while (*r && *r != '/') r++;
-        size_t sl = (size_t)(r - seg);
-        int had_slash = (*r == '/');
-        if (had_slash) r++;
-
-        if (sl == 1 && seg[0] == '.') continue;
-        if (sl == 2 && seg[0] == '.' && seg[1] == '.') {
-            if (out_len > 0) {
-                while (out_len > 0 && out[out_len - 1] != '/') out_len--;
-                if (out_len > 0) out_len--; /* the separator itself */
-            }
-            out[out_len] = 0;
-            continue;
-        }
-        if (out_len == 0) {
-            if (absolute) out[out_len++] = '/';
-        } else if (out[out_len - 1] != '/') {
-            out[out_len++] = '/';
-        }
-        memcpy(out + out_len, seg, sl);
-        out_len += sl;
-        out[out_len] = 0;
-    }
-    if (tl > 0 && tmp[tl - 1] == '/' &&
-        !(out_len > 0 && out[out_len - 1] == '/')) {
-        if (out_len == 0) {
-            if (absolute) out[out_len++] = '/';
-        } else if (out[out_len - 1] != '/') {
-            out[out_len++] = '/';
-        }
-        out[out_len] = 0;
-    }
-}
-
-static int merge_uri(const char* base, const char* ref, char* out,
-                     size_t out_size) {
-    if (!ref || !ref[0]) {
-        snprintf(out, out_size, "%s", base ? base : "");
-        return 0;
-    }
-    if (!base || !base[0] || uri_is_absolute(ref)) {
-        snprintf(out, out_size, "%s", ref);
-        return 0;
-    }
-    /* Filesystem-absolute reference: used as-is (the processor's
-     * base is a plain directory prefix, not a URI with authority). */
-    if (ref[0] == '/') {
-        snprintf(out, out_size, "%s", ref);
-        return 0;
-    }
-    if (strncmp(ref, "//", 2) == 0) {
-        /* scheme-relative: reuse the base's scheme */
-        const char* colon = strchr(base, ':');
-        if (colon) {
-            int n = snprintf(out, out_size, "%.*s:%s",
-                             (int)(colon - base), base, ref);
-            return (n < 0 || (size_t)n >= out_size);
-        }
-        snprintf(out, out_size, "%s", ref);
-        return 0;
-    }
-    /* strip query/fragment from the base for the directory merge */
-    char base_path[4096];
-    snprintf(base_path, sizeof(base_path), "%s", base);
-    char* cut = strpbrk(base_path, "?#");
-    if (cut) *cut = 0;
-    char dir[4096];
-    copy_dir_of(dir, sizeof(dir), base_path);
-    char joined[8192];
-    if (dir[0])
-        snprintf(joined, sizeof(joined), "%s/%s", dir, ref);
-    else
-        snprintf(joined, sizeof(joined), "%s", ref);
-    remove_dot_segments(joined);
-    snprintf(out, out_size, "%s", joined);
-    return 0;
-}
+ * element's xml:base). The algebra (leptris_uri_is_absolute /
+ * leptris_uri_merge — RFC 3986 §5.2 for the cases hrefs actually
+ * exercise: absolute refs replace; root-relative ("/x") is used
+ * as-is; otherwise the reference rides the base's path directory
+ * with dot-segments removed) lives in common/uri_base.c since
+ * #2278 — the XPath function library resolves fn:base-uri()/fn:doc()
+ * against the same merge. */
 
 /* The element's effective base: nearest xml:base (this element or
  * nearest ancestor carrying one), merged over the inherited base. */
@@ -668,8 +557,8 @@ static void effective_xml_base(LeptrisElement elem, const char* inherited,
                                char* out, size_t out_size) {
     const char* xb = get_attr_value(elem, "xml:base");
     if (xb && xb[0] && inherited && inherited[0] &&
-        !uri_is_absolute(xb)) {
-        merge_uri(inherited, xb, out, out_size);
+        !leptris_uri_is_absolute(xb)) {
+        leptris_uri_merge(inherited, xb, out, out_size);
     } else if (xb && xb[0]) {
         snprintf(out, out_size, "%s", xb);
     } else {
@@ -756,7 +645,7 @@ static int xinc_defer(XincStack* s,
     f->ancestors = own ? own : ancestors;
     /* Nested hrefs inside the included document resolve against the
      * INCLUDED document's own location (TODO.assemble 03). */
-    copy_dir_of(f->inc_dir, sizeof(f->inc_dir), full_path);
+    leptris_uri_dir_of(f->inc_dir, sizeof(f->inc_dir), full_path);
     {
         size_t dl = strlen(f->inc_dir);
         if (dl + 1 < sizeof(f->inc_dir) && (dl == 0 ||
@@ -962,9 +851,9 @@ static int process_element_xinclude(LeptrisElement elem,
     if (!resource_error) {
         int rv;
         if (base_url && base_url[0])
-            rv = merge_uri(base_url, href_base, full_path, sizeof(full_path));
+            rv = leptris_uri_merge(base_url, href_base, full_path, sizeof(full_path));
         else
-            rv = merge_uri(NULL, href_base, full_path, sizeof(full_path));
+            rv = leptris_uri_merge(NULL, href_base, full_path, sizeof(full_path));
         if (rv) return 1;
     }
     /* XML Catalog lookup (exact <uri name=...> mappings) rewrites
@@ -982,7 +871,7 @@ static int process_element_xinclude(LeptrisElement elem,
      * errors unless the caller explicitly enables them; the gate runs
      * on the POST-catalog URI (a catalog mapping may localize it). */
     int no_network = opts ? opts->no_network : 1;
-    if (!resource_error && no_network && uri_is_absolute(fetch_uri) &&
+    if (!resource_error && no_network && leptris_uri_is_absolute(fetch_uri) &&
         (strncmp(fetch_uri, "http://", 7) == 0 ||
          strncmp(fetch_uri, "https://", 8) == 0 ||
          strncmp(fetch_uri, "ftp://", 6) == 0 ||

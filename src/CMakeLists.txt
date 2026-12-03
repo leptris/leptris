@@ -63,6 +63,9 @@ set(LEPTRIS_SOURCES
     # Common utilities
     leptris/common/string_view.c
     leptris/common/format_number.c
+    # #2278: RFC 3986 base-URI algebra (XInclude xml:base, fn:base-uri,
+    # fn:doc's static-base resolution, the document URI)
+    leptris/common/uri_base.c
     leptris/common/entities.c
     leptris/common/chartype.c
     # AOT SIMD framework (TODO 175): scalar impls + runtime dispatch

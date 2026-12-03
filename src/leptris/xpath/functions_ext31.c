@@ -32,6 +32,7 @@ static int str_eq_coll(const char* a, const char* b,
 #include "../dom/element.h"
 #include "../dom/document_node.h" /* leptris_document_get_node: fn:root */
 #include "../common/format_number.h"
+#include "../common/uri_base.h"
 #include "../unicode/unicode.h"
 #include <time.h>
 #include <limits.h>
@@ -2821,23 +2822,23 @@ static struct leptris_xpath_result* fn_doc(XPathContext* ctx,
     (void)n;
     char* path = re_str_arg(ctx, args, 0);
     if (!path) return NULL;
-    /* #2183: a relative URI resolves against the query's static
-     * base URI (`declare base-uri` — the XSD assertion lane
-     * anchors the schema document's directory, XQuery §2.1.1). */
+    /* #2183/#2278: a relative URI resolves against the query's static
+     * base URI (`declare base-uri` — the XSD assertion/CTA lane
+     * anchors the SCHEMA DOCUMENT's URI, XQuery §2.1.1). RFC 3986
+     * §5.2 via leptris_uri_merge: a document-URI base yields its
+     * directory (assert011), a directory base with or without its
+     * trailing slash yields itself. */
     if (path[0] && path[0] != '/' && path[0] != '\\' &&
         !xq_uri_has_scheme(path) && ctx->xquery_base_uri &&
         ctx->xquery_base_uri[0]) {
-        const char* b = ctx->xquery_base_uri;
-        size_t bl = strlen(b);
-        int needs_slash = b[bl - 1] != '/';
-        char* merged = (char*)malloc(
-            bl + (size_t)needs_slash + strlen(path) + 1);
-        if (merged) {
-            snprintf(merged,
-                     bl + (size_t)needs_slash + strlen(path) + 1,
-                     "%s%s%s", b, needs_slash ? "/" : "", path);
-            free(path);
-            path = merged;
+        char merged[8192];
+        if (leptris_uri_merge(ctx->xquery_base_uri, path, merged,
+                              sizeof(merged)) == 0) {
+            char* resolved = leptris_strdup(merged);
+            if (resolved) {
+                free(path);
+                path = resolved;
+            }
         }
     }
     LeptrisDocument doc = leptris_parse_file(path, NULL);
@@ -6402,23 +6403,101 @@ static struct leptris_xpath_result* fn_root(XPathContext* ctx,
     return out;
 }
 
-/* In-memory documents carry no base or document URI. */
-static struct leptris_xpath_result* fn_base_uri(XPathContext* ctx,
-        XPathASTNode** args, size_t n) {
-    node_arg_or_ctx(ctx, args, n, 0);
+/* ---- #2278: the URI functions (F&O §2.5 base-uri, §2.6 document-uri,
+ * §15.9 static-base-uri) -------------------------------------------
+ * These used to answer "" for every document. The document URI is
+ * the root of every answer: leptris_parse_file stamps the resolved
+ * path, leptris_document_set_uri supplies one for an in-memory
+ * parse (the xmlReadMemory url / Nokogiri Document.parse(string,
+ * url) shape), and a bare string parse carries none — "" there is
+ * the spec answer, not a stub. */
+
+/* The first node of an explicit argument, or the context node when
+ * no argument was given; *empty = 1 when an explicit argument is the
+ * empty sequence (node_arg_or_ctx folds that into the context node,
+ * which the URI functions must not do — base-uri(()) is ()). */
+static void* uri_node_arg(XPathContext* ctx, XPathASTNode** args,
+                          size_t n, int* empty) {
+    *empty = 0;
+    if (n == 0) return ctx->context_node;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    void* nd = NULL;
+    if (r && r->type == XPATH_RESULT_NODESET &&
+        r->value.nodeset_value && r->value.nodeset_value->count)
+        nd = r->value.nodeset_value->nodes[0];
+    else
+        *empty = 1;
+    leptris_xpath_result_free(r);
+    return nd;
+}
+
+/* The context document — the evaluation's document, else the
+ * document of the context node (a node from another document, e.g.
+ * a fn:doc()-loaded one, answers from ITS document). */
+static struct leptris_document* uri_ctx_document(XPathContext* ctx) {
+    if (ctx->document) return ctx->document;
+    if (ctx->context_node)
+        return leptris_element_get_document(
+            (LeptrisElement)ctx->context_node);
+    return NULL;
+}
+
+static struct leptris_xpath_result* uri_string_result(const char* s) {
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (!out) return NULL;
-    out->value.string_value = leptris_strdup("");
+    out->value.string_value = leptris_strdup(s ? s : "");
     return out;
 }
 
-static struct leptris_xpath_result* fn_uri_constant(XPathContext* ctx,
+/* fn:base-uri([$arg]): the node's base URI — the document URI
+ * resolved through every xml:base on the root-to-node chain (XML
+ * Base, dom/leptris_node_base_uri). Zero-argument form rides the
+ * context item; an empty argument is the empty sequence. */
+static struct leptris_xpath_result* fn_base_uri(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
-    (void)ctx; (void)args; (void)n;
+    int empty = 0;
+    void* nd = uri_node_arg(ctx, args, n, &empty);
+    if (empty) return xpath_result_new(XPATH_RESULT_NODESET);
+    char* b = nd ? leptris_node_base_uri((LeptrisNodeRef)nd) : NULL;
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
-    if (!out) return NULL;
-    out->value.string_value = leptris_strdup("");
+    if (!out) { free(b); return NULL; }
+    out->value.string_value = b ? b : leptris_strdup("");
     return out;
+}
+
+/* fn:document-uri([$arg]): the document URI of the argument's (else
+ * the context's) document — "" when it has none (a string parse).
+ * Lenient on the node kind: the spec wants a document node, every
+ * consumer asks for the owning document's URI. */
+static struct leptris_xpath_result* fn_document_uri(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    int empty = 0;
+    void* nd = uri_node_arg(ctx, args, n, &empty);
+    if (empty) return xpath_result_new(XPATH_RESULT_NODESET);
+    struct leptris_document* d = NULL;
+    if (n > 0 && nd)
+        d = leptris_element_get_document((LeptrisElement)nd);
+    else
+        d = uri_ctx_document(ctx);
+    return uri_string_result(d ? leptris_document_uri(d) : NULL);
+}
+
+/* fn:static-base-uri(): the STATIC context's base URI. The XQuery
+ * prolog's `declare base-uri` when the query carries one — the XSD
+ * lane compiles each {test} with the HOST schema document's URI
+ * (XSD 1.1 §3.13.4.1 "the [base URI] of the host element": cta0024's
+ * ends-with(static-base-uri(), 'cta0024.xsd')) — else, in the
+ * standalone XPath engine, the context document's URI (the static
+ * context's base URI defaults to the document's). */
+static struct leptris_xpath_result* fn_static_base_uri(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)args; (void)n;
+    const char* b = ctx->xquery_base_uri;
+    if (!b || !*b) {
+        struct leptris_document* d = uri_ctx_document(ctx);
+        b = d ? leptris_document_uri(d) : NULL;
+    }
+    return uri_string_result(b);
 }
 
 static struct leptris_xpath_result* fn_doc_available(XPathContext* ctx,
@@ -7349,8 +7428,8 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
      * one (the §3.12.4 CTA data model, #2277) */
     xpath_function_registry_register(registry, "root", fn_root, 0, 1);
     xpath_function_registry_register(registry, "base-uri", fn_base_uri, 0, 1);
-    xpath_function_registry_register(registry, "document-uri", fn_uri_constant, 0, 1);
-    xpath_function_registry_register(registry, "static-base-uri", fn_uri_constant, 0, 0);
+    xpath_function_registry_register(registry, "document-uri", fn_document_uri, 0, 1);
+    xpath_function_registry_register(registry, "static-base-uri", fn_static_base_uri, 0, 0);
     xpath_function_registry_register(registry, "doc-available", fn_doc_available, 1, 1);
     xpath_function_registry_register(registry, "json-doc", fn_json_doc, 1, 1);
     xpath_function_registry_register(registry, "compare", fn_compare, 2, 3);

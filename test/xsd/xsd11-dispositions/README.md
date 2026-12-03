@@ -890,7 +890,8 @@ and siblings; and fn:root is registered (F&O 14.5), answering the
 copy under the new LEPTRIS_XQUERY_CONTEXT_IS_ROOT eval mode so
 `(. is root())` holds by construction (§3.12.4 cl. 1.2 + the Note).
 
-The 12 remaining reds, classified (none is the isolation defect):
+The 12 reds remaining after #2277, classified (none is the isolation
+defect; the first row is closed by #2278 below — 10 remain):
 
 | rows | class | where it belongs |
 |---|---|---|
@@ -899,3 +900,27 @@ The 12 remaining reds, classified (none is the isolation defect):
 | cta0023.v01, cta0026.v01, cta0027.v01 | the test ends in an XPath comment `(: ... :)` — the lexer takes `(:` as content after a complete expression; cta0026 ALSO needs `self::when is self::t:when` (an `is` whose RHS is a node test does not parse either) | XPath lexer/parser: trailing comments; `is` with a node-test RHS |
 | cta0006.n01, cta0006.n02, cta0007.n01 | `resolve-QName(@kind,.) = xs:QName('xs:int')` is FALSE for two equal QNames (`instance of xs:QName` is false too) — the QName VALUE comparison gap; the chain falls to the declared type and accepts | XPath engine: QName value comparison / typed QName items |
 | cta0005.n01 | the alternative element declares its own `xmlns="http://cta0002/"` — xsd_capture_ns_prolog skips the default declaration (`if (!dp || !dp[0]) continue`), so `self::message` resolves to no namespace and never matches | the §3.13.2 prolog builder (compile.c, #2184 lane) |
+
+### #2278 — the base-URI rows adopted (2026-12-03)
+
+Re-measured 2026-12-03 (#2278, branch `fix/2278-document-base-uri` —
+documents carry a base/document URI): the two saxonData/CTA testGroups
+on `version="full-xpath-in-CTA"` whose verdicts hinge on the URI are
+ADOPTED — 5 hand-added manifest rows (the generator's version=1.1
+selector skips them as `testGroup_not_1_1`; the manifest header records
+the adoption). cta0021: two byte-identical instances, the verdict
+decided by the path each loads from
+(`ends-with(base-uri(.), 'cta0021.v01.xml')` — v01 valid / n01
+invalid); `leptris_parse_file` now records the resolved path as the
+document URI and `fn:base-uri()` resolves the xml:base chain over it.
+cta0024: the {test}'s static base URI is the HOST SCHEMA document's
+URI (§3.13.4.1 — `ends-with(static-base-uri(), 'cta0024.xsd')`); the
+compile stamps every schema document with its location and the
+captured prolog carries it as `declare base-uri` (fn:doc resolves
+relative URIs against it per RFC 3986 — a document-URI base yields
+its directory, assert011's shape). Red-first on main: cta0021.v01 and
+cta0024.v01 (= cta0023.v01.xml) were false-invalid — **2209/2211**
+with the rows in; **2211/2211 GREEN** after (1297 valid / 611
+invalid / 303 schema-error). The 1.0 corpus held 1046/1056. Spec
+tests: test/xsd/test_xsd11_base_uri.cpp (6) and
+test/xpath/test_base_uri.cpp (12), both red-first.
