@@ -191,6 +191,9 @@ void xpath_context_init(XPathContext* context,
      * at a previous assertion's element */
     context->xquery_base_uri = NULL;
     context->xquery_assert_root = NULL;
+    /* #2277: same per-eval discipline — the CTA root mode must not
+     * leak into an ordinary query sharing the storage */
+    context->xquery_context_is_root = 0;
 }
 
 void xpath_context_free(XPathContext* context) {

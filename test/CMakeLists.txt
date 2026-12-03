@@ -211,6 +211,15 @@ target_compile_definitions(test_xsd11_ctatable PRIVATE
 leptris_add_test(test_xsd11_cta_set xsd/test_xsd11_cta_set.cpp)
 target_compile_definitions(test_xsd11_cta_set PRIVATE
     LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
+# #2277 (lutaml/moxml#632): the §3.12.4 {test} DATA MODEL — every CTA
+# test evaluates against the detached, parentless, childless copy of E
+# (E's attributes + inherited set + in-scope namespaces), whether or
+# not E inherits an attribute; fn:root answers the copy's root. The
+# saxon `full-xpath-in-CTA` rows (cta0017 + the fidelity regressions)
+# ride the pinned xsd11-cases corpus.
+leptris_add_test(test_xsd11_cta_context xsd/test_xsd11_cta_context.cpp)
+target_compile_definitions(test_xsd11_cta_context PRIVATE
+    LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
 # leptris-ruby#679: targetNamespace qualification on validated
 # documents (root resolution + attribute form).
 leptris_add_test(test_xsd_ns_qualification xsd/test_xsd_ns_qualification.cpp)

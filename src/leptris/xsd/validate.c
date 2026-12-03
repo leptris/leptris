@@ -916,72 +916,104 @@ static int model_wildcard_pc(const XsdCm* model, const char* uri,
     return best;
 }
 
-/* #2149 — inherited attributes in the CTA test context. §3.12.4
- * builds the test's data model from E, E's own attributes, and E's
- * INHERITED attributes (§3.3.5.6: attributes of ancestors carried by
- * inheritable attribute uses, excluding names E carries itself) —
- * the ancestors, siblings and children of E are NOT represented. The
- * engine evaluates tests in place against the instance; when an
- * inheritable ancestor attribute exists, the context is rebuilt as a
- * detached root-only document carrying E's own attributes plus the
- * inherited ones, and the chain evaluates against that. */
+/* #2149 / #2277 — the §3.12.4 {test} data model. A conditional type
+ * assignment's test is NEVER evaluated against the instance tree: it
+ * sees a data model built from E alone —
+ *   1.1.2 E's [attributes] (but NOT its [children]) and E's
+ *         [in-scope namespaces],
+ *   1.1.3 E's [inherited attributes] (§3.3.5.6: the ancestors'
+ *         inheritable uses, excluding names E carries itself) "copied
+ *         as if they were among E's [attributes] and had E as their
+ *         [owner element]",
+ *   1.2   in the copy the [parent] property has no value and the
+ *         [children] property is the empty list —
+ * so `empty(..)`, `string() = ''`, `empty(following::*)`,
+ * `empty(preceding::*)` and `(. is root())` all hold BY CONSTRUCTION
+ * (the Note: "the root node of the instance is necessarily
+ * constructed from E; the ancestors, siblings, children, and
+ * descendants of E are not represented in the data model instance").
+ *
+ * The model is MATERIALIZED as a detached root-only document — E's
+ * namespaced element carrying its own + inherited attributes and its
+ * in-scope namespace bindings, with no parent and no children — and
+ * the chain evaluates against that (xsd_cta_context_doc). A real node
+ * keeps every evaluator path consistent (string value, the thirteen
+ * axes, absolute paths, predicates) without masking the live tree at
+ * each of its sites; node identity against the instance is
+ * unobservable from inside the model, which contains nothing else.
+ * Built for EVERY test-carrying chain: the #2149 lane built it only
+ * when E inherited an attribute, so a test on an element without one
+ * ran in place and saw the real parent, children and siblings —
+ * saxon cta0017's `empty(..)` false-invalid. When the copy cannot be
+ * built (allocation), the chain evaluates in place (the lax
+ * direction — the test then sees the instance tree, as before). */
 
-static size_t xsd_xml_escape(const char* s, char* out, size_t cap) {
-    size_t o = 0;
-    for (; *s && o + 6 < cap; s++) {
-        char c = *s;
-        if (c == '&') {
-            memcpy(out + o, "&amp;", 5);
-            o += 5;
-        } else if (c == '<') {
-            memcpy(out + o, "&lt;", 4);
-            o += 4;
-        } else if (c == '>') {
-            memcpy(out + o, "&gt;", 4);
-            o += 4;
-        } else if (c == '"') {
-            memcpy(out + o, "&quot;", 6);
-            o += 6;
-        } else {
-            out[o++] = c;
-        }
-    }
-    out[o] = 0;
-    return o;
-}
+/* A growable text buffer: the context document is serialized then
+ * reparsed, and attribute values have no size ceiling. */
+typedef struct xsd_gbuf {
+    char* p;
+    size_t len;
+    size_t cap;
+} xsd_gbuf;
 
-static int xsd_buf_put(char* buf, size_t cap, size_t* off,
-                       const char* fmt, ...) {
-    if (*off >= cap) return 0;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf + *off, cap - *off, fmt, ap);
-    va_end(ap);
-    if (n < 0 || (size_t)n >= cap - *off) {
-        *off = cap;
-        return 0;
+static int xsd_gbuf_put(xsd_gbuf* b, const char* s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 256;
+        while (nc < b->len + n + 1) nc *= 2;
+        char* g = (char*)realloc(b->p, nc);
+        if (!g) return 0;
+        b->p = g;
+        b->cap = nc;
     }
-    *off += (size_t)n;
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = 0;
     return 1;
 }
 
-/* The namespace URI a prefixed attribute qname binds to at `from`
- * (climbing in-scope declarations); NULL when unprefixed or unbound. */
+static int xsd_gbuf_puts(xsd_gbuf* b, const char* s) {
+    return xsd_gbuf_put(b, s, strlen(s));
+}
+
+/* Append `s` as a double-quoted attribute value: markup characters
+ * are entity-escaped, and the whitespace characters attribute-value
+ * normalization would fold are spelled as character references so
+ * the reparsed copy carries the instance's value byte for byte. */
+static int xsd_gbuf_put_attr_value(xsd_gbuf* b, const char* s) {
+    for (; s && *s; s++) {
+        const char* e;
+        size_t n;
+        switch (*s) {
+            case '&': e = "&amp;"; n = 5; break;
+            case '<': e = "&lt;"; n = 4; break;
+            case '>': e = "&gt;"; n = 4; break;
+            case '"': e = "&quot;"; n = 6; break;
+            case '\t': e = "&#9;"; n = 4; break;
+            case '\n': e = "&#10;"; n = 5; break;
+            case '\r': e = "&#13;"; n = 5; break;
+            default: e = s; n = 1; break;
+        }
+        if (!xsd_gbuf_put(b, e, n)) return 0;
+    }
+    return 1;
+}
+
+/* The namespace URI the prefixed name `qname`'s prefix binds to at
+ * `from` (a declaration on `from` or inherited): the DOM keeps
+ * declarations as namespace nodes, never as attributes, so the lookup
+ * goes through the namespace API. NULL when unprefixed or unbound;
+ * `decl` receives the "xmlns:P" declaration key for the copy. */
 static const char* xsd_ns_binding_for(LeptrisElement from,
                                       const char* qname, char* decl,
                                       size_t cap) {
     const char* colon = strchr(qname, ':');
     if (!colon) return NULL;
-    snprintf(decl, cap, "xmlns:%.*s", (int)(colon - qname), qname);
-    for (LeptrisElement up = from; up;
-         up = leptris_element_parent(up)) {
-        if (leptris_node_get_type(leptris_element_as_node(up)) !=
-            LEPTRIS_NODE_TYPE_ELEMENT)
-            break;
-        const char* v = leptris_element_attribute(up, decl);
-        if (v) return v;
-    }
-    return NULL;
+    size_t plen = (size_t)(colon - qname);
+    if (plen + 7 > cap) return NULL;
+    memcpy(decl, "xmlns:", 6);
+    memcpy(decl + 6, qname, plen);
+    decl[6 + plen] = 0;
+    return leptris_element_namespace_for_prefix(from, decl + 6);
 }
 
 /* Effective {inheritable} (§3.3.5.6) of the attribute `qname` as
@@ -1016,12 +1048,176 @@ static int xsd_attr_effective_inheritable(struct leptris_xsd_schema* s,
     return top ? (top->inheritable >= 0 ? top->inheritable : 0) : 0;
 }
 
+/* The declaration keys already on the copy ("xmlns" = the default
+ * namespace), by value — callers build keys in a scratch buffer. */
+#define XSD_CTA_NS_KEY_MAX 128
+#define XSD_CTA_NS_MAX 48
+typedef char xsd_cta_ns_keys[XSD_CTA_NS_MAX][XSD_CTA_NS_KEY_MAX];
+
+/* Emit ` xmlns:KEY="URI"` (key "xmlns" = the default namespace) unless
+ * the declaration key is already on the copy. */
+static int xsd_cta_bind_ns(xsd_gbuf* b, xsd_cta_ns_keys bound,
+                           int* bound_n, const char* key, const char* uri) {
+    for (int i = 0; i < *bound_n; i++)
+        if (strcmp(bound[i], key) == 0) return 1;
+    if (strlen(key) >= XSD_CTA_NS_KEY_MAX) return 1; /* bounded set */
+    if (*bound_n >= XSD_CTA_NS_MAX) return 1;
+    if (!xsd_gbuf_put(b, " ", 1) || !xsd_gbuf_puts(b, key) ||
+        !xsd_gbuf_put(b, "=\"", 2) ||
+        !xsd_gbuf_put_attr_value(b, uri ? uri : "") ||
+        !xsd_gbuf_put(b, "\"", 1))
+        return 0;
+    strcpy(bound[(*bound_n)++], key);
+    return 1;
+}
+
+/* Is `qn` a namespace declaration ("xmlns" or "xmlns:prefix")? */
+static int xsd_is_ns_decl(const char* qn) {
+    return qn && strncmp(qn, "xmlns", 5) == 0 && (qn[5] == 0 || qn[5] == ':');
+}
+
+/* Emit ` qn="value"` on the copy, with the namespace binding the
+ * prefixed name resolves to at `from` (E itself, or the ancestor an
+ * inherited attribute was declared on). A prefixed name with no
+ * resolvable binding is skipped: an unbound prefix is not
+ * representable on the copy. */
+static int xsd_cta_put_attr(xsd_gbuf* b, xsd_cta_ns_keys bound,
+                            int* bound_n, LeptrisElement from,
+                            const char* qn, const char* value,
+                            char* decl, size_t cap) {
+    if (strchr(qn, ':')) {
+        const char* uri = xsd_ns_binding_for(from, qn, decl, cap);
+        if (!uri) return 1;
+        if (!xsd_cta_bind_ns(b, bound, bound_n, decl, uri)) return 0;
+    }
+    return xsd_gbuf_put(b, " ", 1) && xsd_gbuf_puts(b, qn) &&
+           xsd_gbuf_put(b, "=\"", 2) &&
+           xsd_gbuf_put_attr_value(b, value) &&
+           xsd_gbuf_put(b, "\"", 1);
+}
+
+/* #2277: materialize the §3.12.4 data model as a detached root-only
+ * document (see the block comment above). The root element is E as
+ * spelled in the instance (prefix + local name, in its namespace) so
+ * name-shaped tests — `self::t:when`, `local-name()`,
+ * `namespace-uri()`, `resolve-QName(@kind, .)` — read E's identity
+ * and in-scope bindings, not a namespace-less stand-in; it carries E's
+ * own attributes and the inherited set; it has no parent and no
+ * children. Returns the scratch document (caller frees) with the
+ * context element in *ctx_out, or NULL when the copy cannot be built
+ * (the caller then evaluates in place). */
+static LeptrisDocument xsd_cta_context_doc(LeptrisElement elem,
+                                            LeptrisElement* ih_src,
+                                            const char** ih_qn,
+                                            const char** ih_val,
+                                            int ih_n,
+                                            LeptrisElement* ctx_out) {
+    *ctx_out = elem;
+    xsd_gbuf b = {0, 0, 0};
+    xsd_cta_ns_keys bound;
+    int bound_n = 0;
+    char decl[XSD_CTA_NS_KEY_MAX];
+    int ok = 1;
+
+    /* E's own name, as spelled; its prefix binds FIRST so no later
+     * declaration key can leave the element name unbound */
+    {
+        const char* local = NULL, *pfx = NULL;
+        leptris_element_expanded_name(elem, &local, &pfx, NULL);
+        ok = xsd_gbuf_put(&b, "<", 1);
+        if (ok && pfx && pfx[0]) {
+            ok = xsd_gbuf_puts(&b, pfx) && xsd_gbuf_put(&b, ":", 1);
+            if (ok && strlen(pfx) + 7 <= sizeof(decl)) {
+                memcpy(decl, "xmlns:", 6);
+                strcpy(decl + 6, pfx);
+                ok = xsd_cta_bind_ns(&b, bound, &bound_n, decl,
+                                     leptris_element_namespace_for_prefix(
+                                         elem, pfx));
+            }
+        }
+        if (ok)
+            ok = xsd_gbuf_puts(&b, local && local[0] ? local
+                                                      : "leptris-cta-context");
+    }
+
+    /* Inherited attributes first (§3.12.4 1.1.3), each with the
+     * binding its prefix had at the declaring ancestor — emitted
+     * before the in-scope walk so a nearer redeclaration of that
+     * prefix on E cannot rebind the inherited name (prefix-based
+     * serialization carries one binding per prefix). */
+    for (int i = 0; ok && i < ih_n; i++)
+        ok = xsd_cta_put_attr(&b, bound, &bound_n, ih_src[i], ih_qn[i],
+                              ih_val[i] ? ih_val[i] : "", decl, sizeof(decl));
+
+    /* E's own attributes (§3.12.4 1.1.2 — [attributes], not [children]);
+     * the declarations themselves are re-emitted by the in-scope walk
+     * below, nearest-first, which also covers E's own prefix. */
+    for (LeptrisAttribute at = ok ? leptris_element_first_attribute(elem) : NULL;
+         at && ok; at = leptris_attribute_next(at)) {
+        const char* qn = leptris_attribute_get_name(at);
+        if (!qn || xsd_is_ns_decl(qn)) continue;
+        ok = xsd_cta_put_attr(&b, bound, &bound_n, elem, qn,
+                              leptris_attribute_get_value(elem, at), decl,
+                              sizeof(decl));
+    }
+
+    /* E's [in-scope namespaces]: every declaration on E and its
+     * ancestors, nearest first (a nearer declaration shadows) — the
+     * DOM keeps them as namespace nodes (leptris_element_namespace_
+     * count / _decl_prefix / _decl_uri), not as attributes. The
+     * default namespace rides the same walk: an `xmlns=""` on E keeps
+     * the copy in no namespace when an ancestor bound one. */
+    for (LeptrisElement u = elem; ok && u; u = leptris_element_parent(u)) {
+        if (leptris_node_get_type(leptris_element_as_node(u)) !=
+            LEPTRIS_NODE_TYPE_ELEMENT)
+            break;
+        size_t nn = leptris_element_namespace_count(u);
+        for (size_t k = 0; ok && k < nn; k++) {
+            const char* p = leptris_element_namespace_decl_prefix(u, k);
+            const char* key;
+            if (p && p[0]) {
+                if (strlen(p) + 7 > sizeof(decl)) continue;
+                memcpy(decl, "xmlns:", 6);
+                strcpy(decl + 6, p);
+                key = decl;
+            } else {
+                key = "xmlns";
+            }
+            ok = xsd_cta_bind_ns(&b, bound, &bound_n, key,
+                                 leptris_element_namespace_decl_uri(u, k));
+        }
+    }
+
+    if (ok) ok = xsd_gbuf_put(&b, "/>", 2);
+    LeptrisDocument tdoc = (LeptrisDocument)0;
+    if (ok) {
+        LeptrisStatus pst = (LeptrisStatus)0;
+        tdoc = leptris_parse_string(b.p, b.len, &pst);
+        if (tdoc) {
+            LeptrisElement root = leptris_document_root(tdoc);
+            if (root) {
+                *ctx_out = root;
+            } else {
+                leptris_document_free(tdoc);
+                tdoc = (LeptrisDocument)0;
+            }
+        }
+    }
+    free(b.p);
+    return tdoc;
+}
+
+/* The test's effective boolean value. `isolated` = the context is the
+ * detached §3.12.4 copy (LEPTRIS_XQUERY_CONTEXT_IS_ROOT: fn:root
+ * answers the copy, the model's root node — #2277); 0 = the in-place
+ * fallback. */
 static int xsd_cta_ebv(XsdAlternative* alt, LeptrisDocument doc,
-                       LeptrisElement ctx) {
+                       LeptrisElement ctx, int isolated) {
     int ebv = 0;
     if (alt->compiled && doc) {
-        LeptrisXPathResult r =
-            leptris_xquery_eval(alt->compiled, doc, ctx);
+        LeptrisXPathResult r = leptris_xquery_eval_params_ex(
+            alt->compiled, doc, ctx, NULL, NULL, 0,
+            isolated ? (unsigned)LEPTRIS_XQUERY_CONTEXT_IS_ROOT : 0u);
         if (r) {
             ebv = leptris_xpath_result_boolean(r);
             leptris_xpath_result_free(r);
@@ -1049,6 +1245,12 @@ static const char* xsd_cta_select(struct xsd_validator* v,
     if (sel_out) *sel_out = NULL;
     if (!chain) return NULL;
 
+    /* Only a test-carrying chain reads the data model — a table of
+     * test-less defaults never evaluates an expression. */
+    int has_test = 0;
+    for (XsdAlternative* a = chain; a && !has_test; a = a->next)
+        if (a->test) has_test = 1;
+
     /* Collect the inherited attributes: nearest ancestor first; a
      * name E carries itself is excluded (§3.12.4 1.1.3), a name
      * already collected from a nearer ancestor is shadowed, and only
@@ -1057,13 +1259,13 @@ static const char* xsd_cta_select(struct xsd_validator* v,
     const char* ih_qn[8];
     const char* ih_val[8];
     int ih_n = 0;
-    {
+    if (has_test) {
         const char* own[32];
         int own_n = 0;
         for (LeptrisAttribute at = leptris_element_first_attribute(elem);
              at && own_n < 32; at = leptris_attribute_next(at)) {
             const char* qn = leptris_attribute_get_name(at);
-            if (qn && strncmp(qn, "xmlns", 5) != 0)
+            if (qn && !xsd_is_ns_decl(qn))
                 own[own_n++] = qn;
         }
         for (LeptrisElement up = leptris_element_parent(elem);
@@ -1075,7 +1277,7 @@ static const char* xsd_cta_select(struct xsd_validator* v,
                      leptris_element_first_attribute(up);
                  at && ih_n < 8; at = leptris_attribute_next(at)) {
                 const char* qn = leptris_attribute_get_name(at);
-                if (!qn || strncmp(qn, "xmlns", 5) == 0) continue;
+                if (!qn || xsd_is_ns_decl(qn)) continue;
                 int seen = 0;
                 for (int i = 0; i < own_n && !seen; i++)
                     if (strcmp(own[i], qn) == 0) seen = 1;
@@ -1093,104 +1295,13 @@ static const char* xsd_cta_select(struct xsd_validator* v,
         }
     }
 
+    /* #2277: EVERY test evaluates against the §3.12.4 data model —
+     * the detached, parentless, childless copy of E (see
+     * xsd_cta_context_doc) — whether or not E inherits an attribute. */
     LeptrisElement ctx = elem;
     LeptrisDocument tdoc = (LeptrisDocument)0;
-    if (ih_n > 0) {
-        /* Rebuild the §3.12.4 context as a detached root-only
-         * element (children emptied, parent severed): E's own
-         * attributes, the inherited ones, and the prefix bindings
-         * each emitted name needs. */
-        char buf[4096];
-        size_t off = 0;
-        const char* el = NULL;
-        leptris_element_expanded_name(elem, &el, NULL, NULL);
-        int ok = xsd_buf_put(buf, sizeof(buf), &off, "<%s",
-                             el ? el : "leptris-cta-context");
-        const char* bound[16];
-        int bound_n = 0;
-        char decl[300];
-        /* E's own prefix, so name-shaped tests keep their binding */
-        if (ok) {
-            const char* ep = NULL;
-            leptris_element_expanded_name(elem, NULL, &ep, NULL);
-            if (ep && ep[0]) {
-                char pd[300];
-                snprintf(pd, sizeof(pd), "xmlns:%s", ep);
-                const char* b = NULL;
-                for (LeptrisElement u = elem; u && !b;
-                     u = leptris_element_parent(u)) {
-                    if (leptris_node_get_type(
-                            leptris_element_as_node(u)) !=
-                        LEPTRIS_NODE_TYPE_ELEMENT)
-                        break;
-                    b = leptris_element_attribute(u, pd);
-                }
-                if (b && bound_n < 16) {
-                    ok = xsd_buf_put(buf, sizeof(buf), &off,
-                                     " xmlns:%s=\"%s\"", ep, b);
-                    bound[bound_n++] = ep;
-                }
-            }
-        }
-        for (LeptrisAttribute at = leptris_element_first_attribute(elem);
-             at && ok; at = leptris_attribute_next(at)) {
-            const char* qn = leptris_attribute_get_name(at);
-            if (!qn || strncmp(qn, "xmlns", 5) == 0) continue;
-            char ev[512];
-            xsd_xml_escape(leptris_attribute_get_value(elem, at), ev,
-                           sizeof(ev));
-            ok = xsd_buf_put(buf, sizeof(buf), &off, " %s=\"%s\"", qn,
-                             ev);
-            if (ok && strchr(qn, ':')) {
-                const char* b = xsd_ns_binding_for(elem, qn, decl,
-                                                   sizeof(decl));
-                if (b) {
-                    int dup = 0;
-                    const char* pfx = decl + 6;
-                    for (int i = 0; i < bound_n && !dup; i++)
-                        if (strcmp(bound[i], pfx) == 0) dup = 1;
-                    if (!dup && bound_n < 16) {
-                        ok = xsd_buf_put(buf, sizeof(buf), &off,
-                                         " %s=\"%s\"", decl, b);
-                        bound[bound_n++] = pfx;
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < ih_n && ok; i++) {
-            char ev[512];
-            xsd_xml_escape(ih_val[i] ? ih_val[i] : "", ev, sizeof(ev));
-            ok = xsd_buf_put(buf, sizeof(buf), &off, " %s=\"%s\"",
-                             ih_qn[i], ev);
-            if (ok && strchr(ih_qn[i], ':')) {
-                const char* b = xsd_ns_binding_for(ih_src[i], ih_qn[i],
-                                                   decl, sizeof(decl));
-                if (b) {
-                    int dup = 0;
-                    const char* pfx = decl + 6;
-                    for (int j = 0; j < bound_n && !dup; j++)
-                        if (strcmp(bound[j], pfx) == 0) dup = 1;
-                    if (!dup && bound_n < 16) {
-                        ok = xsd_buf_put(buf, sizeof(buf), &off,
-                                         " %s=\"%s\"", decl, b);
-                        bound[bound_n++] = pfx;
-                    }
-                }
-            }
-        }
-        if (ok) ok = xsd_buf_put(buf, sizeof(buf), &off, "/>");
-        if (ok) {
-            LeptrisStatus pst = (LeptrisStatus)0;
-            tdoc = leptris_parse_string(buf, strlen(buf), &pst);
-            if (tdoc) {
-                LeptrisElement root = leptris_document_root(tdoc);
-                if (root) ctx = root;
-            }
-        }
-        /* overflow or an unparseable context: evaluate without the
-         * inherited set (the lax direction — the test then simply
-         * does not see the ancestor value) */
-    }
+    if (has_test)
+        tdoc = xsd_cta_context_doc(elem, ih_src, ih_qn, ih_val, ih_n, &ctx);
 
     const char* sel = NULL;
     for (XsdAlternative* alt = chain; alt; alt = alt->next) {
@@ -1199,7 +1310,7 @@ static const char* xsd_cta_select(struct xsd_validator* v,
             sel = alt->type;
             break;
         }
-        if (xsd_cta_ebv(alt, tdoc ? tdoc : v->doc, ctx)) {
+        if (xsd_cta_ebv(alt, tdoc ? tdoc : v->doc, ctx, tdoc != NULL)) {
             sel = alt->type;
             /* moxml#579: the SELECTED test's attribute references
              * ride the exemption (§3.12.4); a test-less default
