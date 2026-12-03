@@ -380,109 +380,70 @@ static LEPTRIS_ALWAYS_INLINE void dp_scan_name_p(char** pos) {
     *pos = s;
 }
 
-/* Element-open name scan (#1842 slice 3 fused the second walk in;
- * #2255 dropped the hash): the extent walk reports the LAST ':' of
- * the name — the split point dp_split_hash_name uses (a prefixed
- * name splits at its last colon) — so the name bytes are walked
- * ONCE. The FNV-1a fold that rode this scan until #2255 (two
- * dependent multiplies per name byte) is gone: elem_name_hash() is
- * lazy, and the ablated parse measured the chain at ~4.7% of the
- * catalog-5000 row. The caller applies the len >= 3 rule. Returns
- * the scan end. */
-static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_lcolon(char* s,
-                                                       const char** colon_out) {
-    const char* colon = NULL;
+/* Name extent scan returning the end (the dp_scan_name_p loop shape;
+ * the open and close tags both need the length and the end). */
+static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_end(char* s) {
     for (;;) {
         char c = s[0];
         if (DP_UNLIKELY(!IS_NAME_CHAR(c))) break;
         c = s[1];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            if (s[0] == ':') colon = s;
-            s += 1;
-            break;
-        }
+        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) { s += 1; break; }
         c = s[2];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            const char* k = (s[1] == ':') ? s + 1
-                          : (s[0] == ':') ? s : NULL;
-            colon = k ? k : colon;
-            s += 2;
-            break;
-        }
+        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) { s += 2; break; }
         c = s[3];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            const char* k = (s[2] == ':') ? s + 2
-                          : (s[1] == ':') ? s + 1
-                          : (s[0] == ':') ? s : NULL;
-            colon = k ? k : colon;
-            s += 3;
-            break;
-        }
-        const char* k = (s[3] == ':') ? s + 3
-                      : (s[2] == ':') ? s + 2
-                      : (s[1] == ':') ? s + 1
-                      : (s[0] == ':') ? s : NULL;
-        colon = k ? k : colon;
+        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) { s += 3; break; }
         s += 4;
     }
-    *colon_out = colon;
     return s;
+}
+
+/* ':' presence over the 8 bytes at s (#2255 catalog row): the exact
+ * haszero identity on each word XOR ':' — the bytes the subtraction
+ * can set above 0x80 are masked by ~x, so a set high bit means a
+ * literal ':'. The caller guarantees the 8 bytes are readable (the
+ * parse scratch's zeroed slack; NUL is not ':'). Delimiters after a
+ * name are never ':', so a hit within the probed window is a hit
+ * inside the name whenever the name ends inside the window too. */
+static LEPTRIS_ALWAYS_INLINE int dp_has_colon8(const char* s) {
+    uint32_t w0, w1;
+    memcpy(&w0, s, 4);
+    memcpy(&w1, s + 4, 4);
+    uint32_t x0 = w0 ^ 0x3A3A3A3Au;
+    uint32_t x1 = w1 ^ 0x3A3A3A3Au;
+    uint32_t m = ((x0 - 0x01010101u) & ~x0) | ((x1 - 0x01010101u) & ~x1);
+    return (m & 0x80808080u) != 0;
+}
+
+/* Cold: the FIRST (last = 0) or LAST (last = 1) ':' of [s, s + len),
+ * or NULL. Runs only when dp_has_colon8 saw a colon or the name runs
+ * past the probe window (the prefixed-name and long-name minorities). */
+static LEPTRIS_NOINLINE const char* dp_find_colon(const char* s,
+                                                  size_t len, int last) {
+    if (!last) {
+        for (size_t i = 0; i < len; i++) if (s[i] == ':') return s + i;
+        return NULL;
+    }
+    for (size_t i = len; i > 0; i--) if (s[i - 1] == ':') return s + i - 1;
+    return NULL;
+}
+
+/* Prefix-split point of a scanned name (#2255 catalog row): the open
+ * tag splits at the LAST ':' (dp_split_hash_name's rule; #1842 slice
+ * 3 fused that walk into the extent scan and #2255 dropped the FNV-1a
+ * fold that also rode it — the ablated parse measured that chain at
+ * ~4.7% of the row), the close tag's strip takes the FIRST. The old
+ * per-close byte loop ran for every close tag (~6% of the row: its
+ * "open was prefixed" guard has been always true since #1285 NULs
+ * every '<'); now the colon-free majority pays one branchless 8-byte
+ * probe and the loop is the minority path. */
+static LEPTRIS_ALWAYS_INLINE const char* dp_name_colon(const char* s,
+                                                       size_t len, int last) {
+    if (len > 8 || dp_has_colon8(s)) return dp_find_colon(s, len, last);
+    return NULL;
 }
 
 static LEPTRIS_ALWAYS_INLINE void dp_scan_name(DParser* p) {
     dp_scan_name_p(&p->pos);
-}
-
-/* Close-tag name scan (#2255 catalog row): the extent walk also
- * reports the FIRST ':' of the name, so the prefix strip below rides
- * the bytes the scan already touched. The strip's own byte loop over
- * every close name was ~6% of the catalog-5000 parse (10k closes x
- * 4-5 bytes) — its "open element was prefixed" guard
- * (`open_name[-1] == '\0'`) has been ALWAYS true since #1285 slice 4
- * NUL-terminates every '<' at the dispatch (the byte before every
- * open name is now that NUL, prefixed or not), so the loop ran for
- * every close tag. Same result as that loop: the first colon, or
- * NULL when the name carries none. First-wins is kept by the
- * `colon ? colon :` selects — a later group never overwrites an
- * earlier hit. */
-static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_colon(char* s,
-                                                      const char** colon_out) {
-    const char* colon = NULL;
-    for (;;) {
-        char c = s[0];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) break;
-        c = s[1];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            if (s[0] == ':') colon = s;
-            s += 1;
-            break;
-        }
-        c = s[2];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            const char* k = (s[0] == ':') ? s
-                          : (s[1] == ':') ? s + 1 : NULL;
-            colon = colon ? colon : k;
-            s += 2;
-            break;
-        }
-        c = s[3];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            const char* k = (s[0] == ':') ? s
-                          : (s[1] == ':') ? s + 1
-                          : (s[2] == ':') ? s + 2 : NULL;
-            colon = colon ? colon : k;
-            s += 3;
-            break;
-        }
-        const char* k = (s[0] == ':') ? s
-                      : (s[1] == ':') ? s + 1
-                      : (s[2] == ':') ? s + 2
-                      : (s[3] == ':') ? s + 3 : NULL;
-        colon = colon ? colon : k;
-        s += 4;
-    }
-    *colon_out = colon;
-    return s;
 }
 
 /* #2255 catalog row: 16-byte SWAR probe for the next '<'. Four
@@ -2651,18 +2612,20 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * AFTER dp_parse_attrs returns. */
             p.pos++; /* skip '<' */
             char* name_start = p.pos;
-            /* #2255: the scan reports the LAST ':' (the split point
-             * of dp_split_hash_name, applied below under its
-             * name_len >= 3 rule). The FNV-1a fold that used to ride
-             * this scan is gone: name_hash keeps the carve-time 0 (the
-             * lazy sentinel) and elem_name_hash() computes on the
-             * first XPath name probe — the chain was one dependent
-             * multiply per name byte on every open tag (~4.7% of the
-             * catalog-5000 parse by ablation). */
-            const char* name_colon;
-            p.pos = dp_scan_name_lcolon(p.pos, &name_colon);
+            /* #2255: the extent scan is the plain dp_scan_name_p loop
+             * again — the FNV-1a fold that rode it (one dependent
+             * multiply per name byte on every open tag, ~4.7% of the
+             * catalog-5000 parse by ablation) is gone: name_hash keeps
+             * the carve-time 0 (the lazy sentinel) and elem_name_hash()
+             * computes on the first XPath name probe. The prefix split
+             * point (the LAST ':' under dp_split_hash_name's
+             * name_len >= 3 rule) comes from dp_name_colon: a branchless
+             * 8-byte probe for the colon-free majority, the byte loop
+             * only for prefixed or long names. */
+            p.pos = dp_scan_name_end(p.pos);
             size_t name_len = (size_t)(p.pos - name_start);
-            if (name_len < 3) name_colon = NULL;
+            const char* name_colon = (name_len < 3)
+                ? NULL : dp_name_colon(name_start, name_len, 1);
 
             /* No-attribute fast-out (Track D, text-shape profile
              * 2026-11-11: dp_parse_attrs was 5% of a ZERO-attr
@@ -2749,12 +2712,13 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
         else if (next == '/') {
             /* Close tag. */
             p.pos += 2;
-            /* Scan name (includes prefix:local); the scan reports the
-             * first ':' for the prefix strip below (#2255). */
+            /* Scan name (includes prefix:local); dp_name_colon yields
+             * the first ':' for the prefix strip below (#2255) — one
+             * branchless 8-byte probe for the colon-free majority. */
             char* close_start = p.pos;
-            const char* colon;
-            p.pos = dp_scan_name_colon(p.pos, &colon);
+            p.pos = dp_scan_name_end(p.pos);
             size_t close_len = p.pos - close_start;
+            const char* colon = dp_name_colon(close_start, close_len, 0);
             dp_skip_ws(&p);
             if (p.pos >= p.end || *p.pos != '>') goto fail;
             p.pos++;
