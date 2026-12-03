@@ -543,12 +543,43 @@ static inline struct leptris_document* leptris_elem_namebp_doc(
 
 
 /* Compute 16-bit FNV-1a hash of an element name string. Used
- * together with elem->name_hash for fast pre-filtering in child-
- * axis lookups. TODO 159: fast child-name matching. */static inline uint16_t leptris_name_hash_compute(const char* name) {
+ * together with elem_name_hash() for fast pre-filtering in child-
+ * axis lookups. TODO 159: fast child-name matching.
+ *
+ * #2255: the result is never 0 — 0 is the element's lazy-hash
+ * sentinel (see elem_name_hash). Every inline copy of this chain
+ * (name_intern.c, element_modify.c's set-name scan, the IL lane's
+ * dp_split_hash_name) applies the same 0 -> 1 mapping at its store. */
+static inline uint16_t leptris_name_hash_compute(const char* name) {
     uint16_t h = 0x811C;
     for (const char* c = name; *c; c++) {
         h ^= (unsigned char)*c;
         h *= 0x0193;
+    }
+    return h ? h : 1;
+}
+
+/* Lazy element-name hash (#2255, the attributes' round-19 pattern):
+ * name_hash == 0 means "not computed yet". The parse lanes no longer
+ * fold the FNV chain into every element name scan — the catalog-5000
+ * profile put that chain at ~4.7% of the parse (one dependent
+ * multiply per name byte on the critical path of every open tag) —
+ * and XPath name tests probe a small subset of a tree's elements,
+ * so the first probe per element computes and caches instead. Every
+ * eager writer stores a nonzero value (leptris_name_hash_compute maps
+ * 0 to 1), so a nameless element (name_off == 0) is the only case
+ * that leaves the sentinel in place — and no name test can match it.
+ *
+ * Thread-safety as attr_name_hash: racy writes are idempotent (two
+ * threads store the same value); documents are single-threaded by
+ * contract. */
+static inline uint16_t elem_name_hash(struct leptris_element* e) {
+    uint16_t h = e->name_hash;
+    if (h == 0) {
+        if (e->name_off == 0) return 0;
+        char* n = elem_name(e);
+        h = leptris_name_hash_compute(n);
+        e->name_hash = h;
     }
     return h;
 }
@@ -558,7 +589,7 @@ static inline struct leptris_document* leptris_elem_namebp_doc(
  * names in ~1ns vs ~5ns for strcmp on short names. */
 static inline int leptris_elem_name_is(LeptrisElement e, const char* name,
                                        uint16_t target_hash) {
-    if (!e || e->name_hash != target_hash) return 0;
+    if (!e || elem_name_hash(e) != target_hash) return 0;
     char* n = elem_name(e);
     if (!n) return 0;
     return strcmp(n, name) == 0;

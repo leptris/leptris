@@ -158,19 +158,22 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
                 }
             }
 
-            /* #1842 Track C: hash pre-filter — elem->name_hash is
-             * the 16-bit FNV-1a of the stored LOCAL name (parse-side
-             * dp_scan_name_fused / mutation-side
-             * leptris_name_hash_compute agree), and node_name IS the
-             * stored local name, so a hash mismatch rejects exactly.
-             * The hash is computed WRITE-ONCE at parser construction
+            /* #1842 Track C: hash pre-filter — elem_name_hash() is
+             * the 16-bit FNV-1a of the stored LOCAL name (the
+             * mutation-side setters and the lazy compute agree —
+             * leptris_name_hash_compute), and node_name IS the stored
+             * local name, so a hash mismatch rejects exactly.
+             * The TEST hash is computed WRITE-ONCE at AST construction
              * (the AST is thread-shared across concurrent evals —
              * TSan caught the lazy-cache write). Tests constructed
              * without a hash (PI targets, legacy paths) skip the
              * filter; the strcmps below remain as the collision
-             * guard. */
+             * guard. #2255: the ELEMENT hash is lazy (parse lanes no
+             * longer fold it; first probe computes, attr_name_hash
+             * pattern — documents are single-threaded by contract).
+             */
             if (test->local_hash_set &&
-                elem->name_hash != test->local_hash) return 0;
+                elem_name_hash(elem) != test->local_hash) return 0;
 
             if (!test_prefix) {
                 /* Simple name match - no prefix in test */

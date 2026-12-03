@@ -71,7 +71,9 @@ static void dom_intern_hashes(const char* s, size_t len,
         h16 = (uint16_t)(h16 * 0x0193);
     }
     *h32_out = h32;
-    *h16_out = h16;
+    /* #2255: 0 is the element's lazy-hash sentinel — never store it
+     * (leptris_name_hash_compute applies the same mapping). */
+    *h16_out = h16 ? h16 : 1;
 }
 
 /* Byte compare without the libc call (the S9 law — a memcmp dispatch
