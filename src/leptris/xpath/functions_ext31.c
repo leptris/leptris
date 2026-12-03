@@ -30,6 +30,7 @@ static int str_eq_coll(const char* a, const char* b,
 #include "evaluator_internal.h"
 #include "../include/leptris.h"
 #include "../dom/element.h"
+#include "../dom/document_node.h" /* leptris_document_get_node: fn:root */
 #include "../common/format_number.h"
 #include "../unicode/unicode.h"
 #include <time.h>
@@ -6321,6 +6322,86 @@ static struct leptris_xpath_result* fn_path(XPathContext* ctx,
     return out;
 }
 
+/* fn:root (F&O 3.1 §14.5, XPath 2.0+ — leptris#2277): the root of the
+ * tree the argument — or the context item — belongs to. On an attached
+ * tree that is the engine's '/' — the document node (dom/
+ * document_node.h: the XPath root node, the "/" pattern target). In
+ * the CONTEXT-IS-ROOT eval mode (XSD 1.1 §3.12.4's data model, where
+ * "the root node of the instance is necessarily constructed from E"
+ * and E's [parent] has no value) it is the first ancestor-or-self
+ * without a parent — the context element itself, so `(. is root())`
+ * holds there; the same climb serves an orphan node no document owns.
+ * An attribute climbs from its owner element (attributes have no
+ * parent edge); an empty argument yields the empty sequence; an
+ * atomic argument is a type error (XPTY0004). */
+/* Attribute nodes have no parent edge: start at the owner element.
+ * Synthetic attribute nodes are owned by the nodeset that carries
+ * them — callers resolve the owner BEFORE releasing that nodeset. */
+static void* fn_root_node_or_owner(void* nd) {
+    if (nd && leptris_node_get_type(nd) == LEPTRIS_NODE_TYPE_ATTRIBUTE)
+        nd = (void*)((LeptrisAttributeNode*)nd)->owner;
+    return nd;
+}
+
+static struct leptris_xpath_result* fn_root(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    void* nd = fn_root_node_or_owner(ctx->context_node);
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_NODESET);
+    if (!out) return NULL;
+    out->value.nodeset_value = xpath_nodeset_new();
+    if (!out->value.nodeset_value) {
+        xpath_result_free(out);
+        return NULL;
+    }
+    if (n > 0) {
+        struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+        if (!r) {
+            xpath_result_free(out);
+            return NULL;
+        }
+        XPathNodeSet* ns = NULL;
+        if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+            !r->value.nodeset_value->owns_synthetic_text)
+            ns = r->value.nodeset_value;
+        if (!ns) {
+            xpath_result_free(r);
+            xpath_result_free(out);
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "root(): the argument must be a node");
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            return NULL;
+        }
+        /* The owner is read while the argument's nodeset — which owns
+         * synthetic attribute nodes — is still alive. */
+        nd = fn_root_node_or_owner(ns->count ? ns->nodes[0] : NULL);
+        if (ns->count == 0) nd = NULL; /* root(()) = () */
+        xpath_result_free(r);
+        if (!nd) return out;
+    }
+    /* Climbing to the first ancestor-or-self without a parent — the
+     * copy itself in CONTEXT-IS_ROOT mode (and an orphan's topmost
+     * node), the document element of an attached tree otherwise. */
+    while (nd) {
+        LeptrisElement up = leptris_node_parent((LeptrisNodeRef)nd);
+        if (!up) break;
+        nd = (void*)up;
+    }
+    /* An attached tree's root is its document node (the DOM links no
+     * parent above the document element). */
+    if (nd && !ctx->xquery_context_is_root &&
+        leptris_node_get_type(nd) == LEPTRIS_NODE_TYPE_ELEMENT) {
+        struct leptris_document* d =
+            leptris_element_get_document((LeptrisElement)nd);
+        if (d) {
+            LeptrisNode* dn = leptris_document_get_node(d);
+            if (dn) nd = (void*)dn;
+        }
+    }
+    if (nd) xpath_nodeset_add(out->value.nodeset_value, nd);
+    return out;
+}
+
 /* In-memory documents carry no base or document URI. */
 static struct leptris_xpath_result* fn_base_uri(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
@@ -7263,6 +7344,10 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "has-children", fn_has_children, 0, 1);
     xpath_function_registry_register(registry, "nilled", fn_nilled, 0, 1);
     xpath_function_registry_register(registry, "path", fn_path, 0, 1);
+    /* fn:root (F&O 14.5): the tree's root node — the engine's '/' on
+     * an attached tree, the context element itself on a parentless
+     * one (the §3.12.4 CTA data model, #2277) */
+    xpath_function_registry_register(registry, "root", fn_root, 0, 1);
     xpath_function_registry_register(registry, "base-uri", fn_base_uri, 0, 1);
     xpath_function_registry_register(registry, "document-uri", fn_uri_constant, 0, 1);
     xpath_function_registry_register(registry, "static-base-uri", fn_uri_constant, 0, 0);

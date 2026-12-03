@@ -3041,6 +3041,11 @@ static LeptrisXPathResult xq_eval_impl(
      * d4_3_15ii14/ii31 pin both directions). */
     if (flags & (unsigned)LEPTRIS_XQUERY_ASSERT_ROOTED)
         ctx->xquery_assert_root = ctx_elem;
+    /* #2277 §3.12.4: the CTA {test} data model's root node IS the
+     * context element (the detached copy of E carries no parent), so
+     * fn:root answers it rather than the scratch document's node. */
+    if (flags & (unsigned)LEPTRIS_XQUERY_CONTEXT_IS_ROOT)
+        ctx->xquery_context_is_root = 1;
 
     /* local: functions: merged registry over the standard library.
      * Closure contents live for the eval; the registry itself is

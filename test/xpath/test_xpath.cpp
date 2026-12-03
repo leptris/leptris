@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "leptris.h"
+#include "leptris/xquery/xquery.h" /* LEPTRIS_XQUERY_CONTEXT_IS_ROOT (#2277) */
 
 #include <cstring>
 
@@ -2261,6 +2262,17 @@ static bool BoolEval(const char* expr) {
     return v;
 }
 
+/* Like BoolEval, with an explicit context node (the caller owns doc). */
+static bool BoolEvalOn(LeptrisElement context_node, LeptrisDocument doc,
+                       const char* expr) {
+    LeptrisXPathResult r = leptris_xpath_eval(doc, context_node, expr);
+    if (!r) return false;
+    bool v = leptris_xpath_result_type(r) == LEPTRIS_XPATH_BOOLEAN &&
+             leptris_xpath_result_boolean(r);
+    leptris_xpath_result_free(r);
+    return v;
+}
+
 static double NumEval(const char* expr) {
     LeptrisDocument doc = ParseWith(kBasic);
     EXPECT_NE(doc, nullptr);
@@ -2378,6 +2390,80 @@ TEST(XPath20Ledger, SequenceNodeTail) {
         ASSERT_NE(r2, nullptr);
         EXPECT_FALSE(leptris_xpath_result_boolean(r2));
         leptris_xpath_result_free(r2);
+        leptris_document_free(d);
+    }
+}
+
+/* #2277: fn:root (F&O 14.5, XPath 2.0+) — the root of the tree the
+ * context item (or the argument) belongs to: the engine's '/' (the
+ * document node) on an attached tree. Under the CONTEXT_IS_ROOT eval
+ * flag — the XSD 1.1 §3.12.4 CTA data model, where "the root node of
+ * the instance is necessarily constructed from E" — the context
+ * element is its own root, so `(. is root())` holds there. */
+TEST(XPath20Ledger, RootFunction) {
+    /* Zero-arg: the context item's root — the same node '/' is. */
+    EXPECT_TRUE(BoolEval("root() is /"));
+    EXPECT_TRUE(BoolEval("count(root()) = 1"));
+    EXPECT_TRUE(BoolEval("count(root()/*) = 1 and name(root()/*) = 'catalog'"));
+    /* Explicit argument: any descendant answers the same root. */
+    EXPECT_TRUE(BoolEval("root(//book[2]) is /"));
+    EXPECT_TRUE(BoolEval("root(//book[2]/title) is /"));
+    EXPECT_TRUE(BoolEval("root(//book[2]/title) is root(//book[3])"));
+    EXPECT_TRUE(BoolEval("name(root(//book[2])/*) = 'catalog'"));
+    EXPECT_EQ(NumEval("count(root(//book))"), 1.0);
+    /* An attribute has no parent edge: it climbs from its owner. */
+    EXPECT_TRUE(BoolEval("root(//book[2]/@id) is /"));
+    /* The empty sequence is the empty sequence. */
+    EXPECT_EQ(NumEval("count(root(()))"), 0.0);
+    /* An atomic argument is a type error, not a silent default. */
+    {
+        LeptrisDocument d = ParseWith(kBasic);
+        ASSERT_NE(d, nullptr);
+        EXPECT_EQ(leptris_xpath_eval(d, nullptr, "root('x')"), nullptr);
+        leptris_document_free(d);
+    }
+    /* From a nested context item the zero-arg form still climbs to
+     * the tree's root. */
+    {
+        LeptrisDocument d = ParseWith(kBasic);
+        ASSERT_NE(d, nullptr);
+        LeptrisElement title = leptris_element_first_child(
+            leptris_element_first_child(leptris_document_root(d), "book"),
+            "title");
+        ASSERT_NE(title, nullptr);
+        EXPECT_TRUE(BoolEvalOn(title, d, "root() is /"));
+        EXPECT_TRUE(BoolEvalOn(title, d, "root() is root(//book[3])"));
+        leptris_document_free(d);
+    }
+    /* The CONTEXT_IS_ROOT shape (XSD 1.1 §3.12.4's data model, the CTA
+     * lane): under the flag the context element is the root node, so
+     * `(. is root())` holds; on the same attached element without the
+     * flag the root is the document node. */
+    {
+        LeptrisDocument d = ParseWith("<when type=\"date\">2010-10-16</when>");
+        ASSERT_NE(d, nullptr);
+        LeptrisElement e = leptris_document_root(d);
+        ASSERT_NE(e, nullptr);
+        EXPECT_FALSE(BoolEvalOn(e, d, ". is root()"));
+        EXPECT_TRUE(BoolEvalOn(e, d, "root() is /"));
+        const char* q_text =
+            ". is root() and root() is . and empty(..) and "
+            "empty(root()/..) and count(root()) = 1";
+        LeptrisXQuery q = leptris_xquery_parse(q_text, std::strlen(q_text));
+        ASSERT_NE(q, (LeptrisXQuery)0);
+        LeptrisXPathResult r = leptris_xquery_eval_params_ex(
+            q, d, e, nullptr, nullptr, 0,
+            (unsigned)LEPTRIS_XQUERY_CONTEXT_IS_ROOT);
+        ASSERT_NE(r, nullptr);
+        EXPECT_TRUE(leptris_xpath_result_boolean(r));
+        leptris_xpath_result_free(r);
+        /* the flag carries the semantics: the same query, unflagged,
+         * is false on the same element */
+        r = leptris_xquery_eval_params_ex(q, d, e, nullptr, nullptr, 0, 0);
+        ASSERT_NE(r, nullptr);
+        EXPECT_FALSE(leptris_xpath_result_boolean(r));
+        leptris_xpath_result_free(r);
+        leptris_xquery_free(q);
         leptris_document_free(d);
     }
 }

@@ -912,6 +912,14 @@ typedef struct xpath_context {
      * only this element and its subtree, so '/' and '//' select
      * NOTHING. Borrowed; set only by the ROOTED eval flag. */
     LeptrisElement xquery_assert_root;
+
+    /* XSD 1.1 §3.12.4 CTA {test} data model (#2277): the context
+     * element IS the root node of the data model ("the root node of
+     * the instance is necessarily constructed from E"; its [parent]
+     * has no value), so fn:root answers the context element, not the
+     * document node of the scratch document carrying the copy. Set
+     * only by the CONTEXT_IS_ROOT eval flag. */
+    int xquery_context_is_root;
 } XPathContext;
 
 /* XPath operator types - From ext/leptris/xpath.h */

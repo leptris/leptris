@@ -85,7 +85,15 @@ typedef enum {
      * validated element and its subtree — '/' and '//' reach for
      * a document root the model does not contain and select
      * NOTHING (d4_3_15ii14/ii31 pin both directions). */
-    LEPTRIS_XQUERY_ASSERT_ROOTED = 4
+    LEPTRIS_XQUERY_ASSERT_ROOTED = 4,
+    /* XSD 1.1 §3.12.4 CTA {test} data model (#2277): the context
+     * element is the ROOT NODE of the data model — "the root node of
+     * the instance is necessarily constructed from E" — so fn:root
+     * answers the context element (its first ancestor-or-self without
+     * a parent) instead of the document node of the document that
+     * carries it. The caller supplies the parentless, childless copy
+     * of E as the context node. */
+    LEPTRIS_XQUERY_CONTEXT_IS_ROOT = 8
 } LeptrisXQueryEvalFlag;
 
 /* leptris_xquery_eval_params with evaluation-context flags (XSD

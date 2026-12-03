@@ -857,3 +857,45 @@ included unit's asserts now compile — per-unit evidence re-arm —
 and the nested models validate under the chameleon tns) and
 subsgroup903 (the all UPA's common-member law). Owner-decision rows
 (id001/id003/id015) and clusters 5-10 are untouched.
+
+## The saxon `full-xpath-in-CTA` family — outside the manifest (#2277)
+
+The manifest selects `testGroup version="1.1"` only. saxonMeta/
+CTA.testSet carries TWENTY groups under `version="full-xpath-in-CTA"`
+(cta0003-0007, cta0016-0028, cta9002err/903err) — the processor-
+feature variants whose schemaTest expects `valid` under
+full-xpath-in-CTA and `invalid` under restricted-xpath-in-CTA. They
+are skipped by the manifest generator (`testGroup_not_1_1`) and so
+sit OUTSIDE the 2206-row floor; the engine's posture is full XPath,
+so the `valid` branch is the oracle. Measured over the whole saxon
+CTA testSet (schemaTest + every instanceTest, 113 rows) via
+`leptris validate --xsd`: **100/113 before #2277, 101/113 after**.
+The engine's own rows for the family are explicit specs — the
+pinned-suite fixtures under saxonData/CTA in xsd11-cases, oracle =
+the suite metadata:
+
+- test_xsd11_cta_set.cpp / test_xsd11_ctatable.cpp (the #2184/#2266
+  waves: cta0001/0002, the cta900*err schema-error class).
+- test_xsd11_cta_context.cpp (#2277): cta0017's two rows — the
+  schemaTest (valid under full-xpath-in-CTA) and cta0017.v01
+  ("Valid message") — plus the §3.12.4 data-model probes and the two
+  fidelity regressions the copy's namespace handling carries
+  (cta0003 v01/n01, cta0006.v01).
+
+#2277's flip (cta0017.v01, red → green): the {test} data model is
+now materialized for EVERY test-carrying chain — the #2149 lane built
+the detached copy only when E inherited an attribute, so a test on an
+element without one ran in place and saw the real parent, children
+and siblings; and fn:root is registered (F&O 14.5), answering the
+copy under the new LEPTRIS_XQUERY_CONTEXT_IS_ROOT eval mode so
+`(. is root())` holds by construction (§3.12.4 cl. 1.2 + the Note).
+
+The 12 remaining reds, classified (none is the isolation defect):
+
+| rows | class | where it belongs |
+|---|---|---|
+| cta0021.v01, cta0024.v01 | `ends-with(base-uri(.), 'cta0021.v01.xml')` / `ends-with(static-base-uri(), 'cta0024.xsd')` — base URI of the copy / static base URI | leptris #2278 (the base-uri lane); NOT the data model |
+| cta0018.v01, cta0019.v01, cta0022.v01 | `. instance of element(*, xs:untyped)` / `@type instance of attribute(*, xs:untypedAtomic)` — SequenceTypes `element(*,T)` / `attribute(*,T)` do not parse (src-element.5 rejects the schema) | XPath parser: kind-tested SequenceTypes |
+| cta0023.v01, cta0026.v01, cta0027.v01 | the test ends in an XPath comment `(: ... :)` — the lexer takes `(:` as content after a complete expression; cta0026 ALSO needs `self::when is self::t:when` (an `is` whose RHS is a node test does not parse either) | XPath lexer/parser: trailing comments; `is` with a node-test RHS |
+| cta0006.n01, cta0006.n02, cta0007.n01 | `resolve-QName(@kind,.) = xs:QName('xs:int')` is FALSE for two equal QNames (`instance of xs:QName` is false too) — the QName VALUE comparison gap; the chain falls to the declared type and accepts | XPath engine: QName value comparison / typed QName items |
+| cta0005.n01 | the alternative element declares its own `xmlns="http://cta0002/"` — xsd_capture_ns_prolog skips the default declaration (`if (!dp || !dp[0]) continue`), so `self::message` resolves to no namespace and never matches | the §3.13.2 prolog builder (compile.c, #2184 lane) |
