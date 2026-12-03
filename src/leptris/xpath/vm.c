@@ -2862,7 +2862,9 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                     while (child) {
                         if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
                             LeptrisElement ce = (LeptrisElement)child;
-                            char* cn = (ce->name_hash == target_hash)
+                            /* #2255: elem_name_hash — the element hash
+                             * is lazy on parse-built trees. */
+                            char* cn = (elem_name_hash(ce) == target_hash)
                                 ? elem_name(ce) : NULL;
                             if (cn &&
                                 strlen(cn) == child_name_len &&

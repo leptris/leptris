@@ -380,66 +380,52 @@ static LEPTRIS_ALWAYS_INLINE void dp_scan_name_p(char** pos) {
     *pos = s;
 }
 
-/* Fused element-open name scan (#1842 slice 3): the extent walk
- * doubles as dp_split_hash_name's FNV-1a hash + last-colon finder,
- * so the name bytes are walked ONCE instead of twice (the profile's
- * name-scan + hash-split cluster, ~7% of parse). Semantics match
- * dp_split_hash_name exactly: h_since restarts at each colon (the
- * split's hash chain), h_all never resets (the hash a colon-bearing
- * name shorter than 3 bytes must keep — the guard would have skipped
- * its colon test), and `colon` is the LAST colon's offset (-1 when
- * none). Returns the scan end. */
-static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_fused(
-    char* s, uint16_t* hash_out, ptrdiff_t* colon_out, size_t* len_out) {
-    unsigned h_since = 0x811C;
-    unsigned h_all = 0x811C;
-    ptrdiff_t colon = -1;
-    size_t len = 0;
+/* Element-open name scan (#1842 slice 3 fused the second walk in;
+ * #2255 dropped the hash): the extent walk reports the LAST ':' of
+ * the name — the split point dp_split_hash_name uses (a prefixed
+ * name splits at its last colon) — so the name bytes are walked
+ * ONCE. The FNV-1a fold that rode this scan until #2255 (two
+ * dependent multiplies per name byte) is gone: elem_name_hash() is
+ * lazy, and the ablated parse measured the chain at ~4.7% of the
+ * catalog-5000 row. The caller applies the len >= 3 rule. Returns
+ * the scan end. */
+static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_lcolon(char* s,
+                                                       const char** colon_out) {
+    const char* colon = NULL;
     for (;;) {
         char c = s[0];
         if (DP_UNLIKELY(!IS_NAME_CHAR(c))) break;
         c = s[1];
         if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            h_since = ((h_since ^ (unsigned char)s[0]) * 0x0193) & 0xFFFF;
-            h_all = ((h_all ^ (unsigned char)s[0]) * 0x0193) & 0xFFFF;
-            if (s[0] == ':') { colon = len; h_since = 0x811C; }
-            len += 1;
+            if (s[0] == ':') colon = s;
             s += 1;
             break;
         }
         c = s[2];
         if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            for (int i = 0; i < 2; i++) {
-                h_since = ((h_since ^ (unsigned char)s[i]) * 0x0193) & 0xFFFF;
-                h_all = ((h_all ^ (unsigned char)s[i]) * 0x0193) & 0xFFFF;
-                if (s[i] == ':') { colon = len; h_since = 0x811C; }
-                len += 1;
-            }
+            const char* k = (s[1] == ':') ? s + 1
+                          : (s[0] == ':') ? s : NULL;
+            colon = k ? k : colon;
             s += 2;
             break;
         }
         c = s[3];
         if (DP_UNLIKELY(!IS_NAME_CHAR(c))) {
-            for (int i = 0; i < 3; i++) {
-                h_since = ((h_since ^ (unsigned char)s[i]) * 0x0193) & 0xFFFF;
-                h_all = ((h_all ^ (unsigned char)s[i]) * 0x0193) & 0xFFFF;
-                if (s[i] == ':') { colon = len; h_since = 0x811C; }
-                len += 1;
-            }
+            const char* k = (s[2] == ':') ? s + 2
+                          : (s[1] == ':') ? s + 1
+                          : (s[0] == ':') ? s : NULL;
+            colon = k ? k : colon;
             s += 3;
             break;
         }
-        for (int i = 0; i < 4; i++) {
-            h_since = ((h_since ^ (unsigned char)s[i]) * 0x0193) & 0xFFFF;
-            h_all = ((h_all ^ (unsigned char)s[i]) * 0x0193) & 0xFFFF;
-            if (s[i] == ':') { colon = len; h_since = 0x811C; }
-            len += 1;
-        }
+        const char* k = (s[3] == ':') ? s + 3
+                      : (s[2] == ':') ? s + 2
+                      : (s[1] == ':') ? s + 1
+                      : (s[0] == ':') ? s : NULL;
+        colon = k ? k : colon;
         s += 4;
     }
-    *hash_out = (uint16_t)((colon >= 0 && len < 3) ? h_all : h_since);
-    *colon_out = (colon >= 0 && len >= 3) ? colon : -1;
-    *len_out = len;
+    *colon_out = colon;
     return s;
 }
 
@@ -2632,11 +2618,18 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * AFTER dp_parse_attrs returns. */
             p.pos++; /* skip '<' */
             char* name_start = p.pos;
-            uint16_t name_hash;
-            ptrdiff_t name_colon;
-            size_t name_len;
-            p.pos = dp_scan_name_fused(p.pos, &name_hash, &name_colon,
-                                       &name_len);
+            /* #2255: the scan reports the LAST ':' (the split point
+             * of dp_split_hash_name, applied below under its
+             * name_len >= 3 rule). The FNV-1a fold that used to ride
+             * this scan is gone: name_hash keeps the carve-time 0 (the
+             * lazy sentinel) and elem_name_hash() computes on the
+             * first XPath name probe — the chain was one dependent
+             * multiply per name byte on every open tag (~4.7% of the
+             * catalog-5000 parse by ablation). */
+            const char* name_colon;
+            p.pos = dp_scan_name_lcolon(p.pos, &name_colon);
+            size_t name_len = (size_t)(p.pos - name_start);
+            if (name_len < 3) name_colon = NULL;
 
             /* No-attribute fast-out (Track D, text-shape profile
              * 2026-11-11: dp_parse_attrs was 5% of a ZERO-attr
@@ -2682,11 +2675,11 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * has finished scanning the open tag. */
             if (dp_nul(&p, name_start + name_len)) goto fail;
 
-            /* #1842 slice 3: the hash + colon split point came out
-             * of the fused name scan — the second walk is gone. */
-            elem->name_hash = name_hash;
-            if (name_colon >= 0) {
-                char* colon = name_start + name_colon;
+            /* #1842 slice 3 / #2255: the split point came out of the
+             * fused name scan — the second walk is gone; the hash is
+             * lazy (carve-time 0 stays until the first name probe). */
+            if (name_colon) {
+                char* colon = (char*)name_colon;
                 *colon = '\0';
                 leptris_elem_set_prefix(elem, name_start, p.pool);
                 elem_set_name(elem, colon + 1);

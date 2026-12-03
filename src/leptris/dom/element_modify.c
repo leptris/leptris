@@ -346,8 +346,9 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
                 elem->header.flags |= LEPTRIS_NAMEBP_FLAG;
                 elem_set_name_doc(elem, name_copy, doc);
                 /* The fused pass already hashed these exact bytes —
-                 * the recompute pass is gone (#2132 append-uniq). */
-                elem->name_hash = scan_hash;
+                 * the recompute pass is gone (#2132 append-uniq).
+                 * #2255: 0 is the lazy-hash sentinel, never stored. */
+                elem->name_hash = scan_hash ? scan_hash : 1;
                 elem->name_len = (name_len > 254) ? 0xFF : (uint8_t)name_len;
                 /* Round 20 contract: create registers every new element
                  * so pre-attach ops (set_root validation, get_document
