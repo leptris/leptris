@@ -539,23 +539,24 @@ static inline unsigned dp_edge_idx(unsigned t) {
     return t <= 4u ? t : (t == 10u ? 5u : 6u);
 }
 
-/* Wire child into parent's child chain. Uses compile-time offset
- * tables for branchless type dispatch — no switch, no branch predict.
- * Edge encoding goes through leptris_compact_int32_encode_inline
- * (compact.h): #450 guarantees parse-created nodes live in the
- * combined arena-backed block, so the delta is a plain inlined
- * subtraction; documents beyond the 2 GiB window take the shared
- * encoder's overflow-table path. */
-static inline void dp_wire_child(DParser* p, LeptrisElement parent,
-                                  LeptrisNode* child) {
-    unsigned ti = dp_edge_idx((unsigned)child->type);
-    if (ti < 6) {
-        int32_t* par_field =
-            (int32_t*)((char*)child + dp_par_off[ti]);
+/* Typed wire (#2255 catalog row): every classic-lane call site knows
+ * its child's static type, so the parent-edge offset and the
+ * element-ness are compile-time constants there — the child-side
+ * type load, dp_edge_idx and the offset-table load leave the per-node
+ * path. Only the PREVIOUS sibling's type is dynamic (text or element
+ * alternating in mixed content), so that one table lookup stays.
+ * par_off == (size_t)-1 means "no parent edge" (a type outside the
+ * six edge-bearing kinds; the dynamic wrapper maps it). */
+static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(DParser* p,
+                                                LeptrisElement parent,
+                                                LeptrisNode* child,
+                                                size_t par_off,
+                                                int is_elem) {
+    if (par_off != (size_t)-1) {
+        int32_t* par_field = (int32_t*)((char*)child + par_off);
         *par_field = leptris_compact_int32_encode_inline(
             child, parent, par_field);
     }
-
     LeptrisNode* prev_last = p->last_child_stack[p->depth - 1];
     if (prev_last) {
         unsigned pi = dp_edge_idx((unsigned)prev_last->type);
@@ -573,10 +574,42 @@ static inline void dp_wire_child(DParser* p, LeptrisElement parent,
             parent, child, &parent->first_child_off);
     }
     p->last_child_stack[p->depth - 1] = child;
+    if (is_elem) parent->child_count++;
+}
 
-    if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
-        parent->child_count++;
-    }
+/* Wire child into parent's child chain. Uses compile-time offset
+ * tables for branchless type dispatch — no switch, no branch predict.
+ * Edge encoding goes through leptris_compact_int32_encode_inline
+ * (compact.h): #450 guarantees parse-created nodes live in the
+ * combined arena-backed block, so the delta is a plain inlined
+ * subtraction; documents beyond the 2 GiB window take the shared
+ * encoder's overflow-table path. */
+static inline void dp_wire_child(DParser* p, LeptrisElement parent,
+                                  LeptrisNode* child) {
+    unsigned ti = dp_edge_idx((unsigned)child->type);
+    dp_wire_typed(p, parent, child,
+                  ti < 6 ? dp_par_off[ti] : (size_t)-1,
+                  ti == 0);
+}
+/* Typed faces for the classic-lane call sites (#2255): the offset and
+ * the element flag fold to constants at each site. */
+static LEPTRIS_ALWAYS_INLINE void dp_wire_elem(DParser* p,
+                                               LeptrisElement parent,
+                                               LeptrisElement child) {
+    dp_wire_typed(p, parent, (LeptrisNode*)child,
+                  offsetof(struct leptris_element, parent_off), 1);
+}
+static LEPTRIS_ALWAYS_INLINE void dp_wire_text(DParser* p,
+                                               LeptrisElement parent,
+                                               LeptrisTextNode* child) {
+    dp_wire_typed(p, parent, (LeptrisNode*)child,
+                  offsetof(LeptrisTextNode, parent_off), 0);
+}
+static LEPTRIS_ALWAYS_INLINE void dp_wire_cpi(DParser* p,
+                                              LeptrisElement parent,
+                                              LeptrisNode* child,
+                                              size_t par_off) {
+    dp_wire_typed(p, parent, child, par_off, 0);
 }
 
 /* Append a node to the document-child chain (issue #580). The first
@@ -2323,8 +2356,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                     wtn->base.line = ho_line_offsets_ok
                         ? (uint32_t)(text_start - p.buf) + 1u : 0u;
                     if (!wtn->base.frozen) wtn->base.frozen = 1;
-                    dp_wire_child(&p, p.open_stack[p.depth - 1],
-                                  (LeptrisNode*)wtn);
+                    dp_wire_text(&p, p.open_stack[p.depth - 1],
+                                   wtn);
                     p.pos = q;
                     continue;
                 }
@@ -2504,8 +2537,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                     }
                     rt->base.line = text_off;
                     if (!rt->base.frozen) rt->base.frozen = 1;
-                    dp_wire_child(&p, p.open_stack[p.depth - 1],
-                                  (LeptrisNode*)rt);
+                    dp_wire_text(&p, p.open_stack[p.depth - 1],
+                                   rt);
                 }
                 continue;
             }
@@ -2552,7 +2585,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             if (!tn) goto fail;
             tn->base.line = text_off;
             if (!tn->base.frozen) tn->base.frozen = 1;
-            dp_wire_child(&p, p.open_stack[p.depth - 1], (LeptrisNode*)tn);
+            dp_wire_text(&p, p.open_stack[p.depth - 1], tn);
             continue;
         }
 
@@ -2695,7 +2728,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
 
             /* Wire into parent. */
             if (p.depth > 0) {
-                dp_wire_child(&p, p.open_stack[p.depth - 1], (LeptrisNode*)elem);
+                dp_wire_elem(&p, p.open_stack[p.depth - 1], elem);
             } else {
                 if (p.root) goto fail; /* multiple top-level elements */
                 p.root = elem;
@@ -2898,7 +2931,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                 cn->base.line = markup_off;
                 cn->base.frozen = 1;  /* at creation — TODO 187 */
                 if (p.depth > 0) {
-                    dp_wire_child(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cn);
+                    dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cn,
+                                   offsetof(LeptrisCommentNode, parent_off));
                 } else {
                     /* Doc-level comment: a tree child of the document
                      * node (#580) — the carved node chains directly,
@@ -2939,7 +2973,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                 cd->base.line = markup_off;
                 cd->base.frozen = 1;  /* at creation — TODO 187 */
                 if (p.depth > 0) {
-                    dp_wire_child(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cd);
+                    dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cd,
+                                   offsetof(LeptrisCDATANode, parent_off));
                 }
                 p.pos += 3;
             } else {
@@ -3053,7 +3088,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             pi->base.line = pi_off;
             pi->base.frozen = 1;  /* at creation — TODO 187 */
             if (p.depth > 0) {
-                dp_wire_child(&p, p.open_stack[p.depth - 1], (LeptrisNode*)pi);
+                dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)pi,
+                                   offsetof(LeptrisPINode, parent_off));
             } else {
                 /* Doc-level PI: a tree child of the document node
                  * (#580) — the carved node chains directly. */
