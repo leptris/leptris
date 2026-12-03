@@ -345,6 +345,54 @@ static char* emit_escaped_inline(char* out, const char* content,
  * Ordinary-character RUNS are bulk-appended (one capacity check +
  * one memcpy per run) instead of per-character appends — the
  * per-byte path was the serializer's dominant cost (TODO 194). */
+
+/* Compact-mode text emission straight into a caller-reserved span
+ * (#2279): serialize_text_internal's exact semantics — & < > escaped,
+ * every other byte raw (quotes, apostrophes, \r and controls included;
+ * the compact text path never numeric-escapes) — without the vtable
+ * dispatch, the content accessor call, and one reservation + memcpy per
+ * run. The canonical users document spends a third of its serialize
+ * time on 12002 whitespace-only text nodes of 2-6 bytes, where the
+ * calls cost more than the bytes do. Short spans scan and copy in one
+ * pass; long ones keep the scan + memcpy split (the copy vectorizes
+ * there). Reservation: 5 bytes per input byte (&amp;) + the NUL. */
+#define SER_TEXT_FUSED_MAX 32
+
+static inline char* emit_text_run_inline(char* out, const char* s,
+                                         size_t len) {
+    size_t i = 0;
+    if (len <= SER_TEXT_FUSED_MAX) {
+        while (i < len) {
+            char c = s[i++];
+            if (!(leptris_escape_table[(unsigned char)c] & 1)) {
+                *out++ = c;
+                continue;
+            }
+            if (c == '&') { memcpy(out, "&amp;", 5); out += 5; }
+            else if (c == '<') { memcpy(out, "&lt;", 4); out += 4; }
+            else { memcpy(out, "&gt;", 4); out += 4; }
+        }
+        return out;
+    }
+    while (i < len) {
+        size_t run = i;
+        while (run < len &&
+               !(leptris_escape_table[(unsigned char)s[run]] & 1)) {
+            run++;
+        }
+        if (run > i) {
+            memcpy(out, &s[i], run - i);
+            out += run - i;
+            i = run;
+            if (i >= len) break;
+        }
+        if (s[i] == '&') { memcpy(out, "&amp;", 5); out += 5; }
+        else if (s[i] == '<') { memcpy(out, "&lt;", 4); out += 4; }
+        else { memcpy(out, "&gt;", 4); out += 4; }
+        i++;
+    }
+    return out;
+}
 /* ============================================================================
  * Node Serialization Functions
  * ============================================================================ */
@@ -1039,6 +1087,34 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
     int trailing_text_nl = 0;
     for (;;) {
         if (cur->type != LEPTRIS_NODE_TYPE_ELEMENT) {
+            /* Compact-mode text fast path (#2279): with no formatter
+             * (indent_spaces == 0), no html method and no
+             * cdata-section-elements, every branch below for a
+             * non-raw TEXT node falls through to
+             * serialize_node_internal -> serialize_text_internal. Emit
+             * from one reservation instead (cd_open frames cannot
+             * exist without cdata_count — ser_frame_cd_append is only
+             * reached from the cdata_parent branch). The allocation-
+             * failure guard keeps the direct writes inside the
+             * reservation: buffer_ensure_capacity only grows. */
+            if (cur->type == LEPTRIS_NODE_TYPE_TEXT &&
+                buf->indent_spaces == 0 && !buf->html_method &&
+                buf->cdata_count == 0 &&
+                !((LeptrisTextNode*)cur)->base.raw) {
+                LeptrisTextNode* tn = (LeptrisTextNode*)cur;
+                const char* tc = leptris_textnode_content(tn);
+                size_t tl = tc ? tn->content_len : 0;
+                if (tc && tl) {
+                    buffer_ensure_capacity(buf, 5 * tl + 1);
+                    if (!buf->alloc_failed) {
+                        char* q = buf->data + buf->size;
+                        q = emit_text_run_inline(q, tc, tl);
+                        buf->size = (size_t)(q - buf->data);
+                        buf->data[buf->size] = '\0';
+                    }
+                }
+                goto advance;
+            }
             /* #534 companion: in pretty mode the formatter owns the
              * whitespace between elements of a NON-mixed parent —
              * the source's ws-only text nodes are dropped and
