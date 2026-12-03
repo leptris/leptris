@@ -20,6 +20,7 @@
 #include "cdata.h"
 #include "pi.h"
 #include "entity_ref.h"
+#include "document_node.h"
 #include "mut_recycle.h"
 #include "name_intern.h"
 #include <stdio.h>
@@ -475,6 +476,11 @@ struct leptris_document* leptris_leaf_owner_doc(LeptrisNode* n) {
             return ((LeptrisCommentNode*)n)->owner_doc;
         case LEPTRIS_NODE_TYPE_PI:
             return ((LeptrisPINode*)n)->owner_doc;
+        case LEPTRIS_NODE_TYPE_DOCUMENT:
+            /* #2278: the XPath document node carries its document
+             * right after the base header (document_node.h) — "/" and
+             * "//" results resolve to it for base-uri()/document-uri(). */
+            return ((LeptrisDocumentNode*)n)->doc;
         default:
             return NULL;
     }

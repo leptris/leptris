@@ -26,6 +26,7 @@
  * is the sole parser. */
 #include "common/entities.h"
 #include "common/port.h"
+#include "common/uri_base.h"
 #include "leptris/flat/direct_parse.h"
 #include "leptris/memory/pool.h"
 #include "leptris/dom/root_doc_map.h"
@@ -868,6 +869,18 @@ LEPTRIS_API LeptrisDocument leptris_parse_file(const char* filepath, LeptrisStat
     /* Free the buffer (document makes its own copies) */
     LEPTRIS_FREE(buffer);
 
+    /* #2278: the document's URI — the path it was loaded from,
+     * resolved absolute and lexically normalized (the name it was
+     * loaded under; no symlink chase). fn:base-uri()/fn:document-
+     * uri()/fn:static-base-uri() answer from it. A path that
+     * cannot be resolved leaves the document URI-less — never a
+     * parse failure. */
+    if (doc) {
+        char uri[8192];
+        if (leptris_uri_from_path(filepath, uri, sizeof(uri)) == 0)
+            leptris_document_set_uri(doc, uri);
+    }
+
     return doc;
 }
 
@@ -956,6 +969,9 @@ LEPTRIS_API void leptris_document_free(struct leptris_document* doc) {
     if (doc->xml_version) {
         LEPTRIS_FREE(doc->xml_version);
     }
+
+    /* #2278: the document URI (leptris_parse_file / set_uri). */
+    LEPTRIS_FREE(doc->doc_uri);
 
     /* Free DOCTYPE if present */
     if (doc->doctype) {

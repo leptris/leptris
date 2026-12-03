@@ -11,6 +11,7 @@
 
 #include "../../include/leptris.h"
 #include "../common/port.h" /* strndup shim for MSVC's CRT */
+#include "../common/uri_base.h" /* #2278: schema document URIs */
 #include "xsd_internal.h"
 #include "xsd_internal.h"
 #include "../dom/element.h" /* attribute walk for the clause checks */
@@ -295,8 +296,11 @@ static XsdCm* xsd_capture_any(struct leptris_xsd_schema* s,
 static char* xsd_capture_unit_tns(struct leptris_xsd_schema* s,
                                   LeptrisElement e);
 static char* xsd_capture_ns_prolog(struct leptris_xsd_schema* s,
-                                   LeptrisElement e,
-                                   const char* base_dir);
+                                   LeptrisElement e);
+/* #2278: a schema document's location as its document URI — the
+ * host elements' base URI for every XPath {test} captured from it
+ * (resolved absolute; a string compile carries none). */
+static void xsd_stamp_doc_uri(LeptrisDocument doc, const char* path);
 static char* xsd_ic_default_ns(LeptrisElement host);
 static void xsd_cta_scan_cast_targets(struct leptris_xsd_schema* s,
                                       XsdAlternative* a,
@@ -1000,11 +1004,13 @@ static XsdSimple* xsd_capture_simple(LeptrisElement st) {
                             (XsdAssertionFacet*)calloc(1, sizeof(*af));
                         if (af) {
                             af->test = xsd_strdup(test);
-                            /* §3.13.2: the facet's bindings ride
-                             * the schema document too — the base
-                             * URI rides the validator-side wrap
-                             * (this capture has no schema) */
-                            af->ns_prolog = xsd_capture_ns_prolog(NULL, fe, NULL);
+                            /* §3.13.2: the facet's bindings — and
+                             * since #2278 its static base URI — ride
+                             * the schema document's host element
+                             * (xsd_capture_ns_prolog reads the
+                             * document URI; no schema handle
+                             * needed) */
+                            af->ns_prolog = xsd_capture_ns_prolog(NULL, fe);
                             if (!simple->assertions) {
                                 simple->assertions = af;
                             } else {
@@ -6921,6 +6927,9 @@ static LeptrisXsdSchema xsd_compile_impl(const char* xsd_text,
         xsd_set_error(s, "schema document is not well-formed XML");
         goto fail;
     }
+    /* #2278: the entry document's URI — the file it was compiled
+     * from (a string compile carries none). */
+    xsd_stamp_doc_uri(doc, self_path);
 
     LeptrisElement root = leptris_document_root(doc);
     if (!root) {
@@ -8867,6 +8876,11 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                     LeptrisDocument sub =
                         leptris_parse_string(text, flen, NULL);
                     if (sub) {
+                        /* #2278: the sub-document's resolved location
+                         * is its URI — the base of every XPath {test}
+                         * captured from it (a test in an included
+                         * document anchors THERE, not at the entry) */
+                        xsd_stamp_doc_uri(sub, canon);
                         LeptrisElement subroot =
                             leptris_document_root(sub);
                         const char* tns =
@@ -9991,7 +10005,7 @@ static XsdAlternative* xsd_capture_alternatives(
              * compiled form carries the prolog (cta0002: the
              * instance binds the namespace with a DIFFERENT
              * prefix; the test must still see the schema's). */
-            a->ns_prolog = xsd_capture_ns_prolog(s, e, s->base_dir);
+            a->ns_prolog = xsd_capture_ns_prolog(s, e);
             {
                 size_t pl = a->ns_prolog ? strlen(a->ns_prolog) : 0;
                 size_t tl = strlen(test);
@@ -10378,7 +10392,7 @@ static XsdAssert* xsd_capture_assert(struct leptris_xsd_schema* s,
     /* #2154 (§3.13.2): the bindings the test's prefixes and
      * unprefixed names resolve under, captured at the assert
      * element */
-    a->ns_prolog = xsd_capture_ns_prolog(s, e, s->base_dir);
+    a->ns_prolog = xsd_capture_ns_prolog(s, e);
     /* #2184 (d4_3_15si04): the SAME bindings as prefix→uri pairs
      * for the static function-resolution sweep — including the XML
      * vocabulary's own prefix, which the prolog omits (it must
@@ -12078,8 +12092,7 @@ static char* xsd_capture_unit_tns(struct leptris_xsd_schema* s,
  * SCOPE participate — the schema's unrelated declarations never
  * leak; the xmlns DEFAULT is xpathDefaultNamespace's channel. */
 static char* xsd_capture_ns_prolog(struct leptris_xsd_schema* s,
-                                   LeptrisElement e,
-                                   const char* base_dir) {
+                                   LeptrisElement e) {
     struct { const char* pfx; const char* uri; } seen[16];
     int nseen = 0;
     for (LeptrisElement up = e; up; up = leptris_element_parent(up)) {
@@ -12130,25 +12143,35 @@ static char* xsd_capture_ns_prolog(struct leptris_xsd_schema* s,
         else
             defns = xdn;
     }
-    /* #2183: the test's static base URI — fn:doc inside an assert
-     * test resolves its relative URIs against the SCHEMA
-     * document's directory (assert011), delivered as
-     * `declare base-uri`. A path carrying a double quote is
-     * skipped (no escaping channel in the prolog). */
-    int have_base = base_dir && base_dir[0] &&
-                    !strchr(base_dir, '"');
+    /* #2183/#2278: the test's static base URI — the HOST ELEMENT's
+     * base URI (XSD 1.1 §3.13.4.1: the {test}'s base URI is "the
+     * [base URI] of the host element"): the schema document's URI
+     * (stamped at compile — the entry document from its path, each
+     * include/import/override sub-document from its resolved
+     * location) resolved through the host's xml:base chain. It
+     * rides the compiled prolog as `declare base-uri`, so
+     * fn:static-base-uri() answers it (cta0024) and fn:doc's
+     * relative URIs resolve against it (assert011 — RFC 3986
+     * resolution against a document URI yields its directory). A
+     * URI carrying a double quote is skipped (no escaping channel
+     * in the prolog); a string-compiled schema has none. */
+    char* host_base = leptris_node_base_uri((LeptrisNodeRef)e);
+    int have_base = host_base && host_base[0] &&
+                    !strchr(host_base, '"');
     if (nseen == 0 && !defns && !have_base) {
         free(unit_tns);
+        free(host_base);
         return NULL;
     }
     size_t cap = 64;
     for (int k = 0; k < nseen; k++)
         cap += strlen(seen[k].pfx) + strlen(seen[k].uri) + 32;
     if (defns) cap += strlen(defns) + 48;
-    if (have_base) cap += strlen(base_dir) + 48;
+    if (have_base) cap += strlen(host_base) + 48;
     char* out = (char*)malloc(cap);
     if (!out) {
         free(unit_tns);
+        free(host_base);
         return NULL;
     }
     size_t o = 0;
@@ -12169,12 +12192,24 @@ static char* xsd_capture_ns_prolog(struct leptris_xsd_schema* s,
     }
     if (have_base) {
         int w = snprintf(out + o, cap - o,
-                         "declare base-uri \"%s/\";", base_dir);
+                         "declare base-uri \"%s\";", host_base);
         if (w > 0 && (size_t)w < cap - o) o += (size_t)w;
     }
+    free(host_base);
     out[o] = 0;
     free(unit_tns);
     return o ? out : (free(out), NULL);
+}
+
+/* #2278: a schema document's location as its document URI — resolved
+ * absolute, so an XPath {test} captured from it answers
+ * fn:static-base-uri() with the document's own name regardless of
+ * the compile-time working directory. */
+static void xsd_stamp_doc_uri(LeptrisDocument doc, const char* path) {
+    if (!doc || !path || !*path) return;
+    char uri[8192];
+    if (leptris_uri_from_path(path, uri, sizeof(uri)) == 0)
+        leptris_document_set_uri(doc, uri);
 }
 
 /* ---- #2184: the attribute wildcard negative sets ------------------
@@ -14144,6 +14179,10 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
             s->target_ns = xsd_strdup(doc_tns);
             char canon[4096];
             xsd_path_normalize(path, canon, sizeof(canon));
+            /* #2278: the member's resolved location is its document
+             * URI (the set face stamps per member — same as the file
+             * face's entry document). */
+            xsd_stamp_doc_uri(doc, canon);
             /* An earlier member's import may have captured this
              * document already (order [importer, imported]) — the
              * visited check keeps each unit to one capture. */

@@ -466,3 +466,40 @@ TEST(PublicSurface, VersionedXPathEval) {
     EXPECT_NE(st2, LEPTRIS_OK);
     leptris_document_free(d);
 }
+
+/* ---- document URI (#2278): leptris_document_uri / _set_uri ---- */
+
+TEST(PublicSurface, DocumentUriContracts) {
+    /* a string parse carries none; a NULL document answers none */
+    LeptrisDocument d = parse_doc();
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_document_uri(nullptr), nullptr);
+    EXPECT_EQ(leptris_document_uri(d), nullptr);
+
+    /* NULL document is rejected (the status surface's NULL_ARG path) */
+    EXPECT_EQ(leptris_document_set_uri(nullptr, "x"), LEPTRIS_ERROR_NULL_ARG);
+
+    /* the string is copied (document-owned) and survives the
+     * caller's buffer; the XPath surface answers it */
+    char url[] = "http://example.org/d.xml";
+    ASSERT_EQ(leptris_document_set_uri(d, url), LEPTRIS_OK);
+    url[0] = 'X';
+    EXPECT_STREQ(leptris_document_uri(d), "http://example.org/d.xml");
+    {
+        LeptrisXPathResult r = leptris_xpath_eval(d, nullptr, "base-uri(/)");
+        ASSERT_NE(r, nullptr);
+        char* s = leptris_xpath_result_string(r);
+        ASSERT_NE(s, nullptr);
+        EXPECT_STREQ(s, "http://example.org/d.xml");
+        leptris_free_string(s);
+        leptris_xpath_result_free(r);
+    }
+
+    /* an empty string clears like NULL — back to URI-less */
+    ASSERT_EQ(leptris_document_set_uri(d, ""), LEPTRIS_OK);
+    EXPECT_EQ(leptris_document_uri(d), nullptr);
+    ASSERT_EQ(leptris_document_set_uri(d, "y"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_uri(d, nullptr), LEPTRIS_OK);
+    EXPECT_EQ(leptris_document_uri(d), nullptr);
+    leptris_document_free(d);
+}

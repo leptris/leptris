@@ -238,6 +238,37 @@ LEPTRIS_API LeptrisStatus leptris_document_set_standalone(
     return LEPTRIS_OK;
 }
 
+/* ---- #2278: the document URI ------------------------------------------
+ * leptris_parse_file stamps the resolved path; an in-memory parse
+ * carries none until the caller supplies one (the xmlReadMemory url
+ * / Nokogiri Document.parse(string, url) shape). The string is the
+ * root of every base-uri()/document-uri() answer — see
+ * common/uri_base.c and dom/leptris_node_base_uri. */
+LEPTRIS_API const char* leptris_document_uri(LeptrisDocument doc) {
+    return doc ? doc->doc_uri : NULL;
+}
+
+/* document_free releases doc_uri with LEPTRIS_FREE (malloc), so the
+ * setter malloc-copies and releases any prior value. NULL or an
+ * empty string CLEARS the URI (the document goes back to
+ * URI-less, as a string parse starts). */
+LEPTRIS_API LeptrisStatus leptris_document_set_uri(
+    LeptrisDocument doc, const char* uri) {
+    if (!doc) return LEPTRIS_ERROR_NULL_ARG;
+    if (!uri || !*uri) {
+        if (doc->doc_uri) {
+            leptris_free(doc->doc_uri);
+            doc->doc_uri = NULL;
+        }
+        return LEPTRIS_OK;
+    }
+    char* copy = leptris_strdup(uri);
+    if (!copy) return LEPTRIS_ERROR_MEMORY;
+    if (doc->doc_uri) leptris_free(doc->doc_uri);
+    doc->doc_uri = copy;
+    return LEPTRIS_OK;
+}
+
 /* #1229: the remove-half — back to as-if-the-input-had-none. The
  * setters' malloc'd strings are released here (document_free checks
  * for NULL), and the standalone marker returns to unset. */

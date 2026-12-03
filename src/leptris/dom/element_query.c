@@ -29,6 +29,7 @@ struct leptris_namespace* leptris_namespace_new_pooled(const char* prefix,
 #include "../common/string_view.h"
 #include "../common/entities.h"
 #include "../common/port.h"
+#include "../common/uri_base.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -1998,4 +1999,53 @@ LEPTRIS_API int leptris_node_name_compare(uintptr_t node_addr,
     if (rc != 0) return rc < 0 ? -1 : 1;
     if (node_len == len) return 0;
     return node_len < len ? -1 : 1;
+}
+
+/* ---- #2278: the base URI of a node (XML Base / F&O §2.5) --------------
+ *
+ * The document URI is the root of the answer; every element between
+ * the root and the node contributes its xml:base, each merged over
+ * the base inherited from above (an absolute value replaces, a
+ * relative one resolves — RFC 3986 §5.2 via leptris_uri_merge). A
+ * document node answers the document URI directly; text/comment/PI
+ * nodes ride their parent's base (XDM: their base-uri property is
+ * the parent's).
+ *
+ * Returns a malloc'd string (free()), "" when the document carries
+ * no URI and no xml:base applies; NULL only on allocation failure. */
+char* leptris_node_base_uri(LeptrisNodeRef nd) {
+    if (!nd) return leptris_strdup("");
+    struct leptris_document* doc = leptris_element_get_document((LeptrisElement)nd);
+    const char* doc_uri = doc ? leptris_document_uri(doc) : NULL;
+    /* the chain root-first: count, fill bottom-up, walk top-down */
+    size_t depth = 0;
+    for (LeptrisNodeRef c = nd; c; c = (LeptrisNodeRef)leptris_node_parent(c))
+        depth++;
+    LeptrisNodeRef* chain = (LeptrisNodeRef*)malloc(depth * sizeof(*chain));
+    if (!chain) return NULL;
+    size_t i = depth;
+    for (LeptrisNodeRef c = nd; c; c = (LeptrisNodeRef)leptris_node_parent(c))
+        chain[--i] = c;
+    char base[8192];
+    snprintf(base, sizeof(base), "%s", doc_uri ? doc_uri : "");
+    int failed = 0;
+    for (size_t k = 0; k < depth && !failed; k++) {
+        if (leptris_node_get_type(chain[k]) != LEPTRIS_NODE_TYPE_ELEMENT)
+            continue;
+        const char* xb = leptris_element_attribute((LeptrisElement)chain[k],
+                                                   "xml:base");
+        if (!xb || !*xb) continue;
+        if (leptris_uri_is_absolute(xb) || !base[0]) {
+            snprintf(base, sizeof(base), "%s", xb);
+            continue;
+        }
+        char merged[8192];
+        if (leptris_uri_merge(base, xb, merged, sizeof(merged)) != 0)
+            failed = 1;
+        else
+            snprintf(base, sizeof(base), "%s", merged);
+    }
+    free(chain);
+    if (failed) return NULL;
+    return leptris_strdup(base);
 }
