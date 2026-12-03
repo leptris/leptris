@@ -499,6 +499,30 @@ static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_colon(char* s,
     return s;
 }
 
+/* #2255 catalog row: 16-byte SWAR probe for the next '<'. Four
+ * independent 32-bit loads; the classic exact haszero identity on
+ * `w ^ '<'` yields one high bit per '<' byte (no false positives —
+ * the bytes above 0x80 the subtraction can set are masked by ~x).
+ * Returns the byte offset of the first '<' within [s, s+16), or -1
+ * when none. The caller guarantees the 16 bytes are readable (the
+ * parse scratch's zeroed slack; NUL is not '<'). */
+static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s) {
+    uint32_t w[4];
+    memcpy(w, s, sizeof(w));
+    for (int i = 0; i < 4; i++) {
+        uint32_t x = w[i] ^ 0x3C3C3C3Cu;
+        uint32_t m = (x - 0x01010101u) & ~x & 0x80808080u;
+        if (m) {
+            int b = LEPTRIS_CTZ(m) >> 3;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            b = 3 - b;   /* byte 0 of the word is its high byte */
+#endif
+            return (ptrdiff_t)(i * 4 + b);
+        }
+    }
+    return -1;
+}
+
 /* Compile-time offset tables for next_sibling and parent_off
  * across all node types. Eliminates the type-dispatched switch in
  * dp_wire_child — one array lookup + one store replaces 5-way branch.
@@ -2337,20 +2361,36 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * CR-bearing runs take the pool-copy collapse, CR-free
              * runs (the norm) keep the zero-copy carve. */
             int has_cr = 0;
-            {
-                int saw_amp = 0, saw_cr = 0;
-                ptrdiff_t t_off =
-                    pristine_text
-                        ? leptris_text_scan_run_pristine(
-                              p.pos, (size_t)(p.end - p.pos), '<',
-                              &saw_amp, &saw_cr)
-                        : leptris_text_scan_run(
-                              p.pos, (size_t)(p.end - p.pos), '<', '&',
-                              '\r', &saw_amp, &saw_cr);
-                lt = (t_off >= 0) ? (char*)(p.pos + t_off) : NULL;
-                has_amp |= saw_amp;
-                has_cr |= saw_cr;
+            int saw_amp = 0, saw_cr = 0;
+            ptrdiff_t t_off;
+            if (pristine_text) {
+                /* #2255 catalog row: the census proved this document
+                 * free of '&' and tab/LF/CR, so the run scan only
+                 * looks for '<' — and the dispatched SIMD call (wrapper
+                 * + indirect call + 16-byte block + scalar tail) was
+                 * ~7% of the parse for runs of 5-10 bytes. The 16-byte
+                 * SWAR probe answers those inline: four independent
+                 * loads, no branch until the hit test. Runs that reach
+                 * past the probe take the dispatched scan unchanged
+                 * (it rescans from p.pos; the probe read nothing it
+                 * owns). The zeroed slack after the sentinel makes the
+                 * 16-byte read safe for any p.pos < p.end (NUL is not
+                 * '<'); probe_slack states that contract. */
+                t_off = -1;
+                if (p.probe_slack) t_off = dp_find_lt16(p.pos);
+                if (t_off < 0) {
+                    t_off = leptris_text_scan_run_pristine(
+                        p.pos, (size_t)(p.end - p.pos), '<',
+                        &saw_amp, &saw_cr);
+                }
+            } else {
+                t_off = leptris_text_scan_run(
+                    p.pos, (size_t)(p.end - p.pos), '<', '&',
+                    '\r', &saw_amp, &saw_cr);
             }
+            lt = (t_off >= 0) ? (char*)(p.pos + t_off) : NULL;
+            has_amp |= saw_amp;
+            has_cr |= saw_cr;
             /* leptris#1748: a '<' that opens no markup construct
              * ('!', '?', '/', name-start) is unescaped text. Strict
              * keeps failing at it; RECOVER records a diagnostic and
@@ -2358,7 +2398,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * XML_PARSE_RECOVER semantics) — previously this class
              * aborted to the empty-document fallback with NO tree
              * and NO diagnostic (the silent corruption canon hit). */
-            while (lt && lt + 1 < p.end && p.recover) {
+            while (lt && lt + 1 < p.end && ho_recover) {
                 char nx = lt[1];
                 if (nx == '!' || nx == '?' || nx == '/' ||
                     IS_NAME_START(nx))
