@@ -1156,7 +1156,9 @@ static LEPTRIS_ALWAYS_INLINE int dp_split_hash_name(DParser* p,
         h ^= (unsigned char)*c;
         h *= 0x0193;
     }
-    elem->name_hash = h;
+    /* Eager on this lane (the IL build has the name in hand); 0 is
+     * the lazy-hash sentinel (#2255), never stored. */
+    elem->name_hash = h ? h : 1;
     if (colon) {
         *colon = '\0';
         leptris_elem_set_prefix(elem, name_start, pool);
