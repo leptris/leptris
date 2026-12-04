@@ -799,6 +799,175 @@ TEST(MutationSetAttrWordWindow, PageBoundaryStringsTakeTheBytePath) {
 #endif /* !_WIN32 */
 
 // ---------------------------------------------------------------------------
+// The endian law of the word <-> string boundary (leptris-ruby#699).
+//
+// leptris_cstr_word8 packs a string LOGICALLY — byte i occupies bits
+// [8i, 8i+8) — but the memory image of a word is the host's own, so a
+// raw memcpy between the two is string order only on little-endian.
+// On the genuinely-emulated s390x leg, mutation-created attribute
+// values read back empty and the serializer truncated at the attribute
+// ("<r><book ", "<made "). The helpers take the dialect as an explicit
+// parameter so BOTH orders are provable on one machine: the spec drives
+// the big-endian dialect here, and the s390x CI leg witnesses the
+// engine's actual store sites through it.
+// ---------------------------------------------------------------------------
+
+// Build the logical word the way the scan does (byte i -> bits [8i,
+// 8i+8)); the shifts make this endian-agnostic by construction.
+static uint64_t word8_pack(const char* s) {
+    uint64_t w = 0;
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++) w |= (uint64_t)(unsigned char)s[i] << (8 * i);
+    return w;
+}
+
+TEST(MutationSetAttrWordWindow, WordStoreLoadAreEndianCorrectBothDialects) {
+    /* Every string the word form can carry (the NUL is inside the
+     * scan). Two properties pin the conversion, and neither depends on
+     * the host running the test:
+     *
+     *   1. The two dialects' memory images are byte-reversals of each
+     *      other — the dialect selection is real, not a no-op.
+     *   2. Each dialect's store/load pair inverts exactly.
+     *
+     * The HOST dialect must additionally emit the string's bytes in
+     * string order (that is the whole contract; it fails on a
+     * big-endian host whose store reverses the word — the #699
+     * symptom). A foreign dialect's image is intentionally NOT string
+     * order on this host: it is what that host's memcpy would produce.
+     */
+    for (size_t len = 0; len <= 7; len++) {
+        char s[8];
+        for (size_t i = 0; i < len; i++) s[i] = (char)('a' + (char)(i * 7 % 26));
+        s[len] = '\0';
+        uint64_t w = word8_pack(s);
+
+        char le[8] = {0}, be[8] = {0};
+        leptris_word8_store_order(le, w, 0);
+        leptris_word8_store_order(be, w, 1);
+
+        /* Property 1: the dialect is real — image_1 is the byte
+         * reversal of image_0. */
+        uint64_t rev = LEPTRIS_BSWAP64(w);
+        char revbe[8];
+        memcpy(revbe, &rev, 8);
+        EXPECT_EQ(memcmp(be, revbe, 8), 0) << "len " << len << " (BE image)";
+        if (memcmp(revbe, &w, 8) != 0) {
+            EXPECT_NE(memcmp(le, be, 8), 0) << "len " << len << " (dialect)";
+        }
+
+        /* Property 2: both directions invert in both dialects. */
+        EXPECT_EQ(leptris_word8_load_order(le, 0), w) << "len " << len << " (LE load)";
+        EXPECT_EQ(leptris_word8_load_order(be, 1), w) << "len " << len << " (BE load)";
+
+        /* The host contract: the host dialect emits string order and
+         * the host pair round-trips. */
+        char want[8] = {0};
+        memcpy(want, s, len);
+        char host[8] = {0};
+        leptris_word8_store(host, w);
+        EXPECT_EQ(memcmp(host, want, 8), 0) << "len " << len << " (host order)";
+        EXPECT_EQ(memcmp(host, LEPTRIS_HOST_BIG_ENDIAN ? be : le, 8), 0)
+            << "len " << len << " (host dialect)";
+        EXPECT_EQ(leptris_word8_load(host), w) << "len " << len << " (host load)";
+    }
+
+    /* Arbitrary words (high-bit bytes included) round-trip too — the
+     * conversion is about byte order, not ASCII. */
+    const uint64_t words[] = {
+        0x0000000000000000ull, 0x00000000000000FFull, 0x0102030405060708ull,
+        0x8080808080808080ull, 0xFFFFFFFFFFFFFFFFull,
+        0xC3A9000000000000ull, 0x7F7E7D7C7B7A7978ull,
+    };
+    for (size_t k = 0; k < sizeof(words) / sizeof(words[0]); k++) {
+        uint64_t w = words[k];
+        char a[8], b[8];
+        leptris_word8_store_order(a, w, 0);
+        leptris_word8_store_order(b, w, 1);
+        EXPECT_EQ(leptris_word8_load_order(a, 0), w) << "word " << k;
+        EXPECT_EQ(leptris_word8_load_order(b, 1), w) << "word " << k;
+        /* The two dialects remain byte-reversals of each other. */
+        uint64_t rb = LEPTRIS_BSWAP64(w);
+        char rb_bytes[8];
+        memcpy(rb_bytes, &rb, 8);
+        EXPECT_EQ(memcmp(b, rb_bytes, 8), 0) << "word " << k;
+    }
+}
+
+// The public behavior the ruby ride saw on s390x: attributes created
+// through the mutation API must read back by name and survive a
+// serialization round-trip byte-for-byte. Every name (1..7 bytes, the
+// word-carved path) and every value (1..7 bytes, the inline-word path)
+// is covered, plus the exact reported shape: a child element with
+// attributes, where the truncated output was "<r><book " / "<made ".
+//
+// This passes on little-endian with or without the fix — the s390x CI
+// leg (now genuinely emulated) is the red witness for the store sites.
+TEST(MutationSetAttrWordWindow, MutationAttributesSurviveSerializeRoundTrip) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r/>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+
+    /* Attribute names and values around the word window: the name goes
+     * through mut_str_carve_word8, the value through the inline-word
+     * store. Length 8+ is the byte path and rides along as the control. */
+    std::vector<std::string> names, values;
+    for (size_t n = 1; n <= 9; n++) {
+        std::string nm(n, 'n');
+        nm[n - 1] = 'A' + (char)(n % 26);
+        std::string vl(n <= 7 ? n : 9, 'v');
+        vl[vl.size() - 1] = '0' + (char)(n % 10);
+        names.push_back(nm);
+        values.push_back(vl);
+        ASSERT_EQ(leptris_element_set_attribute(root, nm.c_str(), vl.c_str()),
+                  LEPTRIS_OK)
+            << "name " << nm;
+    }
+    for (size_t i = 0; i < names.size(); i++) {
+        EXPECT_STREQ(leptris_element_attribute(root, names[i].c_str()),
+                     values[i].c_str())
+            << "name " << names[i];
+    }
+
+    /* The reported shape: children carrying attributes. */
+    const char* kids[][2] = {{"book", "made"}, {"book", "shelf"}, {"made", "book"}};
+    for (size_t i = 0; i < sizeof(kids) / sizeof(kids[0]); i++) {
+        LeptrisElement c = leptris_element_create(doc, "item");
+        ASSERT_NE(c, nullptr);
+        ASSERT_EQ(leptris_element_append_child(root, c), LEPTRIS_OK);
+        ASSERT_EQ(leptris_element_set_attribute(c, kids[i][0], kids[i][1]),
+                  LEPTRIS_OK);
+        EXPECT_STREQ(leptris_element_attribute(c, kids[i][0]), kids[i][1]);
+    }
+
+    char* out = leptris_serialize_document(doc);
+    ASSERT_NE(out, nullptr);
+    std::string want("<r");
+    for (size_t i = 0; i < names.size(); i++) {
+        want += " ";
+        want += names[i];
+        want += "=\"";
+        want += values[i];
+        want += "\"";
+    }
+    want += ">";                       /* the root has children */
+    for (size_t i = 0; i < sizeof(kids) / sizeof(kids[0]); i++) {
+        want += "<item ";
+        want += kids[i][0];
+        want += "=\"";
+        want += kids[i][1];
+        want += "\"/>";
+    }
+    want += "</r>";
+    EXPECT_STREQ(out, want.c_str());
+    leptris_free_string(out);
+
+    leptris_document_free(doc);
+}
+
+// ---------------------------------------------------------------------------
 // Builder-shape document resolution (the memo layers under get_document)
 // ---------------------------------------------------------------------------
 
