@@ -199,6 +199,52 @@ static inline int leptris_word8_has(uint64_t w, uint8_t c) {
             live) != 0;
 }
 
+/* The word <-> string boundary (the endian law of this family).
+ *
+ * The word's layout is LOGICAL: string byte i occupies bits
+ * [8i, 8i+8) — the shifts in leptris_cstr_word8 build it that way, and
+ * the zero-mask / length / ':' helpers above read it that way on every
+ * host. The MEMORY image of that word is the host's own, so a raw
+ * memcpy between word and string is string order only on little-endian:
+ * on a big-endian host the bytes reverse and the zero padding lands
+ * FIRST — an inline value reads back empty and the serializer truncates
+ * at the attribute (leptris-ruby#699, the genuinely-emulated s390x leg;
+ * parse-built attributes were fine because they never take this path).
+ *
+ * Every word<->string copy goes through this pair, which converts at
+ * the boundary. LEPTRIS_HOST_BIG_ENDIAN is a compile-time 0/1, so on
+ * little-endian the swap is not emitted and the store stays a single
+ * plain word store — the codegen this family was written for. */
+static inline uint64_t leptris_word8_swap_if(uint64_t w, int big_endian) {
+    return big_endian ? LEPTRIS_BSWAP64(w) : w;
+}
+
+/* Store `w`'s bytes in string order. The explicit `big_endian`
+ * parameter is the testability seam: the spec drives both dialects on
+ * one machine and proves the pair inverts in each (see
+ * MutationSetAttrWordWindow.WordStoreLoadAreEndianCorrectBothDialects). */
+static inline void leptris_word8_store_order(char dst[8], uint64_t w,
+                                             int big_endian) {
+    uint64_t mem = leptris_word8_swap_if(w, big_endian);
+    memcpy(dst, &mem, sizeof(mem));
+}
+
+/* Load a logical word from bytes in string order — the exact inverse. */
+static inline uint64_t leptris_word8_load_order(const char src[8],
+                                                int big_endian) {
+    uint64_t mem;
+    memcpy(&mem, src, sizeof(mem));
+    return leptris_word8_swap_if(mem, big_endian);
+}
+
+static inline void leptris_word8_store(char dst[8], uint64_t w) {
+    leptris_word8_store_order(dst, w, LEPTRIS_HOST_BIG_ENDIAN);
+}
+
+static inline uint64_t leptris_word8_load(const char src[8]) {
+    return leptris_word8_load_order(src, LEPTRIS_HOST_BIG_ENDIAN);
+}
+
 static inline LeptrisStringView leptris_attr_value_sv(
     const struct leptris_attribute* a) {
     if (a->value.heap.length & LEPTRIS_ATTR_VALUE_INLINE_BIT) {
@@ -230,10 +276,14 @@ static inline void leptris_attr_value_set_inline(
  * scan, so the copy is one store of the zero-padded word and the NUL
  * rides along. `len` must be the word's own NUL position and
  * <= MAX_INLINE; gate on CAN_INLINE like the pointer form (the 8-byte
- * store overlaps the heap view's length word on ILP32). */
+ * store overlaps the heap view's length word on ILP32).
+ *
+ * The store goes through leptris_word8_store: the word is LOGICAL, its
+ * memory image is the host's, and a raw memcpy reversed the bytes on
+ * big-endian (leptris-ruby#699). */
 static inline void leptris_attr_value_set_inline_word(
     struct leptris_attribute* a, uint64_t w, size_t len) {
-    memcpy(a->value.inline_value, &w, sizeof(w));
+    leptris_word8_store(a->value.inline_value, w);
     a->value.inline_value[len] = '\0';
     a->value.heap.length = LEPTRIS_ATTR_VALUE_INLINE_BIT | len;
 }
