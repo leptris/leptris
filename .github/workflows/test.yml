@@ -229,8 +229,14 @@ jobs:
           platforms: s390x
 
       - name: Build and test in s390x container
+        # --platform is the whole gate: without it Docker executes the
+        # image's native amd64 binaries on the x86_64 runner and the
+        # "big-endian" leg silently tests little-endian code — which is
+        # how the word<->string endian bug (leptris-ruby#699) shipped.
+        # The ruby repo's working s390x leg pins the platform the same
+        # way (leptris-ruby/.github/workflows/build.yml).
         run: |
-          docker run --rm -v "$PWD":/src -w /src debian:bookworm bash -ec '
+          docker run --rm --platform 'linux/s390x' -v "$PWD":/src -w /src debian:bookworm bash -ec '
             apt-get update -qq
             apt-get install -y -qq cmake ninja-build gcc g++ git libutf8proc-dev
             cmake -B build -S . -G Ninja \
