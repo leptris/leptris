@@ -579,7 +579,7 @@ suggestion: check element nesting
 cli_fatal("cannot allocate memory");
 
 // Regular error (continues)
-cli_error("failed to parse XML: %s", reason);
+cli_error("cannot read file: %s: %s", path, strerror(errno));
 
 // Warning (continues)
 cli_warning("missing namespace declaration");
@@ -596,6 +596,14 @@ cli_debug("resolved option: indent=%d", indent);
 ```c
 // Parse error
 cli_error_parse("file.xml", 10, 5, "unexpected end of element");
+
+// Failed engine operation — the diagnostic comes from the PUBLIC error
+// channel (leptris_last_error / leptris_last_error_position), never
+// from a CLI-made-up message, and renders in the command's output
+// format: `file:line:col: error: message` for xml/text, a structured
+// {"error":{...}} object for json. The reason IS the error: it prints
+// regardless of verbosity (#2291).
+cli_error_engine(file, status, opts->format);
 
 // XPath error
 cli_error_xpath("//book[@id=1]", "invalid predicate syntax");
