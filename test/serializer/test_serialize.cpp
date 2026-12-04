@@ -1206,3 +1206,405 @@ TEST(SerializeOptions, FreshDocumentNeedsNoPromoteTouch) {
     leptris_xpath_result_free(r);
     leptris_document_free(doc);
 }
+
+/* Issue #2294: an explicit `xmlns=""` UNDECLARATION must survive
+ * round-trip. Without it, a namespace-less child of a
+ * default-namespaced parent silently inherits the parent's default
+ * namespace on the way out (Namespaces in XML 1.0 §6.2: the empty
+ * URI unsets the default namespace for that element and its
+ * descendants). Nokogiri and REXML preserve the declaration. */
+TEST(SerializeNamespace, PreservesExplicitEmptyDefaultNs) {
+    const char xml[] =
+        "<Person xmlns=\"http://example.com/person\">"
+        "<Age xmlns=\"\">40</Age></Person>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Age xmlns=\"\">40</Age></Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294 pin (1): a child that IS in the parent's default namespace
+ * must NOT get a redundant xmlns declaration. */
+TEST(SerializeNamespace, NoRedundantDefaultNsOnInheritedChild) {
+    const char xml[] =
+        "<Person xmlns=\"http://example.com/person\">"
+        "<Name>Ann</Name></Person>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Name>Ann</Name></Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294 pin (2): a child with its OWN default namespace emits
+ * xmlns="other". */
+TEST(SerializeNamespace, ChildDefaultNsOverrideEmitsOther) {
+    const char xml[] =
+        "<Person xmlns=\"http://example.com/person\">"
+        "<Age xmlns=\"http://example.com/age\">40</Age></Person>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Age xmlns=\"http://example.com/age\">40</Age></Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294 pin (3): a document with NO namespaces is unchanged. */
+TEST(SerializeNamespace, NoNamespacesUnchanged) {
+    const char xml[] = "<Person><Age>40</Age></Person>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized), "<Person><Age>40</Age></Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294 pin (4): nested — grandparent default ns, parent xmlns="",
+ * grandchild with NO declaration stays in no namespace (inherits
+ * the parent's empty default). */
+TEST(SerializeNamespace, NestedEmptyDefaultNsChain) {
+    const char xml[] =
+        "<Root xmlns=\"http://example.com/root\">"
+        "<Mid xmlns=\"\"><Leaf>7</Leaf></Mid></Root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Root xmlns=\"http://example.com/root\">"
+              "<Mid xmlns=\"\"><Leaf>7</Leaf></Mid></Root>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294 programmatic lane (the moxml repro shape): a default
+ * namespace on the parent plus an explicit xmlns="" on the child
+ * must serialize with the undeclaration — not suppress it. */
+TEST(SerializeNamespace, ProgrammaticEmptyDefaultNsSurvives) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement person = leptris_element_create(doc, "Person");
+    ASSERT_NE(person, nullptr);
+    ASSERT_EQ(leptris_element_add_namespace_definition(
+                  person, NULL, "http://example.com/person"),
+              LEPTRIS_OK);
+    LeptrisElement age = leptris_element_create(doc, "Age");
+    ASSERT_NE(age, nullptr);
+    ASSERT_EQ(leptris_element_add_namespace_definition(age, NULL, ""),
+              LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(person, age), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Age xmlns=\"\"/></Person>");
+    leptris_free_string(serialized);
+
+    /* The element face keeps it too (moxml serializes subtrees). */
+    serialized = leptris_element_serialize(age, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized), "<Age xmlns=\"\"/>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294 semantic pin: the undeclaration survives the round trip —
+ * the reparsed child reports NO namespace while its parent reports
+ * the URI. This is the property the issue is about: without the
+ * emitted xmlns="", the child silently changes namespace. */
+TEST(SerializeNamespace, EmptyDefaultNsRoundTripKeepsNoNamespace) {
+    const char xml[] =
+        "<Person xmlns=\"http://example.com/person\">"
+        "<Age xmlns=\"\">40</Age></Person>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement person = leptris_document_root(doc);
+    ASSERT_NE(person, nullptr);
+    LeptrisElement age = leptris_element_first_child_any(person);
+    ASSERT_NE(age, nullptr);
+
+    /* In-memory semantics first. */
+    EXPECT_STREQ(leptris_element_namespace(person),
+                 "http://example.com/person");
+    EXPECT_EQ(leptris_element_namespace(age), nullptr);
+
+    /* And after a serialize → reparse the same holds. */
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized), xml);
+    LeptrisDocument again = leptris_parse_string(
+        serialized, std::strlen(serialized), &st);
+    ASSERT_NE(again, nullptr);
+    LeptrisElement person2 = leptris_document_root(again);
+    ASSERT_NE(person2, nullptr);
+    LeptrisElement age2 = leptris_element_first_child_any(person2);
+    ASSERT_NE(age2, nullptr);
+    EXPECT_EQ(leptris_element_namespace(age2), nullptr);
+    leptris_free_string(serialized);
+    leptris_document_free(again);
+    leptris_document_free(doc);
+}
+
+/* #2294: the moxml/binding construction order — declare xmlns=""
+ * on the child BEFORE or AFTER attaching it under the
+ * default-namespaced parent — must emit the undeclaration in both
+ * orders. */
+TEST(SerializeNamespace, DeclareBeforeAndAfterAttachBothEmit) {
+    const char* want =
+        "<Person xmlns=\"http://example.com/person\">"
+        "<Age xmlns=\"\">40</Age></Person>";
+    for (int before = 1; before >= 0; before--) {
+        LeptrisDocument doc = leptris_document_create();
+        ASSERT_NE(doc, nullptr);
+        LeptrisElement person = leptris_element_create(doc, "Person");
+        ASSERT_NE(person, nullptr);
+        ASSERT_EQ(leptris_element_add_namespace_definition(
+                      person, NULL, "http://example.com/person"),
+                  LEPTRIS_OK);
+        LeptrisElement age = leptris_element_create(doc, "Age");
+        ASSERT_NE(age, nullptr);
+        if (before)
+            ASSERT_EQ(leptris_element_add_namespace_definition(
+                          age, NULL, ""),
+                      LEPTRIS_OK);
+        ASSERT_EQ(leptris_element_set_text(age, "40"), LEPTRIS_OK);
+        ASSERT_EQ(leptris_element_append_child(person, age), LEPTRIS_OK);
+        if (!before)
+            ASSERT_EQ(leptris_element_add_namespace_definition(
+                          age, NULL, ""),
+                      LEPTRIS_OK);
+        ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+
+        char* serialized = leptris_document_serialize(doc, nullptr);
+        ASSERT_NE(serialized, nullptr);
+        EXPECT_EQ(std::string(serialized), want) << "before=" << before;
+        leptris_free_string(serialized);
+        leptris_document_free(doc);
+    }
+}
+
+/* #2294: the legacy attribute lane — setting xmlns="" through
+ * leptris_element_set_attribute must register the undeclaration
+ * (not a plain attribute) and serialize identically. */
+TEST(SerializeNamespace, SetAttributeXmlnsEmptySurvives) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement person = leptris_element_create(doc, "Person");
+    ASSERT_NE(person, nullptr);
+    ASSERT_EQ(leptris_element_add_namespace_definition(
+                  person, NULL, "http://example.com/person"),
+              LEPTRIS_OK);
+    LeptrisElement age = leptris_element_create(doc, "Age");
+    ASSERT_NE(age, nullptr);
+    ASSERT_EQ(leptris_element_set_attribute(age, "xmlns", ""), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_text(age, "40"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(person, age), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Age xmlns=\"\">40</Age></Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294: a prefixed default-namespace style parent (xmlns:p for a
+ * sibling) must not disturb the undeclaration on the plain child. */
+TEST(SerializeNamespace, EmptyDefaultNsWithPrefixedSiblingNs) {
+    const char xml[] =
+        "<Person xmlns=\"http://example.com/person\""
+        " xmlns:nsp1=\"http://example.com/nsp1\">"
+        "<Age xmlns=\"\">40</Age></Person>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized), xml);
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294 RED-FIRST: the #817 detach API — an explicit no-namespace
+ * request issued while the element is DETACHED must survive a later
+ * attachment under a default-namespaced parent. Before the fix the
+ * undeclaration intent was dropped (no non-empty default was in
+ * scope at call time) and the child silently joined the parent's
+ * namespace on serialization. Both engine value faces must carry
+ * the reset. */
+TEST(SerializeNamespace, DetachThenAttachEmitsUndeclaration) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement person = leptris_element_create(doc, "Person");
+    ASSERT_NE(person, nullptr);
+    ASSERT_EQ(leptris_element_add_namespace_definition(
+                  person, NULL, "http://example.com/person"),
+              LEPTRIS_OK);
+    LeptrisElement age = leptris_element_create(doc, "Age");
+    ASSERT_NE(age, nullptr);
+    /* Explicit detach while nothing is in scope. */
+    ASSERT_EQ(leptris_element_set_namespace(age, ""), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_text(age, "40"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(person, age), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+
+    /* The detach holds in the model too: no namespace. */
+    EXPECT_EQ(leptris_element_namespace(age), nullptr);
+
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Age xmlns=\"\">40</Age></Person>");
+    leptris_free_string(serialized);
+
+    serialized = leptris_element_serialize(age, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized), "<Age xmlns=\"\">40</Age>");
+    leptris_free_string(serialized);
+
+    /* And the round trip keeps the child out of the namespace. */
+    serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument again = leptris_parse_string(
+        serialized, std::strlen(serialized), &st);
+    ASSERT_NE(again, nullptr);
+    LeptrisElement person2 = leptris_document_root(again);
+    ASSERT_NE(person2, nullptr);
+    LeptrisElement age2 = leptris_element_first_child_any(person2);
+    ASSERT_NE(age2, nullptr);
+    EXPECT_EQ(leptris_element_namespace(age2), nullptr);
+    leptris_free_string(serialized);
+    leptris_document_free(again);
+    leptris_document_free(doc);
+}
+
+/* #2294: the same detach, but the element carries an attribute —
+ * the general (non-fused) emission path must reset identically. */
+TEST(SerializeNamespace, DetachThenAttachWithAttributeResets) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement person = leptris_element_create(doc, "Person");
+    ASSERT_NE(person, nullptr);
+    ASSERT_EQ(leptris_element_add_namespace_definition(
+                  person, NULL, "http://example.com/person"),
+              LEPTRIS_OK);
+    LeptrisElement age = leptris_element_create(doc, "Age");
+    ASSERT_NE(age, nullptr);
+    ASSERT_EQ(leptris_element_set_namespace(age, ""), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(age, "k", "v"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_text(age, "40"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(person, age), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Age xmlns=\"\" k=\"v\">40</Age></Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294: no default namespace in scope — the persistent detach must
+ * NOT materialize a redundant xmlns="" (#1040's contract holds). */
+TEST(SerializeNamespace, DetachWithoutDefaultScopeStaysMinimal) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "Root");
+    ASSERT_NE(root, nullptr);
+    LeptrisElement leaf = leptris_element_create(doc, "Leaf");
+    ASSERT_NE(leaf, nullptr);
+    ASSERT_EQ(leptris_element_set_namespace(leaf, ""), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_text(leaf, "x"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(root, leaf), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized), "<Root><Leaf>x</Leaf></Root>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294: rebinding a namespace after a detach supersedes the
+ * intent — the child serializes in the new default namespace. */
+TEST(SerializeNamespace, RebindAfterDetachSupersedesIntent) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement person = leptris_element_create(doc, "Person");
+    ASSERT_NE(person, nullptr);
+    ASSERT_EQ(leptris_element_add_namespace_definition(
+                  person, NULL, "http://example.com/person"),
+              LEPTRIS_OK);
+    LeptrisElement age = leptris_element_create(doc, "Age");
+    ASSERT_NE(age, nullptr);
+    ASSERT_EQ(leptris_element_set_namespace(age, ""), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_add_namespace_definition(
+                  age, NULL, "http://example.com/age"),
+              LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_text(age, "40"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(person, age), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Age xmlns=\"http://example.com/age\">40</Age>"
+              "</Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}
+
+/* #2294: nested — the detach holds for the whole subtree while the
+ * grandchild with no declaration stays plain inside it. */
+TEST(SerializeNamespace, DetachSubtreeUnderDefaultNs) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement person = leptris_element_create(doc, "Person");
+    ASSERT_NE(person, nullptr);
+    ASSERT_EQ(leptris_element_add_namespace_definition(
+                  person, NULL, "http://example.com/person"),
+              LEPTRIS_OK);
+    LeptrisElement mid = leptris_element_create(doc, "Mid");
+    ASSERT_NE(mid, nullptr);
+    ASSERT_EQ(leptris_element_set_namespace(mid, ""), LEPTRIS_OK);
+    LeptrisElement leaf = leptris_element_create(doc, "Leaf");
+    ASSERT_NE(leaf, nullptr);
+    ASSERT_EQ(leptris_element_set_text(leaf, "7"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(mid, leaf), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(person, mid), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+    char* serialized = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(serialized, nullptr);
+    EXPECT_EQ(std::string(serialized),
+              "<Person xmlns=\"http://example.com/person\">"
+              "<Mid xmlns=\"\"><Leaf>7</Leaf></Mid></Person>");
+    leptris_free_string(serialized);
+    leptris_document_free(doc);
+}

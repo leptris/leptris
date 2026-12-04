@@ -3168,7 +3168,14 @@ LEPTRIS_API LeptrisNamespace leptris_element_namespace(LeptrisElement elem);
  * - NULL (or "") DETACHES: the resolved namespace link and the
  *   name's prefix clear, and an xmlns="" undeclaration is added so
  *   an in-scope default namespace cannot capture the now
- *   unqualified name.
+ *   unqualified name. The detach is PERSISTENT (#2294): an element
+ *   detached while no default namespace is in scope keeps that
+ *   intent when it is later attached under a default-namespaced
+ *   parent — serialization emits the xmlns="" reset there, and
+ *   leptris_element_namespace reports NULL. Setting a namespace
+ *   again (this call with a URI, add_namespace_definition with a
+ *   non-empty default, or leptris_element_set_namespace_uri)
+ *   supersedes it.
  * - A non-empty URI REBINDS to an IN-SCOPE declaration carrying
  *   that URI (its prefix is adopted). A URI with no in-scope
  *   declaration returns LEPTRIS_ERROR_NOT_FOUND — this API does

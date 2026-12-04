@@ -476,6 +476,8 @@ void leptris_element_set_namespace_uri_view(LeptrisElement elem, LeptrisStringVi
         struct leptris_document* d = leptris_element_get_document(elem);
         if (d) d->has_namespaces = 1;
     }
+    /* #2294: a real namespace supersedes an explicit detach. */
+    leptris_elem_set_ns_cleared(elem, 0);
     LeptrisMemoryPool* pool = leptris_element_get_pool(elem);
     if (pool) {
         char* storage = (char*)leptris_pool_alloc(pool, uri_view.length + 1);
@@ -499,6 +501,13 @@ const char* leptris_element_get_namespace_uri(LeptrisElement elem) {
 
     char* cached = leptris_elem_ns_uri(elem);
     if (cached) return cached;
+
+    /* #2294: an explicit detach (leptris_element_set_namespace(""))
+     * is a persistent "no namespace" request — a later attachment
+     * under a default-namespaced parent must not capture the
+     * element. The serializer reads the same flag to emit the
+     * xmlns="" reset. */
+    if (leptris_elem_ns_cleared(elem)) return NULL;
 
     /* LAZY NAMESPACE RESOLUTION: resolve via ancestors. An
      * xmlns="" UNDECLARATION resolves to the empty string — the
@@ -552,6 +561,8 @@ void leptris_element_set_namespace_uri(LeptrisElement elem, const char* uri) {
         ? (pool ? leptris_pool_strdup(pool, uri)
                 : leptris_strdup(uri))
         : NULL;
+    /* #2294: a real namespace supersedes an explicit detach. */
+    if (copy) leptris_elem_set_ns_cleared(elem, 0);
     leptris_elem_set_ns_uri(elem, copy, pool);
 }
 

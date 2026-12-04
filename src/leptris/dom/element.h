@@ -611,6 +611,29 @@ LeptrisMemoryPool* leptris_element_get_pool(LeptrisElement elem);
  * tombstones in the index and lookups stay correct. */
 #define LEPTRIS_ATTR_INDEXED_FLAG 0x20u
 
+/* #2294: header.flags bit 4 — "namespace explicitly cleared" — set by
+ * leptris_element_set_namespace(elem, "") (the #817 detach), cleared
+ * whenever the element gains a namespace again. Unlike an explicit
+ * xmlns="" DECLARATION (which is dropped at call time when no
+ * non-empty default is in scope, #1040), the intent must survive a
+ * later attachment: an element explicitly detached from namespaces
+ * and then parented under a default-namespaced element would
+ * otherwise be silently captured by that default. The serializer
+ * emits xmlns="" for a flagged element under a non-empty in-scope
+ * default, and leptris_element_get_namespace_uri reports no
+ * namespace. Parsed declarations never set it. */
+#define LEPTRIS_NS_CLEARED_FLAG 0x10u
+
+static inline int leptris_elem_ns_cleared(const LeptrisElement e) {
+    return (e->header.flags & LEPTRIS_NS_CLEARED_FLAG) != 0;
+}
+
+static inline void leptris_elem_set_ns_cleared(LeptrisElement e, int on) {
+    if (!e) return;
+    if (on) e->header.flags |= LEPTRIS_NS_CLEARED_FLAG;
+    else e->header.flags &= (uint8_t)(~LEPTRIS_NS_CLEARED_FLAG & 0xFFu);
+}
+
 static inline int leptris_elem_has_namebp(const LeptrisElement e) {
     return (e->header.flags & LEPTRIS_NAMEBP_FLAG) != 0;
 }
