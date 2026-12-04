@@ -734,6 +734,13 @@ const char* leptris_element_lookup_namespace(LeptrisElement elem,
             return NULL;
     }
 
+    /* #2294: an explicit detach is an in-scope UNDECLARATION for the
+     * element and its descendants — the wire form carries xmlns=""
+     * there, so the default-namespace lookup must answer empty (the
+     * parent's default cannot capture them). */
+    if ((!prefix || !*prefix) && leptris_elem_ns_cleared(elem))
+        return "";
+
     /* Search namespaces linked list on current element */
     struct leptris_namespace* ns = leptris_elem_namespaces(elem);
     while (ns) {

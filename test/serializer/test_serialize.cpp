@@ -1600,6 +1600,11 @@ TEST(SerializeNamespace, DetachSubtreeUnderDefaultNs) {
     ASSERT_EQ(leptris_element_append_child(mid, leaf), LEPTRIS_OK);
     ASSERT_EQ(leptris_element_append_child(person, mid), LEPTRIS_OK);
     ASSERT_EQ(leptris_document_set_root(doc, person), LEPTRIS_OK);
+    /* The detach is an in-scope undeclaration: the whole subtree is
+     * in no namespace, on the wire AND in the resolver. */
+    EXPECT_EQ(leptris_element_namespace(mid), nullptr);
+    EXPECT_EQ(leptris_element_namespace(leaf), nullptr);
+    EXPECT_STREQ(leptris_element_namespace_for_prefix(leaf, nullptr), "");
     char* serialized = leptris_document_serialize(doc, nullptr);
     ASSERT_NE(serialized, nullptr);
     EXPECT_EQ(std::string(serialized),
