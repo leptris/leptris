@@ -1827,6 +1827,11 @@ LEPTRIS_API LeptrisStatus leptris_element_add_namespace_definition(
         struct leptris_document* d = leptris_element_get_document(elem);
         if (d) d->has_namespaces = 1;
     }
+    /* #2294: a non-empty DEFAULT binding puts the element back in a
+     * namespace — an earlier explicit detach (set_namespace("")) no
+     * longer applies. An xmlns="" declaration (empty href) is an
+     * explicit undeclaration and keeps the element detached. */
+    if (!prefix && href[0]) leptris_elem_set_ns_cleared(elem, 0);
     leptris_element_add_namespace(elem, ns);
     return LEPTRIS_OK;
 }
@@ -1841,7 +1846,10 @@ LEPTRIS_API LeptrisStatus leptris_element_set_default_namespace(
  *
  * NULL/"" detaches: the resolved link and the name's prefix slot
  * clear, and an xmlns="" UNDECLARATION is added so an in-scope
- * default namespace cannot capture the now-unqualified name. A
+ * default namespace cannot capture the now-unqualified name. The
+ * detach is PERSISTENT (#2294): the header flag carries the intent
+ * through a later attachment (the #1040 call-time scope test decides
+ * only whether the declaration itself is materialized). A
  * non-empty URI rebinds to an IN-SCOPE declaration carrying that
  * URI (the prefix is adopted); a URI with no in-scope declaration
  * is rejected — this API does not invent declarations (call
@@ -1856,6 +1864,13 @@ LEPTRIS_API LeptrisStatus leptris_element_set_namespace(
     if (!uri || !*uri) {
         leptris_elem_set_prefix(elem, NULL, pool);
         leptris_elem_set_ns_uri(elem, NULL, pool);
+        /* #2294: the detach REQUEST is persistent. #1040's
+         * declaration is added only when something is in scope to
+         * block at call time; the flag carries the intent through a
+         * later attachment under a default-namespaced parent (the
+         * serializer emits xmlns="" there, the resolver reports no
+         * namespace). */
+        leptris_elem_set_ns_cleared(elem, 1);
         /* #1040: the xmlns="" undeclaration blocks an in-scope
          * DEFAULT namespace from recapturing the now-unqualified
          * name. When no non-empty default declaration is in scope
@@ -1892,6 +1907,9 @@ LEPTRIS_API LeptrisStatus leptris_element_set_namespace(
                 if (!pc || !uc) return LEPTRIS_ERROR_MEMORY;
                 leptris_elem_set_prefix(elem, pc, pool);
                 leptris_elem_set_ns_uri(elem, uc, pool);
+                /* #2294: a real namespace supersedes an explicit
+                 * detach. */
+                leptris_elem_set_ns_cleared(elem, 0);
                 leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
                 return LEPTRIS_OK;
             }
@@ -1916,6 +1934,9 @@ LEPTRIS_API LeptrisStatus leptris_element_remove_namespace_definition(
             : (cur->prefix && strcmp(cur->prefix, prefix) == 0);
         if (match) {
             *link = cur->next;
+            /* #2294: removing the default undeclaration drops the
+             * explicit-detach intent with it. */
+            if (prefix == NULL) leptris_elem_set_ns_cleared(elem, 0);
             /* Don't free cur->prefix / cur->uri — they're pool-owned.
              * The struct itself may be pool-allocated too; skip free. */
             return LEPTRIS_OK;

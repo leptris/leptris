@@ -1019,7 +1019,15 @@ static char* serialize_rootless_pis(struct leptris_document* doc,
 #define SER_WALK_STACK_MAX 512
 
 typedef struct { LeptrisElement e; size_t nl; int mixed; int cd_open;
-                 int close_brk; char* cd_buf; size_t cd_len, cd_cap; } SerFrame;
+                 int close_brk;
+                 /* #2294: nearest in-scope DEFAULT namespace
+                  * declaration binds a non-empty URI (0 = none in
+                  * scope, or the nearest one is xmlns=""). Carried
+                  * down the frame stack so the namespace-reset
+                  * decision is O(1) per element instead of walking
+                  * the ancestor declaration chains per leaf. */
+                 int defns;
+                 char* cd_buf; size_t cd_len, cd_cap; } SerFrame;
 
 /* Issue #534: an element whose children include TEXT (non-whitespace)
  * or CDATA is MIXED CONTENT — indenting inside it would change the
@@ -1092,6 +1100,79 @@ static void ser_frames_free(SerFrame* st, int sp) {
     if (!st) return;
     for (int i = 0; i < sp; i++) free(st[i].cd_buf);
     free(st);
+}
+
+/* #2294: the nearest DEFAULT (xmlns=) declaration in scope for e's
+ * CHILDREN — e's own declaration wins, else the parent frame's
+ * carried flag. 1 when it binds a non-empty URI. A child in no
+ * namespace under a non-empty default must reset with xmlns=""
+ * (Namespaces in XML 1.0 §6.2: the empty URI unsets the default),
+ * or it silently inherits the ancestor's namespace. */
+static inline int ser_inherited_default_ns_nonempty(
+        LeptrisElement e, const SerFrame* st, int sp) {
+    for (struct leptris_namespace* ns = leptris_elem_namespaces(e);
+         ns; ns = ns->next)
+        if (!ns->prefix || !ns->prefix[0])
+            return ns->uri && ns->uri[0];
+    return sp > 0 ? st[sp - 1].defns : 0;
+}
+
+/* #2294: whether an unprefixed element needs the xmlns="" reset the
+ * open tag does not otherwise carry:
+ *   - its own default declaration was already emitted (no reset);
+ *   - an explicit detach (#817 leptris_element_set_namespace(""))
+ *     persists through attachment — always reset under a non-empty
+ *     in-scope default;
+ *   - otherwise only a genuinely namespace-less element (empty
+ *     resolved URI) resets. Parsed children resolve to the inherited
+ *     URI and stay plain (bug-130).
+ * In-scope default state comes from the walk frame (O(1)); for the
+ * root of an ELEMENT serialization (sp == 0) the real DOM ancestors
+ * still define the scope — consulted only for a flagged element
+ * (fragment output must keep the undeclaration the attached tree
+ * would carry). */
+static inline int ser_needs_default_ns_reset(LeptrisElement e,
+                                             const SerFrame* st, int sp) {
+    int defns;
+    if (sp > 0) {
+        defns = st[sp - 1].defns;
+    } else {
+        if (!leptris_elem_ns_cleared(e)) return 0;
+        defns = 0;
+        int decided = 0;
+        for (LeptrisElement a = leptris_element_get_parent(e);
+             a && !decided; a = leptris_element_get_parent(a)) {
+            for (struct leptris_namespace* ns = leptris_elem_namespaces(a);
+                 ns; ns = ns->next) {
+                if (!ns->prefix || !ns->prefix[0]) {
+                    defns = ns->uri && ns->uri[0];
+                    decided = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (!defns) return 0;
+    for (struct leptris_namespace* ns = leptris_elem_namespaces(e);
+         ns; ns = ns->next)
+        if (!ns->prefix || !ns->prefix[0]) return 0;
+    if (leptris_elem_ns_cleared(e)) return 1;
+    const char* ens = leptris_element_get_namespace_uri(e);
+    return !ens || !ens[0];
+}
+
+/* #2294 fused-path guard: the fused emission cannot carry xmlns="",
+ * so a flagged (explicitly detached) leaf must take the general
+ * path. Only the flag is consulted — the historical bug-130 rule for
+ * non-flagged namespace-less result leaves stays where it was (the
+ * general path), keeping the hot fused walk to one bit test. The
+ * `leptris_elem_namespaces(e) == NULL` fusion condition guarantees
+ * no own default declaration to gate. */
+static inline int ser_flagged_fused_reset(LeptrisElement e,
+                                          const SerFrame* st, int sp) {
+    if (!leptris_elem_ns_cleared(e)) return 0;
+    if (sp > 0) return st[sp - 1].defns;
+    return ser_needs_default_ns_reset(e, st, sp);
 }
 
 /* leptris_node_get_next_sibling's dispatch with the two types the walk
@@ -1294,7 +1375,14 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
          * in text-heavy documents paid two reservations + finalize.
          * RAW parents (html script/style) escape the fusion: their
          * text is verbatim. */
-        if (buf->indent_text == 0 && !addmeta &&
+        /* #2294: the fused emission cannot carry xmlns="", so an
+         * explicitly detached leaf (the flag) under a non-empty
+         * in-scope default takes the general path, which owns the
+         * declaration emission. One bit test — namespace-less
+         * documents pay nothing. */
+        int fused_ns_reset = (!epl &&
+                              ser_flagged_fused_reset(e, st, sp));
+        if (buf->indent_text == 0 && !addmeta && !fused_ns_reset &&
             leptris_elem_first_attribute(e) == NULL &&
             leptris_elem_namespaces(e) == NULL &&
             !(buf->html_method &&
@@ -1446,36 +1534,11 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
          * that namespace (bug-130's imported-module <div> under a
          * default-namespaced <html>). Parsed documents resolve
          * inherited namespaces onto the element, so only
-         * namespace-less result elements reach this. */
-        if (!epl) {
-            const char* ens = leptris_element_get_namespace_uri(e);
-            if (!ens || !ens[0]) {
-            int own_default = 0;
-            for (struct leptris_namespace* ns = leptris_elem_namespaces(e);
-                 ns; ns = ns->next)
-                if (!ns->prefix || !ns->prefix[0]) { own_default = 1; break; }
-            if (!own_default) {
-                int reset_needed = 0;
-                for (int f = (int)sp - 1; f >= 0; f--) {
-                    LeptrisElement ae = st[f].e;
-                    if (!ae) continue;
-                    int decided = 0;
-                    for (struct leptris_namespace* ns =
-                             leptris_elem_namespaces(ae);
-                         ns; ns = ns->next) {
-                        if (!ns->prefix || !ns->prefix[0]) {
-                            reset_needed = ns->uri && ns->uri[0];
-                            decided = 1;
-                            break;
-                        }
-                    }
-                    if (decided) break;
-                }
-                if (reset_needed)
-                    buffer_append(buf, " xmlns=\"\"");
-            }
-            }
-        }
+         * namespace-less result elements and explicitly detached
+         * elements (#2294) reach this. The scope state rides the
+         * frame stack. */
+        if (!epl && ser_needs_default_ns_reset(e, st, sp))
+            buffer_append(buf, " xmlns=\"\"");
 
         /* libxml2 3.1.1: an <html> in no namespace with no local ns
          * declarations gets the XHTML namespace injected. */
@@ -1829,6 +1892,7 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
         st[sp].e = e;
         st[sp].nl = nl;
         st[sp].mixed = mixed;
+        st[sp].defns = ser_inherited_default_ns_nonempty(e, st, sp);
         st[sp].cd_open = 0;
         st[sp].cd_buf = NULL;
         st[sp].cd_len = 0;

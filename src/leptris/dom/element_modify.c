@@ -2251,6 +2251,9 @@ static int copy_element_namespaces_pooled(LeptrisElement copy,
                                           LeptrisMemoryPool* pool) {
     int any_decl = 0;
     if (!pool) return 0;
+    /* #2294: the explicit-detach intent survives an adoption copy. */
+    if (leptris_elem_ns_cleared(source))
+        leptris_elem_set_ns_cleared(copy, 1);
     char* pfx = leptris_elem_prefix(source);
     if (pfx) {
         LeptrisStringView pv = leptris_sv_from_cstr(pfx);
