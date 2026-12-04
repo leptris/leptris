@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.9.460] - 2026-12-04
+
+### Fixed
+
+- the word <-> string boundary converts byte order at every store (dom)
+
+
+
 ## [1.9.459] - 2026-12-04
 
 The correctness-and-every-row release: nine PRs in one wave — the beat-pugixml scoreboard flips, the schema/XPath conformance lane gains four fixes, and the billion-laughs denial-of-service class is closed.
