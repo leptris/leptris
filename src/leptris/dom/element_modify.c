@@ -159,15 +159,15 @@ static char* mut_str_carve(struct leptris_document* doc, const char* s,
     return p;
 }
 
-/* #2274 set-attr: the word-window form — the caller holds the string's
- * first 8 bytes from leptris_cstr_word8 (len <= 8), so the copy is one
- * store and the NUL rides along for len < 8 (the S8-store law of
- * leptris_dom_name_slot_carve: a fixed-width copy beats a libc call). */
+/* #2274 set-attr: the scanned-word form — the caller holds the string's
+ * zero-padded word from leptris_cstr_word8 (len <= 7), so the copy is
+ * one store and the NUL rides along (the S8-store law of
+ * leptris_dom_name_slot_carve: a fixed-width copy beats a libc call).
+ * The word carries nothing but the name: the scan stops at the NUL. */
 static char* mut_str_carve_word8(struct leptris_document* doc, uint64_t w,
                                  size_t len) {
     char* p = mut_str_slot(doc, len);
     if (!p) return NULL;
-    w = leptris_word8_live(w);   /* the slot holds the name, not the caller's tail */
     memcpy(p, &w, sizeof(w));
     p[len] = '\0';
     return p;
@@ -1418,21 +1418,29 @@ LeptrisStatus leptris_element_set_text(LeptrisElement elem, const char* text) {
  * truth, so the index is never observably partial. Both levels share
  * the load gate and the growth law (attr_idx_grow_cap).
  *
- * Row arithmetic (row-isolated harness, engine-only share, 2026-12-03):
- * the append path with the index stubbed out was 38 us for 2000 sets —
- * 19 ns per set, of which three byte passes over the name and value
- * (len16's loop, the index FNV, memchr for ':') and two libc copies
- * were most. The S9 word window (leptris_cstr_word8) answers length,
- * ':' and the key from one load and turns the copies into stores: that
- * floor fell to 18 us. The index then costs 11-12 us at the ×16 growth
- * law below and 29 us at ×2 — the move cycles, not the final table
- * size, were the price (skipping the moves entirely saved 1 us).
+ * Row arithmetic (row-isolated harness, engine-only share of 2000 sets,
+ * 2026-12-03/04): the engine share was 57 us on the doc-level index —
+ * 38 us of it the append path alone (three byte passes over the name
+ * and value: len16's loop, the index FNV, memchr for ':'; two libc
+ * copies), the rest the probe. The S9 word scan (leptris_cstr_word8)
+ * answers length, ':' and the key in one pass and turns the copies into
+ * stores: 38 -> 18 us with the first cut's 8-byte window, ~2 us more
+ * for the byte scan that replaced it (a window reads past the caller's
+ * object even inside the page — ASAN flags it; the scan never does).
+ * The index then costs 11-12 us at the ×16 growth law below against
+ * 29 us at ×2 — the move cycles, not the final table size, were the
+ * price (skipping the moves entirely saved 1 us). Engine share 57 ->
+ * 33 us; the paired bench_matrix row (snprintf included) 216-226 ->
+ * 201-202 us against pugixml's 198-205.
  * ---------------------------------------------------------------------- */
 
 /* struct leptris_attr_table / _index: leptris_internal.h (the pool owns
- * all of it; document_free only clears the pointer). */
-LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_attr_dir_entry) == 16,
-                      "attr index directory record is 16 bytes");
+ * all of it; document_free only clears the pointer). The directory
+ * record is exactly two pointers — no padding at either word size
+ * (16 bytes on LP64, 8 on the ILP32 layouts the i686/armv7 legs pin). */
+LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_attr_dir_entry) ==
+                          2 * sizeof(void*),
+                      "attr index directory record is two pointers");
 
 /* #2255 set-attr row measurement (paired bench_matrix, 2026-12-02):
  * the probe is load-sensitive — the 2000-distinct-names build shape
@@ -1487,9 +1495,9 @@ static inline uint32_t attr_tbl_key(uint32_t hash) {
     return hash < 2u ? hash + 2u : hash;
 }
 
-/* Names past the word window: FNV-1a under the round-20 avalanche (a
- * raw FNV truncation maps digit-differing names onto arithmetic
- * progressions that pile onto single probe chains). */
+/* Names past the scan: FNV-1a under the round-20 avalanche (a raw FNV
+ * truncation maps digit-differing names onto arithmetic progressions
+ * that pile onto single probe chains). */
 static uint32_t attr_index_hash(const char* s, size_t len) {
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < len; i++) {
@@ -1499,20 +1507,20 @@ static uint32_t attr_index_hash(const char* s, size_t len) {
     return attr_hash32_finish(h);
 }
 
-/* Names inside the word window (the NUL is inside `w`, so "ab" and
- * "abc" never share a key): one multiply spreads the whole window
- * into the high half — the FNV loop costs a dependent multiply per
+/* Names inside the scan (the NUL is inside `w`, zero-padded past it, so
+ * "ab" and "abc" never share a key): one multiply spreads the whole
+ * word into the high half — the FNV loop costs a dependent multiply per
  * byte and bought nothing here. */
 static inline uint32_t attr_index_key_word(uint64_t w) {
-    uint64_t h = leptris_word8_live(w) * 0x9E3779B97F4A7C15ULL;
+    uint64_t h = w * 0x9E3779B97F4A7C15ULL;
     h ^= h >> 29;
     return attr_tbl_key((uint32_t)(h >> 32));
 }
 
-/* The probe key for a name: the word form when the window holds the
+/* The probe key for a name: the word form when the scan holds the
  * whole name (NUL inside), FNV otherwise. EVERY writer and reader of a
  * table derives its key through this one function — the insert path
- * (which already holds the window) and the remove / chain-fill paths
+ * (which already holds the word) and the remove / chain-fill paths
  * (which do not) must agree bit-for-bit, or a removed name's entry
  * stays live (the next set resurrects the detached attr) or a
  * chain-built table misses every short name (duplicates append). */
@@ -1890,18 +1898,17 @@ static struct leptris_attribute* attr_tbl_lookup(
     return leptris_element_get_attribute_by_name(elem, name);
 }
 
-/* #2274: the inline-value decision through the word window — 1 when
- * the value was stored INLINE (len <= MAX_INLINE, NUL inside the
- * window, which is exactly the inline-able range + 1), 0 when the
- * caller takes the byte-pass / long-value path and computes vlen
- * itself. */
+/* #2274: the inline-value decision through the word scan — 1 when the
+ * value was stored INLINE (len <= MAX_INLINE, NUL inside the scan,
+ * which is exactly the inline-able range + 1), 0 when the caller takes
+ * the byte-pass / long-value path and computes vlen itself. */
 static inline int attr_value_try_inline_word(struct leptris_attribute* a,
                                              const char* value) {
     uint64_t vw;
     if (!LEPTRIS_ATTR_VALUE_CAN_INLINE) return 0;
-    if (!leptris_cstr_word8(value, &vw)) return 0;
+    if (!leptris_cstr_word8(value, &vw)) return 0;   /* 8+ bytes: not inline */
     size_t vlen = leptris_word8_len(vw);
-    if (vlen == (size_t)-1 || vlen > LEPTRIS_ATTR_VALUE_MAX_INLINE) return 0;
+    if (vlen > LEPTRIS_ATTR_VALUE_MAX_INLINE) return 0;
     leptris_attr_value_set_inline_word(a, vw, vlen);
     return 1;
 }
@@ -1920,12 +1927,11 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
      * attr index table (lazy build from the chain covers parse-created
      * attrs); no table (allocation failure) falls back to the list
      * walk. */
-    /* #2274: one 8-byte window over the name answers its length, its
-     * ':' (the ns side-cache gate below) and the index key — the three
-     * byte passes this paid (len16's loop, the FNV loop, memchr) were
-     * most of the insert path's remaining cost. A name that ends past
-     * the window, or starts too near a page boundary for the load to
-     * be safe, takes the byte-pass forms (set_short == 0). */
+    /* #2274: one scan over the name answers its length, its ':' (the
+     * ns side-cache gate below) and the index key — the three byte
+     * passes this paid (len16's loop, the FNV loop, memchr) were most
+     * of the insert path's remaining cost. A name of 8+ bytes takes the
+     * byte-pass forms (set_short == 0). */
     uint64_t set_nw = 0;
     size_t set_name_len;
     const int set_short =
@@ -1954,7 +1960,7 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
             if (set_dir) set_tbl = attr_tbl_for(set_doc, set_dir, elem);
         }
         if (set_tbl) {
-            /* attr_index_key with the window already in hand. */
+            /* attr_index_key with the scanned word already in hand. */
             set_key = set_short ? attr_index_key_word(set_nw)
                                 : attr_index_hash(name, set_name_len);
             existing = attr_tbl_lookup(set_tbl, elem, name, set_name_len,
@@ -1974,20 +1980,12 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
         LeptrisMemoryPool* pool = set_doc ? set_doc->pool : NULL;
 
         if (value && attr_value_try_inline_word(existing, value)) {
-            /* lane18 S1 through the word window: small values store
-             * INLINE in the slot — zero allocation per overwrite. */
+            /* lane18 S1 through the word scan: small values store
+             * INLINE in the slot — zero allocation per overwrite. Every
+             * inline-able value ends inside the scan, so the long-value
+             * paths below are 8+ bytes (or ILP32, which has no inline). */
             attr_set_entities(existing, 0);
             return LEPTRIS_OK;
-        }
-        if (value) {
-            size_t vlen = leptris_cstr_len16(value);
-            if (LEPTRIS_ATTR_VALUE_CAN_INLINE && vlen <= LEPTRIS_ATTR_VALUE_MAX_INLINE) {
-                /* lane18 S1: small values store INLINE in the slot —
-                 * zero allocation per overwrite. */
-                leptris_attr_value_set_inline(existing, value, vlen);
-                attr_set_entities(existing, 0);
-                return LEPTRIS_OK;
-            }
         }
         if (pool) {
             /* Pool-allocated document: pool_strdup the new value (no
@@ -2037,7 +2035,7 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
 
         /* set_name_len (resolved above for the dup probe) IS this
          * name's length — no second strlen on the insert path. The
-         * word window, when it holds the whole name, is also the
+         * word scan, when it holds the whole name, is also the
          * copy: one store, NUL included. */
         size_t nlen = set_name_len;
         char* name_storage = set_short
@@ -2061,25 +2059,21 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
         attr->name_hash = 0;
 
         if (value && attr_value_try_inline_word(attr, value)) {
-            /* lane18 S1 through the word window: small new values
-             * inline in the slot — no carve, no pool round-trip. */
+            /* lane18 S1 through the word scan: small new values inline
+             * in the slot — no carve, no pool round-trip. */
         } else if (value) {
+            /* 8+ bytes (every shorter value ended inside the scan), or
+             * ILP32 where inline storage is unavailable. */
             size_t vlen = leptris_cstr_len16(value);
-            if (LEPTRIS_ATTR_VALUE_CAN_INLINE && vlen <= LEPTRIS_ATTR_VALUE_MAX_INLINE) {
-                /* The window straddled a page boundary: the byte-pass
-                 * form of the same inline store. */
-                leptris_attr_value_set_inline(attr, value, vlen);
-            } else {
-                char* value_storage = mut_str_carve(set_doc, value, vlen);
-                if (!value_storage) {
-                    value_storage = (char*)leptris_pool_alloc(pool, vlen + 1);
-                    if (!value_storage) return LEPTRIS_ERROR_MEMORY;
-                    memcpy(value_storage, value, vlen);
-                    value_storage[vlen] = '\0';
-                }
-                leptris_attr_value_set_heap(
-                    attr, leptris_sv_from_ptr(value_storage, vlen));
+            char* value_storage = mut_str_carve(set_doc, value, vlen);
+            if (!value_storage) {
+                value_storage = (char*)leptris_pool_alloc(pool, vlen + 1);
+                if (!value_storage) return LEPTRIS_ERROR_MEMORY;
+                memcpy(value_storage, value, vlen);
+                value_storage[vlen] = '\0';
             }
+            leptris_attr_value_set_heap(
+                attr, leptris_sv_from_ptr(value_storage, vlen));
         } else {
             leptris_attr_value_set_heap(attr, leptris_sv_empty());
         }
@@ -2089,7 +2083,7 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
 
         /* leptris#1664: prefixed names get their ns side-cache at
          * creation (reserved prefixes then resolve on
-         * declaration-free/mutation trees). #2274: the word window
+         * declaration-free/mutation trees). #2274: the word scan
          * already knows whether a short name carries a ':' — memchr
          * runs only when it does. */
         {
