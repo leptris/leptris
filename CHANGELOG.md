@@ -1,5 +1,46 @@
 ## [Unreleased]
 
+## [1.9.459] - 2026-12-04
+
+### Added
+
+- engine diagnostics ride the error path in the output format (#2291) (cli)
+
+### Fixed
+
+- the explicit detach is an in-scope undeclaration for descendants (#2294) (dom)
+- an explicit no-namespace detach survives later attachment (#2294) (serialize)
+- the close tag must match the open tag's QName - prefix included (#2282) (parse)
+- the short-string scan stops at the NUL; width-aware directory record pin - ASAN + ILP32 (mut)
+- documents carry a base/document URI (#2278) (xpath)
+- route every parse-failure branch through the engine diagnostic (#2291) (cli)
+- bound entity expansion - a limit error instead of a hang (#2281) (dtd)
+- CTA {test} evaluates on the isolated §3.12.4 copy for every chain; register fn:root (#2277) (xsd)
+- ws lane must not claim CR-leading runs - §2.11 collapse lives in the generic path (WhitespaceShape.CrlfRunsPreserved) (parse)
+
+### Performance
+
+- element-local attribute index + S9 word window on the insert path - set_attr_2k (mut)
+- scan-class reuse and inline position journal - pretty-ws-1MB (parse)
+- attr fast loop owns its add - fused name scan, register-resident per-element state (parse)
+- one-pass escape+copy for short text spans (#2279) (serialize)
+- one reservation per element close, inline walk accessors, no free(NULL) per frame (#2279) (serialize)
+- compact-mode text nodes emit from one reservation in the walker (#2279) (serialize)
+- the IL lane never stores the lazy-hash sentinel - 0 maps to 1 like every eager writer (parse)
+- colon-free names pay one 8-byte probe - the prefix-split byte loop is the minority path - catalog-5000 -1.4% (parse)
+- typed tree wiring - the child-side edge offset folds to a constant - catalog-5000 -2.4% (parse)
+- lazy element name hash - the open-tag FNV fold leaves the parse - catalog-5000 -4.6% (parse)
+- 16-byte SWAR '<' probe on the pristine text lane - catalog-5000 -4.8% (parse)
+- close-tag prefix strip rides the fused name scan - catalog-5000 -3.7% (parse)
+- bounded-census ceiling to 1MB, caps to 256K (#2255) (parse)
+- bounded-census lane rides to 512KB with capped bounds (#2255) (parse)
+- ws-text fast lane, arena sizing, gen-stamped dup table (#2255) (parse)
+- load-tune the doc-level attr index - set_attr_2k -14% (mut)
+- vector-decide ctrl-vs-plain on long text spans - serialize_text 3.1x (serialize)
+- the append-10k row drives the fused create_child face (bench)
+
+
+
 ### Fixed
 
 - **Entity-expansion resource limits — the "billion laughs" hang** (#2281, SECURITY-CLASS; found by the leptris-ruby#697 agent). Three libxml2 `test/recurse/lol_*` fixtures (a 1.7 KB document requesting 130 MB of expansion) hung engine 1.9.458 indefinitely: `expand_entity_references → calculate_expanded_length` recursed through nested general entities with no bound, re-walking every nesting level twice, and silently left references literal past depth 10. The expansion is now ONE bounded walk charging a per-parse budget carried on the DTD, with libxml2's non-`XML_PARSE_HUGE` defaults: nesting depth 20; one expanded text node or attribute value ≤ 10,000,000 bytes (`XML_MAX_TEXT_LENGTH`); output + 20 bytes per reference ≤ max(1,000,000 bytes, 5 × input) (`XML_PARSER_ALLOWED_EXPANSION` / `XML_MAX_AMPLIFICATION_DEFAULT` / `XML_ENT_FIXED_COST` — the fixed cost is the reference-count bound: 50,000 references for any input under 200 KB). A breach fails the parse (`LEPTRIS_ERROR_PARSE`, "entity expansion limit exceeded: <limit>", position reported) — never a partial tree, not even under `LEPTRIS_PARSE_RECOVER`; predefined entities never count. New opt-in `LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION` (128) lifts the size limits and raises the depth cap to 40. Specs (`test_entity_limits`) run every over-limit parse in a forked child under `alarm()` so a regression fails as "did not terminate" instead of hanging ctest; fixtures are the vendored libxml2 recurse files. Side effects of the rewrite: empty entities now expand to "" instead of failing to the raw text, and 11–20-level nesting expands correctly instead of being mangled.
