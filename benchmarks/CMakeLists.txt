@@ -280,6 +280,21 @@ if(PUGIXML_AVAILABLE)
         target_include_directories(bench_parse_ab PRIVATE ${PUGIXML_INCLUDE_DIR})
         target_link_libraries(bench_parse_ab PRIVATE ${PUGIXML_LIBRARY})
     endif()
+
+    # The serialbench `users` PARSE op (leptris#2279): the canonical
+    # element-heavy + whitespace-node fixture, paired same-process A/B at
+    # ws_pcdata parity. The fixture path is baked in so the binary runs
+    # from any cwd; argv[1] overrides it.
+    leptris_add_benchmark(bench_parse_users_ab CXX twins/parse_users_ab.cpp)
+    target_compile_definitions(bench_parse_users_ab PRIVATE
+        HAVE_PUGIXML=1
+        LEPTRIS_USERS_FIXTURE="${CMAKE_SOURCE_DIR}/benchmarks/fixtures/serialbench_users_medium.xml")
+    if(PUGIXML_TARGET)
+        target_link_libraries(bench_parse_users_ab PRIVATE ${PUGIXML_TARGET})
+    else()
+        target_include_directories(bench_parse_users_ab PRIVATE ${PUGIXML_INCLUDE_DIR})
+        target_link_libraries(bench_parse_users_ab PRIVATE ${PUGIXML_LIBRARY})
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------
