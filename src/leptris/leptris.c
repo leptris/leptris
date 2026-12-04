@@ -1140,11 +1140,10 @@ LEPTRIS_API void leptris_document_free(struct leptris_document* doc) {
     doc->mut_attr_cursor = NULL;
     doc->mut_attr_end = NULL;
 
-    if (doc->attr_index) {
-        free(doc->attr_index->slots);
-        free(doc->attr_index);
-        doc->attr_index = NULL;
-    }
+    /* #2274: the attr index directory and every element table are
+     * POOL-CARVED — the pool destroy below reclaims the storage; this
+     * only clears the document's pointer. */
+    doc->attr_index = NULL;
 
     /* #2132 phase 2: the name-intern table is POOL-CARVED (#1124
      * pattern) — the pool destroy below reclaims its storage; this

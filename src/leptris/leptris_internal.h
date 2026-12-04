@@ -288,13 +288,17 @@ struct leptris_document {
     size_t elem_pos_index_cap;      /* 0 = index not built */
     size_t elem_pos_index_count;    /* journal count at build time */
     size_t line_break_count;
-    /* Doc-level attribute-name index (mutation path): open-addressed
-     * (element, name-hash) -> attr. Built lazily on the first
-     * set/remove_attribute; each element bulk-registers its attrs on
-     * first touch (one O(N) walk amortized per element) via the
-     * (elem, hash=0) sentinel. Safe with raw pointers because nodes
-     * are arena-backed and unlink-never-frees — entries outlive any
-     * detach. remove_attribute tombstones its entry. NULL = unused
+    /* Attribute index DIRECTORY (mutation path, #2274): open-addressed
+     * element -> that element's own attr table (struct
+     * leptris_attr_table, keyed by name hash). Built lazily on the
+     * first set/remove_attribute that crosses the walk threshold;
+     * each element gets its table on first touch (one O(N) chain walk
+     * amortized per element). Safe with raw pointers because nodes are
+     * arena-backed and unlink-never-frees — entries outlive any
+     * detach. remove_attribute tombstones the TABLE slot. The
+     * directory, its slots and every table are POOL-CARVED (#1124
+     * journal pattern): the pool destroy reclaims them and
+     * document_free only clears this pointer. NULL = unused
      * (never-mutated documents pay nothing). */
     struct leptris_attr_index* attr_index;
     /* Per-document element-name intern table (#2132 phase 2; SSOT
@@ -460,26 +464,53 @@ struct leptris_document {
     char last_error_message[256];
 };
 
-/* Open-addressed (element, name-hash) -> attribute index for the
- * mutation path (see doc->attr_index). Defined here so document_free
- * can release it; all logic lives in dom/element_modify.c. */
-struct leptris_attr_index_entry {
-    struct leptris_element* elem;
-    uint32_t name_hash;
-    struct leptris_attribute* attr;   /* NULL: tombstone or sentinel */
+/* Attribute index for the mutation path — two open-addressed levels
+ * under one discipline (see doc->attr_index). Defined here so the
+ * document reaches the directory head; all logic lives in
+ * dom/element_modify.c. Everything below is POOL-CARVED: the pool
+ * destroy reclaims it, there is no free path of its own. */
+
+/* A per-ELEMENT table: name-hash -> attribute, keyed without the
+ * element pointer (the table already belongs to one). Open addressing
+ * over PACKED 8-byte slot words — high 32 bits the key, low 32 bits an
+ * index+1 into the dense value array — so a probe and the insert that
+ * follows it touch ONE cache line (the split key/value arrays of the
+ * first cut touched two: the random value store cost as much as the
+ * probe). Key encoding: 0 = EMPTY (a probe stops), 1 = TOMBSTONE (a
+ * probe continues; remove_attribute writes it), anything else the live
+ * key (attr_index_key, which never yields 0/1 — see attr_tbl_key).
+ * Values live in insertion order in a dense array appended
+ * sequentially and sized cap/2 with the slots (the 50% load gate
+ * bounds live+dead entries below that), so growth is one carve. */
+struct leptris_attr_table {
+    uint64_t* slots;                 /* NULL: poisoned (an insert could not
+                                        land; rebuilt from the chain on the
+                                        element's next touch) */
+    struct leptris_attribute** vals; /* dense; entry k is vals[k] */
+    size_t cap;                      /* power of two */
+    size_t used;                     /* live + tombstones */
+    size_t nvals;                    /* dense entries in use (incl. dead) */
+};
+
+/* The per-DOCUMENT directory: element -> table. One record per indexed
+ * element, so it stays a few KB and cache-resident; records are
+ * permanent for the document's life (no tombstones). */
+struct leptris_attr_dir_entry {
+    struct leptris_element* elem;     /* NULL: empty slot */
+    struct leptris_attr_table* tbl;
 };
 
 struct leptris_attr_index {
-    struct leptris_attr_index_entry* slots;
+    struct leptris_attr_dir_entry* slots;
     size_t cap;   /* power of two */
     size_t used;
-    /* #2255 set-attr: the element whose attrs this index last
-     * bulk-registered. Registration is permanent per element (attr
-     * removal tombstones entries, the (elem,0) sentinel stays), so a
-     * lookup on the SAME element skips the sentinel re-probe
-     * attr_index_register pays per call. Single-threaded by the
-     * document-ownership contract. */
-    struct leptris_element* last_registered;
+    /* #2255 set-attr: the element whose table the last call served.
+     * Registration is permanent per element, so the same element
+     * back-to-back — the programmatic-builder shape, and the whole
+     * set-attr bench row — skips the directory probe entirely.
+     * Single-threaded by the document-ownership contract. */
+    struct leptris_element* memo_elem;
+    struct leptris_attr_table* memo_tbl;
 };
 
 /* Per-document element-name intern table (#2132 phase 2). Struct and

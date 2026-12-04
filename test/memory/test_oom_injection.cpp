@@ -145,6 +145,69 @@ TEST_F(OomInjection, MutationSurvivesFailureAtEveryEarlyAllocation) {
     }
 }
 
+// #2274: an element driven past the walk threshold builds an attr
+// index table (directory + table carves, growth rehashes) through the
+// hooked allocator. At EVERY early failure index the set loop must
+// still produce the exact chain — the table falls back to the chain
+// walk when a carve fails and rebuilds a poisoned table on the next
+// touch — never a duplicate, never a lost or stale value.
+TEST_F(OomInjection, IndexedAttrBuildSurvivesFailureAtEveryEarlyAllocation) {
+    const int cap = 96;
+    const int kN = 40; /* > walk threshold: the table path */
+    char name[16], value[16];
+    for (int k = 1; k <= cap; k++) {
+        SCOPED_TRACE(std::string("indexed attr build fail at alloc #") +
+                     std::to_string(k));
+        g_alloc_countdown = k;
+        LeptrisStatus st = (LeptrisStatus)0;
+        LeptrisDocument doc = leptris_parse_string("<r/>", 4, &st);
+        if (!doc) { g_alloc_countdown = -1; continue; }
+        LeptrisElement root = leptris_document_root(doc);
+        for (int i = 0; i < kN; i++) {
+            snprintf(name, sizeof(name), "k%d", i);
+            snprintf(value, sizeof(value), "v%d", i);
+            ASSERT_EQ(leptris_element_set_attribute(root, name, value),
+                      LEPTRIS_OK);
+        }
+        g_alloc_countdown = -1;
+        /* Exact chain, exact lookups, no duplicates. */
+        int n = 0;
+        for (LeptrisAttribute a = leptris_element_first_attribute(root); a;
+             a = leptris_attribute_next(a), n++) {
+            ASSERT_LT(n, kN);
+            snprintf(name, sizeof(name), "k%d", n);
+            snprintf(value, sizeof(value), "v%d", n);
+            EXPECT_STREQ(leptris_attribute_get_name(a), name);
+            EXPECT_STREQ(leptris_attribute_get_value(root, a), value);
+        }
+        EXPECT_EQ(n, kN);
+        for (int i = 0; i < kN; i++) {
+            snprintf(name, sizeof(name), "k%d", i);
+            snprintf(value, sizeof(value), "v%d", i);
+            EXPECT_STREQ(leptris_element_attribute(root, name), value);
+        }
+        /* And the index keeps answering exactly once the allocator
+         * recovers: a replace lands in place, a fresh name appends. */
+        ASSERT_EQ(leptris_element_set_attribute(root, "k7", "X"), LEPTRIS_OK);
+        ASSERT_EQ(leptris_element_set_attribute(root, "zz", "Z"), LEPTRIS_OK);
+        n = 0;
+        int k7_pos = -1, zz_pos = -1;
+        for (LeptrisAttribute a = leptris_element_first_attribute(root); a;
+             a = leptris_attribute_next(a), n++) {
+            if (std::strcmp(leptris_attribute_get_name(a), "k7") == 0) {
+                k7_pos = n;
+                EXPECT_STREQ(leptris_attribute_get_value(root, a), "X");
+            }
+            if (std::strcmp(leptris_attribute_get_name(a), "zz") == 0) zz_pos = n;
+        }
+        EXPECT_EQ(k7_pos, 7);
+        EXPECT_EQ(zz_pos, kN);
+        EXPECT_EQ(n, kN + 1);
+        EXPECT_STREQ(leptris_element_attribute(root, "zz"), "Z");
+        leptris_document_free(doc);
+    }
+}
+
 // Free must be robust to nothing — but run it under the hook with
 // failures exhausted so no allocation during teardown can crash.
 TEST_F(OomInjection, FreeNeverCrashesUnderHook) {

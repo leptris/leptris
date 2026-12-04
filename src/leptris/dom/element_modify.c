@@ -122,13 +122,15 @@ static struct leptris_attribute* mut_attr_carve(struct leptris_document* doc) {
 /* Round 22: short string carve for attr names/values — reuses the
  * name block (its 8-byte doc header is unused here; harmless).
  * Returns NULL for long strings — caller falls back to the pool. */
-static char* mut_str_carve(struct leptris_document* doc, const char* s,
-                           size_t len) {
+static char* mut_str_slot(struct leptris_document* doc, size_t len) {
     if (len + 1 > MUT_NAME_BLOCK_BYTES / 4) return NULL;
     size_t need = 8 + len + 1;
     /* Round the stride like mut_name_carve: this carve shares the
      * name block's cursor, and an unrounded advance here misaligns
-     * every later namebp slot (doc backpointer stores). */
+     * every later namebp slot (doc backpointer stores). The rounding
+     * also guarantees the slot's payload is >= 8 bytes for every
+     * len <= 8 (16 at len <= 7, 24 at len 8) — the word-store form
+     * below writes the whole 8-byte window. */
     need = (need + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
     if (!doc->mut_name_cursor ||
         doc->mut_name_cursor + need > doc->mut_name_end) {
@@ -145,7 +147,28 @@ static char* mut_str_carve(struct leptris_document* doc, const char* s,
     }
     char* p = doc->mut_name_cursor + 8;
     doc->mut_name_cursor += need;
+    return p;
+}
+
+static char* mut_str_carve(struct leptris_document* doc, const char* s,
+                           size_t len) {
+    char* p = mut_str_slot(doc, len);
+    if (!p) return NULL;
     memcpy(p, s, len);
+    p[len] = '\0';
+    return p;
+}
+
+/* #2274 set-attr: the word-window form — the caller holds the string's
+ * first 8 bytes from leptris_cstr_word8 (len <= 8), so the copy is one
+ * store and the NUL rides along for len < 8 (the S8-store law of
+ * leptris_dom_name_slot_carve: a fixed-width copy beats a libc call). */
+static char* mut_str_carve_word8(struct leptris_document* doc, uint64_t w,
+                                 size_t len) {
+    char* p = mut_str_slot(doc, len);
+    if (!p) return NULL;
+    w = leptris_word8_live(w);   /* the slot holds the name, not the caller's tail */
+    memcpy(p, &w, sizeof(w));
     p[len] = '\0';
     return p;
 }
@@ -1357,247 +1380,507 @@ LeptrisStatus leptris_element_set_text(LeptrisElement elem, const char* text) {
  * COMPACT MODE: Uses linked list attribute storage
  */
 
-/* ---- Doc-level attribute-name index (mutation path) --------------------
+/* ---- Attribute index (mutation path) -------------------------------------
  *
  * leptris_element_set_attribute walks the attr list per call to
  * reject duplicates — O(N) per set, O(N^2) for programmatic builds
- * (11 ms at 2000 attrs on one element). This open-addressed index
- * keys (element pointer, 32-bit name hash) -> attribute so the
- * duplicate check is O(1). Safety: nodes are arena-backed and
- * element removal only unlinks (never frees), so raw attr pointers
- * cannot dangle before leptris_document_free — which frees the
- * index. Entries: attr != NULL live; attr == NULL with elem != NULL
- * is a tombstone (probe continues); all-NULL slot ends the probe.
- * The (elem, hash == 0) sentinel marks an element as registered:
- * parse-created attrs are bulk-inserted on the element's first
- * mutation so the index is authoritative without ever touching the
- * parse path. ------------------------------------------------------------------ */
+ * (11 ms at 2000 attrs on one element). The index makes the duplicate
+ * check O(1). Safety: nodes are arena-backed and element removal only
+ * unlinks (never frees), so raw attr pointers cannot dangle before
+ * leptris_document_free.
+ *
+ * #2274 locality lever — two open-addressed levels, one discipline:
+ *
+ *   DIRECTORY (per document, doc->attr_index): element -> the element's
+ *   OWN table. One record per indexed element, so it stays a few KB; a
+ *   back-to-back element (the programmatic-builder shape, the whole
+ *   set-attr bench row) skips even that probe through the memo pair.
+ *
+ *   TABLE (per element, struct leptris_attr_table): name hash -> attr,
+ *   keyed WITHOUT the element pointer, over PACKED 8-byte slot words
+ *   (key || dense index) so a probe and its insert touch ONE cache line
+ *   — the doc-level layout walked a 192 KB calloc'd table (24 B x 8192
+ *   slots shared by the whole document), and the first local cut's
+ *   split key/value arrays still paid a second, random line per insert.
+ *   Values append densely (prefetch-friendly) in the same carve as the
+ *   slots. Everything is POOL-CARVED with the document's own mutation
+ *   storage instead of a cold calloc per doc-cycle: the pool destroy
+ *   reclaims it (no free path of its own, and the recycled spans stay
+ *   warm across cycles).
+ *
+ * The PR #2274 profile put the doc-level probe at 48% of set_attribute
+ * and its rehash at 21% on the row shape — a 192 KB table shared by the
+ * whole document scattered every probe over a different line. Slot
+ * states: EMPTY (a probe stops), live word, TOMBSTONE (a probe
+ * continues; remove_attribute writes it). A table whose insert cannot
+ * land (a full table whose rehash could not allocate) is POISONED and
+ * rebuilt from the chain on the element's next touch — the chain is the
+ * truth, so the index is never observably partial. Both levels share
+ * the load gate and the growth law (attr_idx_grow_cap).
+ *
+ * Row arithmetic (row-isolated harness, engine-only share, 2026-12-03):
+ * the append path with the index stubbed out was 38 us for 2000 sets —
+ * 19 ns per set, of which three byte passes over the name and value
+ * (len16's loop, the index FNV, memchr for ':') and two libc copies
+ * were most. The S9 word window (leptris_cstr_word8) answers length,
+ * ':' and the key from one load and turns the copies into stores: that
+ * floor fell to 18 us. The index then costs 11-12 us at the ×16 growth
+ * law below and 29 us at ×2 — the move cycles, not the final table
+ * size, were the price (skipping the moves entirely saved 1 us).
+ * ---------------------------------------------------------------------- */
 
-/* struct leptris_attr_index_entry / _index: leptris_internal.h
- * (document_free releases the table). */
+/* struct leptris_attr_table / _index: leptris_internal.h (the pool owns
+ * all of it; document_free only clears the pointer). */
+LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_attr_dir_entry) == 16,
+                      "attr index directory record is 16 bytes");
 
 /* #2255 set-attr row measurement (paired bench_matrix, 2026-12-02):
  * the probe is load-sensitive — the 2000-distinct-names build shape
  * at load 0.24 probes ~1.0 slot, at load 0.49 ~1.5-2 (each visited
- * slot a random line in the table). Starting at 8192 entries
- * (192KB, calloc — untouched lines never fault and the bench's own
- * RSS column is flat at every cap tried) holds that load with ZERO
- * growth rehashes for the row shape; bigger builds ride the ×4
- * put-gate below, and parse-built chains pre-size in register. */
-#define ATTR_INDEX_INIT_CAP 8192u
+ * slot a random line in the table). The doc-level table started at
+ * 8192 entries for that reason. The per-element table starts at the
+ * threshold-crossing size (32 slots, 384 B — small elements pay almost
+ * nothing) and grows under the law below. */
+#ifndef ATTR_TBL_INIT_CAP
+#define ATTR_TBL_INIT_CAP 32u
+#endif
+/* Tables jump ×16 while small (32 -> 512 -> 8192): a table that
+ * outgrows its first 16 live entries belongs to an attr-heavy element,
+ * and each skipped move cycle is worth more than the slack — the row
+ * measures +11 us here against +18 us at ×4 and +29 us at ×2. Past
+ * ATTR_TBL_BIG_CAP the slack is real memory (an element with thousands
+ * of attrs), so growth settles to ×4: the caps an element of N attrs
+ * lands on are 384 B / 6 KB / 96 KB / 384 KB / ..., at or under what
+ * the doc-level table's 192 KB floor cost EVERY indexed document. */
+#define ATTR_TBL_GROW_FACTOR 16u
+#define ATTR_TBL_GROW_FACTOR_BIG 4u
+#define ATTR_TBL_BIG_CAP 8192u
+
+/* The directory keys one record per indexed ELEMENT: a few dozen
+ * entries cover every element of an ordinary tree. It grows ×4 — its
+ * records are 16 B apiece and its move cycles are tiny, so a wide
+ * jump would only buy slack (1000 indexed elements: 16 KB at ×4). */
+#define ATTR_DIR_INIT_CAP 64u
+#define ATTR_DIR_GROW_FACTOR 4u
 
 /* Walk-first threshold: elements at or below this attr count use the
- * hash-prefiltered list walk for the duplicate check instead of the
- * doc-level index. XSLT result elements typically carry 1–3 attrs —
- * register + probe + put costs more than walking a handful of nodes,
- * and the index never re-pays for a short-lived result tree. Elements
- * that grow past the threshold lazily bulk-register on their next
- * mutation (attr_index_register inserts every existing attr). */
+ * hash-prefiltered list walk for the duplicate check instead of an
+ * index table. XSLT result elements typically carry 1–3 attrs — a
+ * table carve + directory probe costs more than walking a handful of
+ * nodes, and the index never re-pays for a short-lived result tree.
+ * Elements that grow past the threshold lazily build their table on
+ * their next mutation (attr_tbl_for fills it from the chain). */
 #define ATTR_INDEX_WALK_MAX 8
 
-/* Index keys use the FULL 32-bit FNV of the name — independent of
- * the attr field's 15-bit lazy hash (round 20). The u15 field feeds
- * per-element walk pre-filters; the doc-level open-addressed index
- * needs full-width keys so distinct names never share a probe key
- * (a u15 key space turns each hash collision into an O(N) fallback
- * walk, re-quadraticizing programmatic builds). */
+/* Index keys are full 32-bit words — independent of the attr field's
+ * 15-bit lazy hash (round 20). The u15 field feeds per-element walk
+ * pre-filters; the open-addressed table needs full-width keys so
+ * distinct names never share a probe key (a u15 key space turns each
+ * hash collision into an O(N) fallback walk, re-quadraticizing
+ * programmatic builds).
+ *
+ * A live slot word's key field never reads 0 or 1 — those are the
+ * EMPTY and TOMBSTONE words — so a raw hash of 0/1 (one name in 2^32)
+ * is nudged; the string compare behind every probe still settles it
+ * exactly. */
+static inline uint32_t attr_tbl_key(uint32_t hash) {
+    return hash < 2u ? hash + 2u : hash;
+}
+
+/* Names past the word window: FNV-1a under the round-20 avalanche (a
+ * raw FNV truncation maps digit-differing names onto arithmetic
+ * progressions that pile onto single probe chains). */
 static uint32_t attr_index_hash(const char* s, size_t len) {
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < len; i++) {
         h ^= (unsigned char)s[i];
         h *= 16777619u;
     }
-    return h;
+    return attr_hash32_finish(h);
 }
 
-static uint32_t attr_index_slot(LeptrisElement elem, uint32_t name_hash,
-                                size_t cap) {
+/* Names inside the word window (the NUL is inside `w`, so "ab" and
+ * "abc" never share a key): one multiply spreads the whole window
+ * into the high half — the FNV loop costs a dependent multiply per
+ * byte and bought nothing here. */
+static inline uint32_t attr_index_key_word(uint64_t w) {
+    uint64_t h = leptris_word8_live(w) * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 29;
+    return attr_tbl_key((uint32_t)(h >> 32));
+}
+
+/* The probe key for a name: the word form when the window holds the
+ * whole name (NUL inside), FNV otherwise. EVERY writer and reader of a
+ * table derives its key through this one function — the insert path
+ * (which already holds the window) and the remove / chain-fill paths
+ * (which do not) must agree bit-for-bit, or a removed name's entry
+ * stays live (the next set resurrects the detached attr) or a
+ * chain-built table misses every short name (duplicates append). */
+static inline uint32_t attr_index_key(const char* name, size_t len) {
+    uint64_t w;
+    if (len < 8 && leptris_cstr_word8(name, &w) &&
+        leptris_word8_len(w) == len) {
+        return attr_index_key_word(w);
+    }
+    return attr_index_hash(name, len);
+}
+
+/* Directory slot from the element pointer (round 20: fold after the
+ * multiply — the old `h2 ^= h2 >> 15` was a no-op for 15-bit hashes,
+ * and stride-256 progressions piled whole arithmetic sequences onto
+ * single probe chains). */
+static size_t attr_dir_slot(LeptrisElement elem, size_t cap) {
     uint64_t h = (uint64_t)(uintptr_t)elem;
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
-    /* Round 20: fold AFTER the multiply. The old `h2 ^= h2 >> 15`
-     * was a no-op for the 15-bit attr hashes — with stride-256 hash
-     * progressions (pre-finalizer bug) that piled whole arithmetic
-     * sequences onto single probe chains. */
-    uint64_t h2 = (uint64_t)name_hash * 0x9E3779B97F4A7C15ULL;
-    h2 ^= h2 >> 32;
-    return (uint32_t)((h ^ h2) & (cap - 1));
+    return (size_t)(h & (cap - 1));
 }
 
-static struct leptris_attr_index* attr_index_get(struct leptris_document* doc) {
-    if (!doc->attr_index) {
-        doc->attr_index = (struct leptris_attr_index*)malloc(
-            sizeof(struct leptris_attr_index));
-        if (!doc->attr_index) return NULL;
-        doc->attr_index->slots = (struct leptris_attr_index_entry*)calloc(
-            ATTR_INDEX_INIT_CAP, sizeof(struct leptris_attr_index_entry));
-        if (!doc->attr_index->slots) {
-            free(doc->attr_index);
-            doc->attr_index = NULL;
-            return NULL;
+/* The growth law both levels share (#2255): grow PAST the doubling — to
+ * the power of two holding ~`factor` x the occupancy — so a monotonic
+ * build (the set-attr bench shape) crosses a fraction of the rehash
+ * cycles; each cycle carves a fresh array and re-moves every entry.
+ * ATTR_IDX_LOAD_PCT is the gate (percent of cap): with linear probing a
+ * MISS costs ~1/2(1 + 1/(1-a)^2) probes — 2.5 at a = 0.5, 6 at 0.7 — so
+ * the gate trades probe length against the number of move cycles
+ * (measured on the row: 0.5 beat 0.4 and 0.7 at every factor). */
+#ifndef ATTR_IDX_LOAD_PCT
+#define ATTR_IDX_LOAD_PCT 50u
+#endif
+static size_t attr_idx_grow_cap(size_t cap, size_t used, size_t factor) {
+    size_t want = cap * 2;
+    while (want < (used + 1) * factor) want <<= 1;
+    return want;
+}
+static inline int attr_idx_gate_hit(size_t cap, size_t used) {
+    return used * 100u >= cap * ATTR_IDX_LOAD_PCT;
+}
+
+/* ---- per-element table ------------------------------------------------- */
+
+/* Slot word (leptris_internal.h): key in the high 32 bits, dense index
+ * + 1 in the low, so a live word is never EMPTY (0) or TOMBSTONE (1). */
+#define ATTR_TBL_SLOT_EMPTY 0u
+#define ATTR_TBL_SLOT_TOMBSTONE 1u
+static inline uint64_t attr_slot_word(uint32_t key, size_t idx) {
+    return ((uint64_t)key << 32) | (uint64_t)(idx + 1);
+}
+static inline uint32_t attr_slot_key(uint64_t w) {
+    return (uint32_t)(w >> 32);
+}
+static inline size_t attr_slot_idx(uint64_t w) {
+    return (size_t)(w & 0xFFFFFFFFu) - 1;
+}
+
+/* Pool-carved slot array (`ncap` words) and dense value array (ncap/2
+ * entries — the 50% load gate bounds nvals below it) in ONE carve. Only
+ * the slots are cleared (they carry the state; values are written
+ * before they are ever read). The clear is explicit — pool memory is
+ * uninitialized (recycled spans carry the previous document's slots). */
+static int attr_tbl_arrays_new(struct leptris_document* doc, size_t ncap,
+                               uint64_t** slots_out,
+                               struct leptris_attribute*** vals_out) {
+    uint64_t* slots = (uint64_t*)leptris_pool_alloc(
+        doc->pool, ncap * (sizeof(uint64_t) + sizeof(struct leptris_attribute*) / 2));
+    if (!slots) return 0;
+    memset(slots, 0, ncap * sizeof(uint64_t));
+    *slots_out = slots;
+    *vals_out = (struct leptris_attribute**)(slots + ncap);
+    return 1;
+}
+
+/* A fresh table with `cap` slots — struct and arrays in ONE pool carve
+ * (the threshold-crossing element pays a single alloc). The header is
+ * rounded to 8 bytes: the slot words are uint64_t and sizeof(*t) is 20
+ * on ILP32, where the carve's 8-byte alignment alone would leave them
+ * misaligned. */
+static struct leptris_attr_table* attr_tbl_new(struct leptris_document* doc,
+                                               size_t cap) {
+    const size_t hdr = (sizeof(struct leptris_attr_table) + 7u) & ~(size_t)7u;
+    struct leptris_attr_table* t = (struct leptris_attr_table*)
+        leptris_pool_alloc(doc->pool, hdr + cap *
+                               (sizeof(uint64_t) +
+                                sizeof(struct leptris_attribute*) / 2));
+    if (!t) return NULL;
+    t->slots = (uint64_t*)((char*)t + hdr);
+    memset(t->slots, 0, cap * sizeof(uint64_t));
+    t->vals = (struct leptris_attribute**)(t->slots + cap);
+    t->cap = cap;
+    t->used = 0;
+    t->nvals = 0;
+    return t;
+}
+
+/* Probe for `key` (a raw hash — normalized here so every caller is
+ * covered). On hit returns the slot index with *attr_out set. On miss
+ * returns the first EMPTY slot for insertion (tombstones are passed
+ * over), or (size_t)-1 when the table holds no empty slot.
+ *
+ * The two hot outcomes — the home slot is EMPTY (a fresh name: every
+ * set of the build shape) or already holds this key (a replace) —
+ * share ONE branch, taken for ~95% of lookups at the row's load; the
+ * chain walk is the rare path. Measured on the row: the per-slot test
+ * of the first cut was a coin flip at load ~0.5 (a 4096-slot table ran
+ * 4 us SLOWER than 8192 at 2000 names) — the probe's price is the
+ * mispredict, not the line. */
+static size_t attr_tbl_probe(const struct leptris_attr_table* t,
+                             uint32_t hash,
+                             struct leptris_attribute** attr_out,
+                             int* found) {
+    size_t cap = t->cap;
+    const uint64_t* slots = t->slots;
+    uint32_t key = attr_tbl_key(hash);
+    size_t i = (size_t)key & (cap - 1);
+    *found = 0;
+    uint64_t w = slots[i];
+    if (w == ATTR_TBL_SLOT_EMPTY || attr_slot_key(w) == key) {
+        if (w != ATTR_TBL_SLOT_EMPTY) {
+            *attr_out = t->vals[attr_slot_idx(w)];
+            *found = 1;
         }
-        doc->attr_index->cap = ATTR_INDEX_INIT_CAP;
-        doc->attr_index->used = 0;
-        doc->attr_index->last_registered = NULL; /* malloc: not zeroed */
+        return i;
     }
-    return doc->attr_index;
+    for (size_t n_ = 1; n_ < cap; n_++) {
+        i = (i + 1) & (cap - 1);
+        w = slots[i];
+        if (w == ATTR_TBL_SLOT_EMPTY) return i;   /* never used: miss */
+        if (attr_slot_key(w) == key) {
+            *attr_out = t->vals[attr_slot_idx(w)];
+            *found = 1;
+            return i;
+        }
+    }
+    return (size_t)-1;
 }
 
-/* Probe for (elem, name_hash). On hit returns the slot index with
- * *attr_out set (NULL when the slot is the registration sentinel).
- * On miss returns the empty-slot index for insertion. */
-static size_t attr_index_probe(struct leptris_attr_index* ix,
-                               LeptrisElement elem, uint32_t name_hash,
-                               struct leptris_attribute** attr_out,
-                               int* found) {
+static void attr_tbl_rehash_to(struct leptris_document* doc,
+                               struct leptris_attr_table* t, size_t ncap) {
+    uint64_t* nslots;
+    struct leptris_attribute** nvals;
+    if (!attr_tbl_arrays_new(doc, ncap, &nslots, &nvals))
+        return; /* stay at old size; the probe bound tolerates it */
+    /* Live entries re-land in slot order and the dense array compacts
+     * (tombstones drop with their dead entries). */
+    size_t moved = 0;
+    for (size_t i = 0; i < t->cap; i++) {
+        uint64_t w = t->slots[i];
+        if (w < 2u) continue;                       /* empty or tombstone */
+        nvals[moved] = t->vals[attr_slot_idx(w)];
+        size_t j = (size_t)attr_slot_key(w) & (ncap - 1);
+        while (nslots[j]) j = (j + 1) & (ncap - 1);
+        nslots[j] = attr_slot_word(attr_slot_key(w), moved);
+        moved++;
+    }
+    t->slots = nslots; /* the old arrays are abandoned to the pool */
+    t->vals = nvals;
+    t->cap = ncap;
+    t->used = moved;
+    t->nvals = moved;
+}
+
+/* Record (key -> attr) at `slot` — the EMPTY slot the caller's probe
+ * returned (re-probed if it is no longer empty). An insert that cannot
+ * land POISONS the table (slots = NULL): the element's next touch
+ * rebuilds it from the chain, which stays the truth throughout. The
+ * dense array cannot overflow: nvals <= used, and a used past the gate
+ * whose rehash could not allocate (the only way nvals reaches cap/2)
+ * poisons here instead of writing past the carve. */
+static void attr_tbl_put(struct leptris_document* doc,
+                         struct leptris_attr_table* t, uint32_t hash,
+                         struct leptris_attribute* attr, size_t slot) {
+    if (!t->slots) return;  /* already poisoned */
+    uint32_t key = attr_tbl_key(hash);
+    if (slot >= t->cap || t->slots[slot] != ATTR_TBL_SLOT_EMPTY) {
+        struct leptris_attribute* dummy;
+        int f;
+        slot = attr_tbl_probe(t, key, &dummy, &f);
+        if (f) return;  /* live duplicate: nothing to record */
+    }
+    if (slot == (size_t)-1 || t->nvals >= t->cap / 2) {
+        t->slots = NULL;
+        t->vals = NULL;
+        t->cap = 0;
+        t->used = 0;
+        t->nvals = 0;
+        return;
+    }
+    t->vals[t->nvals] = attr;
+    t->slots[slot] = attr_slot_word(key, t->nvals);   /* publish */
+    t->nvals++;
+    t->used++;
+    if (attr_idx_gate_hit(t->cap, t->used)) {
+        attr_tbl_rehash_to(doc, t, attr_idx_grow_cap(
+            t->cap, t->used,
+            t->cap >= ATTR_TBL_BIG_CAP ? ATTR_TBL_GROW_FACTOR_BIG
+                                       : ATTR_TBL_GROW_FACTOR));
+    }
+}
+
+/* Tombstone the slot a remove hit (the chain unlink is the removal;
+ * the index must not resurrect the detached storage on a later set).
+ * `used` is unchanged: tombstones count toward the load so the next
+ * rehash drops them (and compacts their dense entries away). */
+static void attr_tbl_tombstone(struct leptris_attr_table* t, size_t slot) {
+    t->slots[slot] = ATTR_TBL_SLOT_TOMBSTONE;
+}
+
+/* ---- per-document directory -------------------------------------------- */
+
+static struct leptris_attr_index* attr_dir_get(struct leptris_document* doc) {
+    if (doc->attr_index) return doc->attr_index;
+    if (!doc->pool) return NULL;
+    struct leptris_attr_index* ix = (struct leptris_attr_index*)
+        leptris_pool_alloc(doc->pool, sizeof(*ix) +
+                               ATTR_DIR_INIT_CAP *
+                                   sizeof(struct leptris_attr_dir_entry));
+    if (!ix) return NULL;
+    ix->slots = (struct leptris_attr_dir_entry*)(ix + 1);
+    memset(ix->slots, 0,
+           ATTR_DIR_INIT_CAP * sizeof(struct leptris_attr_dir_entry));
+    ix->cap = ATTR_DIR_INIT_CAP;
+    ix->used = 0;
+    ix->memo_elem = NULL;
+    ix->memo_tbl = NULL;
+    doc->attr_index = ix;
+    return ix;
+}
+
+/* Probe for `elem`'s record. On hit returns the slot with *tbl_out;
+ * on miss the empty slot for insertion (the directory never
+ * tombstones — records live as long as the document). */
+static size_t attr_dir_probe(struct leptris_attr_index* ix,
+                             LeptrisElement elem,
+                             struct leptris_attr_table** tbl_out,
+                             int* found) {
     size_t cap = ix->cap;
-    size_t i = attr_index_slot(elem, name_hash, cap);
+    size_t i = attr_dir_slot(elem, cap);
     *found = 0;
     for (size_t n_ = 0; n_ < cap; n_++) {
-        struct leptris_attr_index_entry* e = &ix->slots[i];
-        if (!e->elem && !e->attr) return i;         /* never used: miss */
-        if (e->elem == elem && e->name_hash == name_hash) {
-            if (e->attr) { *attr_out = e->attr; *found = 1; return i; }
-            if (name_hash == 0) { *attr_out = NULL; *found = 1; return i; }
-        }
+        struct leptris_attr_dir_entry* e = &ix->slots[i];
+        if (!e->elem) return i;                   /* never used: miss */
+        if (e->elem == elem) { *tbl_out = e->tbl; *found = 1; return i; }
         i = (i + 1) & (cap - 1);
     }
-    return (size_t)-1; /* full (cannot happen: rehash keeps load < 0.7) */
+    return (size_t)-1; /* full (cannot happen: the gate keeps load < 1/2) */
 }
 
-static void attr_index_rehash_to(struct leptris_attr_index* ix,
-                                 size_t ncap) {
-    struct leptris_attr_index_entry* ns = (struct leptris_attr_index_entry*)
-        calloc(ncap, sizeof(struct leptris_attr_index_entry));
-    if (!ns) return; /* stay at old size; probe loop tolerates it */
-    /* #2255: the occupancy count falls out of the move loop — the
-     * old post-pass re-scanned every slot of the new table (O(cap)
-     * over freshly calloc'd, cache-cold memory) to recompute a
-     * number the loop already knows. */
+static void attr_dir_rehash_to(struct leptris_document* doc,
+                               struct leptris_attr_index* ix, size_t ncap) {
+    struct leptris_attr_dir_entry* ns = (struct leptris_attr_dir_entry*)
+        leptris_pool_alloc(doc->pool, ncap * sizeof(*ns));
+    if (!ns) return; /* stay at old size; the probe loop tolerates it */
+    memset(ns, 0, ncap * sizeof(*ns));
     size_t moved = 0;
     for (size_t i = 0; i < ix->cap; i++) {
-        struct leptris_attr_index_entry e = ix->slots[i];
-        if (!e.elem && !e.attr) continue;
-        if (!e.attr && e.name_hash != 0) continue;  /* drop tombstones */
-        size_t j = attr_index_slot(e.elem, e.name_hash, ncap);
-        while (ns[j].elem || ns[j].attr) j = (j + 1) & (ncap - 1);
+        struct leptris_attr_dir_entry e = ix->slots[i];
+        if (!e.elem) continue;
+        size_t j = attr_dir_slot(e.elem, ncap);
+        while (ns[j].elem) j = (j + 1) & (ncap - 1);
         ns[j] = e;
         moved++;
     }
-    free(ix->slots);
-    ix->slots = ns;
+    ix->slots = ns; /* the old array is abandoned to the pool */
     ix->cap = ncap;
     ix->used = moved;
 }
 
-static void attr_index_rehash(struct leptris_attr_index* ix) {
-    attr_index_rehash_to(ix, ix->cap * 2);
+/* Publish `tbl` as `elem`'s record at `slot` (a found slot overwrites
+ * — the rebuilt-table path replaces a poisoned record in place). */
+static void attr_dir_put(struct leptris_document* doc,
+                         struct leptris_attr_index* ix, LeptrisElement elem,
+                         struct leptris_attr_table* tbl, size_t slot) {
+    if (slot == (size_t)-1) return;   /* full and could not grow: unindexed */
+    struct leptris_attr_dir_entry* e = &ix->slots[slot];
+    if (!e->elem) ix->used++;
+    e->elem = elem;
+    e->tbl = tbl;
+    if (attr_idx_gate_hit(ix->cap, ix->used)) {
+        attr_dir_rehash_to(doc, ix, attr_idx_grow_cap(ix->cap, ix->used,
+                                                      ATTR_DIR_GROW_FACTOR));
+    }
 }
 
-static void attr_index_put(struct leptris_attr_index* ix, LeptrisElement elem,
-                           uint32_t name_hash,
-                           struct leptris_attribute* attr, size_t slot) {
-    if (slot >= ix->cap) {
-        attr_index_rehash(ix);
+/* A table is sound to serve only while its slot array exists (a
+ * poisoned one is rebuilt, never probed). */
+static inline struct leptris_attr_table* attr_tbl_live(
+    struct leptris_attr_table* t) {
+    return (t && t->slots) ? t : NULL;
+}
+
+/* The element's existing table — memo first, then the directory —
+ * WITHOUT building one. NULL when the element has none (walk tier) or
+ * its table is poisoned. remove_attribute is the caller. */
+static struct leptris_attr_table* attr_tbl_existing(
+    struct leptris_attr_index* ix, LeptrisElement elem) {
+    struct leptris_attr_table* tbl = NULL;
+    if (ix->memo_elem == elem) {
+        tbl = ix->memo_tbl;
+    } else {
+        int found;
+        attr_dir_probe(ix, elem, &tbl, &found);
+        if (!found) tbl = NULL;
+    }
+    return attr_tbl_live(tbl);
+}
+
+/* The element's table, built on first touch: pre-sized once from the
+ * chain length (threshold-crossing and parse-built chains never pay
+ * the grow-by-carving chain on the fill pass) and filled with every
+ * existing attr, so later probes are authoritative. Returns NULL when
+ * the table cannot land (allocation failure) — the caller walks, and
+ * nothing is memoized. */
+static struct leptris_attr_table* attr_tbl_for(struct leptris_document* doc,
+                                               struct leptris_attr_index* ix,
+                                               LeptrisElement elem) {
+    if (ix->memo_elem == elem && attr_tbl_live(ix->memo_tbl))
+        return ix->memo_tbl;
+    struct leptris_attr_table* tbl = NULL;
+    int found;
+    size_t slot = attr_dir_probe(ix, elem, &tbl, &found);
+    if (found && attr_tbl_live(tbl)) {
+        ix->memo_elem = elem;
+        ix->memo_tbl = tbl;
+        return tbl;
+    }
+    /* Fresh table: (n entries) at the 0.7 load gate need cap > 1.4n —
+     * the 2x round-up covers it. */
+    size_t n = 0;
+    for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
+         a; a = leptris_attr_next(a)) n++;
+    size_t want = ATTR_TBL_INIT_CAP;
+    while (want < (n + 1) * 2) want <<= 1;
+    struct leptris_attr_table* nt = attr_tbl_new(doc, want);
+    if (!nt) return NULL;
+    for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
+         a; a = leptris_attr_next(a)) {
+        uint32_t key = attr_index_key(attr_cname(a), a->name_view.length);
         struct leptris_attribute* dummy;
         int f;
-        slot = attr_index_probe(ix, elem, name_hash, &dummy, &f);
-        if (slot == (size_t)-1) return;
+        size_t s = attr_tbl_probe(nt, key, &dummy, &f);
+        if (!f) attr_tbl_put(doc, nt, key, a, s);
     }
-    struct leptris_attr_index_entry* e = &ix->slots[slot];
-    if (!e->elem && !e->attr) ix->used++;
-    e->elem = elem;
-    e->name_hash = name_hash;
-    e->attr = attr;
-    if (ix->used * 10 >= ix->cap * 7) {
-        /* Grow PAST the doubling — to the power of two holding ~4x
-         * the current occupancy — so a monotonic build (the set-attr
-         * bench shape) crosses half the rehash cycles. Each cycle
-         * callocs a fresh table and re-moves every entry; the load
-         * stays under the 0.7 gate either way, and the table stays
-         * bounded at 4x occupancy. */
-        size_t want = ix->cap * 2;
-        while (want < (ix->used + 1) * 4) want <<= 1;
-        attr_index_rehash_to(ix, want);
-    }
+    if (!attr_tbl_live(nt)) return NULL;   /* the fill could not land: walk */
+    attr_dir_put(doc, ix, elem, nt, slot);
+    ix->memo_elem = elem;
+    ix->memo_tbl = nt;
+    return nt;
 }
 
-/* Bulk-register every attr of `elem` plus the (elem, 0) sentinel so
- * later probes are authoritative. Falls back silently (index stays
- * partial) only on allocation failure — callers must then use the
- * list walk. Returns 1 when the element is registered (the sentinel
- * is in place), 0 when the registration could not land. */
-static int attr_index_register(struct leptris_document* doc,
-                               struct leptris_attr_index* ix,
-                               LeptrisElement elem) {
-    struct leptris_attribute* dummy;
-    int found;
-    size_t slot = attr_index_probe(ix, elem, 0, &dummy, &found);
-    if (found || slot == (size_t)-1) return found;
-    /* Bulk registration knows the chain length: pre-size the table
-     * once to hold the whole chain rehash-free instead of paying the
-     * grow-by-doubling chain on the insert pass (each put rehash
-     * callocs a fresh table and re-moves every entry). (n + 1
-     * sentinel) entries at the 0.7 load gate need cap > 1.4n — the
-     * 2x round-up covers it. */
-    size_t n = 0;
-    for (struct leptris_attribute* a =
-             leptris_element_get_first_attribute(elem); a;
-         a = leptris_attr_next(a)) n++;
-    size_t want = ix->cap;
-    while (want < (n + 1) * 2) want <<= 1;
-    if (want != ix->cap) {
-        attr_index_rehash_to(ix, want);
-        /* The pre-size moved the table: the sentinel slot above is
-         * stale. Re-probe for the (elem, 0) insertion point. */
-        slot = attr_index_probe(ix, elem, 0, &dummy, &found);
-        if (found || slot == (size_t)-1) return found;
-    }
-    attr_index_put(ix, elem, 0, NULL, slot);
-    struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
-    while (a) {
-        uint32_t h = attr_index_hash(attr_cname(a), a->name_view.length);
-        slot = attr_index_probe(ix, elem, h, &dummy, &found);
-        if (!found && slot != (size_t)-1) {
-            attr_index_put(ix, elem, h, a, slot);
-        }
-        a = leptris_attr_next(a);
-    }
-    return 1;
-}
-
-/* O(1) duplicate check with lazy registration. Returns the existing
- * attr or NULL; *ix_out/registered bookkeeping lets the caller
- * insert the new attr without re-probing. */
-static struct leptris_attribute* attr_index_lookup(
-    struct leptris_document* doc, LeptrisElement elem, const char* name,
-    size_t name_len, uint32_t name_hash,
-    struct leptris_attr_index** ix_out, size_t* insert_slot) {
-    *ix_out = NULL;
+/* O(1) duplicate check against the element's table. Returns the
+ * existing attr or NULL; *insert_slot lets the caller record the new
+ * attr without re-probing. A key collision with a different name falls
+ * back to the chain walk, which is authoritative. */
+static struct leptris_attribute* attr_tbl_lookup(
+    struct leptris_attr_table* tbl, LeptrisElement elem, const char* name,
+    size_t name_len, uint32_t key, size_t* insert_slot) {
     *insert_slot = (size_t)-1;
-    struct leptris_attr_index* ix = attr_index_get(doc);
-    if (!ix) return NULL;
-    /* #2255 set-attr: registration is permanent per element (removal
-     * tombstones leave the (elem,0) sentinel), so the same element
-     * back-to-back — the programmatic-builder shape, and the whole
-     * set-attr bench row — skips the register re-probe entirely.
-     * A registration that failed to land (allocation failure) must
-     * not memoize: the index stays partial and the next call has to
-     * retry the sentinel probe (and the caller keeps walking). */
-    if (ix->last_registered != elem) {
-        if (attr_index_register(doc, ix, elem))
-            ix->last_registered = elem;
-    }
     struct leptris_attribute* hit = NULL;
     int found;
-    size_t slot = attr_index_probe(ix, elem, name_hash, &hit, &found);
-    if (slot == (size_t)-1) return NULL;
+    size_t slot = attr_tbl_probe(tbl, key, &hit, &found);
     if (!found) {
-        *ix_out = ix;
-        *insert_slot = slot;
+        if (slot != (size_t)-1) *insert_slot = slot;
         return NULL;
     }
-    if (!hit) return NULL;                 /* sentinel-only element */
     /* Confirm with the string (hash collisions). */
     if (hit->name_view.length == name_len &&
         memcmp(attr_cname(hit), name, name_len) == 0) {
@@ -1605,6 +1888,22 @@ static struct leptris_attribute* attr_index_lookup(
     }
     /* Collision with a different name: fall back to the walk. */
     return leptris_element_get_attribute_by_name(elem, name);
+}
+
+/* #2274: the inline-value decision through the word window — 1 when
+ * the value was stored INLINE (len <= MAX_INLINE, NUL inside the
+ * window, which is exactly the inline-able range + 1), 0 when the
+ * caller takes the byte-pass / long-value path and computes vlen
+ * itself. */
+static inline int attr_value_try_inline_word(struct leptris_attribute* a,
+                                             const char* value) {
+    uint64_t vw;
+    if (!LEPTRIS_ATTR_VALUE_CAN_INLINE) return 0;
+    if (!leptris_cstr_word8(value, &vw)) return 0;
+    size_t vlen = leptris_word8_len(vw);
+    if (vlen == (size_t)-1 || vlen > LEPTRIS_ATTR_VALUE_MAX_INLINE) return 0;
+    leptris_attr_value_set_inline_word(a, vw, vlen);
+    return 1;
 }
 
 LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* name, const char* value) {
@@ -1617,17 +1916,29 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
      * is pure overhead — ~200ns × N attrs.  Inline pool_alloc + memcpy
      * is faster than leptris_sv_to_cstr_pooled for this case. */
 
-    /* Check if attribute already exists — O(1) via the doc-level
-     * attr-name index (lazy registration covers parse-created attrs);
-     * NULL index (alloc failure) falls back to the list walk. */
-    size_t set_name_len = leptris_cstr_len16(name);
-    uint32_t set_name_hash = 0;
+    /* Check if attribute already exists — O(1) via the element's own
+     * attr index table (lazy build from the chain covers parse-created
+     * attrs); no table (allocation failure) falls back to the list
+     * walk. */
+    /* #2274: one 8-byte window over the name answers its length, its
+     * ':' (the ns side-cache gate below) and the index key — the three
+     * byte passes this paid (len16's loop, the FNV loop, memchr) were
+     * most of the insert path's remaining cost. A name that ends past
+     * the window, or starts too near a page boundary for the load to
+     * be safe, takes the byte-pass forms (set_short == 0). */
+    uint64_t set_nw = 0;
+    size_t set_name_len;
+    const int set_short =
+        leptris_cstr_word8(name, &set_nw) &&
+        (set_name_len = leptris_word8_len(set_nw)) != (size_t)-1;
+    if (!set_short) set_name_len = leptris_cstr_len16(name);
+    uint32_t set_key = 0;
     /* #2255: the mutation tier — identical answers to get_document,
      * and the builder shape (the bench row's parse-built root
      * terminus) answers inline from the packed memo. */
     struct leptris_document* set_doc =
         leptris_element_get_document_mutation(elem);
-    struct leptris_attr_index* set_ix = NULL;
+    struct leptris_attr_table* set_tbl = NULL;
     size_t set_slot = (size_t)-1;
     struct leptris_attribute* existing;
     if (set_doc &&
@@ -1636,11 +1947,23 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
         /* Lane 18: the flag latches — attr_count wraps at 255 and
          * must never flip a high-attr element back to the walk. */
         elem->header.flags |= LEPTRIS_ATTR_INDEXED_FLAG;
-        set_name_hash = attr_index_hash(name, set_name_len);
-        existing = attr_index_lookup(set_doc, elem, name, set_name_len,
-                                     set_name_hash, &set_ix, &set_slot);
+        /* #2274: the element's own table — NULL when it cannot be
+         * built (allocation failure), and the chain walk answers. */
+        if (set_doc->pool) {
+            struct leptris_attr_index* set_dir = attr_dir_get(set_doc);
+            if (set_dir) set_tbl = attr_tbl_for(set_doc, set_dir, elem);
+        }
+        if (set_tbl) {
+            /* attr_index_key with the window already in hand. */
+            set_key = set_short ? attr_index_key_word(set_nw)
+                                : attr_index_hash(name, set_name_len);
+            existing = attr_tbl_lookup(set_tbl, elem, name, set_name_len,
+                                       set_key, &set_slot);
+        } else {
+            existing = leptris_dom_attr_find(elem, name, set_name_len);
+        }
     } else {
-        /* Walk-first (small elements): set_ix stays NULL so the
+        /* Walk-first (small elements): set_tbl stays NULL so the
          * insert below skips the index put too. */
         existing = leptris_dom_attr_find(elem, name, set_name_len);
     }
@@ -1650,6 +1973,12 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
          * re-climbed get_document/get_pool twice per overwrite. */
         LeptrisMemoryPool* pool = set_doc ? set_doc->pool : NULL;
 
+        if (value && attr_value_try_inline_word(existing, value)) {
+            /* lane18 S1 through the word window: small values store
+             * INLINE in the slot — zero allocation per overwrite. */
+            attr_set_entities(existing, 0);
+            return LEPTRIS_OK;
+        }
         if (value) {
             size_t vlen = leptris_cstr_len16(value);
             if (LEPTRIS_ATTR_VALUE_CAN_INLINE && vlen <= LEPTRIS_ATTR_VALUE_MAX_INLINE) {
@@ -1707,9 +2036,13 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
         }
 
         /* set_name_len (resolved above for the dup probe) IS this
-         * name's length — no second strlen on the insert path. */
+         * name's length — no second strlen on the insert path. The
+         * word window, when it holds the whole name, is also the
+         * copy: one store, NUL included. */
         size_t nlen = set_name_len;
-        char* name_storage = mut_str_carve(set_doc, name, nlen);
+        char* name_storage = set_short
+                                 ? mut_str_carve_word8(set_doc, set_nw, nlen)
+                                 : mut_str_carve(set_doc, name, nlen);
         if (!name_storage) {
             name_storage = (char*)leptris_pool_alloc(pool, nlen + 1);
             if (!name_storage) return LEPTRIS_ERROR_MEMORY;
@@ -1718,15 +2051,23 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
         }
         attr->name_view = leptris_sv_from_ptr(name_storage, nlen);
 
-        /* Pre-compute name hash for O(1) lookup filtering (TODO 113).
-         * Round 19: 15-bit + entity flag share the field. */
-        attr->name_hash = attr_hash15(name_storage, nlen);
+        /* Name hash for O(1) lookup filtering (TODO 113; round 19:
+         * 15-bit + entity flag share the field). LAZY — the parse
+         * path's convention (direct_parse's lazy-hash sentinel): the
+         * index key above is no longer an FNV whose low 15 bits could
+         * be reused, and readers compute the cut once on first use via
+         * attr_name_hash. Bit 15 clear = no entities, which is what
+         * the old eager store left behind too. */
+        attr->name_hash = 0;
 
-        if (value) {
+        if (value && attr_value_try_inline_word(attr, value)) {
+            /* lane18 S1 through the word window: small new values
+             * inline in the slot — no carve, no pool round-trip. */
+        } else if (value) {
             size_t vlen = leptris_cstr_len16(value);
             if (LEPTRIS_ATTR_VALUE_CAN_INLINE && vlen <= LEPTRIS_ATTR_VALUE_MAX_INLINE) {
-                /* lane18 S1: small new values inline in the slot —
-                 * no carve, no pool round-trip. */
+                /* The window straddled a page boundary: the byte-pass
+                 * form of the same inline store. */
                 leptris_attr_value_set_inline(attr, value, vlen);
             } else {
                 char* value_storage = mut_str_carve(set_doc, value, vlen);
@@ -1748,10 +2089,15 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
 
         /* leptris#1664: prefixed names get their ns side-cache at
          * creation (reserved prefixes then resolve on
-         * declaration-free/mutation trees). */
+         * declaration-free/mutation trees). #2274: the word window
+         * already knows whether a short name carries a ':' — memchr
+         * runs only when it does. */
         {
-            const char* colon = (const char*)memchr(
-                name_storage, ':', nlen);
+            const char* colon = set_short
+                ? (leptris_word8_has(set_nw, ':')
+                       ? (const char*)memchr(name_storage, ':', nlen)
+                       : NULL)
+                : (const char*)memchr(name_storage, ':', nlen);
             if (colon) {
                 struct leptris_memory_pool* spool =
                     leptris_element_get_pool(elem);
@@ -1797,8 +2143,8 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
 
         elem->attr_count++;
 
-        if (set_ix && set_slot != (size_t)-1) {
-            attr_index_put(set_ix, elem, set_name_hash, attr, set_slot);
+        if (set_tbl && set_slot != (size_t)-1) {
+            attr_tbl_put(set_doc, set_tbl, set_key, attr, set_slot);
         }
     }
 
@@ -1815,7 +2161,6 @@ LeptrisStatus leptris_element_remove_attribute(LeptrisElement elem, const char* 
     if (!elem || !name) return LEPTRIS_ERROR_NULL_ARG;
 
     struct leptris_document* rm_doc = leptris_element_get_document(elem);
-    uint32_t rm_hash = attr_index_hash(name, strlen(name));
 
     struct leptris_attribute* attr = leptris_element_get_first_attribute(elem);
     struct leptris_attribute* prev = NULL;
@@ -1853,21 +2198,27 @@ LeptrisStatus leptris_element_remove_attribute(LeptrisElement elem, const char* 
              * reclaimed when the entire document/pool is freed.
              * Trying to free() them here causes undefined behavior (Abort trap). */
 
-            /* Tombstone the index entry: the attr memory stays valid
+            /* Tombstone the index slot: the attr memory stays valid
              * (pool-backed) but is detached — a later set_attribute
-             * must not resurrect it. */
+             * must not resurrect it. The element's table only exists
+             * past the walk threshold; a walk-tier element has none. */
             if (rm_doc && rm_doc->mut_attr_elem == elem &&
                 rm_doc->mut_attr_tail == attr) {
                 rm_doc->mut_attr_elem = NULL;
                 rm_doc->mut_attr_tail = NULL;
             }
             if (rm_doc && rm_doc->attr_index) {
-                struct leptris_attribute* dummy;
-                int found;
-                size_t slot = attr_index_probe(rm_doc->attr_index, elem,
-                                               rm_hash, &dummy, &found);
-                if (found && rm_doc->attr_index->slots[slot].attr == attr) {
-                    rm_doc->attr_index->slots[slot].attr = NULL;
+                struct leptris_attr_table* rm_tbl =
+                    attr_tbl_existing(rm_doc->attr_index, elem);
+                if (rm_tbl) {
+                    struct leptris_attribute* hit = NULL;
+                    int found;
+                    size_t slot = attr_tbl_probe(
+                        rm_tbl, attr_index_key(name, strlen(name)),
+                        &hit, &found);
+                    /* Only the removed attr's own slot: a key collision
+                     * with a different name owns its entry. */
+                    if (found && hit == attr) attr_tbl_tombstone(rm_tbl, slot);
                 }
             }
 
