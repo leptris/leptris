@@ -280,6 +280,52 @@ TEST(CompactPtr8And16, ShareOverflowTableWithoutInterference) {
     std::free(big);
 }
 
+/* #2274: the cp16 inline fast paths (leptris_attr_set_next /
+ * leptris_attr_next) must answer exactly like the compact.c pair on
+ * every path — in-range, NULL, misaligned and overflowed deltas — and
+ * must interoperate with words the out-of-line encoder wrote. */
+TEST(CompactPtr16, InlineFastPathsMatchTheSharedPair) {
+    size_t sz = 1024 * 1024;
+    void* big = std::malloc(sz);
+    ASSERT_NE(big, nullptr);
+    char* base = (char*)big;
+
+    /* In range: identical words, cross-decodable both ways. */
+    char* near_t = base + 65536;
+    int16_t f_o = 0, f_i = 0;
+    int16_t e_o = leptris_compact_ptr16_encode(base, near_t, 3, &f_o);
+    int16_t e_i = leptris_compact_ptr16_encode_inline(base, near_t, 3, &f_i);
+    EXPECT_NE(e_o, 0);
+    EXPECT_EQ(e_i, e_o);
+    EXPECT_EQ(leptris_compact_ptr16_decode_inline(base, e_o, 3, &f_o), near_t);
+    EXPECT_EQ(leptris_compact_ptr16_decode(base, e_i, 3, &f_i), near_t);
+
+    /* NULL: both encode 0, both decode 0 to NULL. */
+    EXPECT_EQ(leptris_compact_ptr16_encode_inline(base, nullptr, 3, &f_i), 0);
+    EXPECT_EQ(leptris_compact_ptr16_decode_inline(base, 0, 3, &f_i), nullptr);
+
+    /* Misaligned target: both take the overflow table and round-trip. */
+    char* mis_t = base + 65537;
+    int16_t f_m = 0;
+    int16_t e_m = leptris_compact_ptr16_encode_inline(base, mis_t, 3, &f_m);
+    EXPECT_EQ(e_m, LEPTRIS_COMPACT_PTR16_OVERFLOW);
+    EXPECT_EQ(leptris_compact_ptr16_decode(base, e_m, 3, &f_m), mis_t);
+    EXPECT_EQ(leptris_compact_ptr16_decode_inline(base, e_m, 3, &f_m), mis_t);
+
+    /* Out of range: the inline form falls back to the shared
+     * registration and the word decodes through either form. */
+    char* far_t = base + sz - 8;
+    far_t = (char*)((uintptr_t)far_t & ~(uintptr_t)7);
+    int16_t f_f = 0;
+    int16_t e_f = leptris_compact_ptr16_encode_inline(base, far_t, 3, &f_f);
+    EXPECT_EQ(e_f, LEPTRIS_COMPACT_PTR16_OVERFLOW);
+    EXPECT_EQ(leptris_compact_ptr16_decode_inline(base, e_f, 3, &f_f), far_t);
+    EXPECT_EQ(leptris_compact_ptr16_decode(base, e_f, 3, &f_f), far_t);
+
+    leptris_explicit_cleanup();
+    std::free(big);
+}
+
 
 /* Overflow-table growth (round 17): the table historically kept a
  * fixed 256-bucket chained hash; >256 entries degraded to linear

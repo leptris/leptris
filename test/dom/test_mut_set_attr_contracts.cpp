@@ -2,12 +2,14 @@
 // contracts that the set-attr fast path must preserve.
 //
 // The bench row mutation_set_attr_2k (2000 DISTINCT names set on one
-// element) is served by the doc-level attr index (lane 18). The levers
-// on that row — reusing the entry resolution in the new-attr branch,
-// memoizing the per-element registration probe, and maintaining the
-// index occupancy count during rehash — are allowed to make the row
-// cheaper only if nothing observable moves. These specs pin the
-// observable surface:
+// element) is served by the attribute index (lane 18; #2274 made it
+// element-local: a per-document directory of per-element tables, plus
+// the S9 word window over the name/value). The levers on that row —
+// reusing the entry resolution in the new-attr branch, memoizing the
+// per-element registration probe, maintaining the index occupancy count
+// during rehash, the element-local tables and the word window — are
+// allowed to make the row cheaper only if nothing observable moves.
+// These specs pin the observable surface:
 //
 //   MutationSetAttr.* — leptris_element_set_attribute semantics:
 //                       replace keeps the attribute's position and the
@@ -15,7 +17,10 @@
 //                       chain tail in insertion order; a name removed
 //                       then re-set appends a fresh attr (no tombstone
 //                       resurrection); the large-distinct shape reads
-//                       back exactly.
+//                       back exactly; the same answers hold across
+//                       interleaved elements, directory growth,
+//                       tombstone-heavy tables, copies and walk-tier
+//                       neighbors (the local-index mechanics, #2274).
 //   MutationResolver.* — the builder-shape document resolution (parse
 //                       root + two-call append loop) answers the
 //                       owning document for every child, across
@@ -30,6 +35,11 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>  /* the word-window page-boundary spec */
+#include <unistd.h>
+#endif
+
 #include "leptris.h"
 
 extern "C" {
@@ -41,6 +51,22 @@ namespace {
 // ---------------------------------------------------------------------------
 // set_attribute contracts
 // ---------------------------------------------------------------------------
+
+// Readback helper: the chain must hold exactly `names` in order, each
+// with its expected value; returns the chain length walked.
+static int expect_chain(LeptrisElement elem, const std::vector<std::string>& names,
+                        const std::vector<std::string>& values) {
+    int pos = 0;
+    for (LeptrisAttribute a = leptris_element_first_attribute(elem); a;
+         a = leptris_attribute_next(a), pos++) {
+        EXPECT_LT((size_t)pos, names.size());
+        if ((size_t)pos >= names.size()) break;
+        EXPECT_STREQ(leptris_attribute_get_name(a), names[pos].c_str());
+        EXPECT_STREQ(leptris_attribute_get_value(elem, a), values[pos].c_str());
+    }
+    EXPECT_EQ((size_t)pos, names.size());
+    return pos;
+}
 
 // Replace-in-place: updating an existing name must not move the
 // attribute in the chain (XML attribute order is observable in
@@ -251,6 +277,519 @@ TEST(MutationSetAttr, ParseBuiltLargeChainRegistersAndAnswersExactly) {
 
     leptris_document_free(doc);
 }
+
+// ---------------------------------------------------------------------------
+// #2274 element-local index mechanics
+// ---------------------------------------------------------------------------
+
+// The directory memo serves the element touched last. Interleaving
+// three indexed elements round-robin must never let one element's
+// table answer for another: every element keeps exactly its own names,
+// a replace lands in place, and a remove + re-set appends fresh at the
+// tail of the right element only.
+TEST(MutationSetAttr, InterleavedElementsKeepTheirOwnTables) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r><a/><b/><c/></r>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement el[3];
+    int n = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(root); c;
+         c = leptris_element_next_sibling_any(c), n++) el[n] = c;
+    ASSERT_EQ(n, 3);
+
+    const int kN = 50; /* each element crosses the walk threshold */
+    char name[16], value[16];
+    for (int i = 0; i < kN; i++) {
+        for (int e = 0; e < 3; e++) {
+            snprintf(name, sizeof(name), "%c%d", 'a' + e, i);
+            snprintf(value, sizeof(value), "v%d", i);
+            ASSERT_EQ(leptris_element_set_attribute(el[e], name, value),
+                      LEPTRIS_OK);
+        }
+    }
+    /* Replace the middle name on the middle element through its table. */
+    ASSERT_EQ(leptris_element_set_attribute(el[1], "b25", "X"), LEPTRIS_OK);
+    /* Remove + re-set on the LAST element (fresh at its tail). */
+    ASSERT_EQ(leptris_element_remove_attribute(el[2], "c7"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(el[2], "c7", "R"), LEPTRIS_OK);
+
+    for (int e = 0; e < 3; e++) {
+        std::vector<std::string> names, values;
+        for (int i = 0; i < kN; i++) {
+            if (e == 2 && i == 7) continue; /* removed: re-set at the tail */
+            snprintf(name, sizeof(name), "%c%d", 'a' + e, i);
+            snprintf(value, sizeof(value), "v%d", i);
+            names.push_back(name);
+            values.push_back(e == 1 && i == 25 ? "X" : value);
+        }
+        if (e == 2) {
+            names.push_back("c7");
+            values.push_back("R");
+        }
+        expect_chain(el[e], names, values);
+        /* Every name of every element still answers its own value. */
+        for (int i = 0; i < kN; i++) {
+            snprintf(name, sizeof(name), "%c%d", 'a' + e, i);
+            snprintf(value, sizeof(value), "v%d", i);
+            const char* got = leptris_element_attribute(el[e], name);
+            ASSERT_NE(got, nullptr);
+            if (e == 1 && i == 25) EXPECT_STREQ(got, "X");
+            else if (e == 2 && i == 7) EXPECT_STREQ(got, "R");
+            else EXPECT_STREQ(got, value);
+        }
+        /* And never on a neighbor. */
+        snprintf(name, sizeof(name), "%c0", 'a' + e);
+        for (int o = 0; o < 3; o++) {
+            if (o == e) continue;
+            EXPECT_EQ(leptris_element_attribute(el[o], name), nullptr);
+        }
+    }
+
+    leptris_document_free(doc);
+}
+
+// The directory holds one record per indexed element; a forest of
+// attr-heavy elements grows it past its initial capacity (64). Every
+// element must keep exact answers across the growth, including the
+// first and the last touched.
+TEST(MutationSetAttr, DirectoryGrowthKeepsEveryElementExact) {
+    LeptrisStatus st = LEPTRIS_OK;
+    std::string xml = "<r>";
+    for (int i = 0; i < 300; i++) xml += "<e/>";
+    xml += "</r>";
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    std::vector<LeptrisElement> el;
+    for (LeptrisElement c = leptris_element_first_child_any(root); c;
+         c = leptris_element_next_sibling_any(c)) el.push_back(c);
+    ASSERT_EQ(el.size(), 300u);
+
+    char name[16], value[16];
+    for (size_t e = 0; e < el.size(); e++) {
+        for (int i = 0; i < 12; i++) { /* 12 > walk threshold: indexed */
+            snprintf(name, sizeof(name), "k%d", i);
+            snprintf(value, sizeof(value), "%zu-%d", e, i);
+            ASSERT_EQ(leptris_element_set_attribute(el[e], name, value),
+                      LEPTRIS_OK);
+        }
+    }
+    for (size_t e = 0; e < el.size(); e++) {
+        for (int i = 0; i < 12; i++) {
+            snprintf(name, sizeof(name), "k%d", i);
+            snprintf(value, sizeof(value), "%zu-%d", e, i);
+            EXPECT_STREQ(leptris_element_attribute(el[e], name), value);
+        }
+    }
+    /* Remove on the first, replace on the last: both land exactly. */
+    ASSERT_EQ(leptris_element_remove_attribute(el[0], "k5"), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_attribute(el[0], "k5"), nullptr);
+    EXPECT_STREQ(leptris_element_attribute(el[0], "k6"), "0-6");
+    ASSERT_EQ(leptris_element_set_attribute(el[299], "k11", "Z"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(el[299], "k11"), "Z");
+    EXPECT_STREQ(leptris_element_attribute(el[299], "k10"), "299-10");
+    EXPECT_EQ(leptris_element_attribute_count(el[299]), 12u);
+
+    leptris_document_free(doc);
+}
+
+// Tombstone-heavy tables: removing every third name of a 600-name
+// element (past the attr_count wrap — the flag latch keeps it indexed)
+// and re-setting them must leave the survivors in place and each
+// re-set name exactly once, at the tail, in re-set order. The table
+// compacts on its next growth; nothing observable may move.
+TEST(MutationSetAttr, TombstoneHeavyTableCompactsWithoutMovingSurvivors) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r/>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+
+    const int kN = 600;
+    char name[16], value[16];
+    for (int i = 0; i < kN; i++) {
+        snprintf(name, sizeof(name), "a%d", i);
+        snprintf(value, sizeof(value), "v%d", i);
+        ASSERT_EQ(leptris_element_set_attribute(root, name, value),
+                  LEPTRIS_OK);
+    }
+    for (int i = 0; i < kN; i += 3) {
+        snprintf(name, sizeof(name), "a%d", i);
+        ASSERT_EQ(leptris_element_remove_attribute(root, name), LEPTRIS_OK);
+        EXPECT_EQ(leptris_element_attribute(root, name), nullptr);
+    }
+    /* Survivors: positions 0..399 hold the non-multiples of three. */
+    std::vector<std::string> names, values;
+    for (int i = 0; i < kN; i++) {
+        if (i % 3 == 0) continue;
+        snprintf(name, sizeof(name), "a%d", i);
+        snprintf(value, sizeof(value), "v%d", i);
+        names.push_back(name);
+        values.push_back(value);
+    }
+    expect_chain(root, names, values);
+
+    /* Re-set the removed names in a DIFFERENT order: fresh attrs append
+     * at the tail in re-set order. */
+    for (int i = kN - 3; i >= 0; i -= 3) {
+        snprintf(name, sizeof(name), "a%d", i);
+        snprintf(value, sizeof(value), "r%d", i);
+        ASSERT_EQ(leptris_element_set_attribute(root, name, value),
+                  LEPTRIS_OK);
+        names.push_back(name);
+        values.push_back(value);
+    }
+    expect_chain(root, names, values);
+    for (int i = 0; i < kN; i++) {
+        snprintf(name, sizeof(name), "a%d", i);
+        snprintf(value, sizeof(value), "%c%d", i % 3 == 0 ? 'r' : 'v', i);
+        EXPECT_STREQ(leptris_element_attribute(root, name), value);
+    }
+
+    leptris_document_free(doc);
+}
+
+// A remove on a WALK-TIER element while another element's table is the
+// directory memo's current tenant: the removal must land on the
+// walk-tier element (it has no table) and the indexed element's table
+// must not be disturbed — proven through a name the two elements
+// SHARE: a later set of that name on the indexed element must replace
+// in place (a wrongly tombstoned slot would append a duplicate).
+TEST(MutationSetAttr, WalkTierRemoveWhileAnotherElementIsMemoized) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r><a x='1' y='2' k3='3'/><b/></r>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement a = leptris_element_first_child_any(root);
+    LeptrisElement b = leptris_element_next_sibling_any(a);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+
+    char name[16], value[16];
+    for (int i = 0; i < 40; i++) { /* b becomes indexed; its table is memoized */
+        snprintf(name, sizeof(name), "k%d", i);
+        snprintf(value, sizeof(value), "v%d", i);
+        ASSERT_EQ(leptris_element_set_attribute(b, name, value), LEPTRIS_OK);
+    }
+    ASSERT_EQ(leptris_element_remove_attribute(a, "x"), LEPTRIS_OK); /* walk tier */
+    EXPECT_EQ(leptris_element_attribute(a, "x"), nullptr);
+    EXPECT_STREQ(leptris_element_attribute(a, "y"), "2");
+    ASSERT_EQ(leptris_element_set_attribute(a, "x", "9"), LEPTRIS_OK); /* fresh at the tail */
+    expect_chain(a, {"y", "k3", "x"}, {"2", "3", "9"});
+    /* The shared name, removed on the walk-tier element: b's slot for
+     * it must still be live — a replace lands in place, count stays. */
+    ASSERT_EQ(leptris_element_remove_attribute(a, "k3"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(b, "k3", "V3"), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_attribute_count(b), 40u);
+    EXPECT_STREQ(leptris_element_attribute(b, "k3"), "V3");
+    /* b's table is otherwise untouched, k3 still at position 3. */
+    int pos = 0, k3_pos = -1;
+    for (LeptrisAttribute at = leptris_element_first_attribute(b); at;
+         at = leptris_attribute_next(at), pos++) {
+        snprintf(name, sizeof(name), "k%d", pos);
+        EXPECT_STREQ(leptris_attribute_get_name(at), name);
+        snprintf(value, sizeof(value), "%c%d", pos == 3 ? 'V' : 'v', pos);
+        EXPECT_STREQ(leptris_attribute_get_value(b, at), value);
+        if (pos == 3) k3_pos = pos;
+    }
+    EXPECT_EQ(k3_pos, 3);
+    EXPECT_EQ(pos, 40);
+
+    leptris_document_free(doc);
+}
+
+// A large parse-built chain (1000 attrs) registers on the element's
+// first set: the fill pre-sizes the table from the chain and must key
+// every parse-created name exactly as a later lookup keys it (the
+// chain-fill and the insert path share attr_index_key). A replace lands
+// in place, a new name at the tail, every name reads back.
+TEST(MutationSetAttr, LargeParseBuiltChainRegistersExactly) {
+    std::string xml = "<r";
+    char buf[32];
+    for (int i = 0; i < 1000; i++) {
+        snprintf(buf, sizeof(buf), " p%d='q%d'", i, i);
+        xml += buf;
+    }
+    xml += "/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+
+    ASSERT_EQ(leptris_element_set_attribute(root, "p777", "X"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(root, "zz", "Z"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(root, "p0", "Y"), LEPTRIS_OK);
+    /* (attr_count is uint8_t and wraps past 255 — see the note on the
+     * 2000-name spec; the chain walk below is the exact count.) */
+    for (int i = 0; i < 1000; i++) {
+        snprintf(buf, sizeof(buf), "p%d", i);
+        char expect[16];
+        if (i == 777) snprintf(expect, sizeof(expect), "X");
+        else if (i == 0) snprintf(expect, sizeof(expect), "Y");
+        else snprintf(expect, sizeof(expect), "q%d", i);
+        EXPECT_STREQ(leptris_element_attribute(root, buf), expect);
+    }
+    EXPECT_STREQ(leptris_element_attribute(root, "zz"), "Z");
+
+    /* Order: every parse-built name keeps its position; zz is last. */
+    int pos = 0, p777_pos = -1, zz_pos = -1;
+    for (LeptrisAttribute at = leptris_element_first_attribute(root); at;
+         at = leptris_attribute_next(at), pos++) {
+        const char* nm = leptris_attribute_get_name(at);
+        if (strcmp(nm, "p777") == 0) p777_pos = pos;
+        if (strcmp(nm, "zz") == 0) zz_pos = pos;
+    }
+    EXPECT_EQ(p777_pos, 777);
+    EXPECT_EQ(zz_pos, 1000);
+    EXPECT_EQ(pos, 1001);
+
+    leptris_document_free(doc);
+}
+
+// Copying an indexed element: the copy answers exactly from its own
+// chain (walk tier on a fresh element), and the original's table keeps
+// answering after the copy — neither sees the other's names.
+TEST(MutationSetAttr, CopyOfIndexedElementAnswersIndependently) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r><a/></r>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement a = leptris_element_first_child_any(root);
+    ASSERT_NE(a, nullptr);
+
+    char name[16], value[16];
+    for (int i = 0; i < 100; i++) {
+        snprintf(name, sizeof(name), "k%d", i);
+        snprintf(value, sizeof(value), "v%d", i);
+        ASSERT_EQ(leptris_element_set_attribute(a, name, value), LEPTRIS_OK);
+    }
+    LeptrisElement copy = leptris_element_copy(a, doc);
+    ASSERT_NE(copy, nullptr);
+    ASSERT_EQ(leptris_element_append_child(root, copy), LEPTRIS_OK);
+
+    ASSERT_EQ(leptris_element_set_attribute(copy, "only_copy", "1"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(a, "only_orig", "2"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_remove_attribute(copy, "k3"), LEPTRIS_OK);
+
+    EXPECT_EQ(leptris_element_attribute(a, "only_copy"), nullptr);
+    EXPECT_EQ(leptris_element_attribute(copy, "only_orig"), nullptr);
+    EXPECT_EQ(leptris_element_attribute(copy, "k3"), nullptr);
+    for (int i = 0; i < 100; i++) {
+        snprintf(name, sizeof(name), "k%d", i);
+        snprintf(value, sizeof(value), "v%d", i);
+        EXPECT_STREQ(leptris_element_attribute(a, name), value);
+        if (i != 3) EXPECT_STREQ(leptris_element_attribute(copy, name), value);
+    }
+    /* The copy is indexed by now too (100 attrs) and still exact. */
+    ASSERT_EQ(leptris_element_set_attribute(copy, "k50", "C"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(copy, "k50"), "C");
+    EXPECT_STREQ(leptris_element_attribute(a, "k50"), "v50");
+
+    leptris_document_free(doc);
+}
+
+// The insert path leaves the 15-bit name hash LAZY (the parse path's
+// convention): the field reads 0 until a reader computes it through
+// attr_name_hash, and the computed value is the engine's canonical
+// attr_hash15. The walk tier's own pre-filter IS such a reader — the
+// chain walk hashes every attr it passes — so the laziness is asserted
+// on attrs nothing has walked yet: a first attr, and the attrs an
+// indexed element appends after the latch (the index compares strings,
+// never the field).
+TEST(MutationSetAttr, InsertedAttrHashIsLazyAndCanonical) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r/>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+
+    ASSERT_EQ(leptris_element_set_attribute(root, "a", "v"), LEPTRIS_OK);
+    LeptrisAttribute first = leptris_element_first_attribute(root);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->name_hash, 0);  /* lazy sentinel, no entities */
+
+    const char* tail[3] = {"ab", "abcdefg", "a:very:long:name"};
+    for (int i = 0; i < 3; i++)
+        ASSERT_EQ(leptris_element_set_attribute(root, tail[i], "v"), LEPTRIS_OK);
+    /* 4 attrs: still the walk tier — the walk hashed the earlier ones. */
+    LeptrisAttribute a = leptris_attribute_next(first);
+    for (int i = 1; i < 4; i++, a = leptris_attribute_next(a)) {
+        ASSERT_NE(a, nullptr);
+        if (i < 3) EXPECT_NE(a->name_hash, 0) << "walked by a later insert";
+        else EXPECT_EQ(a->name_hash, 0) << "last insert: nothing walked it";
+    }
+
+    /* Drive the element past the latch; everything appended from here
+     * is keyed by the index (strings), so the field stays 0. The walk
+     * tier runs through the 9th attr (attr_count > 8 latches on the
+     * 9th insert's check), so attrs #0..#8 were walked and #9+ were
+     * never touched by a reader. */
+    char name[16];
+    for (int i = 0; i < 30; i++) {
+        snprintf(name, sizeof(name), "k%d", i);
+        ASSERT_EQ(leptris_element_set_attribute(root, name, "v"), LEPTRIS_OK);
+    }
+    int i = 0;
+    for (a = leptris_element_first_attribute(root); a;
+         a = leptris_attribute_next(a), i++) {
+        if (i >= 9) EXPECT_EQ(a->name_hash, 0) << "attr #" << i;
+        snprintf(name, sizeof(name), "k%d", i - 4);
+        const char* nm = i < 4 ? (i == 0 ? "a" : tail[i - 1]) : name;
+        EXPECT_EQ(attr_name_hash(a), attr_hash15(nm, strlen(nm)));
+        EXPECT_FALSE(attr_has_entities(a));
+        EXPECT_EQ(attr_name_hash(a), attr_hash15(nm, strlen(nm)));  /* cached */
+    }
+    EXPECT_EQ(i, 34);
+    leptris_document_free(doc);
+}
+
+// ---------------------------------------------------------------------------
+// #2274 S9 word window: lengths around the 8-byte cut, ':' detection,
+// high-bit bytes, and the page-boundary safety of the 8-byte load.
+// ---------------------------------------------------------------------------
+
+// Names and values of every length around the window (1..16, plus one
+// past len16): the length, the copy, the inline/heap value decision and
+// the index key all come out of the window or its byte fallback, and
+// must agree with what readback sees.
+TEST(MutationSetAttrWordWindow, LengthsAroundTheWindowReadBackExactly) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r/>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+
+    std::vector<std::string> names, values;
+    for (size_t n = 1; n <= 40; n++) {
+        std::string nm(n, 'n');
+        nm[n - 1] = 'A' + (char)(n % 26);
+        std::string vl(n <= 20 ? n : 9, 'v');
+        vl[vl.size() - 1] = '0' + (char)(n % 10);
+        names.push_back(nm);
+        values.push_back(vl);
+        ASSERT_EQ(leptris_element_set_attribute(root, nm.c_str(), vl.c_str()),
+                  LEPTRIS_OK);
+    }
+    /* Replace through the same paths with values crossing the inline
+     * cut (7 = max inline, 8 = heap) and the empty value. */
+    ASSERT_EQ(leptris_element_set_attribute(root, names[0].c_str(), "1234567"), LEPTRIS_OK);
+    values[0] = "1234567";
+    ASSERT_EQ(leptris_element_set_attribute(root, names[1].c_str(), "12345678"), LEPTRIS_OK);
+    values[1] = "12345678";
+    ASSERT_EQ(leptris_element_set_attribute(root, names[2].c_str(), ""), LEPTRIS_OK);
+    values[2] = "";
+    expect_chain(root, names, values);
+    for (size_t i = 0; i < names.size(); i++) {
+        EXPECT_STREQ(leptris_element_attribute(root, names[i].c_str()),
+                     values[i].c_str());
+    }
+    /* The inline/heap decision is observable through the value view. */
+    int i = 0;
+    for (LeptrisAttribute a = leptris_element_first_attribute(root); a;
+         a = leptris_attribute_next(a), i++) {
+        EXPECT_EQ(leptris_attr_value_is_inline(a), values[i].size() <= 7);
+    }
+    leptris_document_free(doc);
+}
+
+// ':' detection from the window (names of 1..7 bytes) vs the byte path
+// (8+): the ns side-cache exists exactly for names that carry a colon,
+// wherever it sits, and the prefix is the part before the first one.
+// (The public leptris_element_attribute answers NULL for an undeclared
+// prefix — #542 — so the name match itself goes through the internal
+// by-name lookup.)
+TEST(MutationSetAttrWordWindow, ColonDetectionMatchesBytePath) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r/>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+
+    const char* names[] = {"a:b", ":ab", "ab:", "abcdefg", "a.b:c:d",
+                           "abcdefg:h", "abcdefgh", "abcdefgh:i",
+                           "\xc3\xa9:x", "x:\xc3\xa9", "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9"};
+    const char* prefixes[] = {"a", "", "ab", NULL, "a.b", "abcdefg", NULL, "abcdefgh",
+                              "\xc3\xa9", "x", NULL};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        ASSERT_EQ(leptris_element_set_attribute(root, names[i], "v"), LEPTRIS_OK);
+        LeptrisAttribute a = leptris_element_first_attribute(root);
+        for (size_t k = 0; k < i; k++) a = leptris_attribute_next(a);
+        ASSERT_NE(a, nullptr);
+        struct leptris_attr_ns_cache* c = attr_get_ns_cache(a);
+        if (prefixes[i]) {
+            ASSERT_NE(c, nullptr) << "name " << names[i];
+            EXPECT_STREQ(c->prefix, prefixes[i]) << "name " << names[i];
+        } else {
+            EXPECT_EQ(c, nullptr) << "name " << names[i];
+        }
+        EXPECT_STREQ(leptris_attribute_get_name(a), names[i]);
+        /* Distinct keys: every earlier name still resolves to its own
+         * attr, and the new one to itself (no key collision may have
+         * replaced or duplicated another). */
+        for (size_t k = 0; k <= i; k++) {
+            struct leptris_attribute* got =
+                leptris_element_get_attribute_by_name(root, names[k]);
+            ASSERT_NE(got, nullptr) << "name " << names[k];
+            EXPECT_STREQ(attr_cname(got), names[k]);
+        }
+        EXPECT_EQ(leptris_element_attribute_count(root), (unsigned)(i + 1));
+    }
+    leptris_document_free(doc);
+}
+
+#if !defined(_WIN32)
+// The window's safety claim: an 8-byte load is taken only while the
+// whole window sits inside the string's page. Strings placed so the
+// window WOULD cross into an unmapped page must take the byte path —
+// this spec faults if the guard is wrong — and a string whose window
+// ends exactly at the page end is served through the window.
+TEST(MutationSetAttrWordWindow, PageBoundaryStringsTakeTheBytePath) {
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    char* pages = (char*)mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+    ASSERT_NE(pages, MAP_FAILED);
+    ASSERT_EQ(mprotect(pages + pg, pg, PROT_NONE), 0);
+    char* end = pages + pg; /* the last mapped byte is end[-1] */
+
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r/>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+
+    /* Window refused (would fault if taken): "ab" ending at end-1. */
+    memcpy(end - 3, "ab", 3);
+    ASSERT_EQ(leptris_element_set_attribute(root, end - 3, "1"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(root, "ab"), "1");
+    /* Same for the VALUE side: the value's window would cross. */
+    memcpy(end - 2, "v", 2);
+    ASSERT_EQ(leptris_element_set_attribute(root, "val", end - 2), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(root, "val"), "v");
+    /* Window taken: a 7-byte name + NUL ending exactly at the page end
+     * (offset 0xFF8 of the 4 KB line: the window is the last 8 bytes). */
+    memcpy(end - 8, "wing123", 8);
+    ASSERT_EQ(leptris_element_set_attribute(root, end - 8, "2"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(root, "wing123"), "2");
+    /* And the value through the window at the same alignment. */
+    memcpy(end - 8, "val1234", 8);
+    ASSERT_EQ(leptris_element_set_attribute(root, "k", end - 8), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(root, "k"), "val1234");
+
+    /* Distinct keys: the two boundary names coexist with "ab"-like
+     * shapes elsewhere in the chain. */
+    ASSERT_EQ(leptris_element_set_attribute(root, "ab", "3"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(root, "ab"), "3");
+    EXPECT_EQ(leptris_element_attribute_count(root), 4u);
+
+    leptris_document_free(doc);
+    munmap(pages, 2 * pg);
+}
+#endif /* !_WIN32 */
 
 // ---------------------------------------------------------------------------
 // Builder-shape document resolution (the memo layers under get_document)

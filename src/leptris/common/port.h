@@ -5,6 +5,8 @@
  *
  *   - LEPTRIS_CTZ(mask) — count trailing zeros (GCC: __builtin_ctz,
  *     MSVC: _BitScanForward).
+ *   - LEPTRIS_CTZ64(mask) — the 64-bit form (GCC: __builtin_ctzll,
+ *     MSVC: two _BitScanForward halves).
  *   - strdup/strndup shims for MSVC's CRT (which only ships _strdup
  *     and lacks strndup entirely).
  *
@@ -46,6 +48,29 @@ static __inline int leptris_port_ctz(uint32_t mask) {
     return n;
 }
 #  define LEPTRIS_CTZ(mask) leptris_port_ctz((uint32_t)(mask))
+#endif
+
+/* ---- Count trailing zeros, 64-bit -------------------------------------- */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define LEPTRIS_CTZ64(mask) __builtin_ctzll(mask)
+#elif defined(_MSC_VER)
+static __inline int leptris_msvc_ctz64(uint64_t mask) {
+    unsigned long pos;
+    if (_BitScanForward(&pos, (uint32_t)mask)) return (int)pos;
+    if (_BitScanForward(&pos, (uint32_t)(mask >> 32))) return (int)pos + 32;
+    return 64;
+}
+#  define LEPTRIS_CTZ64(mask) leptris_msvc_ctz64(mask)
+#else
+/* Fallback: O(n) loop. */
+static __inline int leptris_port_ctz64(uint64_t mask) {
+    if (mask == 0) return 64;
+    int n = 0;
+    while ((mask & 1u) == 0) { mask >>= 1; n++; }
+    return n;
+}
+#  define LEPTRIS_CTZ64(mask) leptris_port_ctz64(mask)
 #endif
 
 /* ---- Inline / noinline hints ------------------------------------------ */

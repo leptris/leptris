@@ -228,6 +228,38 @@ void*   leptris_compact_ptr16_decode(const void* base, int16_t off,
 }
 #endif
 
+/* #2274 set-attr: inline fast paths for the cp16 pair — the int32
+ * pair's #2255 lever applied to the attribute list. Every attribute
+ * link (leptris_attr_set_next) and every chain step (leptris_attr_next)
+ * paid the out-of-line compact.c call for what is a shift and a range
+ * check. Semantics are identical to the compact.c definitions: only
+ * NULL, the overflow sentinel, misaligned and out-of-range deltas reach
+ * the shared functions (which own the overflow-table semantics). */
+static inline int16_t leptris_compact_ptr16_encode_inline(
+    const void* base, const void* target, int align_log2,
+    const int16_t* field_addr) {
+    if (!target) return 0;
+    ptrdiff_t d = (const char*)target - (const char*)base;
+    if (d & (((ptrdiff_t)1 << align_log2) - 1))
+        return leptris_compact_ptr16_encode(base, target, align_log2,
+                                            field_addr);
+    ptrdiff_t scaled = d >> align_log2;
+    if (scaled <= INT16_MIN || scaled > INT16_MAX)
+        return leptris_compact_ptr16_encode(base, target, align_log2,
+                                            field_addr);
+    return (int16_t)scaled;
+}
+
+static inline void* leptris_compact_ptr16_decode_inline(
+    const void* base, int16_t off, int align_log2,
+    const int16_t* field_addr) {
+    if (off == 0) return NULL;
+    if (off == LEPTRIS_COMPACT_PTR16_OVERFLOW)
+        return leptris_compact_ptr16_decode(base, off, align_log2,
+                                            field_addr);
+    return (char*)base + ((ptrdiff_t)off << align_log2);
+}
+
 /* ============================================================================
  * Overflow Hash Table Functions
  * ============================================================================ */

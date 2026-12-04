@@ -34,6 +34,7 @@ typedef struct leptris_xsd_schema* LeptrisXsdSchema;
 
 #include "node.h"
 #include "../common/string_view.h"
+#include "../common/port.h"  /* LEPTRIS_CTZ64 — the S9 word window */
 #include "compact.h"  /* Compressed pointer types */
 
 /* Forward decl: LeptrisMemoryPool is defined in memory/pool.h. */
@@ -144,6 +145,65 @@ int32_t ns_cache_off;
 #endif
 #define LEPTRIS_ATTR_VALUE_MAX_INLINE 7
 
+/* S9 word window (#2274 set-attr). The mutation insert path needs
+ * three facts about a caller's short string — its length, whether it
+ * carries a ':', and a probe key for the attr index — and paid three
+ * byte passes for them (len16's loop, memchr, the FNV loop). One
+ * 8-byte load answers all three when the string ends inside the
+ * window.
+ *
+ * Safety: the load reads [s, s+8) — bytes past the NUL included — so
+ * it is only taken while the whole window sits inside the string's
+ * page. Every supported platform's page size is a multiple of 4 KB
+ * and a page is the unit of mapping, so a window that does not cross
+ * a 4 KB boundary never leaves the mapped page. A window that would
+ * cross one returns 0 and the caller scans bytes (the common case at
+ * a 4 KB boundary is an unmapped guard, not a shorter string). The
+ * page-boundary spec in test_mut_set_attr_contracts faults if this
+ * guard is wrong. */
+static inline int leptris_cstr_word8(const char* s, uint64_t* w) {
+    if (((uintptr_t)s & 0xFFFu) > 0xFF8u) return 0;
+    memcpy(w, s, sizeof(*w));
+    return 1;
+}
+
+/* The word's zero-byte mask: a set bit 7 marks a zero byte (the
+ * classic haszero — exact for zero bytes). */
+static inline uint64_t leptris_word8_zero_mask(uint64_t w) {
+    return (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+}
+
+/* Length when the NUL sits inside the word; (size_t)-1 when all 8
+ * bytes are non-NUL (the string runs past the window). */
+static inline size_t leptris_word8_len(uint64_t w) {
+    uint64_t m = leptris_word8_zero_mask(w);
+    return m ? (size_t)(LEPTRIS_CTZ64(m) >> 3) : (size_t)-1;
+}
+
+/* 1 when byte `c` (ASCII) occurs before the word's NUL. */
+static inline int leptris_word8_has(uint64_t w, uint8_t c) {
+    size_t len = leptris_word8_len(w);
+    uint64_t live = (len == (size_t)-1)
+                        ? ~(uint64_t)0
+                        : (((uint64_t)1 << (len * 8)) - 1);
+    uint64_t x = w ^ (0x0101010101010101ULL * (uint64_t)c);
+    return ((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL &
+            live) != 0;
+}
+
+/* The word with every byte PAST the NUL zeroed (the NUL itself stays):
+ * the only part of the window that belongs to the string. A key must
+ * hash exactly this — the bytes after the NUL are whatever follows in
+ * the caller's buffer and differ between the set and the later lookup
+ * (the ReplaceAfterIndexLatch spec caught a key hashed from them) —
+ * and a copy must contain exactly this (no caller bytes ride into the
+ * document). No-op for a window with no NUL (all 8 bytes live). */
+static inline uint64_t leptris_word8_live(uint64_t w) {
+    size_t len = leptris_word8_len(w);
+    if (len >= 7u) return w;   /* -1 (no NUL) or 7: the window is all live */
+    return w & (((uint64_t)1 << ((len + 1) * 8)) - 1);
+}
+
 static inline LeptrisStringView leptris_attr_value_sv(
     const struct leptris_attribute* a) {
     if (a->value.heap.length & LEPTRIS_ATTR_VALUE_INLINE_BIT) {
@@ -165,6 +225,21 @@ static inline void leptris_attr_value_set_inline(
     struct leptris_attribute* a, const char* s, size_t len) {
     if (len > LEPTRIS_ATTR_VALUE_MAX_INLINE) len = LEPTRIS_ATTR_VALUE_MAX_INLINE;
     memcpy(a->value.inline_value, s, len);
+    a->value.inline_value[len] = '\0';
+    a->value.heap.length = LEPTRIS_ATTR_VALUE_INLINE_BIT | len;
+}
+
+/* #2274 set-attr: the word-window form (leptris_cstr_word8 above)
+ * — the caller already holds the value's first 8 bytes, and every
+ * inline-able length (LEPTRIS_ATTR_VALUE_MAX_INLINE + 1 == 8) has its
+ * NUL inside that word, so the copy is one store and the NUL rides
+ * along. `len` must be the word's own NUL position and <= MAX_INLINE;
+ * gate on CAN_INLINE like the pointer form (the 8-byte store overlaps
+ * the heap view's length word on ILP32). */
+static inline void leptris_attr_value_set_inline_word(
+    struct leptris_attribute* a, uint64_t w, size_t len) {
+    w = leptris_word8_live(w);   /* no bytes of the caller's buffer ride along */
+    memcpy(a->value.inline_value, &w, sizeof(w));
     a->value.inline_value[len] = '\0';
     a->value.heap.length = LEPTRIS_ATTR_VALUE_INLINE_BIT | len;
 }
@@ -202,7 +277,7 @@ static inline const char* attr_cvalue(const struct leptris_attribute* a) {
 static inline struct leptris_attribute* leptris_attr_next(
     const struct leptris_attribute* a) {
     return (a)
-        ? (struct leptris_attribute*)leptris_compact_ptr16_decode(
+        ? (struct leptris_attribute*)leptris_compact_ptr16_decode_inline(
               (const void*)a, a->next_cp, 3, &a->next_cp)
         : NULL;
 }
@@ -210,7 +285,7 @@ static inline struct leptris_attribute* leptris_attr_next(
 static inline void leptris_attr_set_next(struct leptris_attribute* a,
                                          struct leptris_attribute* next) {
     if (!a) return;
-    a->next_cp = leptris_compact_ptr16_encode(a, next, 3, &a->next_cp);
+    a->next_cp = leptris_compact_ptr16_encode_inline(a, next, 3, &a->next_cp);
 }
 
 /* 15-bit FNV-1a of a name (round 19). Single source of truth for
@@ -220,16 +295,23 @@ static inline void leptris_attr_set_next(struct leptris_attribute* a,
  * low bits sit under the multiply's carry chain; the upper half
  * mixes better). Returns nonzero: 0 maps to 1 so the "uncomputed"
  * sentinel stays unambiguous. */
-static inline uint16_t attr_hash15_finish(uint32_t h) {
-    /* Finalizer (round 20): raw FNV truncation (h>>16) mapped
-     * names differing in their last digit to hashes exactly 256
-     * apart — arithmetic progressions that collide onto one open-
-     * addressing chain at every cap ≤ 256. A murmur-style avalanche
-     * step breaks the progression before the 15-bit cut. */
+/* Round-20 finalizer, full width: raw FNV truncation (h>>16) mapped
+ * names differing in their last digit to hashes exactly 256
+ * apart — arithmetic progressions that collide onto one open-
+ * addressing chain at every cap ≤ 256. A murmur-style avalanche
+ * step breaks the progression before the cut. Shared by the 15-bit
+ * attr field hash below and the mutation index's FNV key for names
+ * past the word window (element_modify.c attr_index_key) — one
+ * finalizer, so the two hashes can never drift apart. */
+static inline uint32_t attr_hash32_finish(uint32_t h) {
     h ^= h >> 16;
     h *= 0x7FEB352Du;
     h ^= h >> 15;
-    uint16_t h15 = (uint16_t)(h & 0x7FFFu);
+    return h;
+}
+
+static inline uint16_t attr_hash15_finish(uint32_t h) {
+    uint16_t h15 = (uint16_t)(attr_hash32_finish(h) & 0x7FFFu);
     return h15 ? h15 : 1;
 }
 
@@ -279,6 +361,9 @@ static inline int leptris_memeq_short(const char* a, const char* b,
     for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return 0;
     return 1;
 }
+
+/* The S9 word-window helpers live above the value accessors, which
+ * use them (leptris_attr_value_set_inline_word). */
 
 /* Internal: hash-prefiltered attribute find with the caller's
  * already-computed name length (element.c). */
