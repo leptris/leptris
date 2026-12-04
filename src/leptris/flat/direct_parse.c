@@ -404,19 +404,29 @@ static LEPTRIS_ALWAYS_INLINE void dp_scan_name_p(char** pos) {
 }
 
 /* Name extent scan returning the end (the dp_scan_name_p loop shape;
- * the open and close tags both need the length and the end). */
-static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_end(char* s) {
+ * the open and close tags both need the length and the end).
+ *
+ * Wave 2 (pretty-ws row): stop_class_out receives the chartype class of
+ * the byte that ended the name — the scan's own last table load. Both
+ * callers dispatch on it (the no-attribute fast-out tests CT_ATTR_GT /
+ * CT_ATTR_SLASH; the close tag tests CT_ATTR_GT) instead of re-loading
+ * and re-classifying the same byte: one dependent load + one table
+ * load per tag. NULL is accepted (the class is optional). */
+static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_end(char* s,
+                                                    unsigned* stop_class_out) {
+    unsigned kstop = 0;
     for (;;) {
-        char c = s[0];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) break;
-        c = s[1];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) { s += 1; break; }
-        c = s[2];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) { s += 2; break; }
-        c = s[3];
-        if (DP_UNLIKELY(!IS_NAME_CHAR(c))) { s += 3; break; }
+        kstop = leptris_chartype_table[(unsigned char)s[0]];
+        if (DP_UNLIKELY(!(kstop & DP_CT_NAME_CHAR))) break;
+        kstop = leptris_chartype_table[(unsigned char)s[1]];
+        if (DP_UNLIKELY(!(kstop & DP_CT_NAME_CHAR))) { s += 1; break; }
+        kstop = leptris_chartype_table[(unsigned char)s[2]];
+        if (DP_UNLIKELY(!(kstop & DP_CT_NAME_CHAR))) { s += 2; break; }
+        kstop = leptris_chartype_table[(unsigned char)s[3]];
+        if (DP_UNLIKELY(!(kstop & DP_CT_NAME_CHAR))) { s += 3; break; }
         s += 4;
     }
+    if (stop_class_out) *stop_class_out = kstop;
     return s;
 }
 
@@ -521,6 +531,28 @@ static const size_t dp_par_off[6] = {
  * anything else → 6 (out of range, no edge). */
 static inline unsigned dp_edge_idx(unsigned t) {
     return t <= 4u ? t : (t == 10u ? 5u : 6u);
+}
+
+/* Element source-offset journal append (wave 2). The out-of-line
+ * leptris_elem_pos_record was 2.3% of the attr-heavy row and 5% of
+ * pretty-ws — one real call per element for a capacity check and
+ * three stores. The journal is pre-sized from the element census, so
+ * the inline append is the whole story; only the grow (census
+ * under-count) still calls out. Same entry bytes, same slot index
+ * semantics as the shared function. */
+static LEPTRIS_ALWAYS_INLINE int dp_pos_record(struct leptris_document* doc,
+                                               struct leptris_element* elem,
+                                               uint32_t start_tag_end,
+                                               uint32_t element_end) {
+    if (DP_LIKELY(doc->elem_pos_count < doc->elem_pos_cap)) {
+        struct leptris_elem_pos_entry* e =
+            &doc->elem_pos[doc->elem_pos_count];
+        e->elem = elem;
+        e->start_tag_end = start_tag_end;
+        e->element_end = element_end;
+        return (int)doc->elem_pos_count++;
+    }
+    return leptris_elem_pos_record(doc, elem, start_tag_end, element_end);
 }
 
 /* Typed wire (#2255 catalog row): every classic-lane call site knows
@@ -2415,6 +2447,11 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
     const int ho_drop_ws_text = p.drop_ws_text;
     const int ho_keep_entity_refs = p.keep_entity_refs;
     const int ho_recover = p.recover;
+    /* Wave 2: the position-journal gate joins the hoists — the
+     * per-element `p.skip_flags & SKIP_SOURCE_POSITIONS` was a load
+     * from the stack-resident parser for every element. */
+    const int ho_pos_record =
+        p.line_offsets_ok && !(p.skip_flags & LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS);
 #define P_LINE_OFFSETS_OK line_offsets_ok
     (void)ho_drop_ws_text; (void)ho_keep_entity_refs; (void)ho_recover;
     while (p.pos < p.end) {
@@ -2821,7 +2858,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * name_len >= 3 rule) comes from dp_name_colon: a branchless
              * 8-byte probe for the colon-free majority, the byte loop
              * only for prefixed or long names. */
-            p.pos = dp_scan_name_end(p.pos);
+            unsigned elem_delim;
+            p.pos = dp_scan_name_end(p.pos, &elem_delim);
             size_t name_len = (size_t)(p.pos - name_start);
             const char* name_colon = (name_len < 3)
                 ? NULL : dp_name_colon(name_start, name_len, 1);
@@ -2832,9 +2870,11 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * per element). '>' or '/' directly after the name means
              * no attributes: two stores instead of the call. Any
              * other delimiter (whitespace, '?', unexpected bytes)
-             * falls through to the full parser. */
-            unsigned elem_delim =
-                leptris_chartype_table[(unsigned char)*p.pos];
+             * falls through to the full parser. Wave 2: the delimiter
+             * class is the scan's own last table load (the byte the
+             * scan stopped on) — the former re-load + re-classify of
+             * *p.pos was one dependent load + one table load per
+             * element on the pretty-ws row. */
             int self_closing;
             if (elem_delim & (CT_ATTR_GT | CT_ATTR_SLASH)) {
                 /* #2255: the per-element parser fields are NOT reset
@@ -2859,10 +2899,9 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                 self_closing = dp_parse_attrs(&p, elem);
                 if (self_closing < 0) goto fail;
             }
-            if (ho_line_offsets_ok &&
-                !(p.skip_flags & LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS)) {
+            if (ho_pos_record) {
                 uint32_t ste = (uint32_t)(p.pos - p.buf);
-                p.pos_slot_stack[p.depth] = leptris_elem_pos_record(
+                p.pos_slot_stack[p.depth] = dp_pos_record(
                     p.doc, elem, ste, self_closing ? ste : 0u);
             }
 
@@ -2915,11 +2954,20 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * the first ':' for the prefix strip below (#2255) — one
              * branchless 8-byte probe for the colon-free majority. */
             char* close_start = p.pos;
-            p.pos = dp_scan_name_end(p.pos);
+            unsigned close_delim;
+            p.pos = dp_scan_name_end(p.pos, &close_delim);
             size_t close_len = p.pos - close_start;
             const char* colon = dp_name_colon(close_start, close_len, 0);
-            dp_skip_ws(&p);
-            if (p.pos >= p.end || *p.pos != '>') goto fail;
+            /* Wave 2: the scan handed back the stop byte's class — the
+             * former `*p.pos != '>'` re-load (and the dp_skip_ws before
+             * it, a no-op for `<a>`-style closes) collapse into one test
+             * on a register. NUL (the sentinel at p.end) carries no
+             * class and fails exactly as `p.pos >= p.end` did. */
+            if (DP_UNLIKELY(close_delim & CT_WS)) {
+                dp_skip_ws(&p);
+                close_delim = leptris_chartype_table[(unsigned char)*p.pos];
+            }
+            if (!(close_delim & CT_ATTR_GT)) goto fail;
             p.pos++;
             if (p.depth == 0) goto fail;
             /* Verify close tag matches open element. The open
