@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Entity-expansion resource limits — the "billion laughs" hang** (#2281, SECURITY-CLASS; found by the leptris-ruby#697 agent). Three libxml2 `test/recurse/lol_*` fixtures (a 1.7 KB document requesting 130 MB of expansion) hung engine 1.9.458 indefinitely: `expand_entity_references → calculate_expanded_length` recursed through nested general entities with no bound, re-walking every nesting level twice, and silently left references literal past depth 10. The expansion is now ONE bounded walk charging a per-parse budget carried on the DTD, with libxml2's non-`XML_PARSE_HUGE` defaults: nesting depth 20; one expanded text node or attribute value ≤ 10,000,000 bytes (`XML_MAX_TEXT_LENGTH`); output + 20 bytes per reference ≤ max(1,000,000 bytes, 5 × input) (`XML_PARSER_ALLOWED_EXPANSION` / `XML_MAX_AMPLIFICATION_DEFAULT` / `XML_ENT_FIXED_COST` — the fixed cost is the reference-count bound: 50,000 references for any input under 200 KB). A breach fails the parse (`LEPTRIS_ERROR_PARSE`, "entity expansion limit exceeded: <limit>", position reported) — never a partial tree, not even under `LEPTRIS_PARSE_RECOVER`; predefined entities never count. New opt-in `LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION` (128) lifts the size limits and raises the depth cap to 40. Specs (`test_entity_limits`) run every over-limit parse in a forked child under `alarm()` so a regression fails as "did not terminate" instead of hanging ctest; fixtures are the vendored libxml2 recurse files. Side effects of the rewrite: empty entities now expand to "" instead of failing to the raw text, and 11–20-level nesting expands correctly instead of being mangled.
+
 ## [1.9.458] - 2026-12-01
 
 ### Fixed

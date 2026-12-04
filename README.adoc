@@ -769,6 +769,25 @@ references (numeric character references stay text, per XML 1.0
 value. Probe `LEPTRIS_CAP_ENTITY_REF_NODES` before relying on the
 mode.
 
+Entity-expansion limits (the "billion laughs" guard, `#2281`): custom
+entities from the internal subset expand under libxml2's
+non-`XML_PARSE_HUGE` defaults, measured per parse — nesting depth 20,
+one expanded text node or attribute value at most 10,000,000 bytes,
+and output plus 20 bytes per reference at most
+`max(1,000,000, 5 × input bytes)`. A document that breaches any of them
+FAILS (`LEPTRIS_ERROR_PARSE`, `leptris_last_error` naming the limit)
+instead of expanding without bound; there is no partial tree, not even
+with `LEPTRIS_PARSE_RECOVER`. The five predefined entities never
+count. `LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION` opts a trusted document out
+of the size limits (the depth cap rises to 40):
+
+[source,c]
+----
+LeptrisStatus st;
+LeptrisDocument doc = leptris_parse_string_flags(
+    xml, len, LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION, &st);
+----
+
 The bits: `LEPTRIS_CAP_PARSE`, `LEPTRIS_CAP_DOM`, `LEPTRIS_CAP_XPATH`,
 `LEPTRIS_CAP_XQUERY`, `LEPTRIS_CAP_DTD`, `LEPTRIS_CAP_SAX`,
 `LEPTRIS_CAP_HTML`, `LEPTRIS_CAP_XINCLUDE`, `LEPTRIS_CAP_DIFF`,
