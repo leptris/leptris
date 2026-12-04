@@ -4,10 +4,10 @@
 // The bench row mutation_set_attr_2k (2000 DISTINCT names set on one
 // element) is served by the attribute index (lane 18; #2274 made it
 // element-local: a per-document directory of per-element tables, plus
-// the S9 word window over the name/value). The levers on that row —
+// the S9 word scan over the name/value). The levers on that row —
 // reusing the entry resolution in the new-attr branch, memoizing the
 // per-element registration probe, maintaining the index occupancy count
-// during rehash, the element-local tables and the word window — are
+// during rehash, the element-local tables and the word scan — are
 // allowed to make the row cheaper only if nothing observable moves.
 // These specs pin the observable surface:
 //
@@ -36,7 +36,7 @@
 #include <vector>
 
 #if !defined(_WIN32)
-#include <sys/mman.h>  /* the word-window page-boundary spec */
+#include <sys/mman.h>  /* the word-scan page-boundary spec */
 #include <unistd.h>
 #endif
 
@@ -649,13 +649,13 @@ TEST(MutationSetAttr, InsertedAttrHashIsLazyAndCanonical) {
 }
 
 // ---------------------------------------------------------------------------
-// #2274 S9 word window: lengths around the 8-byte cut, ':' detection,
+// #2274 S9 word scan: lengths around the 8-byte cut, ':' detection,
 // high-bit bytes, and the page-boundary safety of the 8-byte load.
 // ---------------------------------------------------------------------------
 
-// Names and values of every length around the window (1..16, plus one
+// Names and values of every length around the scan (1..16, plus one
 // past len16): the length, the copy, the inline/heap value decision and
-// the index key all come out of the window or its byte fallback, and
+// the index key all come out of the scan or its byte fallback, and
 // must agree with what readback sees.
 TEST(MutationSetAttrWordWindow, LengthsAroundTheWindowReadBackExactly) {
     LeptrisStatus st = LEPTRIS_OK;
@@ -697,7 +697,7 @@ TEST(MutationSetAttrWordWindow, LengthsAroundTheWindowReadBackExactly) {
     leptris_document_free(doc);
 }
 
-// ':' detection from the window (names of 1..7 bytes) vs the byte path
+// ':' detection from the scan (names of 1..7 bytes) vs the byte path
 // (8+): the ns side-cache exists exactly for names that carry a colon,
 // wherever it sits, and the prefix is the part before the first one.
 // (The public leptris_element_attribute answers NULL for an undeclared
@@ -743,11 +743,12 @@ TEST(MutationSetAttrWordWindow, ColonDetectionMatchesBytePath) {
 }
 
 #if !defined(_WIN32)
-// The window's safety claim: an 8-byte load is taken only while the
-// whole window sits inside the string's page. Strings placed so the
-// window WOULD cross into an unmapped page must take the byte path —
-// this spec faults if the guard is wrong — and a string whose window
-// ends exactly at the page end is served through the window.
+// The scan's safety claim: leptris_cstr_word8 never reads past the
+// string's NUL, so a short string that ends at the last bytes of a
+// mapped page — the next page unmapped — is served like any other.
+// (The first cut took an 8-byte window there; this spec faults the
+// moment a wider load comes back without a guard.) Both the name and
+// the value side, at the page end and one byte short of it.
 TEST(MutationSetAttrWordWindow, PageBoundaryStringsTakeTheBytePath) {
     size_t pg = (size_t)sysconf(_SC_PAGESIZE);
     char* pages = (char*)mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE,
@@ -762,20 +763,20 @@ TEST(MutationSetAttrWordWindow, PageBoundaryStringsTakeTheBytePath) {
     ASSERT_NE(doc, nullptr);
     LeptrisElement root = leptris_document_root(doc);
 
-    /* Window refused (would fault if taken): "ab" ending at end-1. */
+    /* "ab" ending at end-1: an 8-byte window would fault here. */
     memcpy(end - 3, "ab", 3);
     ASSERT_EQ(leptris_element_set_attribute(root, end - 3, "1"), LEPTRIS_OK);
     EXPECT_STREQ(leptris_element_attribute(root, "ab"), "1");
-    /* Same for the VALUE side: the value's window would cross. */
+    /* Same for the VALUE side. */
     memcpy(end - 2, "v", 2);
     ASSERT_EQ(leptris_element_set_attribute(root, "val", end - 2), LEPTRIS_OK);
     EXPECT_STREQ(leptris_element_attribute(root, "val"), "v");
-    /* Window taken: a 7-byte name + NUL ending exactly at the page end
-     * (offset 0xFF8 of the 4 KB line: the window is the last 8 bytes). */
+    /* A 7-byte name + NUL ending exactly at the page end: the scan's
+     * longest case, the whole string inside the page's last 8 bytes. */
     memcpy(end - 8, "wing123", 8);
     ASSERT_EQ(leptris_element_set_attribute(root, end - 8, "2"), LEPTRIS_OK);
     EXPECT_STREQ(leptris_element_attribute(root, "wing123"), "2");
-    /* And the value through the window at the same alignment. */
+    /* And the value at the same alignment. */
     memcpy(end - 8, "val1234", 8);
     ASSERT_EQ(leptris_element_set_attribute(root, "k", end - 8), LEPTRIS_OK);
     EXPECT_STREQ(leptris_element_attribute(root, "k"), "val1234");

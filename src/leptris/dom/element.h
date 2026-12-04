@@ -145,26 +145,34 @@ int32_t ns_cache_off;
 #endif
 #define LEPTRIS_ATTR_VALUE_MAX_INLINE 7
 
-/* S9 word window (#2274 set-attr). The mutation insert path needs
+/* S9 short-string scan (#2274 set-attr). The mutation insert path needs
  * three facts about a caller's short string — its length, whether it
  * carries a ':', and a probe key for the attr index — and paid three
  * byte passes for them (len16's loop, memchr, the FNV loop). One
- * 8-byte load answers all three when the string ends inside the
- * window.
+ * unrolled scan gathers the first 8 bytes into a word when the string
+ * ends inside them, and the word answers all three.
  *
- * Safety: the load reads [s, s+8) — bytes past the NUL included — so
- * it is only taken while the whole window sits inside the string's
- * page. Every supported platform's page size is a multiple of 4 KB
- * and a page is the unit of mapping, so a window that does not cross
- * a 4 KB boundary never leaves the mapped page. A window that would
- * cross one returns 0 and the caller scans bytes (the common case at
- * a 4 KB boundary is an unmapped guard, not a shorter string). The
- * page-boundary spec in test_mut_set_attr_contracts faults if this
- * guard is wrong. */
+ * Soundness for every caller's C string: the scan is byte-wise and
+ * STOPS at the terminator — it never reads past the string (the parser
+ * can afford slack-backed probe windows because it owns the buffer's
+ * slack; the public API cannot assume it, and a literal or a 5-byte
+ * heap buffer ends right there — ASAN flags any wider load as an
+ * object over-read, which is exactly what the first cut's 8-byte
+ * window tripped on "k"). The word arrives zero-padded past the NUL:
+ * a key hashes exactly the string, and a copy stores exactly the
+ * string, with no bytes of the caller's buffer riding along. */
 static inline int leptris_cstr_word8(const char* s, uint64_t* w) {
-    if (((uintptr_t)s & 0xFFFu) > 0xFF8u) return 0;
-    memcpy(w, s, sizeof(*w));
-    return 1;
+    uint64_t acc = 0;
+    for (size_t i = 0; i < 8; i++) {
+        unsigned char c = (unsigned char)s[i];   /* legal: s[i-1] != 0 */
+        if (c == 0) {
+            *w = acc;                            /* bytes [0..i), NUL-padded */
+            return 1;
+        }
+        acc |= (uint64_t)c << (8 * i);
+    }
+    *w = acc;
+    return 0;                                    /* 8+ bytes: scan on */
 }
 
 /* The word's zero-byte mask: a set bit 7 marks a zero byte (the
@@ -173,8 +181,8 @@ static inline uint64_t leptris_word8_zero_mask(uint64_t w) {
     return (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
 }
 
-/* Length when the NUL sits inside the word; (size_t)-1 when all 8
- * bytes are non-NUL (the string runs past the window). */
+/* Length of the scanned string: the NUL's position (the first zero
+ * byte of a word leptris_cstr_word8 returned 1 for). */
 static inline size_t leptris_word8_len(uint64_t w) {
     uint64_t m = leptris_word8_zero_mask(w);
     return m ? (size_t)(LEPTRIS_CTZ64(m) >> 3) : (size_t)-1;
@@ -189,19 +197,6 @@ static inline int leptris_word8_has(uint64_t w, uint8_t c) {
     uint64_t x = w ^ (0x0101010101010101ULL * (uint64_t)c);
     return ((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL &
             live) != 0;
-}
-
-/* The word with every byte PAST the NUL zeroed (the NUL itself stays):
- * the only part of the window that belongs to the string. A key must
- * hash exactly this — the bytes after the NUL are whatever follows in
- * the caller's buffer and differ between the set and the later lookup
- * (the ReplaceAfterIndexLatch spec caught a key hashed from them) —
- * and a copy must contain exactly this (no caller bytes ride into the
- * document). No-op for a window with no NUL (all 8 bytes live). */
-static inline uint64_t leptris_word8_live(uint64_t w) {
-    size_t len = leptris_word8_len(w);
-    if (len >= 7u) return w;   /* -1 (no NUL) or 7: the window is all live */
-    return w & (((uint64_t)1 << ((len + 1) * 8)) - 1);
 }
 
 static inline LeptrisStringView leptris_attr_value_sv(
@@ -229,16 +224,15 @@ static inline void leptris_attr_value_set_inline(
     a->value.heap.length = LEPTRIS_ATTR_VALUE_INLINE_BIT | len;
 }
 
-/* #2274 set-attr: the word-window form (leptris_cstr_word8 above)
- * — the caller already holds the value's first 8 bytes, and every
- * inline-able length (LEPTRIS_ATTR_VALUE_MAX_INLINE + 1 == 8) has its
- * NUL inside that word, so the copy is one store and the NUL rides
- * along. `len` must be the word's own NUL position and <= MAX_INLINE;
- * gate on CAN_INLINE like the pointer form (the 8-byte store overlaps
- * the heap view's length word on ILP32). */
+/* #2274 set-attr: the scanned-word form (leptris_cstr_word8 above)
+ * — the caller already holds the value's bytes, and every inline-able
+ * length (LEPTRIS_ATTR_VALUE_MAX_INLINE + 1 == 8) ends inside the
+ * scan, so the copy is one store of the zero-padded word and the NUL
+ * rides along. `len` must be the word's own NUL position and
+ * <= MAX_INLINE; gate on CAN_INLINE like the pointer form (the 8-byte
+ * store overlaps the heap view's length word on ILP32). */
 static inline void leptris_attr_value_set_inline_word(
     struct leptris_attribute* a, uint64_t w, size_t len) {
-    w = leptris_word8_live(w);   /* no bytes of the caller's buffer ride along */
     memcpy(a->value.inline_value, &w, sizeof(w));
     a->value.inline_value[len] = '\0';
     a->value.heap.length = LEPTRIS_ATTR_VALUE_INLINE_BIT | len;
