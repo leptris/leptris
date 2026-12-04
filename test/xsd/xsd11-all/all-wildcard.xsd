@@ -2,7 +2,8 @@
 <!-- 1.1: an xs:any child inside xs:all (§3.8.3); the wildcard counts
      occurrences like any particle (weak wildcards defer to element
      particles, so the element/wildcard FIRST-set overlap is legal) -->
-<xs:schema xmlns="http://www.w3.org/2001/XMLSchema"
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           xmlns="http://www.w3.org/2001/XMLSchema"
            targetNamespace="a" xmlns:a="a">
   <complexType name="c">
     <all>
@@ -12,4 +13,4 @@
     </all>
   </complexType>
   <element name="root" type="a:c"/>
-</schema>
+</xs:schema>

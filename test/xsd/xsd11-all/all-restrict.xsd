@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- legal restriction of an all-group base (s3_3_6v04 shape):
      element-for-element within bounds, wildcard narrowed -->
-<xs:schema xmlns="http://www.w3.org/2001/XMLSchema"
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           xmlns="http://www.w3.org/2001/XMLSchema"
            targetNamespace="a" xmlns:a="a">
   <complexType name="c">
     <all>
@@ -20,4 +21,4 @@
     </complexContent>
   </complexType>
   <element name="root" type="a:d"/>
-</schema>
+</xs:schema>
