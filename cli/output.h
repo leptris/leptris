@@ -208,6 +208,23 @@ output_formatter_t* output_formatter_create(output_format_t type);
 void output_formatter_free(output_formatter_t* fmt);
 
 /* ------------------------------------------------------------------------- */
+/* JSON writer                                                               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Write a string as a JSON string body (without the enclosing quotes)
+ *
+ * The one JSON escaper in the CLI: the JSON formatter's document and
+ * nodeset writers and the structured error object (error.c) all go
+ * through it, so a format never grows a second spelling of the same
+ * escaping rules.
+ *
+ * @param str String to escape (NULL writes nothing)
+ * @param out Output stream
+ */
+void output_json_escape_string(const char* str, FILE* out);
+
+/* ------------------------------------------------------------------------- */
 /* Format-Specific Options                                                  */
 /* ------------------------------------------------------------------------- */
 
