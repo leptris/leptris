@@ -688,11 +688,17 @@ TEST(MutationSetAttrWordWindow, LengthsAroundTheWindowReadBackExactly) {
         EXPECT_STREQ(leptris_element_attribute(root, names[i].c_str()),
                      values[i].c_str());
     }
-    /* The inline/heap decision is observable through the value view. */
+    /* The inline/heap decision is observable through the value view —
+     * and is the engine's own platform contract (#1174): every value
+     * of <= MAX_INLINE bytes stores inline where inline storage exists
+     * (64-bit size_t: the flag lives in the length word's top bit) and
+     * ALWAYS takes the heap view on the ILP32 layouts. */
     int i = 0;
     for (LeptrisAttribute a = leptris_element_first_attribute(root); a;
          a = leptris_attribute_next(a), i++) {
-        EXPECT_EQ(leptris_attr_value_is_inline(a), values[i].size() <= 7);
+        EXPECT_EQ(leptris_attr_value_is_inline(a),
+                  LEPTRIS_ATTR_VALUE_CAN_INLINE &&
+                      values[i].size() <= LEPTRIS_ATTR_VALUE_MAX_INLINE);
     }
     leptris_document_free(doc);
 }
