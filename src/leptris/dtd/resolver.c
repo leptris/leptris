@@ -3,13 +3,26 @@
  * @brief DTD Entity Resolver
  *
  * Expands entity references in text content using DTD declarations.
- * Handles recursive entities with cycle detection and depth limits.
+ * Nested entities expand recursively with cycle detection, and the
+ * whole walk is BOUNDED (leptris#2281, the "billion laughs" guard):
+ * every byte written and every general-entity reference resolved
+ * charges the DTD's per-parse budget, so a document requesting
+ * unbounded expansion fails the parse with a named limit instead of
+ * running for as long as the expansion takes.
+ *
+ * The budget lives on the DTD (LeptrisEntityLimits, model.h) so every
+ * text node and attribute value of one parse shares it — a thousand
+ * modestly-over-budget nodes are the same attack as one huge one.
+ * Thresholds are libxml2's non-XML_PARSE_HUGE defaults; the parser
+ * arms them per parse through leptris_dtd_entity_limits_configure.
  */
 
 #include "model.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdint.h>   /* SIZE_MAX */
+#include <stdarg.h>
 
 /* Predefined XML entities (built-in) */
 typedef struct {
@@ -26,49 +39,138 @@ static const PredefinedEntity predefined_entities[] = {
     {NULL, NULL}
 };
 
-/* Maximum recursion depth for entity expansion */
-#define MAX_ENTITY_DEPTH 10
+/* ---- limits -------------------------------------------------------------- */
 
-/* Expansion state for tracking recursion */
+void leptris_dtd_entity_limits_configure(LeptrisDTD* dtd,
+                                         size_t input_len,
+                                         int allow_huge) {
+    if (!dtd) return;
+    LeptrisEntityLimits* l = &dtd->limits;
+
+    l->consumed = input_len;
+    l->huge = allow_huge ? 1 : 0;
+    l->max_depth = allow_huge ? LEPTRIS_ENTITY_MAX_DEPTH_HUGE
+                              : LEPTRIS_ENTITY_MAX_DEPTH;
+    if (allow_huge) {
+        /* The opt-in lifts every size limit; only the (raised) nesting
+         * cap stays, as XML_PARSE_HUGE does in libxml2. */
+        l->max_text_length = SIZE_MAX;
+        l->allowed_expansion = SIZE_MAX;
+    } else {
+        l->max_text_length = LEPTRIS_ENTITY_MAX_TEXT_LENGTH;
+        /* max(ALLOWED_EXPANSION, amplification x consumed), saturating. */
+        size_t budget = LEPTRIS_ENTITY_ALLOWED_EXPANSION;
+        if (input_len <= SIZE_MAX / LEPTRIS_ENTITY_MAX_AMPLIFICATION) {
+            size_t scaled = input_len * LEPTRIS_ENTITY_MAX_AMPLIFICATION;
+            if (scaled > budget) budget = scaled;
+        } else {
+            budget = SIZE_MAX;
+        }
+        l->allowed_expansion = budget;
+    }
+    l->expanded_bytes = 0;
+    l->expansions = 0;
+    l->breached = LEPTRIS_ENTITY_LIMIT_NONE;
+    l->message[0] = '\0';
+}
+
+int leptris_dtd_entity_limit_hit(const LeptrisDTD* dtd) {
+    return dtd && dtd->limits.breached != LEPTRIS_ENTITY_LIMIT_NONE;
+}
+
+const char* leptris_dtd_entity_limit_message(const LeptrisDTD* dtd) {
+    return leptris_dtd_entity_limit_hit(dtd) ? dtd->limits.message : NULL;
+}
+
+/* Record a breach — sticky for the parse. The message names the limit
+ * and the flag that lifts it; the parse error prefixes the position. */
+static void limits_breach(LeptrisEntityLimits* l,
+                          LeptrisEntityLimitKind kind,
+                          const char* fmt, ...) {
+    va_list ap;
+    if (l->breached != LEPTRIS_ENTITY_LIMIT_NONE) return;  /* first wins */
+    l->breached = kind;
+    va_start(ap, fmt);
+    vsnprintf(l->message, sizeof(l->message), fmt, ap);
+    va_end(ap);
+    l->message[sizeof(l->message) - 1] = '\0';
+}
+
+/* Saturating add. */
+static size_t sat_add(size_t a, size_t b) {
+    return (b > SIZE_MAX - a) ? SIZE_MAX : a + b;
+}
+
+/* Is `pending` more bytes (on top of what this parse already wrote and
+ * the fixed cost of every reference it already resolved) over the
+ * amplification budget? The charge models libxml2's sizeentcopy:
+ * serialized output plus XML_ENT_FIXED_COST per reference, bounded by
+ * max(ALLOWED_EXPANSION, maxAmpl x consumed). */
+static int limits_over_budget(const LeptrisEntityLimits* l, size_t pending) {
+    if (l->allowed_expansion == SIZE_MAX) return 0;
+    size_t charged = sat_add(l->expanded_bytes, pending);
+    if (l->expansions > (SIZE_MAX - charged) / LEPTRIS_ENTITY_FIXED_COST) {
+        return 1;
+    }
+    charged += l->expansions * LEPTRIS_ENTITY_FIXED_COST;
+    return charged > l->allowed_expansion;
+}
+
+/* ---- expansion state ----------------------------------------------------- */
+
+/* One expansion (one text node / attribute value): the entity-name
+ * stack for cycle detection and the growable output buffer. */
 typedef struct {
-    const char** stack;      /* Array of entity names being expanded */
-    size_t depth;            /* Current recursion depth */
+    const char** stack;      /* DTD-owned names of the entities being expanded */
+    size_t depth;            /* Current nesting depth */
     size_t capacity;         /* Stack capacity */
+    LeptrisEntityLimits* limits;  /* NULL = predefined entities only (no DTD) */
+    char* out;               /* Growable output buffer */
+    size_t out_len;          /* Bytes written */
+    size_t out_cap;          /* Allocated bytes (>= out_len + 1 on success) */
 } EntityExpansionState;
 
 /**
- * Initialize expansion state
+ * Initialize expansion state. `hint` pre-sizes the output buffer.
+ * Returns 0 on allocation failure.
  */
-static EntityExpansionState* expansion_state_create(void) {
-    EntityExpansionState* state = (EntityExpansionState*)calloc(1, sizeof(EntityExpansionState));
-    if (!state) return NULL;
-
-    state->capacity = 16;
-    state->stack = (const char**)calloc(state->capacity, sizeof(const char*));
-    if (!state->stack) {
-        free(state);
-        return NULL;
+static int expansion_state_init(EntityExpansionState* st,
+                                LeptrisEntityLimits* limits,
+                                size_t hint) {
+    memset(st, 0, sizeof(*st));
+    st->limits = limits;
+    st->capacity = 16;
+    st->stack = (const char**)malloc(st->capacity * sizeof(const char*));
+    if (!st->stack) return 0;
+    st->out_cap = (hint > SIZE_MAX - 32) ? SIZE_MAX : hint + 32;
+    st->out = (char*)malloc(st->out_cap);
+    if (!st->out) {
+        free(st->stack);
+        st->stack = NULL;
+        return 0;
     }
-
-    state->depth = 0;
-    return state;
+    return 1;
 }
 
 /**
- * Free expansion state
+ * Release expansion state (the caller keeps nothing: the result
+ * buffer is handed out separately by leptris_dtd_expand_entities).
  */
-static void expansion_state_free(EntityExpansionState* state) {
-    if (!state) return;
-    free(state->stack);
-    free(state);
+static void expansion_state_release(EntityExpansionState* st) {
+    free(st->stack);
+    free(st->out);
+    st->stack = NULL;
+    st->out = NULL;
 }
 
 /**
  * Check if entity is already in expansion stack (circular reference)
  */
-static int expansion_state_contains(EntityExpansionState* state, const char* name) {
-    for (size_t i = 0; i < state->depth; i++) {
-        if (strcmp(state->stack[i], name) == 0) {
+static int expansion_state_contains(const EntityExpansionState* st,
+                                    const char* name, size_t name_len) {
+    for (size_t i = 0; i < st->depth; i++) {
+        if (strncmp(st->stack[i], name, name_len) == 0 &&
+            st->stack[i][name_len] == '\0') {
             return 1;
         }
     }
@@ -76,253 +178,238 @@ static int expansion_state_contains(EntityExpansionState* state, const char* nam
 }
 
 /**
- * Push entity onto expansion stack
+ * Push entity onto expansion stack. Returns 0 on allocation failure.
  */
-static int expansion_state_push(EntityExpansionState* state, const char* name) {
-    if (state->depth >= state->capacity) {
-        /* Resize stack */
-        size_t new_capacity = state->capacity * 2;
-        const char** new_stack = (const char**)realloc(state->stack,
+static int expansion_state_push(EntityExpansionState* st, const char* name) {
+    if (st->depth >= st->capacity) {
+        size_t new_capacity = st->capacity * 2;
+        const char** new_stack = (const char**)realloc(st->stack,
                                                        new_capacity * sizeof(const char*));
         if (!new_stack) return 0;
-
-        state->stack = new_stack;
-        state->capacity = new_capacity;
+        st->stack = new_stack;
+        st->capacity = new_capacity;
     }
-
-    state->stack[state->depth++] = name;
+    st->stack[st->depth++] = name;
     return 1;
 }
 
-/**
- * Pop entity from expansion stack
- */
-static void expansion_state_pop(EntityExpansionState* state) {
-    if (state->depth > 0) {
-        state->depth--;
-    }
+static void expansion_state_pop(EntityExpansionState* st) {
+    if (st->depth > 0) st->depth--;
 }
 
 /**
- * Lookup predefined entity
+ * Lookup predefined entity by (name, length) — no copy needed
  */
-static const char* lookup_predefined_entity(const char* name) {
+static const char* lookup_predefined_entity_n(const char* name, size_t name_len) {
     for (size_t i = 0; predefined_entities[i].name != NULL; i++) {
-        if (strcmp(predefined_entities[i].name, name) == 0) {
+        if (strlen(predefined_entities[i].name) == name_len &&
+            memcmp(predefined_entities[i].name, name, name_len) == 0) {
             return predefined_entities[i].value;
         }
     }
     return NULL;
 }
 
+/* Grow the output buffer so it holds at least `need` bytes. Returns 0
+ * on allocation failure. Geometric growth; `need` is already bounded
+ * by the limits when they are armed. */
+static int ex_grow(EntityExpansionState* st, size_t need) {
+    if (need <= st->out_cap) return 1;
+    size_t new_cap = st->out_cap;
+    while (new_cap < need) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = need;
+            break;
+        }
+        new_cap *= 2;
+    }
+    char* grown = (char*)realloc(st->out, new_cap);
+    if (!grown) return 0;
+    st->out = grown;
+    st->out_cap = new_cap;
+    return 1;
+}
+
 /**
- * Calculate expanded length of entity value
- *
- * Counts the length of entity value after expanding any nested
- * entity references within it.
+ * Append `n` literal bytes, charging the per-node size limit and the
+ * per-parse amplification budget. Returns 0 on a breach (recorded on
+ * the limits) or allocation failure.
  */
-static size_t calculate_expanded_length(const LeptrisDTD* dtd,
-                                        const char* value,
-                                        EntityExpansionState* state) {
-    size_t len = 0;
+static int ex_put(EntityExpansionState* st, const char* src, size_t n) {
+    if (n == 0) return 1;
+    if (st->out_len > SIZE_MAX - n) return 0;
+    size_t need = st->out_len + n;
+    LeptrisEntityLimits* l = st->limits;
+    if (l) {
+        if (need > l->max_text_length) {
+            limits_breach(l, LEPTRIS_ENTITY_LIMIT_TEXT_LENGTH,
+                          "entity expansion limit exceeded: text node of "
+                          "%zu bytes exceeds the %zu-byte maximum "
+                          "(LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION lifts it)",
+                          need, l->max_text_length);
+            return 0;
+        }
+        if (limits_over_budget(l, need)) {
+            limits_breach(l, LEPTRIS_ENTITY_LIMIT_AMPLIFICATION,
+                          "entity expansion limit exceeded: amplification of "
+                          "%zu bytes from a %zu-byte input exceeds the "
+                          "%zu-byte budget (5x the input, at least 1000000; "
+                          "LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION lifts it)",
+                          sat_add(l->expanded_bytes, need) +
+                              l->expansions * LEPTRIS_ENTITY_FIXED_COST,
+                          l->consumed, l->allowed_expansion);
+            return 0;
+        }
+    }
+    if (!ex_grow(st, need)) return 0;
+    memcpy(st->out + st->out_len, src, n);
+    st->out_len = need;
+    return 1;
+}
+
+/**
+ * Charge one general-entity reference: the fixed cost (which is the
+ * reference-count bound — see LeptrisEntityLimits) against the
+ * budget, and the nesting depth. Returns 0 on a breach (recorded).
+ */
+static int ex_charge_reference(EntityExpansionState* st) {
+    LeptrisEntityLimits* l = st->limits;
+    if (!l) return 1;
+    l->expansions++;
+    if (st->depth >= l->max_depth) {
+        limits_breach(l, LEPTRIS_ENTITY_LIMIT_DEPTH,
+                      "entity expansion limit exceeded: nesting depth %zu "
+                      "exceeds the maximum of %zu "
+                      "(LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION raises it to %u)",
+                      st->depth + 1, l->max_depth,
+                      (unsigned)LEPTRIS_ENTITY_MAX_DEPTH_HUGE);
+        return 0;
+    }
+    if (limits_over_budget(l, st->out_len)) {
+        limits_breach(l, LEPTRIS_ENTITY_LIMIT_AMPLIFICATION,
+                      "entity expansion limit exceeded: amplification of "
+                      "%zu bytes from a %zu-byte input exceeds the "
+                      "%zu-byte budget (5x the input, at least 1000000; "
+                      "LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION lifts it)",
+                      sat_add(l->expanded_bytes, st->out_len) +
+                          l->expansions * LEPTRIS_ENTITY_FIXED_COST,
+                      l->consumed, l->allowed_expansion);
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * Expand `value` (a NUL-terminated text or entity value) into the
+ * output buffer.
+ *
+ * Single pass: the output is written once, so the walk's cost is
+ * linear in what it produces and the limits bound what it produces —
+ * the previous two-pass design (size every nested expansion, then
+ * expand it again) re-walked each nesting level twice more and had no
+ * bound at all (#2281). Literal runs copy in bulk.
+ *
+ * Returns 1 on success, 0 on failure — a limit breach (recorded on
+ * the limits), a circular reference, or allocation failure.
+ */
+static int expand_into(EntityExpansionState* st, LeptrisDTD* dtd,
+                       const char* value) {
     const char* p = value;
+    const char* run = p;   /* start of the pending literal run */
 
     while (*p) {
-        if (*p == '&' && *(p + 1) != '#') {
-            /* Entity reference */
+        if (*p == '&' && p[1] != '#') {
+            /* Entity reference (numeric refs are not entities here —
+             * they stay byte-exact for the downstream decoder). */
             const char* end = strchr(p, ';');
             if (end) {
-                /* Extract entity name */
-                size_t name_len = end - p - 1;
-                char* name = (char*)malloc(name_len + 1);
-                if (name) {
-                    memcpy(name, p + 1, name_len);
-                    name[name_len] = '\0';
+                /* Flush the literal run ahead of the reference. */
+                if (p > run && !ex_put(st, run, (size_t)(p - run))) return 0;
 
-                    /* Check for circular reference */
-                    if (expansion_state_contains(state, name)) {
-                        free(name);
-                        return 0; /* Circular reference */
-                    }
+                const char* name = p + 1;
+                size_t name_len = (size_t)(end - name);
 
-                    /* Lookup entity */
-                    const char* entity_value = lookup_predefined_entity(name);
-                    if (!entity_value && dtd) {
-                        DTDEntityDecl* entity = ttdtd_lookup_entity(dtd, name);
-                        if (entity && entity->type == DTD_ENTITY_INTERNAL && entity->value) {
-                            entity_value = entity->value;
-                        }
-                    }
-
-                    if (entity_value) {
-                        /* Recursively calculate nested length */
-                        if (state->depth < MAX_ENTITY_DEPTH) {
-                            expansion_state_push(state, name);
-                            size_t nested_len = calculate_expanded_length(dtd, entity_value, state);
-                            expansion_state_pop(state);
-                            len += nested_len;
-                            if (nested_len == 0) {
-                                free(name);
-                                return 0; /* Error in nested expansion */
-                            }
-                        } else {
-                            /* Max depth exceeded - use literal value */
-                            len += strlen(entity_value);
-                        }
+                /* Predefined: constant-size, never counted, never nested. */
+                const char* predefined = lookup_predefined_entity_n(name, name_len);
+                if (predefined) {
+                    if (!ex_put(st, predefined, strlen(predefined))) return 0;
+                } else {
+                    DTDEntityDecl* entity = dtd
+                        ? ttdtd_lookup_entity_n(dtd, name, name_len) : NULL;
+                    if (entity && entity->type == DTD_ENTITY_INTERNAL &&
+                        entity->value) {
+                        /* Circular reference: fails the expansion (NULL),
+                         * not a limit breach — the pre-#2281 behavior. */
+                        if (expansion_state_contains(st, name, name_len)) return 0;
+                        if (!ex_charge_reference(st)) return 0;
+                        if (!expansion_state_push(st, entity->name)) return 0;
+                        int ok = expand_into(st, dtd, entity->value);
+                        expansion_state_pop(st);
+                        if (!ok) return 0;
                     } else {
-                        /* Unknown entity - keep original reference */
-                        len += (end - p + 1);
+                        /* Unknown entity - keep the reference byte-exact */
+                        if (!ex_put(st, p, (size_t)(end - p + 1))) return 0;
                     }
-
-                    free(name);
-                    p = end + 1;
-                    continue;
                 }
+                p = end + 1;
+                run = p;
+                continue;
             }
         }
-        len++;
         p++;
     }
 
-    return len;
+    /* Tail run. */
+    if (p > run && !ex_put(st, run, (size_t)(p - run))) return 0;
+    return 1;
 }
 
-/**
- * Expand entity references in a value
- *
- * Recursively expands entity references like &name; with their
- * declared values. Handles nested entities and detects cycles.
- */
-static char* expand_entity_references(const LeptrisDTD* dtd,
-                                      const char* value,
-                                      EntityExpansionState* state,
-                                      size_t* result_len) {
-    /* Calculate required buffer size */
-    size_t len = calculate_expanded_length(dtd, value, state);
-    if (len == 0 && *value != '\0') {
-        /* Expansion failed (circular reference or error) */
-        return NULL;
-    }
-
-    /* Allocate result buffer */
-    char* result = (char*)malloc(len + 1);
-    if (!result) return NULL;
-
-    /* Expand entities */
-    char* dest = result;
-    const char* p = value;
-
-    while (*p) {
-        if (*p == '&' && *(p + 1) != '#') {
-            /* Entity reference */
-            const char* end = strchr(p, ';');
-            if (end) {
-                /* Extract entity name */
-                size_t name_len = end - p - 1;
-                char* name = (char*)malloc(name_len + 1);
-                if (name) {
-                    memcpy(name, p + 1, name_len);
-                    name[name_len] = '\0';
-
-                    /* Check for circular reference */
-                    if (expansion_state_contains(state, name)) {
-                        free(name);
-                        free(result);
-                        return NULL; /* Circular reference */
-                    }
-
-                    /* Lookup entity */
-                    const char* entity_value = lookup_predefined_entity(name);
-                    if (!entity_value && dtd) {
-                        DTDEntityDecl* entity = ttdtd_lookup_entity(dtd, name);
-                        if (entity && entity->type == DTD_ENTITY_INTERNAL && entity->value) {
-                            entity_value = entity->value;
-                        }
-                    }
-
-                    if (entity_value) {
-                        /* Recursively expand nested entities */
-                        if (state->depth < MAX_ENTITY_DEPTH) {
-                            size_t nested_len = 0;
-                            expansion_state_push(state, name);
-                            char* nested = expand_entity_references(dtd, entity_value, state, &nested_len);
-                            expansion_state_pop(state);
-
-                            if (nested) {
-                                /* Copy expanded value */
-                                size_t copy_len = strlen(nested);
-                                memcpy(dest, nested, copy_len);
-                                dest += copy_len;
-                                free(nested);
-
-                                p = end + 1;
-                                free(name);
-                                continue;
-                            } else {
-                                free(name);
-                                free(result);
-                                return NULL; /* Expansion error */
-                            }
-                        } else {
-                            /* Max depth exceeded - copy literal value */
-                            size_t copy_len = strlen(entity_value);
-                            memcpy(dest, entity_value, copy_len);
-                            dest += copy_len;
-                            p = end + 1;
-                            free(name);
-                            continue;
-                        }
-                    } else {
-                        /* Unknown entity - copy reference as-is */
-                        size_t copy_len = end - p + 1;
-                        memcpy(dest, p, copy_len);
-                        dest += copy_len;
-                        p = end + 1;
-                        free(name);
-                        continue;
-                    }
-                }
-            }
-        }
-        *dest++ = *p++;
-    }
-
-    *dest = '\0';
-    if (result_len) *result_len = len;
-
-    return result;
-}
+/* ---- public (internal) entry -------------------------------------------- */
 
 /**
  * Expand entities in text content
  *
  * @param dtd DTD container (can be NULL for predefined entities only)
- * @param text Text content with entity references
+ * @param text NUL-terminated text content with entity references
  * @param len Length of text content
  * @param result_len Output: length of expanded text (can be NULL)
- * @return Expanded text, or NULL on error (caller must free)
+ * @return Expanded text, or NULL on a limit breach (see
+ *         leptris_dtd_entity_limit_hit), a circular reference, or
+ *         allocation failure (caller must free)
  *
  * Example:
  *   Input:  "Hello &world;!"
  *   DTD:    <!ENTITY world "Earth">
  *   Output: "Hello Earth!"
  */
-char* leptris_dtd_expand_entities(const LeptrisDTD* dtd,
+char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
                                   const char* text,
                                   size_t len,
                                   size_t* result_len) {
     if (!text || len == 0) return NULL;
 
-    /* Create expansion state */
-    EntityExpansionState* state = expansion_state_create();
-    if (!state) return NULL;
+    LeptrisEntityLimits* limits = dtd ? &dtd->limits : NULL;
+    /* A breached parse stays breached: nothing expands any more. */
+    if (limits && limits->breached != LEPTRIS_ENTITY_LIMIT_NONE) return NULL;
 
-    /* Expand entity references */
-    char* result = expand_entity_references(dtd, text, state, result_len);
+    EntityExpansionState st;
+    if (!expansion_state_init(&st, limits, len)) return NULL;
 
-    /* Cleanup */
-    expansion_state_free(state);
+    int ok = expand_into(&st, dtd, text);
 
+    char* result = NULL;
+    if (ok && ex_grow(&st, st.out_len + 1)) {
+        st.out[st.out_len] = '\0';
+        /* Book the node's output against the parse budget (every
+         * byte and reference was already checked against it during
+         * the walk). */
+        if (limits) limits->expanded_bytes += st.out_len;
+        result = st.out;
+        st.out = NULL;   /* ownership passes to the caller */
+        if (result_len) *result_len = st.out_len;
+    }
+
+    expansion_state_release(&st);
     return result;
 }
 
@@ -339,7 +426,7 @@ const char* leptris_dtd_lookup_entity(const LeptrisDTD* dtd, const char* name) {
     if (!name) return NULL;
 
     /* First check predefined entities */
-    const char* value = lookup_predefined_entity(name);
+    const char* value = lookup_predefined_entity_n(name, strlen(name));
     if (value) return value;
 
     /* Then check custom entities */

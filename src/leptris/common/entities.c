@@ -264,7 +264,7 @@ char* leptris_decode_entities_view(const struct leptris_string_view* sv, Leptris
  * @return Newly allocated string with entities decoded, or NULL on error.
  *         Caller must free() the returned string.
  */
-char* leptris_decode_entities_with_dtd(const char* input, const LeptrisDTD* dtd) {
+char* leptris_decode_entities_with_dtd(const char* input, LeptrisDTD* dtd) {
     if (!input) return NULL;
 
     /* If DTD is available, use it for full entity expansion */
@@ -288,7 +288,7 @@ char* leptris_decode_entities_with_dtd(const char* input, const LeptrisDTD* dtd)
  *         If pool is non-NULL, memory is allocated from the pool.
  */
 char* leptris_decode_entities_view_with_dtd(const struct leptris_string_view* sv,
-                                          const LeptrisDTD* dtd,
+                                          LeptrisDTD* dtd,
                                           LeptrisMemoryPool* pool) {
     if (!sv || leptris_sv_is_empty(sv)) {
         if (pool) {

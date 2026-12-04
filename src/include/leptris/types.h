@@ -250,7 +250,31 @@ typedef enum {
      * token stream as diagnostics (code + line + column) on the
      * HTML parse — the lint layer validators need. Opt-in: the
      * tree construction stays exactly as fast without it. */
-    LEPTRIS_PARSE_COLLECT_HTML_ERRORS = 64u
+    LEPTRIS_PARSE_COLLECT_HTML_ERRORS = 64u,
+    /* leptris#2281: lift the entity-expansion resource limits (the
+     * "billion laughs" / CAPEC-197 guard) for trusted documents that
+     * legitimately need huge expansion — libxml2's XML_PARSE_HUGE
+     * posture. OFF by default; with the limits ON the parse FAILS
+     * (status LEPTRIS_ERROR_PARSE, leptris_last_error naming the
+     * limit) the moment an expansion breaches any of:
+     *   - nesting depth      : 20 nested general entities (40 with
+     *                          this flag) — libxml2's entity maxDepth;
+     *   - one expanded text node / attribute value: 10,000,000 bytes
+     *                          (XML_MAX_TEXT_LENGTH; lifted);
+     *   - total expansion    : output bytes + 20 bytes per reference
+     *                          may not exceed max(1,000,000 bytes,
+     *                          5 x the input size) — XML_PARSER_
+     *                          ALLOWED_EXPANSION / XML_MAX_AMPLIFI-
+     *                          CATION_DEFAULT / XML_ENT_FIXED_COST
+     *                          (lifted);
+     *   - reference count    : the same budget at the 20-byte fixed
+     *                          cost — 50,000 references for inputs
+     *                          under 200 KB, scaling with the input
+     *                          (lifted).
+     * Predefined entities (&amp; &lt; ...) never count. The limits are
+     * per parse: every text node and attribute value of the document
+     * shares one budget. */
+    LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION = 128u
 } LeptrisParseFlags;
 
 /* ============================================================================
