@@ -235,8 +235,12 @@ jobs:
         # how the word<->string endian bug (leptris-ruby#699) shipped.
         # The ruby repo's working s390x leg pins the platform the same
         # way (leptris-ruby/.github/workflows/build.yml).
+        #
+        # Base image: debian:bookworm publishes NO s390x manifest (only
+        # 386/amd64/arm/arm64/ppc64le), so the pinned platform failed at
+        # the pull. ubuntu:24.04 publishes s390x and keeps the apt flow.
         run: |
-          docker run --rm --platform 'linux/s390x' -v "$PWD":/src -w /src debian:bookworm bash -ec '
+          docker run --rm --platform 'linux/s390x' -v "$PWD":/src -w /src ubuntu:24.04 bash -ec '
             apt-get update -qq
             apt-get install -y -qq cmake ninja-build gcc g++ git libutf8proc-dev
             cmake -B build -S . -G Ninja \
