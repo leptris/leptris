@@ -622,3 +622,213 @@ TEST(CliValidateXsd, CompileFailureIsReported) {
     EXPECT_NE(r.err.find("XSD compile failed"), std::string::npos);
 }
 #endif
+
+// ---- engine diagnostics on parse failure (#2291) ------------------------
+// A parse failure's reason IS the error: the engine's message and
+// position (leptris_last_error / leptris_last_error_position) must
+// reach the user in the command's output format — never a generic
+// "failed to parse" line, with or without -v. Exit codes are
+// unchanged. run_cli shells out with POSIX quoting and /tmp stdin
+// plumbing — not exercised on Windows (the house pattern).
+#if !defined(_WIN32)
+
+/* std::system packs the child's exit status in the high byte. */
+static int shell_status(int rc) { return (rc >> 8) & 0xFF; }
+
+/* Rejected on every lane today. (The PREFIXED mismatch of #2282 —
+ * <a>t1</p:a> — parses as well-formed until its strict-lane fix
+ * lands; it then rides these specs for free.) */
+static const char* const kTagMismatch = "<a><b></a></b>";
+static const char* const kUnclosedTag = "<a><b>";
+
+/* What the engine reports for kTagMismatch on the public error
+ * channel (verified against leptris_last_error / _position). */
+static const char* const kMismatchLine =
+    "-:1:11: error: XML parse error at byte 10: "
+    "Opening and ending tag mismatch: expected </b>, got </a>";
+static const char* const kMismatchJson =
+    "{\"error\":{\"message\":\"XML parse error at byte 10: "
+    "Opening and ending tag mismatch: expected </b>, got </a>\","
+    "\"code\":-2,\"file\":\"-\",\"line\":1,\"column\":11}}";
+
+TEST(CliParseError, TagMismatchPrintsEngineDiagnostic) {
+    auto r = run_cli({"--no-color", "parse", "-"}, kTagMismatch);
+    EXPECT_EQ(shell_status(r.exit_code), 1) << r.err;
+    /* compiler-style line: file:line:col: error: message */
+    EXPECT_NE(r.err.find(kMismatchLine), std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("failed to parse XML"), std::string::npos)
+        << r.err;
+    EXPECT_TRUE(r.out.empty()) << r.out;
+}
+
+TEST(CliParseError, UnclosedTagPrintsEngineDiagnostic) {
+    auto r = run_cli({"--no-color", "parse", "-"}, kUnclosedTag);
+    EXPECT_EQ(shell_status(r.exit_code), 1) << r.err;
+    EXPECT_NE(r.err.find("-:1:7: error: XML parse error at byte 6: "
+                         "malformed input"),
+              std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("failed to parse XML"), std::string::npos)
+        << r.err;
+}
+
+TEST(CliParseError, TextFormatPrintsEngineDiagnostic) {
+    auto r = run_cli({"--no-color", "parse", "-f", "text", "-"},
+                     kTagMismatch);
+    EXPECT_EQ(shell_status(r.exit_code), 1) << r.err;
+    EXPECT_NE(r.err.find(kMismatchLine), std::string::npos) << r.err;
+    EXPECT_TRUE(r.out.empty()) << r.out;
+}
+
+TEST(CliParseError, JsonFormatEmitsStructuredErrorObject) {
+    auto r = run_cli({"--no-color", "parse", "-f", "json", "-"},
+                     kTagMismatch);
+    EXPECT_EQ(shell_status(r.exit_code), 1) << r.err;
+    /* the structured object on stderr; stdout stays the result
+     * channel and carries no partial document */
+    EXPECT_NE(r.err.find(kMismatchJson), std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("failed to parse XML"), std::string::npos)
+        << r.err;
+    EXPECT_TRUE(r.out.empty()) << r.out;
+}
+
+TEST(CliParseError, VerboseStillPrintsTheDiagnostic) {
+    /* -v adds document details after a SUCCESSFUL parse only; the
+     * failure's reason prints regardless. */
+    auto r = run_cli({"--no-color", "parse", "-v", "-"}, kTagMismatch);
+    EXPECT_EQ(shell_status(r.exit_code), 1) << r.err;
+    EXPECT_NE(r.err.find(kMismatchLine), std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("[leptris] Parsed"), std::string::npos)
+        << r.err;
+}
+
+TEST(CliParseError, WellFormedParseIsUnchanged) {
+    auto r = run_cli({"--no-color", "parse", "-"}, "<r><a>x</a></r>");
+    EXPECT_EQ(shell_status(r.exit_code), 0) << r.err;
+    EXPECT_TRUE(r.err.empty()) << r.err;
+    EXPECT_NE(r.out.find("<r><a>x</a></r>"), std::string::npos)
+        << r.out;
+
+    auto j = run_cli({"--no-color", "parse", "-f", "json", "-"},
+                     "<r><a>x</a></r>");
+    EXPECT_EQ(shell_status(j.exit_code), 0) << j.err;
+    EXPECT_TRUE(j.err.empty()) << j.err;
+    EXPECT_NE(j.out.find("\"name\":\"r\""), std::string::npos)
+        << j.out;
+}
+
+TEST(CliParseError, EmptyInputReportsTheParseStatus) {
+    /* An empty input returns LEPTRIS_ERROR_PARSE with nothing on the
+     * engine's error channel (engine gap, reported in #2291): the CLI
+     * falls back to the API's own status text, never a made-up
+     * diagnostic — and still never the generic line. (An empty FILE,
+     * not empty stdin: run_cli only redirects stdin when it has
+     * bytes to feed.) */
+    write_file("leptris_cli_diag_empty.xml", "");
+    auto r = run_cli({"--no-color", "parse",
+                      "leptris_cli_diag_empty.xml"});
+    EXPECT_EQ(shell_status(r.exit_code), 1) << r.err;
+    EXPECT_NE(r.err.find("leptris_cli_diag_empty.xml: error: "
+                         "XML parse error"),
+              std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("failed to parse XML"), std::string::npos)
+        << r.err;
+}
+
+TEST(CliParseError, XpathAndFormatPrintEngineDiagnostic) {
+    auto x = run_cli({"--no-color", "xpath", "-", "//a"}, kTagMismatch);
+    EXPECT_EQ(shell_status(x.exit_code), 1) << x.err;
+    EXPECT_NE(x.err.find(kMismatchLine), std::string::npos) << x.err;
+
+    auto xj = run_cli({"--no-color", "xpath", "-f", "json", "-", "//a"},
+                      kTagMismatch);
+    EXPECT_EQ(shell_status(xj.exit_code), 1) << xj.err;
+    EXPECT_NE(xj.err.find(kMismatchJson), std::string::npos) << xj.err;
+
+    auto f = run_cli({"--no-color", "format", "-"}, kTagMismatch);
+    EXPECT_EQ(shell_status(f.exit_code), 1) << f.err;
+    EXPECT_NE(f.err.find(kMismatchLine), std::string::npos) << f.err;
+}
+
+TEST(CliParseError, ValidateDiffXsltXqueryPrintEngineDiagnostic) {
+    /* Per-test fixture names: these run concurrently with the other
+     * CLI specs in the shared build dir. */
+    write_file("leptris_cli_diag_bad.xml", kUnclosedTag);
+    write_file("leptris_cli_diag_ok.xml", "<r/>");
+    write_file("leptris_cli_diag.dtd", "<!ELEMENT r ANY>\n");
+    write_file("leptris_cli_diag.xsl",
+               "<xsl:stylesheet version=\"1.0\""
+               " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+               "<xsl:template match=\"/\">"
+               "<xsl:copy-of select=\".\"/>"
+               "</xsl:template></xsl:stylesheet>");
+    const std::string bad_line =
+        "leptris_cli_diag_bad.xml:1:7: error: XML parse error at "
+        "byte 6: malformed input";
+
+    /* validate: exit 3 before and after (#2291 changes messages,
+     * not exit codes) */
+    auto v = run_cli({"--no-color", "validate", "--dtd",
+                      "leptris_cli_diag.dtd", "leptris_cli_diag_bad.xml"});
+    EXPECT_EQ(shell_status(v.exit_code), 3) << v.err;
+    EXPECT_NE(v.err.find(bad_line), std::string::npos) << v.err;
+
+    /* diff: the failing side is named — A, then B */
+    auto da = run_cli({"--no-color", "diff", "leptris_cli_diag_bad.xml",
+                       "leptris_cli_diag_ok.xml"});
+    EXPECT_EQ(shell_status(da.exit_code), 3) << da.err;
+    EXPECT_NE(da.err.find(bad_line), std::string::npos) << da.err;
+    auto db = run_cli({"--no-color", "diff", "leptris_cli_diag_ok.xml",
+                       "leptris_cli_diag_bad.xml"});
+    EXPECT_EQ(shell_status(db.exit_code), 3) << db.err;
+    EXPECT_NE(db.err.find(bad_line), std::string::npos) << db.err;
+
+    /* xslt: the INPUT fails (the stylesheet compiles) */
+    auto s = run_cli({"--no-color", "xslt", "-s", "leptris_cli_diag.xsl",
+                      "leptris_cli_diag_bad.xml"});
+    EXPECT_EQ(shell_status(s.exit_code), 1) << s.err;
+    EXPECT_NE(s.err.find(bad_line), std::string::npos) << s.err;
+
+    /* xquery: the -s source document fails */
+    auto q = run_cli({"--no-color", "xquery", "-s",
+                      "leptris_cli_diag_bad.xml", "-e", "1"});
+    EXPECT_EQ(shell_status(q.exit_code), 1) << q.err;
+    EXPECT_NE(q.err.find(bad_line), std::string::npos) << q.err;
+}
+
+TEST(CliParseError, UnreadableInputsStayIoReports) {
+    /* A file that cannot be read is an I/O report with errno, never
+     * an engine diagnostic (nothing was parsed). Exit codes as before. */
+    auto p = run_cli({"--no-color", "parse", "leptris_cli_no_such.xml"});
+    EXPECT_EQ(shell_status(p.exit_code), 3) << p.err;
+    EXPECT_NE(p.err.find("cannot read file: leptris_cli_no_such.xml: "),
+              std::string::npos) << p.err;
+
+    write_file("leptris_cli_diag.xsl",
+               "<xsl:stylesheet version=\"1.0\""
+               " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+               "<xsl:template match=\"/\">"
+               "<xsl:copy-of select=\".\"/>"
+               "</xsl:template></xsl:stylesheet>");
+    auto s = run_cli({"--no-color", "xslt", "-s", "leptris_cli_diag.xsl",
+                      "leptris_cli_no_such.xml"});
+    EXPECT_EQ(shell_status(s.exit_code), 1) << s.err;
+    EXPECT_NE(s.err.find("cannot read input document: "
+                         "leptris_cli_no_such.xml"),
+              std::string::npos) << s.err;
+
+    auto q = run_cli({"--no-color", "xquery", "-s",
+                      "leptris_cli_no_such.xml", "-e", "1"});
+    EXPECT_EQ(shell_status(q.exit_code), 1) << q.err;
+    EXPECT_NE(q.err.find("cannot read source document: "
+                         "leptris_cli_no_such.xml"),
+              std::string::npos) << q.err;
+
+    write_file("leptris_cli_diag.dtd", "<!ELEMENT r ANY>\n");
+    auto v = run_cli({"--no-color", "validate", "--dtd",
+                      "leptris_cli_diag.dtd", "leptris_cli_no_such.xml"});
+    EXPECT_EQ(shell_status(v.exit_code), 3) << v.err;
+    EXPECT_NE(v.err.find("cannot read file: leptris_cli_no_such.xml: "),
+              std::string::npos) << v.err;
+}
+
+#endif  /* !_WIN32 */
