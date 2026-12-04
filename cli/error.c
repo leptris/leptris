@@ -313,6 +313,97 @@ void cli_error_usage(const char* command, const char* message) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Engine diagnostics (#2291)                                                */
+/* ------------------------------------------------------------------------- */
+
+void cli_engine_error_capture(cli_engine_error_t* error,
+                              const char* file,
+                              LeptrisStatus status) {
+    if (!error) return;
+
+    int line = 0, column = 0;
+    leptris_last_error_position(&line, &column);
+    const char* message = leptris_last_error();
+
+    error->status = status;
+    /* The status string is the API's own text for the code — the
+     * fallback for a path that left the channel empty. */
+    error->message = message ? message : leptris_status_string(status);
+    error->file = file;
+    error->line = line;
+    error->column = column;
+}
+
+/* Shared position prefix: "file:line:col: " with the fields the error
+ * actually carries (file omitted when NULL, line/column when 0). */
+static void print_engine_location(const cli_engine_error_t* error,
+                                  FILE* out) {
+    if (!error->file) return;
+
+    fputs(error->file, out);
+    if (error->line > 0) {
+        fprintf(out, ":%d", error->line);
+        if (error->column > 0) {
+            fprintf(out, ":%d", error->column);
+        }
+    }
+    fputs(": ", out);
+}
+
+void cli_error_print_engine(const cli_engine_error_t* error) {
+    if (!error) return;
+
+    ensure_streams_initialized();
+
+    FILE* out = g_error_config.error_stream;
+    print_engine_location(error, out);
+    fprintf(out, "%serror:%s %s\n",
+            get_color_code(ERROR_LEVEL_ERROR),
+            get_reset_code(),
+            error->message);
+
+    g_error_stats.error_count++;
+}
+
+void cli_error_print_engine_json(const cli_engine_error_t* error) {
+    if (!error) return;
+
+    ensure_streams_initialized();
+
+    FILE* out = g_error_config.error_stream;
+    fputs("{\"error\":{\"message\":\"", out);
+    output_json_escape_string(error->message, out);
+    fprintf(out, "\",\"code\":%d", (int)error->status);
+    if (error->file) {
+        fputs(",\"file\":\"", out);
+        output_json_escape_string(error->file, out);
+        fputc('"', out);
+    }
+    if (error->line > 0) {
+        fprintf(out, ",\"line\":%d", error->line);
+        if (error->column > 0) {
+            fprintf(out, ",\"column\":%d", error->column);
+        }
+    }
+    fputs("}}\n", out);
+
+    g_error_stats.error_count++;
+}
+
+void cli_error_engine(const char* file,
+                      LeptrisStatus status,
+                      output_format_t format) {
+    cli_engine_error_t error;
+    cli_engine_error_capture(&error, file, status);
+
+    if (format == OUTPUT_FORMAT_JSON) {
+        cli_error_print_engine_json(&error);
+    } else {
+        cli_error_print_engine(&error);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Global Configuration                                                      */
 /* ------------------------------------------------------------------------- */
 

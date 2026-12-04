@@ -29,6 +29,13 @@
 #include <stdarg.h>
 #include <stdbool.h>
 
+/* Engine diagnostics (#2291) render in the command's output format and
+ * read the public error channel: output.h for the format enum, the
+ * public headers for LeptrisStatus / leptris_last_error. */
+#include "output.h"
+#include "leptris.h"
+#include "leptris/error.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -252,6 +259,83 @@ void cli_error_usage(
     const char* command,
     const char* message
 );
+
+/* ------------------------------------------------------------------------- */
+/* Engine diagnostics (#2291)                                                */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * One failed engine operation, as the public error API reports it
+ *
+ * Captured right after the failing call: the status out-param carries
+ * the code, leptris_last_error() the message and
+ * leptris_last_error_position() the position. Both channels are
+ * thread-local, which matches the CLI's one-operation-per-process
+ * model; capture before any other engine call on the thread.
+ */
+typedef struct cli_engine_error {
+    LeptrisStatus status;    /**< Status the failing call returned */
+    const char* message;     /**< Engine message (never NULL, see cli_engine_error_capture) */
+    const char* file;        /**< Input as the user spelled it ("-" for stdin), or NULL */
+    int line;                /**< 1-based line, 0 when the engine recorded none */
+    int column;              /**< 1-based column, 0 when the engine recorded none */
+} cli_engine_error_t;
+
+/**
+ * Capture the engine's diagnostic for a failed operation
+ *
+ * Reads leptris_last_error() / leptris_last_error_position(). When the
+ * engine recorded no message for the failure, the message is
+ * leptris_status_string(status) — the API's own text for the code,
+ * never a CLI-invented diagnostic (an engine gap is reported upstream,
+ * not papered over here).
+ *
+ * @param error Out: captured diagnostic
+ * @param file Input path as the user spelled it (may be NULL)
+ * @param status Status the failing call returned
+ */
+void cli_engine_error_capture(cli_engine_error_t* error,
+                              const char* file,
+                              LeptrisStatus status);
+
+/**
+ * Print an engine diagnostic — compiler-style text line
+ *
+ *   file:line:col: error: message
+ *
+ * Position fields are omitted when the engine recorded none (line 0);
+ * the file is omitted when NULL. Goes to the error stream.
+ *
+ * @param error Captured diagnostic
+ */
+void cli_error_print_engine(const cli_engine_error_t* error);
+
+/**
+ * Print an engine diagnostic — JSON object (OUTPUT_FORMAT_JSON)
+ *
+ *   {"error":{"message":"...","code":-2,"file":"-","line":1,"column":11}}
+ *
+ * Same omission rule as the text line. Goes to the error stream so a
+ * consumer's stdout stays the result channel.
+ *
+ * @param error Captured diagnostic
+ */
+void cli_error_print_engine_json(const cli_engine_error_t* error);
+
+/**
+ * Report a failed engine operation in the command's output format
+ *
+ * JSON renders the structured object; XML and text render the
+ * compiler-style line — a format never mixes shapes (MECE). The
+ * message prints regardless of verbosity: the reason IS the error.
+ *
+ * @param file Input path as the user spelled it (may be NULL)
+ * @param status Status the failing call returned
+ * @param format Command output format
+ */
+void cli_error_engine(const char* file,
+                      LeptrisStatus status,
+                      output_format_t format);
 
 /* ------------------------------------------------------------------------- */
 /* Global Error State                                                        */

@@ -409,7 +409,7 @@ static output_formatter_t* create_xml_formatter(void) {
 /* JSON Formatter                                                            */
 /* ------------------------------------------------------------------------- */
 
-static void json_escape_string(const char* str, FILE* out) {
+void output_json_escape_string(const char* str, FILE* out) {
     if (!str) return;
     for (const char* p = str; *p; p++) {
         switch (*p) {
@@ -420,7 +420,16 @@ static void json_escape_string(const char* str, FILE* out) {
             case '\n': fprintf(out, "\\n"); break;
             case '\r': fprintf(out, "\\r"); break;
             case '\t': fprintf(out, "\\t"); break;
-            default:   fputc(*p, out); break;
+            /* Other C0 controls (an engine message may quote input
+             * bytes) have no JSON short escape — \u00XX keeps the
+             * document valid. */
+            default:
+                if ((unsigned char)*p < 0x20) {
+                    fprintf(out, "\\u%04x", (unsigned char)*p);
+                } else {
+                    fputc(*p, out);
+                }
+                break;
         }
     }
 }
@@ -437,7 +446,7 @@ static void json_print_element_recursive(
     /* Element name - use API */
     const char* name = leptris_element_name(elem);
     fprintf(out, "\"name\":\"");
-    json_escape_string(name ? name : "", out);
+    output_json_escape_string(name ? name : "", out);
     fprintf(out, "\"");
 
     /* Attributes - public handle iteration */
@@ -454,10 +463,10 @@ static void json_print_element_recursive(
                 first_attr = 0;
 
                 fprintf(out, "\"");
-                json_escape_string(attr_name, out);
+                output_json_escape_string(attr_name, out);
                 fprintf(out, "\":\"");
                 if (attr_value) {
-                    json_escape_string(attr_value, out);
+                    output_json_escape_string(attr_value, out);
                 }
                 fprintf(out, "\"");
             }
@@ -470,7 +479,7 @@ static void json_print_element_recursive(
     const char* text_content = leptris_element_text(elem);
     if (text_content && text_content[0] != '\0') {
         fprintf(out, ",\"text\":\"");
-        json_escape_string(text_content, out);
+        output_json_escape_string(text_content, out);
         fprintf(out, "\"");
     }
 
@@ -539,13 +548,13 @@ static void json_print_nodeset_impl(
             fprintf(out, "{\"");
             const char* name = leptris_xpath_result_node_name(result, i);
             if (name) {
-                json_escape_string(name, out);
+                output_json_escape_string(name, out);
             }
             fprintf(out, "\":");
             const char* value = leptris_xpath_result_node_value(result, i);
             if (value) {
                 fprintf(out, "\"");
-                json_escape_string(value, out);
+                output_json_escape_string(value, out);
                 fprintf(out, "\"");
             } else {
                 fprintf(out, "null");
@@ -555,7 +564,7 @@ static void json_print_nodeset_impl(
             const char* content = leptris_xpath_result_node_value(result, i);
             if (content) {
                 fprintf(out, "\"");
-                json_escape_string(content, out);
+                output_json_escape_string(content, out);
                 fprintf(out, "\"");
             } else {
                 fprintf(out, "null");
