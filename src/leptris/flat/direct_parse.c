@@ -190,6 +190,9 @@ typedef struct {
     /* LEPTRIS_PARSE_RECOVER (leptris#1660): structural errors keep
      * the best-effort tree (XML_PARSE_RECOVER semantics). */
     int recover;
+    /* LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION (leptris#2281): lift the
+     * entity-expansion limits armed on the parsed DTD. */
+    int allow_huge_expansion;
     /* TODO 159 Phase G: parser-local last-attr cache for the element
      * currently being parsed. Eliminates the O(N) walk-to-find-tail
      * in dp_add_attr_inline — O(1) wiring per attr instead of O(N),
@@ -262,6 +265,19 @@ static int dp_stacks_init(DParser* p, size_t cap) {
 static void dp_stacks_release(DParser* p) {
     free(p->stack_heap);
     p->stack_heap = NULL;
+}
+
+/* leptris#2281: an entity-expansion limit breached on the parsed DTD.
+ * Copies the resolver's message (it names the limit and the opt-in
+ * flag) into the strict-failure slot so the fail path reports
+ * "XML parse error at byte N: entity expansion limit exceeded: ..."
+ * through leptris_last_error. Callers then fail the parse: a limit is
+ * never a recovery, not even under LEPTRIS_PARSE_RECOVER — the tree
+ * would carry silently unexpanded content. */
+static void dp_note_entity_limit(DParser* p) {
+    const char* msg = p->dtd ? leptris_dtd_entity_limit_message(p->dtd) : NULL;
+    snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg), "%s",
+             msg ? msg : "entity expansion limit exceeded");
 }
 
 /* ---- #1125: immutable-buffer logs --------------------------------
@@ -762,6 +778,12 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
                 &dsv, p->dtd, p->pool);
             if (expanded) {
                 leptris_attr_value_set_heap(attr, leptris_sv_from_cstr(expanded));
+            } else if (leptris_dtd_entity_limit_hit(p->dtd)) {
+                /* leptris#2281: breached expansion limit — the parse
+                 * fails; the lazy-raw fallback below is for cycles and
+                 * OOM only, never for a limit (no silent truncation). */
+                dp_note_entity_limit(p);
+                return -1;
             } else {
                 ent = 1;
             }
@@ -1600,7 +1622,14 @@ slow_path:
                     leptris_sv_from_ptr(val_start, val_len);
                 char* nuri = leptris_decode_entities_view_with_dtd(
                     &nsv, p->dtd, p->pool);
-                if (nuri) ns->uri = nuri;
+                if (nuri) {
+                    ns->uri = nuri;
+                } else if (leptris_dtd_entity_limit_hit(p->dtd)) {
+                    /* leptris#2281: a breached limit is a parse failure,
+                     * never a raw-URI fallback. */
+                    dp_note_entity_limit(p);
+                    return -1;
+                }
             }
             /* The URI borrows the attr-value bytes in the scratch
              * (NUL-terminated at the closing quote) — no copy. */
@@ -1849,6 +1878,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                                                      int apply_dtd_attrs,
                                                      int keep_entity_refs,
                                                      int recover,
+                                                     int allow_huge_expansion,
                                                      size_t lt_count_in,
                                                      size_t dq_count_in,
                                                      size_t sq_count_in,
@@ -2202,6 +2232,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
     p.drop_ws_text = drop_ws_text;
     p.keep_entity_refs = keep_entity_refs;
     p.recover = recover;
+    p.allow_huge_expansion = allow_huge_expansion;
     p.strict_fail_msg[0] = '\0';
     p.dtd = NULL;
     /* Only ever set to 1 in the loop; without the zero here the
@@ -2533,6 +2564,14 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                     ? leptris_decode_entities_view_with_dtd(
                           &sv, p.dtd, pool)
                     : leptris_decode_entities_view(&sv, pool);
+                /* leptris#2281: a breached expansion limit fails the
+                 * parse here — never the raw-text fallback (that
+                 * would hand out silently unexpanded content). */
+                if (!expanded && p.dtd &&
+                    leptris_dtd_entity_limit_hit(p.dtd)) {
+                    dp_note_entity_limit(&p);
+                    goto fail;
+                }
                 if (expanded) {
                     tn = leptris_text_create(expanded, strlen(expanded), pool, p.doc);
                 } else if (collapsed) {
@@ -2957,6 +2996,15 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                     goto fail;
                 p.pos = dpos;
                 p.dtd = ddtd;
+                /* leptris#2281: arm the entity-expansion budget for
+                 * this parse — measured against the whole input, which
+                 * is the "consumed" figure libxml2 ratios against once
+                 * the prolog is read; HUGE lifts it. */
+                if (p.dtd) {
+                    leptris_dtd_entity_limits_configure(
+                        p.dtd, (size_t)(p.end - p.buf),
+                        p.allow_huge_expansion);
+                }
             }
                 continue;
             }
@@ -4329,7 +4377,7 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
          * (see the lane comment). */
         size_t lt_est, dq_est;
         dp_bounded_lane_bounds(len, &lt_est, &dq_est);
-        return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0,
+        return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0, 0,
                                      lt_est, dq_est, 0, 1, 1, 1);
     }
     size_t lt_count, dq_count, sq_count;
@@ -4349,7 +4397,7 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
         struct leptris_document* d = dp_il_try(xml, len, 0, 0, 0);
         if (d) return d;
     }
-    return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0,
+    return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0, 0,
                                  lt_count, dq_count, sq_count,
                                  amp_count, valws_count, 0);
 }
@@ -4378,6 +4426,9 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                      (parse_flags & LEPTRIS_PARSE_KEEP_ENTITY_REFS)
                                          ? 1 : 0,
                                      (parse_flags & LEPTRIS_PARSE_RECOVER)
+                                         ? 1 : 0,
+                                     (parse_flags &
+                                      LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION)
                                          ? 1 : 0,
                                      lt_est, dq_est, 0, 1, 1, 1);
     }
@@ -4416,6 +4467,9 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                      ? 1 : 0,
                                  (parse_flags & LEPTRIS_PARSE_RECOVER)
                                      ? 1 : 0,
+                                 (parse_flags &
+                                  LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION)
+                                     ? 1 : 0,
                                  lt_count, dq_count, sq_count,
                                  amp_count, valws_count, 0);
 }
@@ -4440,7 +4494,7 @@ struct leptris_document* direct_parse_inplace(char* buf, size_t len) {
     /* No bounded lane here: the inplace entry has no scratch copy to
      * fuse the census into — the standalone pre-scan IS its single
      * whole-buffer pass. */
-    return direct_parse_internal(buf, len, 0, 0, 0, 0, 0, 0,
+    return direct_parse_internal(buf, len, 0, 0, 0, 0, 0, 0, 0,
                                  lt_count, dq_count, sq_count,
                                  amp_count, valws_count, 0);
 }

@@ -61,7 +61,7 @@ char* leptris_decode_entities_view(const struct leptris_string_view* sv, Leptris
  * @return Newly allocated string with entities decoded, or NULL on error.
  *         Caller must free() the returned string.
  */
-char* leptris_decode_entities_with_dtd(const char* input, const LeptrisDTD* dtd);
+char* leptris_decode_entities_with_dtd(const char* input, LeptrisDTD* dtd);
 
 /**
  * Decode entities in a string view with DTD support.
@@ -71,9 +71,15 @@ char* leptris_decode_entities_with_dtd(const char* input, const LeptrisDTD* dtd)
  * @param pool  Memory pool for allocation (can be NULL for malloc)
  * @return Newly allocated string with entities decoded, or NULL on error.
  *         If pool is non-NULL, memory is allocated from the pool.
+ *
+ * leptris#2281: `dtd` is non-const — the expansion charges the DTD's
+ * per-parse entity-expansion budget. A NULL return with
+ * leptris_dtd_entity_limit_hit(dtd) true is a limit breach: the
+ * document parser fails the parse (leptris_dtd_entity_limit_message
+ * names the limit), it never falls back to the raw text.
  */
 char* leptris_decode_entities_view_with_dtd(const struct leptris_string_view* sv,
-                                          const LeptrisDTD* dtd,
+                                          LeptrisDTD* dtd,
                                           LeptrisMemoryPool* pool);
 
 #endif /* LEPTRIS_COMMON_ENTITIES_H */

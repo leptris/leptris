@@ -71,6 +71,50 @@ typedef struct DTDAttributeDecl {
     char* default_value;        /* Default/fixed value (may be NULL) */
 } DTDAttributeDecl;
 
+/* ---- Entity-expansion resource limits (leptris#2281) ---------------
+ * The "billion laughs" guard: libxml2's non-XML_PARSE_HUGE defaults
+ * (parser.c / parserInternals.h of the 2.1x line), carried on the
+ * DTD so every expansion of one parse shares one budget.
+ *
+ * Three guards: nesting depth; one text node's expanded size; and the
+ * per-parse amplification budget — output bytes plus FIXED_COST per
+ * reference may not exceed max(ALLOWED_EXPANSION, MAX_AMPLIFICATION x
+ * input). The fixed cost IS the reference-count bound (it exists in
+ * libxml2 for exactly that reason, "crudely modelling processing
+ * time"): a reference is at least 4 input bytes, so the budget admits
+ * at most max(50,000, input/4) references — 50,000 for any input
+ * under 200 KB, scaling linearly with the input — and a separate
+ * count cap could only ever be redundant or a false positive. */
+#define LEPTRIS_ENTITY_MAX_DEPTH            20u      /* nesting of general entities (40 when huge) */
+#define LEPTRIS_ENTITY_MAX_DEPTH_HUGE       40u
+#define LEPTRIS_ENTITY_MAX_TEXT_LENGTH      10000000u /* one expanded text node (XML_MAX_TEXT_LENGTH) */
+#define LEPTRIS_ENTITY_ALLOWED_EXPANSION    1000000u  /* always-allowed expansion bytes (XML_PARSER_ALLOWED_EXPANSION) */
+#define LEPTRIS_ENTITY_MAX_AMPLIFICATION    5u        /* x the input size (XML_MAX_AMPLIFICATION_DEFAULT) */
+#define LEPTRIS_ENTITY_FIXED_COST           20u       /* charged per reference (XML_ENT_FIXED_COST) */
+
+/* Which limit fired — names the limit in the parse error. */
+typedef enum {
+    LEPTRIS_ENTITY_LIMIT_NONE = 0,
+    LEPTRIS_ENTITY_LIMIT_DEPTH,         /* nesting depth exceeded */
+    LEPTRIS_ENTITY_LIMIT_TEXT_LENGTH,   /* one expanded text node too long */
+    LEPTRIS_ENTITY_LIMIT_AMPLIFICATION  /* total expansion over the budget */
+} LeptrisEntityLimitKind;
+
+typedef struct LeptrisEntityLimits {
+    /* Configuration (leptris_dtd_entity_limits_configure). */
+    size_t consumed;          /* input bytes the amplification ratio is measured against */
+    size_t max_depth;         /* nesting cap */
+    size_t max_text_length;   /* per text node / attribute value cap (SIZE_MAX = off) */
+    size_t allowed_expansion; /* budget: max(ALLOWED_EXPANSION, MAX_AMPLIFICATION x consumed), in bytes + FIXED_COST per reference (SIZE_MAX = off) */
+    int    huge;              /* 1 = LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION */
+    /* Running totals of this parse. */
+    size_t expanded_bytes;    /* bytes written by expansion so far */
+    size_t expansions;        /* general-entity references expanded so far */
+    /* Sticky breach: set once, every later expansion of this parse returns NULL. */
+    LeptrisEntityLimitKind breached;
+    char message[192];
+} LeptrisEntityLimits;
+
 /**
  * Entity declaration
  */
@@ -142,6 +186,13 @@ struct LeptrisDTD {
      * The loader returns a malloc'd buffer the DTD parser frees. */
     char* (*pe_loader)(void* user, const char* system_id, size_t* out_len);
     void* pe_loader_user;
+
+    /* leptris#2281: entity-expansion resource limits + the running
+     * budget of the parse this DTD expands for. Defaults are the
+     * libxml2 non-HUGE limits (leptris_dtd_create); the document
+     * parser sets the input size / HUGE flag right after the internal
+     * subset is parsed (leptris_dtd_entity_limits_configure). */
+    LeptrisEntityLimits limits;
 };
 
 /* LeptrisDTD typedef comes from common/types_internal.h.
@@ -201,6 +252,12 @@ int ttdtd_add_entity(LeptrisDTD* dtd, DTDEntityDecl* entity);
  * @return Entity declaration, or NULL if not found
  */
 DTDEntityDecl* ttdtd_lookup_entity(const LeptrisDTD* dtd, const char* name);
+
+/* Length-bounded lookup (leptris#2281): the expander resolves
+ * "&name;" straight out of the scanned text — no NUL-terminated copy
+ * to allocate per reference. Same table, same first-wins semantics. */
+DTDEntityDecl* ttdtd_lookup_entity_n(const LeptrisDTD* dtd,
+                                     const char* name, size_t name_len);
 
 /* Element management */
 
@@ -330,21 +387,53 @@ LeptrisDTD* leptris_dtd_parse_internal_subset(const char* dtd_content,
  * Expand entities in text content
  *
  * Expands entity references like &name; with their declared values.
- * Handles nested entities with cycle detection and max recursion depth.
+ * Handles nested entities and detects cycles (a cycle fails the
+ * expansion: NULL).
+ *
+ * BOUNDED (leptris#2281): the walk charges dtd->limits as it goes —
+ * nesting depth, one text node's expanded size, the per-parse
+ * amplification budget and the reference count (LEPTRIS_ENTITY_*
+ * above). A breach stops the walk at once, marks dtd->limits.breached
+ * (sticky for the parse) and returns NULL; the caller tells it from a
+ * cycle/OOM NULL through leptris_dtd_entity_limit_hit.
  *
  * @param dtd DTD container (can be NULL for predefined entities only)
- * @param text Text content with entity references
+ * @param text NUL-terminated text content with entity references
  * @param len Length of text content
  * @param result_len Output: length of expanded text (can be NULL)
- * @return Expanded text, or NULL on error (caller must free)
+ * @return Expanded text (malloc'd, caller frees), or NULL on a limit
+ *         breach, a cycle, or OOM
  *
- * Two-tier lookup: predefined entities → custom entities
- * Max recursion depth: 10 levels
+ * Two-tier lookup: predefined entities → custom entities. Predefined
+ * entities never count against the limits and never nest.
  */
-char* leptris_dtd_expand_entities(const LeptrisDTD* dtd,
+char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
                                   const char* text,
                                   size_t len,
                                   size_t* result_len);
+
+/* ---- Entity-expansion limits (leptris#2281) ----------------------- */
+
+/**
+ * Arm the limits for one parse.
+ *
+ * `input_len` is the document size the amplification ratio is
+ * measured against (libxml2's "consumed" bytes); `allow_huge` is the
+ * LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION flag — it lifts the size and
+ * count limits and raises the depth cap to
+ * LEPTRIS_ENTITY_MAX_DEPTH_HUGE. Re-arming resets the running totals.
+ */
+void leptris_dtd_entity_limits_configure(LeptrisDTD* dtd,
+                                         size_t input_len,
+                                         int allow_huge);
+
+/* 1 once an expansion against this DTD breached a limit (sticky for
+ * the parse), 0 otherwise. */
+int leptris_dtd_entity_limit_hit(const LeptrisDTD* dtd);
+
+/* The message naming the breached limit ("entity expansion limit
+ * exceeded: ..."), or NULL when nothing breached. */
+const char* leptris_dtd_entity_limit_message(const LeptrisDTD* dtd);
 
 /**
  * Lookup entity by name (two-tier: predefined → custom)

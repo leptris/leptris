@@ -155,6 +155,12 @@ LeptrisDTD* leptris_dtd_create(LeptrisMemoryPool* pool) {
     dtd->notation_count = 0;
     dtd->attribute_count = 0;
 
+    /* leptris#2281: the libxml2 non-HUGE limits, armed from the start
+     * — a DTD nobody configures (consumed = 0) still expands under the
+     * 1 MB always-allowed budget. The document parser re-arms with the
+     * real input size once the internal subset is parsed. */
+    leptris_dtd_entity_limits_configure(dtd, 0, 0);
+
     return dtd;
 }
 
@@ -253,6 +259,13 @@ DTDEntityDecl* ttdtd_lookup_entity(const LeptrisDTD* dtd, const char* name) {
     if (!dtd || !name) return NULL;
 
     size_t name_len = strlen(name);
+    return (DTDEntityDecl*)leptris_hash_table_get(dtd->tables.entities, name, name_len);
+}
+
+DTDEntityDecl* ttdtd_lookup_entity_n(const LeptrisDTD* dtd,
+                                     const char* name, size_t name_len) {
+    if (!dtd || !name || name_len == 0) return NULL;
+
     return (DTDEntityDecl*)leptris_hash_table_get(dtd->tables.entities, name, name_len);
 }
 

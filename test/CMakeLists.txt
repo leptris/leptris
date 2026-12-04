@@ -122,6 +122,13 @@ leptris_add_test(test_large_docs parser/test_large_documents.cpp)
 leptris_add_test(test_encoding   parser/test_encoding.cpp)
 leptris_add_test(test_utf8_simd  parser/test_utf8_simd.cpp)
 leptris_add_test(test_entity_decode parser/test_entity_decode.cpp)
+# leptris#2281: entity-expansion limits. The billion-laughs probes run
+# in a forked child under alarm() (common/hang_guard.h) so a regression
+# fails as "did not terminate" instead of hanging ctest; the fixtures
+# are the vendored libxml2 test/recurse files.
+leptris_add_test(test_entity_limits parser/test_entity_limits.cpp)
+target_compile_definitions(test_entity_limits PRIVATE
+    LEPTRIS_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 leptris_add_test(test_dom        dom/test_dom.cpp)
 leptris_add_test(test_adopt_move dom/test_adopt_move.cpp)
 leptris_add_test(test_element_children dom/test_element_children.cpp)
