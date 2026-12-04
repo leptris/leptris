@@ -2970,23 +2970,35 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             if (!(close_delim & CT_ATTR_GT)) goto fail;
             p.pos++;
             if (p.depth == 0) goto fail;
-            /* Verify close tag matches open element. The open
-             * element's name is the LOCAL part (prefix stripped).
-             * Compare the local part of the close tag, which is
-             * everything after ':' (or the whole name if no ':'). */
+            /* Verify the close tag matches the open element. XML 1.0
+             * §3.1: the Name in the EndTag must match the Name in the
+             * STag — the QName, prefix included (#2282: comparing the
+             * local parts alone let <a>t1</p:a> through). The open
+             * element's name is the LOCAL part (prefix stripped) and
+             * its prefix lives in the ns_cache — NULL when it has
+             * none, so the prefix-free majority pays one probe. */
             LeptrisElement open = p.open_stack[p.depth - 1];
             const char* open_name = elem_name(open);
             size_t open_len = (open->name_len != 0xFF)
                 ? (size_t)open->name_len : strlen(open_name);
+            const char* open_prefix = leptris_elem_prefix(open);
             const char* close_local = close_start;
             size_t close_local_len = close_len;
-            /* Strip the close tag's prefix when it carries one — the
-             * colon position came out of the fused name scan (the
-             * former per-close byte loop / memchr is gone). */
+            size_t close_prefix_len = 0;
+            /* The close tag's prefix span and local part — the colon
+             * position came out of the fused name scan (the former
+             * per-close byte loop / memchr is gone). */
             if (colon) {
+                close_prefix_len = (size_t)(colon - close_start);
                 close_local = colon + 1;
-                close_local_len = close_len - (size_t)(colon + 1 - close_start);
+                close_local_len = close_len - close_prefix_len - 1;
             }
+            if ((open_prefix != NULL) != (close_prefix_len != 0))
+                goto close_mismatch;
+            if (close_prefix_len != 0 &&
+                (strlen(open_prefix) != close_prefix_len ||
+                 memcmp(open_prefix, close_start, close_prefix_len) != 0))
+                goto close_mismatch;
             if (open_len != close_local_len) goto close_mismatch;
             /* Masked 64-bit compare for short names — one load
              * each side vs a libc memcmp call (the TODO 174 law:
@@ -3034,25 +3046,38 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                  * the recovery records a diagnostic.
                  * leptris#1700: the STRICT path fails with the same
                  * mismatch named — tag names + line:column ride the
-                 * error message, not a bare byte offset. */
+                 * error message, not a bare byte offset. Both sides
+                 * read as QNames (#2282): the open element's prefix
+                 * from its ns_cache, the close tag as scanned. */
                 if (!p.recover) {
                     snprintf(p.strict_fail_msg,
                              sizeof(p.strict_fail_msg),
                              "Opening and ending tag mismatch: expected "
-                             "</%.*s>, got </%.*s>",
-                             (int)open_len, open_name,
-                             (int)close_local_len, close_local);
+                             "</%s%s%s>, got </%.*s>",
+                             open_prefix ? open_prefix : "",
+                             open_prefix ? ":" : "", open_name,
+                             (int)close_len, close_start);
                     goto fail;
                 }
                 {
                     int anc = -1;
+                    /* The ancestor is named by its QName (#2282): a
+                     * close tag with another prefix names nothing
+                     * open and takes the stray-drop path below. */
                     for (int d = (int)p.depth - 1; d >= 0; d--) {
                         LeptrisElement ae = p.open_stack[d];
                         const char* an = elem_name(ae);
                         size_t al = (ae->name_len != 0xFF)
                             ? (size_t)ae->name_len : strlen(an);
-                        if (al == close_local_len &&
-                            memcmp(an, close_local,
+                        const char* ap = leptris_elem_prefix(ae);
+                        if (al != close_local_len ||
+                            (ap != NULL) != (close_prefix_len != 0))
+                            continue;
+                        if (ap && (strlen(ap) != close_prefix_len ||
+                                   memcmp(ap, close_start,
+                                          close_prefix_len) != 0))
+                            continue;
+                        if (memcmp(an, close_local,
                                    close_local_len) == 0) {
                             anc = d;
                             break;

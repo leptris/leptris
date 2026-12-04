@@ -1301,3 +1301,89 @@ TEST(ScanStopClass, DoctypeNameParses) {
     expect_parses_with_root(
         "<!DOCTYPE a [<!ELEMENT a EMPTY>]><a/>", "a", "<a/>");
 }
+
+/* ---- leptris#2282: the close tag's Name must match the open tag's
+ * Name — the QName, prefix included (XML 1.0 §3.1). The close-tag
+ * prefix strip compared local parts only, so <a>t1</p:a> was
+ * well-formed on the strict lane; libxml2 rejects every
+ * prefix-mismatch shape. ------------------------------------------------ */
+
+TEST(ParseWellFormedness, StrictRejectsPrefixMismatchedCloseTags) {
+    const char* cases[] = {
+        "<a>t1</p:a>",                     /* the close adds a prefix */
+        "<p:a xmlns:p='urn:p'>t1</a>",     /* the close drops it */
+        "<p:a xmlns:p='urn:p'>t1</q:a>",   /* the close renames it */
+        "<a>t1<p:b xmlns:p='urn:p'>x</q:b></a>",
+        "<r><a>t1</p:a></r>",
+    };
+    for (const char* xml : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(xml, std::strlen(xml), &st);
+        EXPECT_EQ(doc, nullptr) << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+        if (doc) leptris_document_free(doc);
+    }
+}
+
+TEST(ParseWellFormedness, StrictPrefixMismatchNamesBothQNames) {
+    struct Case { const char* xml; const char* expected; const char* got; };
+    const Case cases[] = {
+        { "<a>t1</p:a>", "expected </a>", "got </p:a>" },
+        { "<p:a xmlns:p='urn:p'>t1</a>", "expected </p:a>", "got </a>" },
+        { "<p:a xmlns:p='urn:p'>t1</q:a>", "expected </p:a>", "got </q:a>" },
+        { "<a>t1<p:b xmlns:p='urn:p'>x</q:b></a>", "expected </p:b>",
+          "got </q:b>" },
+    };
+    for (const Case& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        EXPECT_EQ(doc, nullptr) << c.xml;
+        const char* err = leptris_last_error();
+        ASSERT_NE(err, nullptr) << c.xml;
+        EXPECT_NE(std::strstr(err, c.expected), nullptr) << err;
+        EXPECT_NE(std::strstr(err, c.got), nullptr) << err;
+        if (doc) leptris_document_free(doc);
+    }
+}
+
+TEST(ParseWellFormedness, MatchingPrefixesStayWellFormed) {
+    const char xml[] =
+        "<p:a xmlns:p='urn:p' xmlns:q='urn:q'>"
+        "<q:b>x</q:b><p:c>y</p:c></p:a>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    EXPECT_EQ(st, LEPTRIS_OK);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    EXPECT_STREQ(leptris_element_name(root), "a");
+    leptris_document_free(doc);
+}
+
+/* Recover keeps the best-effort tree: the element closes under its
+ * OWN open name (libxml2 --recover: <a>t1</p:a> → <a>t1</a>) and the
+ * mismatch is diagnosed. */
+TEST(ParseRecover, PrefixMismatchedCloseRecoversUnderTheOpenName) {
+    struct Case { const char* xml; const char* tree; const char* absent; };
+    const Case cases[] = {
+        { "<r><a>t1</p:a></r>", "<a>t1</a>", "p:a" },
+        { "<p:a xmlns:p='urn:p'>t1</a>", "t1</p:a>", "</a>" },
+        { "<a>t1<p:b xmlns:p='urn:p'>x</q:b></a>", "x</p:b></a>", "q:b" },
+    };
+    for (const Case& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string_flags(
+            c.xml, std::strlen(c.xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(doc, nullptr) << "status " << (int)st << ": " << c.xml;
+        char* out = leptris_document_serialize(doc, NULL);
+        ASSERT_NE(out, nullptr);
+        EXPECT_NE(std::strstr(out, c.tree), nullptr) << out;
+        EXPECT_EQ(std::strstr(out, c.absent), nullptr) << out;
+        leptris_free_string(out);
+        EXPECT_GE(leptris_document_parse_diag_count(doc), 1u) << c.xml;
+        leptris_document_free(doc);
+    }
+}
