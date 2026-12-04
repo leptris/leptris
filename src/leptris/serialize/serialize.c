@@ -1069,6 +1069,18 @@ static void ser_frames_free(SerFrame* st, int sp) {
     free(st);
 }
 
+/* leptris_node_get_next_sibling's dispatch with the two types the walk
+ * actually visits inlined (#2279): the out-of-line switch was 7% of the
+ * users serialize profile — one call per node for a two-instruction
+ * offset decode. Every other type keeps the shared switch. */
+static inline LeptrisNode* ser_next_sibling(LeptrisNode* n) {
+    if (n->type == LEPTRIS_NODE_TYPE_TEXT)
+        return leptris_textnode_next_sibling((LeptrisTextNode*)n);
+    if (n->type == LEPTRIS_NODE_TYPE_ELEMENT)
+        return leptris_elem_next_sibling((LeptrisElement)n);
+    return leptris_node_get_next_sibling(n);
+}
+
 void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, int is_root) {
     if (!root_elem || !elem_name(root_elem)) return;
 
@@ -1230,7 +1242,11 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
         const char* name = elem_name(e);
         size_t nl = (e->name_len != 0xFF) ? (size_t)e->name_len
                                           : strlen(name);
-        const char* epfx = leptris_element_get_prefix(e);
+        /* #2279: the walk is on an element by construction — the
+         * inline accessors (leptris_elem_prefix/first_attribute) are
+         * the fast path the public faces wrap; the out-of-line calls
+         * were 6% of the users serialize profile. */
+        const char* epfx = leptris_elem_prefix(e);
         size_t epl = (epfx && epfx[0]) ? strlen(epfx) + 1 : 0;
 
         /* libxml2 addmeta: a head directly under the root html
@@ -1254,13 +1270,13 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
          * RAW parents (html script/style) escape the fusion: their
          * text is verbatim. */
         if (buf->indent_text == 0 && !addmeta &&
-            leptris_element_get_first_attribute(e) == NULL &&
+            leptris_elem_first_attribute(e) == NULL &&
             leptris_elem_namespaces(e) == NULL &&
             !(buf->html_method &&
               (html_elem_sem_flags(e) & HTML_F_RAW))) {
-            LeptrisNode* fc0 = leptris_node_first_child_internal((LeptrisNode*)e);
+            LeptrisNode* fc0 = leptris_elem_first_child(e);
             if (fc0 && fc0->type == LEPTRIS_NODE_TYPE_TEXT &&
-                leptris_node_get_next_sibling(fc0) == NULL) {
+                leptris_textnode_next_sibling((LeptrisTextNode*)fc0) == NULL) {
                 /* §16.1 cdata-section-elements wins over the fused
                  * escaped emission. */
                 if (buf->cdata_count && !((LeptrisTextNode*)fc0)->base.raw &&
@@ -1268,15 +1284,12 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                     const char* tcd =
                         leptris_text_get_content((LeptrisTextNode*)fc0);
                     buffer_append_char(buf, '<');
-                    append_qualified_name(
-                        buf, leptris_element_get_prefix(e), name, nl);
+                    append_qualified_name(buf, epfx, name, nl);
                     buffer_append_char(buf, '>');
                     if (tcd)
                         emit_cdata_checked(buf, tcd);
                     buffer_append(buf, "</");
-                    append_qualified_name(
-                        buf, leptris_element_get_prefix(e),
-                        name, nl);
+                    append_qualified_name(buf, epfx, name, nl);
                     buffer_append_char(buf, '>');
                     goto advance;
                 }
@@ -1447,7 +1460,7 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
             buffer_append(buf, " xmlns=\"" LEPTRIS_XHTML_NS "\"");
 
         /* --- namespaces (identical emission) --- */
-        for (struct leptris_attribute* attr = leptris_element_get_first_attribute(e); attr; attr = leptris_attr_next(attr)) {
+        for (struct leptris_attribute* attr = leptris_elem_first_attribute(e); attr; attr = leptris_attr_next(attr)) {
             const char* val;
             if (attr_has_entities(attr)) {
                 struct leptris_document* d = leptris_element_get_document(e);
@@ -1572,7 +1585,7 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
         }
 
         /* --- children --- */
-        LeptrisNode* fc = leptris_node_first_child_internal((LeptrisNode*)e);
+        LeptrisNode* fc = leptris_elem_first_child(e);
         if (!fc) {
             /* §16.2 html method: void elements end at '>'; every
              * other element closes explicitly (never `<x/>`). */
@@ -1629,7 +1642,7 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
         }
         if (buf->indent_text == 0 && !addmeta &&
             fc->type == LEPTRIS_NODE_TYPE_TEXT &&
-            leptris_node_get_next_sibling(fc) == NULL) {
+            leptris_textnode_next_sibling((LeptrisTextNode*)fc) == NULL) {
             /* text-only element */
             if (is_cdata_element(buf, e) &&
                 !((LeptrisTextNode*)fc)->base.raw) {
@@ -1815,7 +1828,7 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
 
         /* next sibling, else ascend closing frames */
         for (;;) {
-            LeptrisNode* nsib = leptris_node_get_next_sibling(cur);
+            LeptrisNode* nsib = ser_next_sibling(cur);
             if (nsib) {
                 cur = nsib;
                 break;
@@ -1826,11 +1839,16 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
             LeptrisElement pe = st[sp].e;
             if (st[sp].cd_open)   /* close this element's CDATA run */
                 ser_frame_cd_flush(buf, &st[sp]);
-            free(st[sp].cd_buf);
-            st[sp].cd_buf = NULL;
+            /* #2279: the run buffer exists only after a cdata-section
+             * append; the unconditional free was 8% of the users
+             * serialize profile (one libcall per element close). */
+            if (st[sp].cd_buf) {
+                free(st[sp].cd_buf);
+                st[sp].cd_buf = NULL;
+            }
             const char* pn = elem_name(pe);
             size_t pnl2 = st[sp].nl;
-            const char* pfx2 = leptris_element_get_prefix(pe);
+            const char* pfx2 = leptris_elem_prefix(pe);
             /* #534: no indent inside a mixed-content element. HTML
              * mode: site-3 newline before the close tag, no spaces. */
             if (buf->html_method && !buf->indent_html) {
@@ -1849,9 +1867,33 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
             } else if (buf->indent_spaces > 0 && !st[sp].mixed) {
                 buffer_append_indent(buf);
             }
-            buffer_append(buf, "</");
-            append_qualified_name(buf, pfx2, pn, pnl2);
-            buffer_append_char(buf, '>');
+            /* One reservation for the whole close tag (#2279): the
+             * three appends it replaces cost a strlen, three capacity
+             * checks and three calls on every element close. Same bytes
+             * as "</" + [prefix ":"] name + ">" — and the trailing '>'
+             * leaves at_line_start clear, as buffer_append_char did. */
+            {
+                size_t pl2 = (pfx2 && pfx2[0]) ? strlen(pfx2) + 1 : 0;
+                buffer_ensure_capacity(buf, 3 + pl2 + pnl2 + 1);
+                if (!buf->alloc_failed) {
+                    char* ct = buf->data + buf->size;
+                    *ct++ = '<';
+                    *ct++ = '/';
+                    if (pl2) {
+                        memcpy(ct, pfx2, pl2 - 1);
+                        ct += pl2 - 1;
+                        *ct++ = ':';
+                    }
+                    if (pn) {
+                        memcpy(ct, pn, pnl2);
+                        ct += pnl2;
+                    }
+                    *ct++ = '>';
+                    buf->size = (size_t)(ct - buf->data);
+                    buf->data[buf->size] = '\0';
+                    buf->at_line_start = 0;
+                }
+            }
             if (buf->indent_spaces > 0 &&
                 !(sp == 0 && (LeptrisNode*)pe == (LeptrisNode*)root_elem && is_root)) {
                 if (buf->html_method) {
