@@ -217,7 +217,7 @@ jobs:
   test-s390x:
     name: Test C Library (s390x big-endian, qemu)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
 
     steps:
       - name: Checkout code
@@ -239,6 +239,15 @@ jobs:
         # Base image: debian:bookworm publishes NO s390x manifest (only
         # 386/amd64/arm/arm64/ppc64le), so the pinned platform failed at
         # the pull. ubuntu:24.04 publishes s390x and keeps the apt flow.
+        #
+        # LTO is OFF for this leg. Under QEMU each LTO link costs ~4
+        # minutes (the first run reached step 294/354 at the 120-min
+        # cutoff and was cancelled before a single test ran). LTO is a
+        # codegen optimizer and cannot change byte-order semantics —
+        # the endian referee is the emulated run, and the little-endian
+        # matrix covers the Release+LTO configuration this change also
+        # builds. -j"$(nproc)": the emulation is CPU-bound and the
+        # runner has more than the 2 jobs the first cut allowed.
         run: |
           docker run --rm --platform 'linux/s390x' -v "$PWD":/src -w /src ubuntu:24.04 bash -ec '
             apt-get update -qq
@@ -247,8 +256,9 @@ jobs:
               -DBUILD_TESTING=ON \
               -DLEPTRIS_BUILD_CLI=ON \
               -DCMAKE_BUILD_TYPE=Release \
+              -DLEPTRIS_ENABLE_LTO=OFF \
               -DLEPTRIS_ENABLE_ICONV=OFF
-            cmake --build build -j2
+            cmake --build build -j"$(nproc)"
             ctest --test-dir build --output-on-failure --build-config Release \
               --exclude-regex SymbolExportCheck
           '
