@@ -73,6 +73,43 @@ static __inline int leptris_port_ctz64(uint64_t mask) {
 #  define LEPTRIS_CTZ64(mask) leptris_port_ctz64(mask)
 #endif
 
+/* ---- Byte swap, 64-bit -------------------------------------------------- */
+/* LEPTRIS_BSWAP64 reverses the byte order of a 64-bit word. The word <->
+ * string conversions (dom/element.h: leptris_word8_*) carry a LOGICAL
+ * layout — string byte i occupies bits [8i, 8i+8) — whose MEMORY image
+ * is the host's own, so every copy between the two converts at the
+ * boundary. The conversion is selected at compile time (see
+ * LEPTRIS_HOST_BIG_ENDIAN below): on little-endian hosts it folds away
+ * and no swap is emitted. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define LEPTRIS_BSWAP64(w) __builtin_bswap64((uint64_t)(w))
+#elif defined(_MSC_VER)
+#  define LEPTRIS_BSWAP64(w) _byteswap_uint64((uint64_t)(w))
+#else
+static __inline uint64_t leptris_port_bswap64(uint64_t w) {
+    return ((w & UINT64_C(0x00000000000000FF)) << 56) |
+           ((w & UINT64_C(0x000000000000FF00)) << 40) |
+           ((w & UINT64_C(0x0000000000FF0000)) << 24) |
+           ((w & UINT64_C(0x00000000FF000000)) << 8)  |
+           ((w & UINT64_C(0x000000FF00000000)) >> 8)  |
+           ((w & UINT64_C(0x0000FF0000000000)) >> 24) |
+           ((w & UINT64_C(0x00FF000000000000)) >> 40) |
+           ((w & UINT64_C(0xFF00000000000000)) >> 56);
+}
+#  define LEPTRIS_BSWAP64(w) leptris_port_bswap64((uint64_t)(w))
+#endif
+
+/* Host byte order as a 0/1 compile-time constant: 1 on big-endian.
+ * The explicit defined() guards matter — a bare `__BYTE_ORDER__ ==
+ * __ORDER_BIG_ENDIAN__` evaluates 0 == 0 on a compiler that defines
+ * neither and silently selects the big-endian path. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#  define LEPTRIS_HOST_BIG_ENDIAN 1
+#else
+#  define LEPTRIS_HOST_BIG_ENDIAN 0
+#endif
+
 /* ---- Inline / noinline hints ------------------------------------------ */
 /* LEPTRIS_NOINLINE keeps cold paths (DOCTYPE, entity expansion, error
  * recovery) out of the hot path's i-cache working set. The hot parse

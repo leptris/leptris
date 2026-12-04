@@ -163,12 +163,15 @@ static char* mut_str_carve(struct leptris_document* doc, const char* s,
  * zero-padded word from leptris_cstr_word8 (len <= 7), so the copy is
  * one store and the NUL rides along (the S8-store law of
  * leptris_dom_name_slot_carve: a fixed-width copy beats a libc call).
- * The word carries nothing but the name: the scan stops at the NUL. */
+ * The word carries nothing but the name: the scan stops at the NUL.
+ * The store goes through leptris_word8_store — the word is LOGICAL and
+ * its memory image is the host's, so a raw memcpy reversed the name on
+ * big-endian (leptris-ruby#699). */
 static char* mut_str_carve_word8(struct leptris_document* doc, uint64_t w,
                                  size_t len) {
     char* p = mut_str_slot(doc, len);
     if (!p) return NULL;
-    memcpy(p, &w, sizeof(w));
+    leptris_word8_store(p, w);
     p[len] = '\0';
     return p;
 }
