@@ -20,6 +20,7 @@
 #include <leptris.h>
 #include <leptris/dom/document.h>
 #include <cstdint>
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -162,7 +163,12 @@ TEST_P(EntityLimits, Libxml2LolFixtureFailsFastWithNamedLimit) {
 INSTANTIATE_TEST_SUITE_P(Lol, EntityLimits,
                          ::testing::ValuesIn(kLolCases),
                          [](const ::testing::TestParamInfo<LolCase>& i) {
-                             return i.param.file;
+                             /* gtest names are [A-Za-z0-9_] only. */
+                             std::string n = i.param.file;
+                             for (auto& c : n) {
+                                 if (!std::isalnum((unsigned char)c)) c = '_';
+                             }
+                             return n;
                          });
 
 TEST(EntityLimitsFixtures, Libxml2GoodFixturesStillParse) {
@@ -196,8 +202,8 @@ TEST(EntityLimits, RecoverFlagDoesNotTurnABreachIntoAPartialTree) {
  * under the per-node ceiling still breach when their sum (plus the
  * per-reference cost) exceeds the amplification budget. */
 TEST(EntityLimits, BudgetIsSharedAcrossNodesOfTheParse) {
-    /* 14 levels → 16,384 bytes of "ha" via 32,766 references per node:
-     * 655 KB + 16 KB of charge. One node sits inside the 1 MB floor;
+    /* 14 levels → 32,768 bytes of "ha" via 32,766 references per node:
+     * 655 KB + 32 KB of charge. One node sits inside the 1 MB floor;
      * the second node tips the same parse over. */
     const std::string xml_one = doubling(14);
     std::string xml_two =
@@ -214,24 +220,27 @@ TEST(EntityLimits, BudgetIsSharedAcrossNodesOfTheParse) {
     oc = guarded_parse(xml_one, 0, nullptr, &r);
     ASSERT_TERMINATED(oc, "single node");
     ASSERT_EQ(r.parsed, 1) << r.message;
-    EXPECT_EQ(r.witness_len, 16384u);
+    EXPECT_EQ(r.witness_len, 32768u);
 }
 
 /* ---- depth boundary --------------------------------------------------- */
 
+/* nesting(N) declares e0..eN — N+1 entity levels. The default cap of
+ * 20 admits 20 nested entities and rejects the 21st (libxml2's
+ * maxDepth semantics); HUGE raises it to 40. */
 TEST(EntityLimits, TwentyLevelsNestTwentyOneFailWithHugeFortyOneFails) {
     hang_guard::Report r;
-    for (unsigned levels = 1; levels <= 20; levels++) {
-        std::string xml = nesting(levels);
+    for (unsigned n = 1; n <= 19; n++) {
+        std::string xml = nesting(n);
         hang_guard::Outcome oc = guarded_parse(xml, 0, nullptr, &r);
         ASSERT_TERMINATED(oc, "nesting<=20");
-        ASSERT_EQ(r.parsed, 1) << levels << " levels: " << r.message;
-        EXPECT_EQ(r.witness_len, (size_t)levels + 1) << levels << " levels";
+        ASSERT_EQ(r.parsed, 1) << (n + 1) << " levels: " << r.message;
+        EXPECT_EQ(r.witness_len, (size_t)n + 1) << (n + 1) << " levels";
     }
     {
-        std::string xml = nesting(21);
+        std::string xml = nesting(20);   /* 21 levels */
         hang_guard::Outcome oc = guarded_parse(xml, 0, nullptr, &r);
-        ASSERT_TERMINATED(oc, "nesting(21)");
+        ASSERT_TERMINATED(oc, "nesting(20)");
         EXPECT_EQ(r.parsed, 0);
         EXPECT_EQ(r.status, (int)LEPTRIS_ERROR_PARSE);
         ASSERT_NE(std::strstr(r.message, "nesting depth 21"), nullptr)
@@ -240,17 +249,19 @@ TEST(EntityLimits, TwentyLevelsNestTwentyOneFailWithHugeFortyOneFails) {
     }
     {
         /* HUGE raises the cap to 40 (libxml2's HUGE maxDepth), not to
-         * infinity. */
-        std::string xml = nesting(40);
+         * infinity: 40 levels pass, the 41st fails. */
+        std::string xml = nesting(39);   /* 40 levels */
         hang_guard::Outcome oc =
             guarded_parse(xml, LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION, nullptr, &r);
-        ASSERT_TERMINATED(oc, "nesting(40) + HUGE");
+        ASSERT_TERMINATED(oc, "nesting(39) + HUGE");
         ASSERT_EQ(r.parsed, 1) << r.message;
-        xml = nesting(41);
+        EXPECT_EQ(r.witness_len, 40u);
+        xml = nesting(40);               /* 41 levels */
         oc = guarded_parse(xml, LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION, nullptr, &r);
-        ASSERT_TERMINATED(oc, "nesting(41) + HUGE");
+        ASSERT_TERMINATED(oc, "nesting(40) + HUGE");
         EXPECT_EQ(r.parsed, 0);
         EXPECT_NE(std::strstr(r.message, "nesting depth 41"), nullptr) << r.message;
+        EXPECT_NE(std::strstr(r.message, "maximum of 40"), nullptr) << r.message;
     }
 }
 
@@ -259,6 +270,8 @@ TEST(EntityLimits, TwentyLevelsNestTwentyOneFailWithHugeFortyOneFails) {
 TEST(EntityLimits, TenLevelNestingParsesIdenticallyWithOrWithoutHuge) {
     const std::string xml = doubling(10);
     const std::string expected_text = repeat("ha", 1u << 10);  /* 2^10 copies */
+    std::string serializations[2];
+    size_t i = 0;
     for (unsigned flags : {0u, (unsigned)LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION}) {
         LeptrisStatus st = LEPTRIS_OK;
         LeptrisDocument doc = leptris_parse_string_flags(
@@ -270,12 +283,24 @@ TEST(EntityLimits, TenLevelNestingParsesIdenticallyWithOrWithoutHuge) {
         ASSERT_NE(t, nullptr);
         const std::string content = leptris_text_node_get_content(t);
         EXPECT_EQ(content, expected_text);
+        /* Byte-identical serialization (the DOCTYPE rides along): in the
+         * body every reference is expanded — no "&e" survives past the
+         * internal subset — and the text is the full 2^10-fold expansion. */
         char* ser = leptris_document_serialize(doc, nullptr);
         ASSERT_NE(ser, nullptr);
-        EXPECT_EQ(std::string(ser), "<r>" + expected_text + "</r>");
+        serializations[i] = ser;
+        const size_t body_at = serializations[i].rfind("]>");
+        ASSERT_NE(body_at, std::string::npos) << ser;
+        EXPECT_EQ(serializations[i].find("&e", body_at), std::string::npos) << ser;
+        const std::string body = "<r>" + expected_text + "</r>";
+        EXPECT_EQ(serializations[i].compare(body_at + 2, body.size(), body), 0)
+            << serializations[i].substr(body_at + 2, 64);
+        EXPECT_EQ(serializations[i].size(), body_at + 2 + body.size()) << ser;
         leptris_free_string(ser);
         leptris_document_free(doc);
+        i++;
     }
+    EXPECT_EQ(serializations[0], serializations[1]);
 }
 
 /* ---- the opt-in lifts the size limits and parses fully --------------- */
