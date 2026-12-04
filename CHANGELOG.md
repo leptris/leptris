@@ -4,8 +4,10 @@
 
 ### Fixed
 
-- the word <-> string boundary converts byte order at every store (dom)
+- **Big-endian regression in 1.9.459's word store (leptris-ruby#699's ride gate).** The S9 short-string window (#2274) packed strings into a word logically but stored them with a raw `memcpy` — string order only on little-endian. On s390x a mutation-created attribute's value read back empty and serialization truncated at the attribute (`<r><book `); parse-built attributes were unaffected. The word↔string boundary now converts byte order at every store and load (`leptris_word8_store/_load`, `LEPTRIS_BSWAP64` in `common/port.h`); little-endian codegen is unchanged (zero `bswap` instructions in the object dump). Two red-first specs: the dialect pair driven on the test host (the assertion a BE host fails without the fix) and the public mutation→serialize round trip over the reported shape.
+- **The s390x CI leg never ran big-endian.** `docker run` in the test workflow lacked `--platform`, so the x86_64 runner executed amd64 and the "big-endian" gate tested little-endian code — which is how the regression above reached a release. The leg now runs `--platform linux/s390x` on `ubuntu:24.04` (debian:bookworm publishes no s390x manifest), LTO off under QEMU. This release's leg is genuine: binfmt installs `qemu-s390x`, 2861/2861 under emulation, both new specs green there.
 
+Nothing else changed: every 1.9.459 fix and performance row stands (XSD 1.1 = 2211/2211, XSD 1.0 = 1046/1056). 1.9.459 reached no runtime registry — the ruby and PyPI rides' emulated legs blocked it — so this is the first 459-wave release on the registries.
 
 
 ## [1.9.459] - 2026-12-04
