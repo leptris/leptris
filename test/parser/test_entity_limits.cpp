@@ -73,10 +73,20 @@ hang_guard::Outcome guarded_parse(const std::string& xml, unsigned flags,
     return hang_guard::run(probe_parse, r, kTimeoutSeconds);
 }
 
+/* The probe must have run to completion. Without fork (Windows) the
+ * hang-proof isolation does not exist, so the probe is SKIPPED — it
+ * is never run inline where a regression would hang the suite (the
+ * same _WIN32 gate as the CLI specs, decided by the helper). */
 #define ASSERT_TERMINATED(oc, name)                                          \
-    ASSERT_EQ(oc, hang_guard::HG_COMPLETED)                                  \
-        << (name) << ": parse did not terminate within " << kTimeoutSeconds  \
-        << "s (watchdog killed it) - the #2281 entity-expansion hang"
+    do {                                                                     \
+        if ((oc) == hang_guard::HG_NO_FORK) {                                \
+            GTEST_SKIP() << (name) << ": no fork on this platform - the "    \
+                            "hang-proof probe is not isolated here";         \
+        }                                                                    \
+        ASSERT_EQ(oc, hang_guard::HG_COMPLETED)                              \
+            << (name) << ": parse did not terminate within " << kTimeoutSeconds \
+            << "s (watchdog killed it) - the #2281 entity-expansion hang";   \
+    } while (0)
 
 /* ---- inline document builders ---------------------------------------- */
 
