@@ -1261,3 +1261,43 @@ TEST(Parser, DtdCustomEntityExpandsThroughTheEagerPath) {
     EXPECT_STREQ(leptris_text_node_get_content(text), "hello world");
     leptris_document_free(doc);
 }
+
+/* PR #2286 regression: the name scans grew a stop-class out-param and
+ * the PI-target and DOCTYPE-name callers pass NULL — the store must be
+ * guarded. Unguarded, every `<?xml ...?>` declaration, every PI and
+ * every DOCTYPE was undefined behavior (observed as a hang). The
+ * serialbench users fixture starts with a declaration, which is how it
+ * surfaced; these three shapes are the direct teeth. */
+static void expect_parses_with_root(const char* xml, const char* root_name,
+                                    const char* must_contain) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_EQ(st, LEPTRIS_OK) << xml;
+    ASSERT_NE(doc, nullptr) << xml;
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    EXPECT_STREQ(leptris_element_name(root), root_name);
+    char* out = leptris_document_serialize(doc, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(std::strstr(out, must_contain), nullptr) << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(ScanStopClass, XmlDeclarationThenElementParses) {
+    expect_parses_with_root(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><users><user id=\"1\"/></users>",
+        "users", "<users><user id=\"1\"/></users>");
+}
+
+TEST(ScanStopClass, ProcessingInstructionsParse) {
+    /* Dataless PI (issue #577) and a data-bearing PI: both scan the
+     * target with the NULL-class caller. */
+    expect_parses_with_root("<?pi?><a/>", "a", "<a/>");
+    expect_parses_with_root("<?pi data?><a/>", "a", "<a/>");
+}
+
+TEST(ScanStopClass, DoctypeNameParses) {
+    expect_parses_with_root(
+        "<!DOCTYPE a [<!ELEMENT a EMPTY>]><a/>", "a", "<a/>");
+}
