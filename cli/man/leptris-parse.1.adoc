@@ -160,20 +160,31 @@ fi
 
 == ERROR HANDLING
 
-When parsing fails, *leptris parse* provides detailed error messages including:
+When parsing fails, *leptris parse* prints the parser's own diagnostic —
+the message and position the library reports for the failure — on
+standard error. The reason is the error itself: it prints with or without
+*--verbose*, which only adds document details after a _successful_ parse.
 
-* Line and column numbers where the error occurred
-* Description of the syntax error
-* Context snippet showing the problematic area
+In the *xml* and *text* output formats the diagnostic is a compiler-style
+line, `FILE:LINE:COLUMN: error: MESSAGE` (the position when the parser
+recorded one, *-* for standard input):
 
-Example error output:
 ----
-Error: Parse error at line 5, column 12
-  Unclosed tag 'book'
-  <book>
-      <title>Example
-  ----------^
+$ echo '<a><b></a></b>' | leptris parse -
+-:1:11: error: XML parse error at byte 10: Opening and ending tag mismatch: expected </b>, got </a>
 ----
+
+In the *json* output format the diagnostic is a structured object
+(`message`, the numeric `code`, and the `file`/`line`/`column` the parser
+recorded), so scripts can read the failure without parsing prose:
+
+----
+$ echo '<a><b></a></b>' | leptris parse --format json -
+{"error":{"message":"XML parse error at byte 10: Opening and ending tag mismatch: expected </b>, got </a>","code":-2,"file":"-","line":1,"column":11}}
+----
+
+An input that cannot be read at all is reported as an I/O error instead
+(`cannot read file: FILE: REASON`, exit status 3).
 
 == SEE ALSO
 

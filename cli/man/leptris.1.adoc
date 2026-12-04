@@ -111,6 +111,25 @@ leptris version
 *6*::
     Internal error - unexpected condition (please report as bug)
 
+== DIAGNOSTICS
+
+Every command reports a failed parse of its input on standard error with
+the library's own diagnostic — the message, and the line and column when
+the parser recorded one — never a generic "failed" line. The reason is the
+error itself: it is printed with or without *--verbose*.
+
+In the *xml* and *text* output formats the diagnostic is a compiler-style
+line, `FILE:LINE:COLUMN: error: MESSAGE` (*-* names standard input). In
+the *json* output format it is a structured object with the `message`, the
+numeric `code` and the recorded `file`/`line`/`column`:
+
+----
+$ leptris parse --format json bad.xml
+{"error":{"message":"XML parse error at byte 10: Opening and ending tag mismatch: expected </b>, got </a>","code":-2,"file":"bad.xml","line":1,"column":11}}
+----
+
+An input that cannot be read at all is an I/O error (exit status 3).
+
 == ENVIRONMENT
 
 *LEPTRIS_LOG_LEVEL*::
