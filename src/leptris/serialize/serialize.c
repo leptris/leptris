@@ -227,10 +227,35 @@ static const unsigned char leptris_escape_table[256] = {
  * scan — this is the shape the matrix benchmark loses 1.27x on. */
 #define ESCAPE_SIMD_RUN 256
 
+/* Short-span threshold for the one-pass text emitter below: under this
+ * length the two scans + memcpy of the general paths cost more than the
+ * bytes they move (#2279 — 7000 leaf texts of 2-20 bytes on the users
+ * document). */
+#define ESCAPE_FUSED_MAX 32
+
 static char* emit_escaped_inline(char* out, const char* content,
                                  size_t len, int attr_mode) {
     unsigned mode = attr_mode ? 3u : 1u;
     size_t i = 0;
+    /* Short text-mode span (#2279): one pass makes the ctrl decision,
+     * the escape scan and the copy. Byte-identical to the paths it
+     * replaces: \r is the only control text mode escapes (&#13;, the
+     * has_ctrl loop's spelling), & < > as everywhere, every other byte
+     * raw. */
+    if (!attr_mode && len <= ESCAPE_FUSED_MAX) {
+        while (i < len) {
+            char c = content[i++];
+            if (c == '\r') { memcpy(out, "&#13;", 5); out += 5; continue; }
+            if (!(leptris_escape_table[(unsigned char)c] & 1)) {
+                *out++ = c;
+                continue;
+            }
+            if (c == '&') { memcpy(out, "&amp;", 5); out += 5; }
+            else if (c == '<') { memcpy(out, "&lt;", 4); out += 4; }
+            else { memcpy(out, "&gt;", 4); out += 4; }
+        }
+        return out;
+    }
     /* Control characters escape as numeric references: attributes
      * escape \t \n \r (attribute-value normalization would eat
      * them); text escapes \r (newline translation). libxslt-
