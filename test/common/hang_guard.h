@@ -24,6 +24,7 @@
 #define LEPTRIS_TEST_HANG_GUARD_H
 
 #include <leptris.h>
+#include <leptris/error.h>   /* leptris_last_error / _position */
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <cstring>
