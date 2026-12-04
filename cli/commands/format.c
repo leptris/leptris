@@ -276,7 +276,9 @@ static cli_result_t format_execute(int argc, char** argv) {
     LeptrisStatus status;
     doc = leptris_parse_string(xml_content, xml_len, &status);
     if (!doc) {
-        cli_error("failed to parse XML: %s", opts->input_file);
+        /* The engine's diagnostic (message + position) IS the error —
+         * printed in the output format, verbosity-independent (#2291). */
+        cli_error_engine(opts->input_file, status, opts->format);
         result = CLI_ERROR_PARSE;
         goto cleanup;
     }

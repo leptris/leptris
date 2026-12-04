@@ -98,10 +98,19 @@ static cli_result_t xquery_run(int argc, char** argv) {
     cli_result_t rc = CLI_SUCCESS;
     LeptrisDocument doc = NULL;
     if (opts.source_file) {
-        doc = leptris_parse_file(opts.source_file, NULL);
+        LeptrisStatus src_status = LEPTRIS_OK;
+        doc = leptris_parse_file(opts.source_file, &src_status);
         if (!doc) {
-            cli_error("cannot parse source document: %s",
-                      opts.source_file);
+            /* An unreadable source is an I/O report; a parse failure
+             * carries the engine's diagnostic (#2291). */
+            if (src_status == LEPTRIS_ERROR_NOT_FOUND ||
+                src_status == LEPTRIS_ERROR_IO) {
+                cli_error("cannot read source document: %s",
+                          opts.source_file);
+            } else {
+                cli_error_engine(opts.source_file, src_status,
+                                 OUTPUT_FORMAT_TEXT);
+            }
             leptris_xquery_free(xq);
             return CLI_ERROR_PARSE;
         }

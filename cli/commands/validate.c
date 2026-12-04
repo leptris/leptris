@@ -10,30 +10,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 
-static LeptrisDocument read_doc(const char* path) {
-    FILE* fp = strcmp(path, "-") == 0 ? stdin : fopen(path, "rb");
-    if (!fp) return NULL;
-    char* buf = NULL;
-    size_t len = 0, cap = 0;
-    int c;
-    while ((c = fgetc(fp)) != EOF) {
-        if (len + 1 >= cap) {
-            cap = cap ? cap * 2 : 8192;
-            char* nb = (char*)realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                if (fp != stdin) fclose(fp);
-                return NULL;
-            }
-            buf = nb;
-        }
-        buf[len++] = (char)c;
+/* Load the instance document. NULL + LEPTRIS_ERROR_IO = the input could
+ * not be read (reported here, while errno still holds the open
+ * failure); NULL + any other status = a parse failure, whose engine
+ * diagnostic sits on the public error channel for the caller to report
+ * (#2291). */
+static LeptrisDocument read_doc(const char* path, LeptrisStatus* status) {
+    size_t len = 0;
+    char* buf = cli_read_file(path, &len);
+    if (!buf) {
+        cli_error("cannot read file: %s: %s", path, strerror(errno));
+        *status = LEPTRIS_ERROR_IO;
+        return NULL;
     }
-    if (fp != stdin) fclose(fp);
-    LeptrisStatus st = LEPTRIS_OK;
-    LeptrisDocument d =
-        buf ? leptris_parse_string(buf, len, &st) : NULL;
+    LeptrisDocument d = leptris_parse_string(buf, len, status);
     free(buf);
     return d;
 }
@@ -213,9 +205,15 @@ static cli_result_t validate_execute(int argc, char** argv) {
         cli_error("validate needs --dtd/--rng/--schematron/--xsd");
         return CLI_ERROR_ARGS;
     }
-    LeptrisDocument doc = read_doc(xml_path);
+    LeptrisStatus doc_status = LEPTRIS_OK;
+    LeptrisDocument doc = read_doc(xml_path, &doc_status);
     if (!doc) {
-        cli_error("cannot read or parse: %s", xml_path);
+        /* read_doc already reported an unreadable input; a parse
+         * failure carries the engine's diagnostic (#2291). Exit code
+         * unchanged: 3 for either, per the documented contract. */
+        if (doc_status != LEPTRIS_ERROR_IO) {
+            cli_error_engine(xml_path, doc_status, OUTPUT_FORMAT_TEXT);
+        }
         return CLI_ERROR_IO;
     }
     int invalid = 0;

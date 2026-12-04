@@ -23,13 +23,21 @@ typedef struct {
     const char* input;
 } xslt_options_t;
 
-static LeptrisDocument load_input(const char* input) {
+/* Load the input document (a path, or stdin for "-"/absent). NULL with
+ * *status NOT_FOUND / IO = the input could not be read; NULL with any
+ * other status = a parse failure, whose engine diagnostic sits on the
+ * public error channel for the caller to report (#2291). */
+static LeptrisDocument load_input(const char* input, LeptrisStatus* status) {
+    *status = LEPTRIS_OK;
     if (input && strcmp(input, "-") != 0)
-        return leptris_parse_file(input, NULL);
+        return leptris_parse_file(input, status);
     size_t len = 0;
     char* xml = cli_read_file("-", &len);
-    if (!xml) return NULL;
-    LeptrisDocument doc = leptris_parse_string(xml, len, NULL);
+    if (!xml) {
+        *status = LEPTRIS_ERROR_IO;
+        return NULL;
+    }
+    LeptrisDocument doc = leptris_parse_string(xml, len, status);
     free(xml);
     return doc;
 }
@@ -73,11 +81,19 @@ static cli_result_t xslt_run(int argc, char** argv) {
         return CLI_ERROR_PARSE;
     }
 
-    LeptrisDocument doc = load_input(opts.input);
+    LeptrisStatus input_status = LEPTRIS_OK;
+    LeptrisDocument doc = load_input(opts.input, &input_status);
     if (!doc) {
-        cli_error("cannot parse input document: %s: %s",
-                  opts.input ? opts.input : "(empty)",
-                  leptris_last_error());
+        /* Absent input means stdin: name it "-" like every other
+         * command. An unreadable input is an I/O report; a parse
+         * failure carries the engine's diagnostic (#2291). */
+        const char* name = opts.input ? opts.input : "-";
+        if (input_status == LEPTRIS_ERROR_NOT_FOUND ||
+            input_status == LEPTRIS_ERROR_IO) {
+            cli_error("cannot read input document: %s", name);
+        } else {
+            cli_error_engine(name, input_status, OUTPUT_FORMAT_TEXT);
+        }
         leptris_xslt_free(sheet);
         return CLI_ERROR_PARSE;
     }
