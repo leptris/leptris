@@ -2,48 +2,35 @@
 
 ## [1.9.459] - 2026-12-04
 
-### Added
+The correctness-and-every-row release: nine PRs in one wave — the beat-pugixml scoreboard flips, the schema/XPath conformance lane gains four fixes, and the billion-laughs denial-of-service class is closed.
 
-- engine diagnostics ride the error path in the output format (#2291) (cli)
+### Performance — every-row campaign (#2255, #2279)
 
-### Fixed
+- **The comparison law** (#2276): every pugixml benchmark parse now runs `parse_ws_pcdata` so both engines build the same tree. An unflagged comparison let pugixml drop whitespace-only nodes — a ~2x node handicap on indented documents, a tree-shape difference reported as parser cost. Written into `benchmarks/README.{md,adoc}` as the same-tree law.
+- **Text serialization: 1.65x behind → ~1.9x AHEAD** (#2274). The escape pre-scan was 81% of the row (a 2MB scalar byte loop before any SIMD ran); long spans now decide ctrl-vs-plain with one vector pass and bulk-copy.
+- **Attr-heavy parse: flipped** (#2286): 1.43-1.22x behind → **0.93-0.98x** (the fast loop owns its add-inline; register-resident per-element state). Whitespace parse −6% on top of the earlier −32%. Also fixed a real hang the users fixture exposed: an unguarded stop-class store through a NULL out-param on the PI/DOCTYPE path hit every document with an `<?xml …?>` declaration.
+- **set-attribute 2k: 1.10x behind → parity (0.99-1.005x)** (#2287). The attribute index went element-local — a pool-carved per-document directory of packed per-element tables, probe and insert in one cache line; small-N stays on the chain. 10 new contract specs caught a real bug mid-development; the ASAN and ILP32 gates caught two more before merge.
+- **Records parse 1.60x → 1.29-1.35x** (#2280): the element-open floor (lazy element-name hash, stale-guard close-tag strip, typed wiring, branchless colon probe). **Append 10k: parity** (#2273, plus contract pins and a harness codegen fix). **Users generation 1.89x → 1.50x** (#2288: close-tag fusion, one-pass short-text emitter; the parse half improved 2.27x → 1.55x via the waves above — tracked in #2279).
+- XSD validation stays **2.1x ahead of libxml2-xsd**; the text-heavy parse and XPath rows keep their wins.
 
-- the explicit detach is an in-scope undeclaration for descendants (#2294) (dom)
-- an explicit no-namespace detach survives later attachment (#2294) (serialize)
-- the close tag must match the open tag's QName - prefix included (#2282) (parse)
-- the short-string scan stops at the NUL; width-aware directory record pin - ASAN + ILP32 (mut)
-- documents carry a base/document URI (#2278) (xpath)
-- route every parse-failure branch through the engine diagnostic (#2291) (cli)
-- bound entity expansion - a limit error instead of a hang (#2281) (dtd)
-- CTA {test} evaluates on the isolated §3.12.4 copy for every chain; register fn:root (#2277) (xsd)
-- ws lane must not claim CR-leading runs - §2.11 collapse lives in the generic path (WhitespaceShape.CrlfRunsPreserved) (parse)
+### Correctness — schema & XPath
 
-### Performance
+- **CTA test-context isolation + fn:root** (#2277): the XSD 1.1 §3.12.4 data model is materialized for every test-carrying chain (the detached, parentless, childless copy of E) and `fn:root` is registered — `empty(..)`, `(. is root())`, `empty(following::*)` hold by construction. cta0017 flips; saxon CTA 100→101/113.
+- **Document base/document URIs** (#2278): `leptris_parse_file` records the resolved path; `base-uri()` resolves the xml:base chain, `document-uri()` returns it, `static-base-uri()` is the static context's base (the schema's URI inside XSD tests). cta0021 (valid/invalid by URI) and cta0024 adopt — **XSD 1.1 floor 2206 → 2211/2211** (CTA 130/130); XSD 1.0 held 1046/1056.
+- **Close tags must match the open QName** (#2282): `<a>t1</p:a>` is no longer accepted; strict reports the mismatch, recover matches libxml2 (stray-drop). Two XSD fixtures that were never well-formed were repaired; the measured ~2.5-4% cost on unprefixed names is documented (a faster variant measured no better and was dropped).
+- **XML namespace undeclaration survives detach** (#2294/#2295): `set_namespace(elem, "")` on a detached element now carries `xmlns=""` through attach (a persistent flag bit, 15 red-first pins) — a blank child can no longer silently join the parent's default namespace. The issue's literal repro proved consumer-side (lutaml-model's plan serializer); routed.
 
-- element-local attribute index + S9 word window on the insert path - set_attr_2k (mut)
-- scan-class reuse and inline position journal - pretty-ws-1MB (parse)
-- attr fast loop owns its add - fused name scan, register-resident per-element state (parse)
-- one-pass escape+copy for short text spans (#2279) (serialize)
-- one reservation per element close, inline walk accessors, no free(NULL) per frame (#2279) (serialize)
-- compact-mode text nodes emit from one reservation in the walker (#2279) (serialize)
-- the IL lane never stores the lazy-hash sentinel - 0 maps to 1 like every eager writer (parse)
-- colon-free names pay one 8-byte probe - the prefix-split byte loop is the minority path - catalog-5000 -1.4% (parse)
-- typed tree wiring - the child-side edge offset folds to a constant - catalog-5000 -2.4% (parse)
-- lazy element name hash - the open-tag FNV fold leaves the parse - catalog-5000 -4.6% (parse)
-- 16-byte SWAR '<' probe on the pristine text lane - catalog-5000 -4.8% (parse)
-- close-tag prefix strip rides the fused name scan - catalog-5000 -3.7% (parse)
-- bounded-census ceiling to 1MB, caps to 256K (#2255) (parse)
-- bounded-census lane rides to 512KB with capped bounds (#2255) (parse)
-- ws-text fast lane, arena sizing, gen-stamped dup table (#2255) (parse)
-- load-tune the doc-level attr index - set_attr_2k -14% (mut)
-- vector-decide ctrl-vs-plain on long text spans - serialize_text 3.1x (serialize)
-- the append-10k row drives the fused create_child face (bench)
+### Security
 
+- **Billion-laughs closed** (#2281): a single bounded walk with libxml2-aligned limits (nesting depth 20/40, 10 MB per node, amplification ≤ max(1 MB, 5×input)) — the three fixtures that hung forever now fail fast with a named error in ~1 s; the classic document that was silently mangled now errors instead. Opt-in `LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION`; hang-proof specs (fork + alarm) so the suite can never hang.
 
+### CLI & bindings
 
-### Fixed
+- **CLI surfaces the engine diagnostic** (#2291): every command prints `file:line:col: error: <message>` (JSON: a structured error object) from `leptris_last_error()` instead of a generic line.
+- **Ruby: the default parse takes the fast path** (#697): strict-first with recover fallback — well-formed input (the common case) parses on the native fast lane with an identical DOM (827-input, zero-divergence evidence; 13 recovered-tree pins); malformed input under `recover: true` recovers exactly as before. Ships as gem 1.9.459.0.
 
-- **Entity-expansion resource limits — the "billion laughs" hang** (#2281, SECURITY-CLASS; found by the leptris-ruby#697 agent). Three libxml2 `test/recurse/lol_*` fixtures (a 1.7 KB document requesting 130 MB of expansion) hung engine 1.9.458 indefinitely: `expand_entity_references → calculate_expanded_length` recursed through nested general entities with no bound, re-walking every nesting level twice, and silently left references literal past depth 10. The expansion is now ONE bounded walk charging a per-parse budget carried on the DTD, with libxml2's non-`XML_PARSE_HUGE` defaults: nesting depth 20; one expanded text node or attribute value ≤ 10,000,000 bytes (`XML_MAX_TEXT_LENGTH`); output + 20 bytes per reference ≤ max(1,000,000 bytes, 5 × input) (`XML_PARSER_ALLOWED_EXPANSION` / `XML_MAX_AMPLIFICATION_DEFAULT` / `XML_ENT_FIXED_COST` — the fixed cost is the reference-count bound: 50,000 references for any input under 200 KB). A breach fails the parse (`LEPTRIS_ERROR_PARSE`, "entity expansion limit exceeded: <limit>", position reported) — never a partial tree, not even under `LEPTRIS_PARSE_RECOVER`; predefined entities never count. New opt-in `LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION` (128) lifts the size limits and raises the depth cap to 40. Specs (`test_entity_limits`) run every over-limit parse in a forked child under `alarm()` so a regression fails as "did not terminate" instead of hanging ctest; fixtures are the vendored libxml2 recurse files. Side effects of the rewrite: empty entities now expand to "" instead of failing to the raw text, and 11–20-level nesting expands correctly instead of being mangled.
+Floors: **XSD 1.1 = 2211/2211 (100%)**, XSD 1.0 = 1046/1056, XPath 438/438, libxslt 205/205, full suite 2858 green. The bindings ride in lockstep (gem 1.9.459.0, PyPI 1.9.459.0, npm 0.1.96).
+
 
 ## [1.9.458] - 2026-12-01
 
