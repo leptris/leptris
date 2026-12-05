@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.9.462] - 2026-12-05
+
+### Performance
+
+- pin the parse hot path's function starts — the attr-heavy row no longer rides the link layout (#2306) (parse)
+
+
+
 ## [1.9.461] - 2026-12-05
 
 The QName release: one split rule for every name on both parse lanes, every parse failure named and positioned, a per-evaluation XPath leak closed — and the users row takes another step toward pugixml.
