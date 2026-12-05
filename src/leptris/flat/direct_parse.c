@@ -656,6 +656,18 @@ static LEPTRIS_ALWAYS_INLINE int dp_pos_record(struct leptris_document* doc,
     return leptris_elem_pos_record(doc, elem, start_tag_end, element_end);
 }
 
+/* #2279 wave 3: the close-tag journal fill, inline for the same reason
+ * as dp_pos_record — one real call per close tag (10,000 on the users
+ * shape) for a bounds check and one store was ~2% of that parse. Same
+ * entry bytes, same silent out-of-range contract as the shared
+ * leptris_elem_pos_close_at. */
+static LEPTRIS_ALWAYS_INLINE void dp_pos_close_at(
+    struct leptris_document* doc, int slot, uint32_t element_end) {
+    if (DP_LIKELY(slot >= 0 && (size_t)slot < doc->elem_pos_count)) {
+        doc->elem_pos[slot].element_end = element_end;
+    }
+}
+
 /* Typed wire (#2255 catalog row): every classic-lane call site knows
  * its child's static type, so the parent-edge offset and the
  * element-ness are compile-time constants there — the child-side
@@ -663,18 +675,23 @@ static LEPTRIS_ALWAYS_INLINE int dp_pos_record(struct leptris_document* doc,
  * path. Only the PREVIOUS sibling's type is dynamic (text or element
  * alternating in mixed content), so that one table lookup stays.
  * par_off == (size_t)-1 means "no parent edge" (a type outside the
- * six edge-bearing kinds; the dynamic wrapper maps it). */
-static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(DParser* p,
-                                                LeptrisElement parent,
-                                                LeptrisNode* child,
-                                                size_t par_off,
-                                                int is_elem) {
+ * six edge-bearing kinds; the dynamic wrapper maps it).
+ *
+ * #2279 wave 3: the tail slot arrives as a pointer (the wrappers index
+ * it with p->depth once) and the three node pointers are
+ * restrict-qualified — distinct objects by construction (child, its
+ * parent, its previous sibling) — so the edge stores cannot alias the
+ * stack-resident DParser in the compiler's eyes and the main loop's
+ * state survives them in registers. */
+static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(
+    LeptrisNode** last_slot, LeptrisElement LEPTRIS_RESTRICT parent,
+    LeptrisNode* LEPTRIS_RESTRICT child, size_t par_off, int is_elem) {
     if (par_off != (size_t)-1) {
         int32_t* par_field = (int32_t*)((char*)child + par_off);
         *par_field = leptris_compact_int32_encode_inline(
             child, parent, par_field);
     }
-    LeptrisNode* prev_last = p->last_child_stack[p->depth - 1];
+    LeptrisNode* LEPTRIS_RESTRICT prev_last = *last_slot;
     if (prev_last) {
         unsigned pi = dp_edge_idx((unsigned)prev_last->type);
         if (pi < 6) {
@@ -690,7 +707,7 @@ static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(DParser* p,
         parent->first_child_off = leptris_compact_int32_encode_inline(
             parent, child, &parent->first_child_off);
     }
-    p->last_child_stack[p->depth - 1] = child;
+    *last_slot = child;
     if (is_elem) parent->child_count++;
 }
 
@@ -704,7 +721,7 @@ static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(DParser* p,
 static inline void dp_wire_child(DParser* p, LeptrisElement parent,
                                   LeptrisNode* child) {
     unsigned ti = dp_edge_idx((unsigned)child->type);
-    dp_wire_typed(p, parent, child,
+    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child,
                   ti < 6 ? dp_par_off[ti] : (size_t)-1,
                   ti == 0);
 }
@@ -713,20 +730,23 @@ static inline void dp_wire_child(DParser* p, LeptrisElement parent,
 static LEPTRIS_ALWAYS_INLINE void dp_wire_elem(DParser* p,
                                                LeptrisElement parent,
                                                LeptrisElement child) {
-    dp_wire_typed(p, parent, (LeptrisNode*)child,
+    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent,
+                  (LeptrisNode*)child,
                   offsetof(struct leptris_element, parent_off), 1);
 }
 static LEPTRIS_ALWAYS_INLINE void dp_wire_text(DParser* p,
                                                LeptrisElement parent,
                                                LeptrisTextNode* child) {
-    dp_wire_typed(p, parent, (LeptrisNode*)child,
+    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent,
+                  (LeptrisNode*)child,
                   offsetof(LeptrisTextNode, parent_off), 0);
 }
 static LEPTRIS_ALWAYS_INLINE void dp_wire_cpi(DParser* p,
                                               LeptrisElement parent,
                                               LeptrisNode* child,
                                               size_t par_off) {
-    dp_wire_typed(p, parent, child, par_off, 0);
+    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child,
+                  par_off, 0);
 }
 
 /* Append a node to the document-child chain (issue #580). The first
@@ -2069,28 +2089,15 @@ static inline void* dp_cpi_carve(DParser* p, int node_type) {
     return n;
 }
 
-static inline LeptrisTextNode* dp_text_create(DParser* p,
-                                             const char* content,
-                                             size_t content_len) {
-    /* content_len is uint32 on the node (#1285 slice 4): a single
-     * text run is capped at 4 GB. */
-    if (content_len > 0xFFFFFFFFu) return NULL;
-    LeptrisTextNode* tn = p->text_cursor;
-    if (DP_UNLIKELY(tn >= p->text_end)) {
-        /* The lt_count bound under-counts when comments/PIs/CDATA
-         * interleave with text (each can split a run, adding one).
-         * Grow by arena chunks instead of falling to the out-of-line
-         * pool path per node — one bump per 128 nodes. */
-        tn = (LeptrisTextNode*)leptris_pool_alloc(
-            p->pool, 128 * sizeof(LeptrisTextNode));
-        if (!tn) {
-            return leptris_text_create_borrowed(content, content_len,
-                                               p->pool, p->doc);
-        }
-        p->text_end = tn + 128;
-        /* cursor == tn: carve below */
-    }
-    p->text_cursor = tn + 1;
+/* #2279 wave 3: the carve's node fill, shared by the inline fast path
+ * and the out-of-line grow tail. `tn` is restrict-qualified: every
+ * store below lands in the fresh node, so the compiler may keep the
+ * loop's parser state in registers across them (without the qualifier
+ * each store through an unknown pool pointer can alias the stack-
+ * resident DParser, forcing a reload of pos/end/depth per node). */
+static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_fill(
+    DParser* p, LeptrisTextNode* LEPTRIS_RESTRICT tn, const char* content,
+    size_t content_len) {
     tn->base.type = LEPTRIS_NODE_TYPE_TEXT;
     tn->base.frozen = 1;   /* parse-created: set here, not after */
     tn->base.version = 0;
@@ -2122,6 +2129,56 @@ static inline LeptrisTextNode* dp_text_create(DParser* p,
                                                          &tn->owner_doc_off,
                                                          p->doc)
                : 0;
+    return tn;
+}
+
+/* The carve's grow tail (#2279 wave 3: out of line, so the per-node
+ * fast path is a straight-line inline and the DParser pointer escapes
+ * through it only on the chunk refill). */
+static LEPTRIS_NOINLINE LeptrisTextNode* dp_text_create_grow(
+    DParser* p, const char* content, size_t content_len) {
+    /* The lt_count bound under-counts when comments/PIs/CDATA
+     * interleave with text (each can split a run, adding one).
+     * Grow by arena chunks instead of falling to the out-of-line
+     * pool path per node — one bump per 128 nodes. */
+    LeptrisTextNode* tn = (LeptrisTextNode*)leptris_pool_alloc(
+        p->pool, 128 * sizeof(LeptrisTextNode));
+    if (!tn) {
+        /* The borrowed fallback leaves frozen = 0 (API contract); the
+         * parse-created stamp moves here so the hot sites need no
+         * test of their own (#2279 wave 3). */
+        LeptrisTextNode* b = leptris_text_create_borrowed(
+            content, content_len, p->pool, p->doc);
+        if (b) b->base.frozen = 1;
+        return b;
+    }
+    p->text_end = tn + 128;
+    p->text_cursor = tn + 1;
+    return dp_text_fill(p, tn, content, content_len);
+}
+
+static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_create(
+    DParser* p, const char* content, size_t content_len) {
+    /* content_len is uint32 on the node (#1285 slice 4): a single
+     * text run is capped at 4 GB. */
+    if (content_len > 0xFFFFFFFFu) return NULL;
+    LeptrisTextNode* tn = p->text_cursor;
+    if (DP_UNLIKELY(tn >= p->text_end)) {
+        return dp_text_create_grow(p, content, content_len);
+    }
+    p->text_cursor = tn + 1;
+    return dp_text_fill(p, tn, content, content_len);
+}
+
+/* #2279 wave 3: the pool-owned mint for the entity/CR paths, with the
+ * parse-created frozen stamp inside — leptris_text_create is the API
+ * mint (frozen = 0), and every parse site that used it re-stamped the
+ * node after a test of its own. */
+static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_create_pool(
+    DParser* p, const char* content, size_t content_len) {
+    LeptrisTextNode* tn = leptris_text_create(content, content_len,
+                                              p->pool, p->doc);
+    if (tn) tn->base.frozen = 1;
     return tn;
 }
 
@@ -2589,6 +2646,13 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
      * from the stack-resident parser for every element. */
     const int ho_pos_record =
         p.line_offsets_ok && !(p.skip_flags & LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS);
+    /* #2279 wave 3: two more per-node reads leave the loop body — the
+     * thread-local depth limit (one TLS load per open tag) and the
+     * slack verdict (a DParser field per probe site); neither changes
+     * during a parse. */
+    const int ho_max_depth =
+        g_leptris_max_depth > 0 ? g_leptris_max_depth : DP_MAX_DEPTH;
+    const int ho_probe_slack = p.probe_slack;
 #define P_LINE_OFFSETS_OK line_offsets_ok
     (void)ho_drop_ws_text; (void)ho_keep_entity_refs; (void)ho_recover;
     while (p.pos < p.end) {
@@ -2681,7 +2745,9 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                     if (!wtn) goto generic_text;
                     wtn->base.line = ho_line_offsets_ok
                         ? (uint32_t)(text_start - p.buf) + 1u : 0u;
-                    if (!wtn->base.frozen) wtn->base.frozen = 1;
+                    /* frozen is the carve's own store (dp_text_fill;
+                     * the grow tail stamps the borrowed fallback) — the
+                     * per-node test-and-store is gone (#2279 wave 3). */
                     dp_wire_text(&p, p.open_stack[p.depth - 1],
                                    wtn);
                     p.pos = q;
@@ -2722,13 +2788,13 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                  * 16-byte read safe for any p.pos < p.end (NUL is not
                  * '<'); probe_slack states that contract. */
                 t_off = -1;
-                if (p.probe_slack) t_off = dp_find_lt16(p.pos);
+                if (ho_probe_slack) t_off = dp_find_lt16(p.pos);
                 if (t_off < 0) {
                     t_off = leptris_text_scan_run_pristine(
                         p.pos, (size_t)(p.end - p.pos), '<',
                         &saw_amp, &saw_cr);
                 }
-            } else if (doc_no_amp && p.probe_slack) {
+            } else if (doc_no_amp && ho_probe_slack) {
                 /* #2279 wave 3: amp-free documents answer short CONTENT
                  * runs inline (dp_text_probe16); only runs that reach
                  * past the 16-byte window, or carry a CR, pay the
@@ -2916,20 +2982,23 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                     goto fail;
                 }
                 if (expanded) {
-                    tn = leptris_text_create(expanded, strlen(expanded), pool, p.doc);
+                    tn = dp_text_create_pool(&p, expanded, strlen(expanded));
                 } else if (collapsed) {
-                    tn = leptris_text_create(collapsed, clen, pool, p.doc);
+                    tn = dp_text_create_pool(&p, collapsed, clen);
                 } else {
                     tn = dp_text_create(&p, text_start, tlen);
                 }
             } else if (collapsed) {
-                tn = leptris_text_create(collapsed, clen, pool, p.doc);
+                tn = dp_text_create_pool(&p, collapsed, clen);
             } else {
                 tn = dp_text_create(&p, text_start, tlen);
             }
             if (!tn) goto fail;
             tn->base.line = text_off;
-            if (!tn->base.frozen) tn->base.frozen = 1;
+            /* frozen: every producer above stamps its own node (the
+             * carve in dp_text_fill, the pool mint in
+             * dp_text_create_pool) — the per-node test is gone (#2279
+             * wave 3). */
             dp_wire_text(&p, p.open_stack[p.depth - 1], tn);
             continue;
         }
@@ -3011,7 +3080,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             size_t name_len = (size_t)(p.pos - name_start);
             size_t name_prefix_len = 0;
             const int name_prefixed = dp_qname_split(
-                name_start, name_len, &name_prefix_len, p.probe_slack);
+                name_start, name_len, &name_prefix_len, ho_probe_slack);
 
             /* No-attribute fast-out (Track D, text-shape profile
              * 2026-11-11: dp_parse_attrs was 5% of a ZERO-attr
@@ -3090,10 +3159,9 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             if (!self_closing) {
                 /* Respect custom depth limit (g_leptris_max_depth)
                  * when set by the caller; fall back to the
-                 * compile-time default otherwise. */
-                int max_depth = g_leptris_max_depth > 0
-                    ? g_leptris_max_depth : DP_MAX_DEPTH;
-                if (p.depth >= max_depth) goto fail;
+                 * compile-time default otherwise — read once per
+                 * parse (ho_max_depth), not once per open tag. */
+                if (p.depth >= ho_max_depth) goto fail;
                 p.open_stack[p.depth++] = elem;
                 /* Initialize last_child_stack for the new depth. */
                 p.last_child_stack[p.depth - 1] = NULL;
@@ -3144,7 +3212,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * (<a:b:c></a:b:c>) compared prefix "a:b" against "a" and
              * failed as a mismatch. */
             if (dp_qname_split(close_start, close_len, &close_prefix_len,
-                               p.probe_slack)) {
+                               ho_probe_slack)) {
                 close_local = close_start + close_prefix_len + 1;
                 close_local_len = close_len - close_prefix_len - 1;
             }
@@ -3167,7 +3235,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * the whole fast path on probe_slack cost inplace
              * parsing a memcmp per element). */
             if (close_local_len <= 8 &&
-                (p.probe_slack ||
+                (ho_probe_slack ||
                  close_local + 8 <= p.end + 1)) {
                 /* The mask follows MEMORY order: memcpy fills the low
                  * bytes on little-endian and the high bytes on
@@ -3257,7 +3325,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                                 elem_name(ce),
                                 (int)close_local_len, close_local);
                             if (ho_line_offsets_ok) {
-                                leptris_elem_pos_close_at(
+                                dp_pos_close_at(
                                     p.doc,
                                     p.pos_slot_stack[p.depth - 1],
                                     (uint32_t)(p.pos - p.buf));
@@ -3283,7 +3351,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                  * place — no hash probe, and the recorded start offset
                  * survives verbatim. open_stack[p.depth-1] is `open`;
                  * its slot sits at the same depth. */
-                leptris_elem_pos_close_at(
+                dp_pos_close_at(
                     p.doc, p.pos_slot_stack[p.depth - 1],
                     (uint32_t)(p.pos - p.buf));
             }
@@ -3514,7 +3582,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                 "Element %s still open at end of document",
                 elem_name(ce));
             if (ho_line_offsets_ok) {
-                leptris_elem_pos_close_at(
+                dp_pos_close_at(
                     p.doc, p.pos_slot_stack[p.depth - 1],
                     (uint32_t)(p.pos - p.buf));
             }

@@ -130,6 +130,21 @@ static __inline uint64_t leptris_port_bswap64(uint64_t w) {
 #  define LEPTRIS_ALWAYS_INLINE inline
 #endif
 
+/* ---- restrict-qualified pointer locals --------------------------------- */
+/* LEPTRIS_RESTRICT qualifies a POINTER DECLARATION (`T* LEPTRIS_RESTRICT
+ * p`): every access to the object it designates in its scope goes
+ * through pointers based on it, so stores through it cannot touch any
+ * other live object — the compiler may keep unrelated locals and
+ * struct fields in registers across those stores. Every C99 compiler
+ * spells it __restrict (MSVC too); elsewhere it degrades to nothing. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#  define LEPTRIS_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#  define LEPTRIS_RESTRICT __restrict
+#else
+#  define LEPTRIS_RESTRICT
+#endif
+
 /* ---- Unaligned-load safety -------------------------------------------- */
 /* LEPTRIS_UNALIGNED_OK is set on platforms where unaligned loads of
  * 32-bit values are safe and cheap (x86, ARM64, most 64-bit targets).
