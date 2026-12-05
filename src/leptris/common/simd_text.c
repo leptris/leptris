@@ -51,9 +51,14 @@ static ptrdiff_t find3_scalar(const char* s, size_t len,
 
 /* Scalar UTF-8 DFA — the always-available fallback (and the oracle
  * the SIMD cores are pinned against). Moved from the parser's
- * dp_utf8_valid (#1842 A5). */
-int leptris_utf8_valid_scalar(const char* s_, size_t len) {
-    const unsigned char* p = (const unsigned char*)s_;
+ * dp_utf8_valid (#1842 A5). The core reports WHERE: the byte offset
+ * of the lead byte of the first malformed sequence, or (size_t)-1
+ * when the whole run is valid (#2293 — the reject's diagnostic needs
+ * the offset; the verdict wrappers below keep the accept/reject
+ * contract the cores and the specs pin). */
+#define LEPTRIS_UTF8_BAD_OFFSET_NONE ((size_t)-1)
+
+static size_t utf8_bad_offset(const unsigned char* p, size_t len) {
     size_t i = 0;
     /* ASCII fast path: 8 bytes per iteration. The DFA below runs
      * only when a high byte is present; ordinary documents pay one
@@ -85,16 +90,32 @@ int leptris_utf8_valid_scalar(const char* s_, size_t len) {
             if (c == 0xF0) lo = 0x90;
             else if (c == 0xF4) hi = 0x8F;
         } else {
-            return 0;
+            return i;   /* stray continuation, overlong lead, > U+10FFFF */
         }
-        if (len - i <= n) return 0;
-        if (p[i + 1] < lo || p[i + 1] > hi) return 0;
+        /* A truncated tail: the lead byte is where the sequence broke. */
+        if (len - i <= n) return i;
+        if (p[i + 1] < lo || p[i + 1] > hi) return i;
         for (size_t k = 2; k <= n; k++) {
-            if (p[i + k] < 0x80 || p[i + k] > 0xBF) return 0;
+            if (p[i + k] < 0x80 || p[i + k] > 0xBF) return i;
         }
         i += n + 1;
     }
-    return 1;
+    return LEPTRIS_UTF8_BAD_OFFSET_NONE;
+}
+
+int leptris_utf8_valid_scalar(const char* s_, size_t len) {
+    return utf8_bad_offset((const unsigned char*)s_, len) ==
+           LEPTRIS_UTF8_BAD_OFFSET_NONE;
+}
+
+/* #2293: the offset of the first malformed UTF-8 sequence — the
+ * scalar oracle's answer, for the diagnostic of a reject any core
+ * issued. (size_t)-1 when the run validates (a caller that reaches
+ * this only after a reject treats that as "offset unknown"). Cold by
+ * construction: it runs once per FAILED parse, never on the happy
+ * path. */
+size_t leptris_utf8_invalid_offset(const char* s, size_t len) {
+    return utf8_bad_offset((const unsigned char*)s, len);
 }
 
 /* #2132 scalar census anchor: copy + the three ANY-flags. Same

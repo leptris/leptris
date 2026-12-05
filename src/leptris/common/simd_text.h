@@ -78,6 +78,13 @@ int leptris_utf8_valid(const char* s, size_t len);
  * the shared tail anchor for the ISA cores. */
 int leptris_utf8_valid_scalar(const char* s, size_t len);
 
+/* leptris#2293: byte offset of the lead byte of the first malformed
+ * UTF-8 sequence in [s, s+len), or (size_t)-1 when the run is valid.
+ * The scalar oracle's answer, for the diagnostic of a reject any core
+ * issued (the validators themselves are accept/reject only). Cold by
+ * construction: call it only AFTER a validator rejected the input. */
+size_t leptris_utf8_invalid_offset(const char* s, size_t len);
+
 /* Copy [src, src+len) to dst while reporting the parse census flags
  * (#2132): any byte >= 0x80, any '&', and any control byte (< 0x20 —
  * a deliberate superset of tab/LF/CR; valid XML carries no other

@@ -2059,6 +2059,10 @@ static inline LeptrisTextNode* dp_text_create_norm(DParser* p,
  * lane's fused-census gate runs inside the internal. */
 static int dp_declares_non_utf8(const char* s, size_t len);
 static int dp_utf8_valid(const char* s, size_t len);
+/* #2293: the reject's diagnostic (defined with the encoding helpers
+ * below the internal). */
+static struct leptris_document* dp_fail_invalid_utf8(const char* s,
+                                                     size_t len);
 
 static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                                                       unsigned skip_flags,
@@ -2250,14 +2254,15 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
          * rides the verdict (same contract as the entry gate: a
          * declared non-UTF-8 encoding is exempt — leptris-ruby#514 —
          * and RECOVER keeps the #1660 best-effort contract by
-         * skipping the fatal check entirely). Silent NULL: the entry
-         * gate never set an error either. */
+         * skipping the fatal check entirely). #2293: the reject is
+         * no longer silent — it names the malformed sequence and its
+         * byte exactly as the entry gate does. */
         leptris_copy_census(scratch, buf, len, &census_saw_high,
                             &census_amp, &census_valws);
         if (!recover && !dp_declares_non_utf8(buf, len) &&
             census_saw_high && !dp_utf8_valid(buf, len)) {
             leptris_pool_destroy(pool);
-            return NULL;
+            return dp_fail_invalid_utf8(buf, len);
         }
         has_copy_sources = (census_amp != 0 || census_valws != 0);
         pristine_text = (census_amp == 0 && census_valws == 0);
@@ -3460,27 +3465,14 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
 fail:
     /* TODO.concurrency/01: record the failure position in the
      * thread-local slot so bindings can read leptris_last_error()
-     * when leptris_parse_string returns NULL. */
-    {
-        char msg[256];
-        long off = (long)(p.pos ? p.pos - p.buf : 0);
-        if (p.strict_fail_msg[0]) {
-            snprintf(msg, sizeof(msg),
-                     "XML parse error at byte %ld: %s",
-                     off, p.strict_fail_msg);
-        } else {
-            snprintf(msg, sizeof(msg),
-                     "XML parse error at byte %ld: malformed input", off);
-        }
-        leptris_set_error(LEPTRIS_ERROR_PARSE_FAILED, msg);
-        /* 1-based line/column of the failure (issue #510). */
-        int line = 1, column = 1;
-        for (const char* q = p.buf; q < p.pos; q++) {
-            if (*q == '\n') { line++; column = 1; }
-            else column++;
-        }
-        leptris_set_error_position(line, column);
-    }
+     * when leptris_parse_string returns NULL. One composer for the
+     * scan failures and the entry-lane gates (#2293): the reason
+     * through leptris_set_error, the 1-based line/column of the byte
+     * through leptris_set_error_position (issue #510). */
+    leptris_set_parse_error_at(p.buf, (size_t)(p.end - p.buf),
+                               p.pos ? (size_t)(p.pos - p.buf) : 0u,
+                               p.strict_fail_msg[0] ? p.strict_fail_msg
+                                                    : "malformed input");
     {
         /* Cached env lookup — getenv is a linear environ scan, too
          * costly to repeat on every parse. Benign init race. */
@@ -4552,6 +4544,37 @@ static int dp_input_encoding_ok(const char* s, size_t len) {
     return dp_declares_non_utf8(s, len) || dp_utf8_valid(s, len);
 }
 
+/* ---- leptris#2293: entry-lane failures owe the error channel ---------
+ *
+ * The gates below return NULL BEFORE a DParser exists, so they cannot
+ * ride the fail label — and they returned with the channel EMPTY:
+ * leptris_parse_string reported LEPTRIS_ERROR_PARSE while
+ * leptris_last_error() yielded nothing and no position (the #2292 CLI
+ * work had to fall back to the bare status string for exactly these
+ * paths). Same contract as the fail label, through the one composer:
+ * "XML parse error at byte N: <reason>" + the 1-based line/column of
+ * that byte. */
+
+/* The len == 0 / NULL gate of every entry. */
+static struct leptris_document* dp_fail_empty(void) {
+    leptris_set_parse_error_at(NULL, 0, 0, "input is empty");
+    return NULL;
+}
+
+/* The invalid-UTF-8 reject (the entry gates and the bounded lane's
+ * fused-census gate). The verdict came from the SIMD validator, which
+ * is accept/reject only — the offset of the malformed sequence comes
+ * from the scalar oracle's cold companion, once per FAILED parse. */
+static struct leptris_document* dp_fail_invalid_utf8(const char* s,
+                                                     size_t len) {
+    size_t off = leptris_utf8_invalid_offset(s, len);
+    /* The cores' verdicts are pinned identical to the oracle's; should
+     * they ever part, the offset is simply unknown, never garbage. */
+    if (off == (size_t)-1) off = 0;
+    leptris_set_parse_error_at(s, len, off, "invalid UTF-8 byte sequence");
+    return NULL;
+}
+
 /* Public: copy the input then parse (standard path).
  *
  * The copy and the arena-sizing pre-scan are ONE fused SIMD pass
@@ -4598,7 +4621,7 @@ static LEPTRIS_ALWAYS_INLINE void dp_bounded_lane_bounds(
 }
 
 struct leptris_document* direct_parse(const char* xml, size_t len) {
-    if (!xml || len == 0) return NULL;
+    if (!xml || len == 0) return dp_fail_empty();
     if (len <= DP_CENSUS_COPY_MAX_LEN && !dp_il_eligible(len)) {
         /* Bounds: lt ≤ len/3 (+margin) — a legal element costs ≥ 4
          * bytes (`<a/>`), RECOVER fragments ≥ 3; quotes ≤ len (each
@@ -4623,7 +4646,7 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
      * Only UNDECLARED high-byte input must prove valid UTF-8. */
     if (!dp_declares_non_utf8(xml, len) && saw_high &&
         !dp_utf8_valid(xml, len))
-        return NULL;
+        return dp_fail_invalid_utf8(xml, len);
     {
         struct leptris_document* d = dp_il_try(xml, len, 0, 0, 0);
         if (d) return d;
@@ -4636,7 +4659,7 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
 /* Public flagged entry (LEPTRIS_PARSE_DROP_WS_TEXT et al.). */
 struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                            unsigned parse_flags) {
-    if (!xml || len == 0) return NULL;
+    if (!xml || len == 0) return dp_fail_empty();
     /* #2132 bounded-census lane (see direct_parse): keep_ent/dtdattr
      * docs bail dp_il_try, so they are fast-lane eligible; RECOVER is
      * too (the lane's internal gate honors it). */
@@ -4674,7 +4697,7 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
     if (!(parse_flags & LEPTRIS_PARSE_RECOVER) &&
         !dp_declares_non_utf8(xml, len) && saw_high &&
         !dp_utf8_valid(xml, len)) {
-        return NULL;
+        return dp_fail_invalid_utf8(xml, len);
     }
     /* The interleaved lane has no recovery support (#1660) — RECOVER
      * parses take the default lane. */
@@ -4707,7 +4730,7 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
 
 /* Public: parse a caller-owned writable buffer without copying. */
 struct leptris_document* direct_parse_inplace(char* buf, size_t len) {
-    if (!buf || len == 0) return NULL;
+    if (!buf || len == 0) return dp_fail_empty();
     size_t lt_count, dq_count, sq_count;
     int saw_high = 0;
     size_t amp_count, valws_count;
@@ -4717,7 +4740,7 @@ struct leptris_document* direct_parse_inplace(char* buf, size_t len) {
     /* Declared non-UTF-8 is exempt (see direct_parse). */
     if (!dp_declares_non_utf8(buf, len) && saw_high &&
         !dp_utf8_valid(buf, len))
-        return NULL;
+        return dp_fail_invalid_utf8(buf, len);
     /* No sentinel write past len: the caller owns exactly `len`
      * writable bytes (the header contract promises NULL terminators
      * INSIDE the buffer; an exactly-sized caller trips ASAN, and

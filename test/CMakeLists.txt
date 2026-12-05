@@ -118,6 +118,10 @@ endif()
 target_compile_definitions(test_sch_corpus PRIVATE
     LEPTRIS_SCH_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/sch/conformance-cases")
 leptris_add_test(test_parser     parser/test_parser.cpp)
+# leptris#2293: every LEPTRIS_ERROR_PARSE is paired with a populated
+# error channel (message + position) — the empty-input, invalid-UTF-8
+# and NUL-byte entry paths that used to fail silent.
+leptris_add_test(test_error_channel parser/test_error_channel.cpp)
 leptris_add_test(test_large_docs parser/test_large_documents.cpp)
 leptris_add_test(test_encoding   parser/test_encoding.cpp)
 leptris_add_test(test_utf8_simd  parser/test_utf8_simd.cpp)

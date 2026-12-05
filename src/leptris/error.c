@@ -87,6 +87,29 @@ void leptris_set_parse_error_position(int line, int column) {
     leptris_set_error(LEPTRIS_ERROR_PARSE_FAILED, msg);
 }
 
+/* leptris#2293: a parse failure located by BYTE OFFSET — the fail-label
+ * shape (direct_parse.c) for the entry lanes that have no DParser yet:
+ * "XML parse error at byte N: <reason>" through leptris_set_error, plus
+ * the 1-based line/column of that byte through leptris_set_error_position
+ * (issue #510; counted over [buf, buf + min(off, len))). A non-OK
+ * LeptrisStatus must be paired with a populated channel (the TODO 98
+ * law): the empty-input, invalid-UTF-8 and NUL-byte gates used to return
+ * with nothing recorded, and leptris_last_error() yielded NULL. */
+void leptris_set_parse_error_at(const char* buf, size_t len, size_t off,
+                                const char* reason) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "XML parse error at byte %zu: %s",
+             off, reason ? reason : "malformed input");
+    leptris_set_error(LEPTRIS_ERROR_PARSE_FAILED, msg);
+    int line = 1, column = 1;
+    size_t stop = (off < len) ? off : len;
+    for (size_t i = 0; buf && i < stop; i++) {
+        if (buf[i] == '\n') { line++; column = 1; }
+        else column++;
+    }
+    leptris_set_error_position(line, column);
+}
+
 /**
  * Extract context snippet (stub)
  */
