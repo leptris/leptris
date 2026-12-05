@@ -1570,6 +1570,46 @@ TEST(XPathResults, NameFunctionsFollowTheParserQnameSplit) {
     leptris_document_free(doc);
 }
 
+/* leptris#2303: namespace-uri() of an ATTRIBUTE node resolves the
+ * attribute's prefix through its owner's in-scope declarations — the
+ * same answer leptris_attribute_namespace_uri gives. The attribute
+ * axis builds its nodes without a URI (a per-node resolution would tax
+ * every @-step; the VM's axis stores NULL outright), so the function
+ * answered "" for every attribute, declared or not. */
+TEST(XPathResults, NamespaceUriResolvesAttributePrefixes) {
+    const char xml[] =
+        "<r xmlns:e='urn:e' xmlns:a='urn:a' e:f='1' a:b:c='2' plain='3'"
+        " xml:lang='en'><c g:h='4' xmlns:g='urn:g'/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(st, LEPTRIS_OK);
+
+    auto expect = [&](const char* expr, const char* want) {
+        LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, expr);
+        ASSERT_NE(r, (LeptrisXPathResult)0) << expr;
+        char* s = leptris_xpath_result_string(r);
+        ASSERT_NE(s, nullptr) << expr;
+        EXPECT_STREQ(s, want) << expr;
+        leptris_free_string(s);
+        leptris_xpath_result_free(r);
+    };
+    expect("namespace-uri(/r/@e:f)", "urn:e");
+    expect("namespace-uri(//@g:h)", "urn:g");
+    /* The prefix is the first-colon one, like every other split. (A
+     * multi-colon name cannot be spelled as an XPath name test — its
+     * QName is NCName:NCName — so it goes through name().) */
+    expect("namespace-uri(/r/@*[name()='a:b:c'])", "urn:a");
+    /* No prefix: no namespace. xml is prebound. */
+    expect("namespace-uri(/r/@plain)", "");
+    expect("namespace-uri(/r/@xml:lang)",
+           "http://www.w3.org/XML/1998/namespace");
+    /* The element answer is unchanged. */
+    expect("namespace-uri(/*)", "");
+
+    leptris_document_free(doc);
+}
+
 TEST(XPathResults, TextNodeTestAsExpression) {
     /* Regression: bare text()/node() in expression position was
      * parsed as an unknown FUNCTION call, so a[text()] and
