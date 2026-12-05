@@ -2,10 +2,19 @@
 
 ## [1.9.462] - 2026-12-05
 
+The code-placement release: the parse hot path's function starts are pinned, the Performance Gate compares again, every engine pull request carries a same-runner A/B against main, and the PGO attach job runs on a release train.
+
 ### Performance
 
-- pin the parse hot path's function starts — the attr-heavy row no longer rides the link layout (#2306) (parse)
+- **The parse hot path no longer rides the link layout** (#2306). The functions on the parse hot path — the direct parse loop, the attribute scan, the interleaved lane and the two pool entry points — start on a 64-byte boundary in every build. Before, an attr-heavy parse's number was decided partly by where the link happened to place them: two builds with instruction-identical parse code measured 417 µs and 377 µs on `dom_parse_attr-heavy-5k`, because an edit in any unrelated translation unit moved every function's start address. With the pin, two trees that differ by every other edit measure the same. No instruction changes; a spec fails if a pinned entry point is off its boundary. The comparison rules that follow are in `benchmarks/README.{md,adoc}` as the Layout Law.
 
+### CI
+
+- **The Performance Gate compares again** (#2307). `benchmarks/baseline.json` had been empty since 2026-10-21, so every run recorded into a throwaway checkout and exited green. The baseline is seeded, an empty baseline is a failure, and an update persists as an artifact to commit through a PR.
+- **Every engine pull request carries a same-runner A/B against main** (#2313): the base branch's engine and the PR's engine built in one job with identical flags, `bench_matrix` run interleaved, a per-row table in the job summary. Report-only — its own null run measured the noise floor of three rounds on a shared runner at about 5%.
+- **The PGO attach job runs on a release train** (#2310). Its condition compared `github.event_name` with `workflow_call`, which a called workflow never carries, so the job had skipped on every train and the tarballs were attached by hand.
+
+Nothing else changed: XSD 1.1 = 2211/2211, XSD 1.0 = 1046/1056, XPath 438/438, libxslt 205/205.
 
 
 ## [1.9.461] - 2026-12-05
