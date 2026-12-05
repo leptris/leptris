@@ -2,24 +2,22 @@
 
 ## [1.9.461] - 2026-12-05
 
+The QName release: one split rule for every name on both parse lanes, every parse failure named and positioned, a per-evaluation XPath leak closed — and the users row takes another step toward pugixml.
+
 ### Fixed
 
-- a predicate's dropped attribute nodes are released (#2305) (xpath)
-- namespace-uri() resolves an attribute's prefix through its owner (#2303) (xpath)
-- one split rule for every name (#2302) (qname)
-- the colon-lane probe converts byte order at the word/string boundary (#2279) (parse)
-- the NUL-byte diagnostic is platform-independent - named at the detect stage (#2293) (parse)
-- one prefix-split rule for open and close tags - the first colon (#2284) (parse)
-- every entry-lane parse failure populates the error channel (#2293) (parse)
+- **One QName split rule for every name** (#2302 — #2284's follow-up). The FIRST `:` that has a Prefix on its left and a LocalPart on its right is the separator, and an edge colon is none — for tag names, and now for attribute names on both parse lanes, created and renamed elements, created and set attributes, and `local-name()`. Before, the classic lane split attribute names at the LAST colon while the interleaved lane took the first, so `<r a:b:c='1'/>` resolved no namespace on one lane and its declared namespace on the other; a leading `:` gave an EMPTY prefix; and `local-name()` answered `h` for `<a:g:h>` where `leptris_element_name()` says `g:h`. A multi-colon attribute now reports the same recover-class "two colons in a QName" diagnostic as an element name. The rule lives in one place, `common/qname.h`.
+- **`namespace-uri()` on attributes** (#2303). It answered the empty string for every attribute node, declared or not; it now resolves the attribute's prefix through its owner's in-scope declarations, as `leptris_attribute_namespace_uri` always did.
+- **Close tags must match the open QName — one rule for both tags** (#2284). The split is the first colon: `<a:b:c></a:b:c>`, identical spellings, no longer fails as a tag mismatch, and the second colon rides the namespace diagnostic instead.
+- **Every parse failure is named and positioned** (#2293). Each entry-lane parse failure populates the error channel — empty input, a NUL byte (named at the detect stage, the same on every platform and iconv configuration), an invalid UTF-8 sequence with its offset — and the CLI prints `file:line:col: error: message`.
+- **A per-evaluation XPath leak** (#2305). Every attribute-axis predicate leaked the synthetic attribute nodes it dropped: `@*[...]`, each time it ran, for as long as the process lives — found by Linux CI's LeakSanitizer. The classic evaluator marked ownership of an axis result's synthetic nodes after the step's predicates; it is marked before them now, so the filter disposes what it drops (bounded by the parked ring of #2265).
 
 ### Performance
 
-- dp_text_create stays a plain inline — the forced inline cost the pretty-ws row 6.5% (#2279) (parse)
-- the main loop's state survives the node stores — restrict-qualified carve/wiring, inline close-journal fill, two hoists (#2279) (parse)
-- the per-tag 16-byte probes — colon lanes for long names, the inline content-run scan (#2279) (parse)
-- a UTF-8 declaration rides the direct lane (#2279) (parse)
+- **Users parse 1.57x -> 1.31x behind pugixml; its generation op 1.34x -> 1.23x** (#2279 wave 3). A UTF-8 declaration rides the direct lane (no malloc and second full-buffer memcpy for a declaration-bearing document); names of up to 16 bytes take a branchless colon-lane probe inside the tag-name split (the byte loop was ~6% of the row); the main loop's state survives the node stores. Paired against the previous release, both binaries interleaved. The row is still behind and #2279 stays open.
+- The colon-lane probe's first cut "reversed the nibble" with an expression that swaps adjacent bits, not lanes — red only on big-endian. The word/string boundary now converts byte order in one place (`flat/dp_swar.h`), and the specs drive the big-endian dialect on every host.
 
-
+Nothing else changed: XSD 1.1 = 2211/2211, XSD 1.0 = 1046/1056, XPath 438/438, libxslt 205/205.
 
 ## [1.9.460] - 2026-12-04
 
