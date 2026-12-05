@@ -498,6 +498,16 @@ TEST(EncodingDeclarationDirectLane, OtherSpellingsStillParse) {
 }
 
 TEST(EncodingDeclarationDirectLane, Latin1DeclarationStillConverts) {
+    /* The CONVERSION is iconv's work: every CI leg builds with
+     * -DLEPTRIS_ENABLE_ICONV=OFF, where leptris_parse_string has no
+     * converting path at all (its #else branch is a plain leptris_parse
+     * and the bytes pass through unchanged — the declaration echo says
+     * so). Gate on the capability (#2300's pattern): the iconv-free
+     * build asserts its own contract and skips the UTF-8 expectation
+     * with an explicit message instead of failing on an unreachable
+     * one. */
+    LeptrisCapabilities caps = leptris_capabilities();
+    int has_iconv = (caps.caps & LEPTRIS_CAP_ENCODING_ICONV) != 0;
     const char xml[] =
         "<?xml version='1.0' encoding='ISO-8859-1'?><r>caf\xe9</r>";
     LeptrisStatus st = LEPTRIS_OK;
@@ -505,8 +515,20 @@ TEST(EncodingDeclarationDirectLane, Latin1DeclarationStillConverts) {
     ASSERT_NE(doc, nullptr) << "status " << (int)st;
     LeptrisElement r = leptris_document_root(doc);
     ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_name(r), "r");
     const char* text = leptris_element_text(r);
     ASSERT_NE(text, nullptr);
+    if (!has_iconv) {
+        /* No converter compiled in: the raw latin-1 byte survives
+         * verbatim (the declared encoding exempts it from the UTF-8
+         * verdict — leptris-ruby#514). */
+        EXPECT_EQ(strlen(text), 4u);
+        EXPECT_EQ((unsigned char)text[3], 0xE9);
+        leptris_document_free(doc);
+        GTEST_SKIP() << "LEPTRIS_CAP_ENCODING_ICONV off: the ISO-8859-1 "
+                        "conversion is iconv-only; asserted the raw-byte "
+                        "pass-through contract instead";
+    }
     EXPECT_EQ(strlen(text), 5u);
     EXPECT_EQ((unsigned char)text[3], 0xC3);
     EXPECT_EQ((unsigned char)text[4], 0xA9);
