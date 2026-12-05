@@ -430,26 +430,83 @@ static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_end(char* s,
     return s;
 }
 
-/* ':' presence over the 8 bytes at s (#2255 catalog row): the exact
- * haszero identity on each word XOR ':' — the bytes the subtraction
- * can set above 0x80 are masked by ~x, so a set high bit means a
- * literal ':'. The caller guarantees the 8 bytes are readable (the
- * parse scratch's zeroed slack; NUL is not ':'). Delimiters after a
- * name are never ':', so a hit within the probed window is a hit
- * inside the name whenever the name ends inside the window too. */
-static LEPTRIS_ALWAYS_INLINE int dp_has_colon8(const char* s) {
-    uint32_t w0, w1;
-    memcpy(&w0, s, 4);
-    memcpy(&w1, s + 4, 4);
-    uint32_t x0 = w0 ^ 0x3A3A3A3Au;
-    uint32_t x1 = w1 ^ 0x3A3A3A3Au;
-    uint32_t m = ((x0 - 0x01010101u) & ~x0) | ((x1 - 0x01010101u) & ~x1);
-    return (m & 0x80808080u) != 0;
+/* #2279 wave 3: ':' LANE MASK over the words at s — one bit per byte,
+ * bit i set iff byte i of the word run is ':' (bit 0 = the first byte
+ * in MEMORY order on both endiannesses). Per word the exact haszero
+ * identity on the word XOR ':' (#2255's dp_has_colon8 form — the bytes
+ * the subtraction can set above 0x80 are masked by ~x, so a set high
+ * bit means a literal ':') yields one 0x80 per ':' byte; the
+ * (h >> 7) & 0x01010101 fold turns those into one 0x01 per byte, and
+ * the 0x01020408 multiply gathers byte j's bit into nibble bit j
+ * (little-endian: the low byte of a word is its first byte in memory,
+ * so the gather is already in memory order; big-endian words carry
+ * their first byte in the HIGH byte, so the nibble is reversed — the
+ * #2298 word/string boundary law).
+ * n is 2 or 4 (8 or 16 bytes); the caller guarantees they are readable
+ * (the scratch's zeroed slack — NUL is not ':'). */
+static LEPTRIS_ALWAYS_INLINE uint32_t dp_colon_lanes(const uint32_t* w,
+                                                      int n) {
+    uint32_t m = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t x = w[i] ^ 0x3A3A3A3Au;
+        uint32_t h = ((x - 0x01010101u) & ~x) & 0x80808080u;
+        uint32_t nib = (((h >> 7) & 0x01010101u) * 0x01020408u) >> 24;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        nib = ((nib & 5u) << 1) | ((nib >> 1) & 5u);
+#endif
+        m |= nib << (4 * i);
+    }
+    return m;
+}
+
+/* #2279 wave 3: the colon probe for names of up to 16 bytes. The 8-byte
+ * dp_has_colon8 probe sent every LONGER name down the NOINLINE
+ * dp_find_colon byte loop even when colon-free — on the users shape
+ * (created_at / preferences / notifications on BOTH tags) that loop was
+ * ~6% of the parse: a data-dependent exit branch per byte, mispredicted
+ * at the name end, plus the call. The colon-free majority now pays only
+ * the per-word haszero presence test (no branch on the way, one
+ * well-predicted branch out); a hit resolves through the lane mask
+ * restricted to the name (bytes past it can be anything — the delimiter
+ * is never ':' but the next tag may be prefixed) by ctz. Returns the
+ * colon pointer or NULL; never reads past s + 16. */
+static LEPTRIS_ALWAYS_INLINE uint32_t dp_colon_hits(const uint32_t* w,
+                                                     int n) {
+    uint32_t m = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t x = w[i] ^ 0x3A3A3A3Au;
+        m |= ((x - 0x01010101u) & ~x) & 0x80808080u;
+    }
+    return m;
+}
+
+static LEPTRIS_ALWAYS_INLINE const char* dp_colon_probe(const char* s,
+                                                         size_t len,
+                                                         int last) {
+    uint32_t w[4];
+    uint32_t lanes;
+    if (len > 8) {
+        memcpy(w, s, sizeof(w));
+        if (!dp_colon_hits(w, 4)) return NULL;
+        lanes = dp_colon_lanes(w, 4);
+    } else {
+        memcpy(w, s, 8);
+        if (!dp_colon_hits(w, 2)) return NULL;
+        lanes = dp_colon_lanes(w, 2);
+    }
+    /* len == 16: every probed byte is the name (1u << 16 would wrap). */
+    lanes &= (len >= 16) ? 0xFFFFu : ((1u << len) - 1u);
+    if (!lanes) return NULL;
+    if (!last) return s + LEPTRIS_CTZ(lanes);
+    /* The LAST colon: keep only the highest set lane (the prefixed-name
+     * minority — at most 15 iterations, never on the colon-free way). */
+    while (lanes & (lanes - 1u)) lanes &= lanes - 1u;
+    return s + LEPTRIS_CTZ(lanes);
 }
 
 /* Cold: the FIRST (last = 0) or LAST (last = 1) ':' of [s, s + len),
- * or NULL. Runs only when dp_has_colon8 saw a colon or the name runs
- * past the probe window (the prefixed-name and long-name minorities). */
+ * or NULL. Runs only for names longer than the 16-byte lane probe
+ * (dp_name_colon's gate) — the long-name minority. */
 static LEPTRIS_NOINLINE const char* dp_find_colon(const char* s,
                                                   size_t len, int last) {
     if (!last) {
@@ -468,11 +525,18 @@ static LEPTRIS_NOINLINE const char* dp_find_colon(const char* s,
  * per-close byte loop ran for every close tag (~6% of the row: its
  * "open was prefixed" guard has been always true since #1285 NULs
  * every '<'); now the colon-free majority pays one branchless 8-byte
- * probe and the loop is the minority path. */
+ * probe and the loop is the minority path. #2279 wave 3: names of up
+ * to 16 bytes take the branchless lane probe (the byte loop was still
+ * ~6% of the users row for the 9-16-byte names on both tags); only
+ * longer names reach dp_find_colon. probe16 states the 16-byte
+ * readability contract (p.probe_slack: the scratch's zeroed slack). */
 static LEPTRIS_ALWAYS_INLINE const char* dp_name_colon(const char* s,
-                                                       size_t len, int last) {
-    if (len > 8 || dp_has_colon8(s)) return dp_find_colon(s, len, last);
-    return NULL;
+                                                       size_t len, int last,
+                                                       int probe16) {
+    if (len <= 16 && (len <= 8 || probe16)) {
+        return dp_colon_probe(s, len, last);
+    }
+    return dp_find_colon(s, len, last);
 }
 
 static LEPTRIS_ALWAYS_INLINE void dp_scan_name(DParser* p) {
@@ -501,6 +565,40 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s) {
         }
     }
     return -1;
+}
+
+/* #2279 wave 3: '\r' presence over the 16 bytes at s — the content-run
+ * probe's CR guard. The exact haszero identity per word on the word XOR
+ * CR; one branch on the OR. Same 16-byte readability contract as
+ * dp_find_lt16 (the scratch's zeroed slack — NUL is not CR). */
+static LEPTRIS_ALWAYS_INLINE int dp_has_cr16(const char* s) {
+    uint32_t w[4];
+    uint32_t m = 0;
+    memcpy(w, s, sizeof(w));
+    for (int i = 0; i < 4; i++) {
+        uint32_t x = w[i] ^ 0x0D0D0D0Du;
+        m |= (x - 0x01010101u) & ~x & 0x80808080u;
+    }
+    return m != 0;
+}
+
+/* #2279 wave 3: the inline 16-byte CONTENT-run probe for amp-free
+ * documents (doc_no_amp). The ws-only runs have had their scalar lane
+ * since #2255; the CONTENT runs (7,000 of 2-20 bytes on the users shape)
+ * still paid the dispatched SIMD scan per run — wrapper load, indirect
+ * call, three vector splats, a 16-byte block with a horizontal reduce,
+ * then the scalar index and flag loops: ~9% of that parse. The SWAR
+ * probe answers the same question inline: the '<' offset by
+ * dp_find_lt16, and the CR guard by dp_has_cr16 (saw_amp is 0 by
+ * census, saw_cr 0 by the guard). Returns the '<' offset, or -1 when
+ * the run reaches past the window or a CR sits anywhere in it — both
+ * take the exact dispatched scan, which rescans from s and computes
+ * both flags itself. */
+static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe16(const char* s) {
+    ptrdiff_t off = dp_find_lt16(s);
+    if (off < 0) return -1;
+    if (dp_has_cr16(s)) return -1;
+    return off;
 }
 
 /* Compile-time offset tables for next_sibling and parent_off
@@ -2142,6 +2240,12 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
      * this class by the same census. The bounded lane starts this
      * at 0 and lets the fused census arm it. */
     int pristine_text = (amp_count_in == 0 && valws_count_in == 0);
+    /* #2279 wave 3: the amp-free verdict on its own. A document with no
+     * '&' anywhere (machine-generated data, the serialbench users shape)
+     * has saw_amp == 0 for every content run by census, so the inline
+     * content-run probe (dp_text_probe16) only has to guard CR — the
+     * '&' half of the dispatched kernel's work is dead on this class. */
+    int doc_no_amp = (amp_count_in == 0);
     /* Track D A3d: the pristine copy exists so doc->xml_buffer stays
      * byte-identical to the input — the lazy line table (#223)
      * counts '\n' against it, and dp_nul may clobber a newline that
@@ -2261,6 +2365,7 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
         }
         has_copy_sources = (census_amp != 0 || census_valws != 0);
         pristine_text = (census_amp == 0 && census_valws == 0);
+        doc_no_amp = (census_amp == 0);
         can_skip_pristine = (census_valws == 0);
     } else {
         memcpy(scratch, buf, len);
@@ -2591,6 +2696,17 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
                         p.pos, (size_t)(p.end - p.pos), '<',
                         &saw_amp, &saw_cr);
                 }
+            } else if (doc_no_amp && p.probe_slack) {
+                /* #2279 wave 3: amp-free documents answer short CONTENT
+                 * runs inline (dp_text_probe16); only runs that reach
+                 * past the 16-byte window, or carry a CR, pay the
+                 * dispatched scan. */
+                t_off = dp_text_probe16(p.pos);
+                if (t_off < 0) {
+                    t_off = leptris_text_scan_run(
+                        p.pos, (size_t)(p.end - p.pos), '<', '&',
+                        '\r', &saw_amp, &saw_cr);
+                }
             } else {
                 t_off = leptris_text_scan_run(
                     p.pos, (size_t)(p.end - p.pos), '<', '&',
@@ -2862,7 +2978,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             p.pos = dp_scan_name_end(p.pos, &elem_delim);
             size_t name_len = (size_t)(p.pos - name_start);
             const char* name_colon = (name_len < 3)
-                ? NULL : dp_name_colon(name_start, name_len, 1);
+                ? NULL : dp_name_colon(name_start, name_len, 1,
+                                       p.probe_slack);
 
             /* No-attribute fast-out (Track D, text-shape profile
              * 2026-11-11: dp_parse_attrs was 5% of a ZERO-attr
@@ -2957,7 +3074,8 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             unsigned close_delim;
             p.pos = dp_scan_name_end(p.pos, &close_delim);
             size_t close_len = p.pos - close_start;
-            const char* colon = dp_name_colon(close_start, close_len, 0);
+            const char* colon = dp_name_colon(close_start, close_len, 0,
+                                              p.probe_slack);
             /* Wave 2: the scan handed back the stop byte's class — the
              * former `*p.pos != '>'` re-load (and the dp_skip_ws before
              * it, a no-op for `<a>`-style closes) collapse into one test
