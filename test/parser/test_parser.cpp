@@ -908,8 +908,16 @@ TEST(ParseNulTextRun, NulLeadingRunSerializesVerbatim) {
         "\0\0\0\0\0\0\0\0\n  <item id=\"2\">World</item>\n</r>\n";
     size_t len = sizeof(xml) - 1;
     LeptrisStatus st = LEPTRIS_OK;
-    LeptrisDocument d = leptris_parse_string(xml, len, &st);
-    ASSERT_NE(d, nullptr);
+    /* Through the ENGINE lane (leptris_parse_string_flags — the fuzz
+     * harness's own entry, leptris_parse_string_ex): the engine keeps a
+     * NUL-bearing text run as data, which is what this pin is about.
+     * The encoding entries (leptris_parse_string and friends) name a
+     * NUL byte in an 8-bit document at their detect stage and reject
+     * it (#2293) — see test_error_channel.cpp. */
+    LeptrisDocument d =
+        leptris_parse_string_flags(xml, len, LEPTRIS_PARSE_DEFAULT, &st);
+    ASSERT_NE(d, nullptr) << leptris_last_error();
+    ASSERT_EQ(st, LEPTRIS_OK);
 
     char* out = leptris_document_serialize(d, NULL);
     ASSERT_NE(out, nullptr);

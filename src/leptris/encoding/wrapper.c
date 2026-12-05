@@ -111,6 +111,16 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
 
     if (status) *status = LEPTRIS_OK;
 
+    /* leptris#2293: NULL or zero-length input owes the channel its
+     * cause like every other entry — on the iconv build this one
+     * returned LEPTRIS_ERROR_PARSE with nothing recorded (the
+     * auto-convert refuses an empty input). */
+    if (!xml || length == 0) {
+        if (status) *status = LEPTRIS_ERROR_PARSE;
+        leptris_set_parse_error_at(NULL, 0, 0, "input is empty");
+        return NULL;
+    }
+
     const unsigned char* data = (const unsigned char*)xml;
     utf16_bom_t bom = utf16_detect_bom(data, length);
 
@@ -168,6 +178,18 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
         return doc;
     }
 
+    /* leptris#2293: the detect stage — the same gate as
+     * leptris_parse_string. Everything past this point is an 8-bit
+     * document (converted, or parsed as UTF-8 without iconv) and #x0 is
+     * never an XML Char (§2.2): the NUL byte is named HERE, before any
+     * conversion, so the diagnostic is the same on every platform and
+     * iconv build (the CLI's `parse` command reads its input through
+     * this entry). */
+    if (leptris_set_parse_error_nul(xml, length)) {
+        if (status) *status = LEPTRIS_ERROR_PARSE;
+        return NULL;
+    }
+
 #ifdef LEPTRIS_HAS_ICONV
     /* ---- iconv path: ISO-8859, Shift-JIS, EBCDIC, etc. ---- */
     size_t utf8_len = 0;
@@ -177,6 +199,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
 
     if (!utf8_xml) {
         if (status) *status = LEPTRIS_ERROR_PARSE;
+        leptris_set_parse_error_convert(xml, length, detected_encoding);
         if (detected_encoding) free(detected_encoding);
         return NULL;
     }

@@ -110,6 +110,41 @@ void leptris_set_parse_error_at(const char* buf, size_t len, size_t off,
     leptris_set_error_position(line, column);
 }
 
+/* leptris#2293: #x0 is never an XML Char (§2.2), so a NUL byte in an
+ * 8-bit document can never parse — both encoding entry lanes
+ * (leptris_parse_string, leptris_parse_string_with_encoding) name it at
+ * the DETECT stage, before any conversion, so the diagnostic is the
+ * same on every platform and iconv build. (The path used to be an
+ * accident of the encoding heuristic — it reads a NUL as a wide-encoding
+ * marker — and then of the iconv at hand: glibc rejects the conversion
+ * (a silent NULL), BSD produces text that is not UTF-8 (a UTF-8 reject
+ * at an offset into the conversion product), and without iconv the NUL
+ * parsed as text.) The first two bytes decide the family: a NUL there is
+ * a wide encoding's signature (UTF-16/32 '<' — a BOM was already
+ * handled by the entry) and the conversion owns its NULs. Returns 1
+ * with the channel set when the input carries a NUL byte, 0 otherwise. */
+int leptris_set_parse_error_nul(const char* buf, size_t len) {
+    if (!buf || len == 0) return 0;
+    if (len >= 2 && (buf[0] == '\0' || buf[1] == '\0')) return 0;
+    const char* nul = (const char*)memchr(buf, 0, len);
+    if (!nul) return 0;
+    leptris_set_parse_error_at(buf, len, (size_t)(nul - buf),
+                               "NUL byte in input");
+    return 1;
+}
+
+/* leptris#2293: a conversion failure owes the channel its cause (the
+ * entries returned with the channel EMPTY). The input carries no NUL
+ * byte by construction — leptris_set_parse_error_nul ran first. */
+void leptris_set_parse_error_convert(const char* buf, size_t len,
+                                     const char* encoding) {
+    char reason[160];
+    snprintf(reason, sizeof(reason),
+             "cannot convert input from %s to UTF-8",
+             encoding ? encoding : "the detected encoding");
+    leptris_set_parse_error_at(buf, len, 0, reason);
+}
+
 /**
  * Extract context snippet (stub)
  */
