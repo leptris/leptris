@@ -893,13 +893,24 @@ static void merge_step_axis_result(XPathContext* ctx,
                                    const char* axis_name,
                                    XPathASTNode* step) {
     if (!axis_result) return;
+
+    /* Ownership is determined by axis type, not by node kind: sets
+     * from the attribute/namespace axes carry synthetic nodes the
+     * holder must own (frees only tag-matched entries). It is marked on
+     * the AXIS result first — the predicates run there, and the
+     * in-place filter disposes a dropped node only for a set that owns
+     * it. With the flag arriving after them, every @*[...] leaked each
+     * node its predicate dropped (leptris#2305); the VM's attribute
+     * axis marks its result before any predicate and never did. */
+    if (strcmp(axis_name, "attribute") == 0)
+        axis_result->owns_attributes = 1;
+    else if (strcmp(axis_name, "namespace") == 0)
+        axis_result->owns_namespaces = 1;
+
     if (step->child_count > 1)
         apply_predicates(ctx, axis_result,
                          &step->children[1], step->child_count - 1);
 
-    /* Ownership is determined by axis type, not by node kind: sets
-     * from the attribute/namespace axes carry synthetic nodes the
-     * result must own (frees only tag-matched entries). */
     if (strcmp(axis_name, "attribute") == 0)
         result->owns_attributes = 1;
     else if (strcmp(axis_name, "namespace") == 0)
