@@ -168,6 +168,92 @@ jobs:
           path: benchmarks/results/
           if-no-files-found: warn
 
+  # Same-runner A/B (#2306, #2307): build the base branch's engine and this
+  # change's engine in ONE job, with identical flags, and run the parity
+  # rows interleaved. Nothing else can carry these rows: runner classes sit
+  # 13-19% apart, so a committed baseline compares hardware as much as code,
+  # and the per-OS jobs above only upload artifacts. bench_matrix is not in
+  # their list either — the attr-heavy parse row was not measured in CI at
+  # all when it regressed ~10% on code placement alone.
+  #
+  # REPORT-ONLY: the table lands in the job summary and as an artifact.
+  # Gating (ab_compare.py --gate) waits until per-row runner noise is known
+  # from real runs; the flag is one word.
+  #
+  # The candidate is the PR's merge commit and the base is the base branch's
+  # tip, both fetched at run time. A change to bench_matrix.cpp itself is
+  # part of what is compared — the harness rides the candidate.
+  ab:
+    name: Same-runner A/B vs main
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout the change
+        uses: actions/checkout@v4
+        with:
+          path: cand
+
+      - name: Checkout the base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build \
+            libutf8proc-dev libpugixml-dev libxml2-dev
+
+      - name: Build both engines and the matrix harness
+        run: |
+          for side in base cand; do
+            cmake -S "$side" -B "$side/build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=OFF \
+              -DLEPTRIS_BUILD_BENCHMARKS=ON \
+              -DLEPTRIS_ENABLE_LTO=ON \
+              -DLEPTRIS_ENABLE_ICONV=OFF
+            cmake --build "$side/build" --target bench_matrix
+          done
+
+      # Interleaved: base, candidate, base, candidate ... so a drift on the
+      # runner (thermal, a noisy neighbour) lands on both sides alike.
+      - name: Run the parity rows interleaved
+        run: |
+          mkdir -p runs
+          for r in 1 2 3; do
+            for side in base cand; do
+              out="$RUNNER_TEMP/out-$side-$r"
+              mkdir -p "$out"
+              ( cd "$side/build/benchmarks" && \
+                ./bench_matrix --iterations 120 "$out" ) > "runs/$side-$r.txt" 2>&1
+            done
+          done
+
+      - name: Compare against the base
+        run: |
+          {
+            echo "## Same-runner A/B — candidate against \`${{ github.base_ref }}\`"
+            echo
+            python3 cand/scripts/ab_compare.py \
+              --base runs/base-1.txt runs/base-2.txt runs/base-3.txt \
+              --cand runs/cand-1.txt runs/cand-2.txt runs/cand-3.txt \
+              --json runs/ab.json | tee runs/ab.md
+            echo
+            echo "Report-only: a REGRESSION verdict here does not fail the PR."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the A/B
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: same-runner-ab
+          path: runs/
+          if-no-files-found: warn
+
   # Dispatch-only: sample the mutation bench on the runner OS and
   # upload the call graph. #2132 phase 2 needs a quiet-machine macos
   # profile before the 44B->32B layout cut — local boxes are under
