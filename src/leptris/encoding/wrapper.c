@@ -106,6 +106,87 @@ char* leptris_encoding_parse_declaration(const char* xml, size_t len) {
     return encoding_name;
 }
 
+/* #2279 wave 3: the iconv-free UTF-8-declaration verdict for the public
+ * entry's direct-lane gate (leptris_parse_string). Returns 1 only when
+ * the document's FIRST `encoding` token — the one
+ * leptris_encoding_parse_declaration would find, searched here inside the
+ * leading declaration and tokenized by the same rules — is a quoted value
+ * spelled exactly `UTF-8` or `utf-8`: the two spellings
+ * leptris_encoding_auto_convert copies VERBATIM (no iconv, no declaration
+ * rewrite). For that class the auto-convert detour is a malloc plus a
+ * full-buffer memcpy plus the standalone census pass, where the direct
+ * lane's fused copy-census does the same work in the scratch copy's own
+ * pass (the serialbench users row paid ~6% of its parse on the detour).
+ *
+ * Every other verdict keeps the slow path bit-for-bit: a declaration
+ * without the token, another spelling (`UTF8`, `Utf-8` — iconv aliases
+ * the slow path rewrites to `UTF-8`), another encoding, a token that only
+ * tokenizes outside the declaration (the slow path's unbounded search is
+ * its own quirk, preserved), or a `<?xml` not at offset 0 (parse_declaration
+ * declines those, so the slow path runs the heuristic detector there).
+ * The scan is bounded by the declaration's `?>` (and 256 bytes) and never
+ * reads past `len`. */
+int leptris_encoding_declaration_is_utf8(const char* xml, size_t len) {
+    if (!xml || len < 20) {  /* parse_declaration's own floor */
+        return 0;
+    }
+    if (memcmp(xml, "<?xml", 5) != 0) {
+        return 0;
+    }
+    /* Declaration extent: [5, decl_end). parse_declaration searches the
+     * whole buffer for the first token; a token inside the declaration is
+     * always that first one, so bounding here is purely the cheap path.
+     * An unterminated declaration (no `?>` inside the window) declines:
+     * the slow path owns every malformed shape. */
+    size_t limit = len < 256 ? len : 256;
+    size_t decl_end = limit;
+    for (size_t i = 5; i + 1 < limit; i++) {
+        if (xml[i] == '?' && xml[i + 1] == '>') {
+            decl_end = i;
+            break;
+        }
+    }
+    if (decl_end >= limit) {
+        return 0;
+    }
+    const char* tok = NULL;
+    for (size_t i = 5; i + 8 <= decl_end; i++) {
+        if (memcmp(xml + i, "encoding", 8) == 0) {
+            tok = xml + i;
+            break;
+        }
+    }
+    if (!tok) {
+        return 0;
+    }
+    size_t q = (size_t)(tok - xml) + 8;
+    while (q < len && (xml[q] == ' ' || xml[q] == '\t')) q++;
+    if (q >= len || xml[q] != '=') {
+        return 0;
+    }
+    q++;
+    while (q < len && (xml[q] == ' ' || xml[q] == '\t')) q++;
+    if (q >= len) {
+        return 0;
+    }
+    char quote = xml[q];
+    if (quote != '"' && quote != '\'') {
+        return 0;
+    }
+    q++;
+    size_t vstart = q;
+    while (q < len && xml[q] != quote) q++;
+    if (q >= len) {
+        return 0;
+    }
+    size_t vlen = q - vstart;
+    if (vlen != 5) {
+        return 0;
+    }
+    return memcmp(xml + vstart, "UTF-8", 5) == 0 ||
+           memcmp(xml + vstart, "utf-8", 5) == 0;
+}
+
 LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
     const char* xml, size_t length, LeptrisStatus* status) {
 

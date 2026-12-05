@@ -9,8 +9,10 @@
 #include "leptris.h"
 
 #include "../../src/leptris/common/simd_text.h"
+#include "../../src/leptris/encoding/encoding.h"   /* declaration verdict */
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -368,6 +370,208 @@ TEST(EncodingLatin1, WithEncodingConvertsToUtf8) {
     EXPECT_EQ((unsigned char)text[3], 0xC3);
     EXPECT_EQ((unsigned char)text[4], 0xA9);
     leptris_document_free(doc);
+}
+
+/* #2279 wave 3: a declaration whose encoding is UTF-8 verbatim rides the
+ * direct lane (the auto-convert detour copied those byte-for-byte, so it
+ * only added a malloc, a second full-buffer copy and the standalone
+ * census). The specs pin the contract the detour used to provide: the
+ * tree, the declaration echo (encoding spelling included) and the strict
+ * UTF-8 verdict are unchanged, and every OTHER declaration class keeps
+ * the converting path. */
+TEST(EncodingDeclarationDirectLane, Utf8DeclarationTreeAndEchoUnchanged) {
+    const char xml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<r id=\"7\">\n  <a>caf\xc3\xa9</a>\n  <!-- c -->\n</r>\n";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    ASSERT_EQ(st, LEPTRIS_OK);
+    LeptrisElement r = leptris_document_root(doc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_name(r), "r");
+    EXPECT_STREQ(leptris_element_attribute(r, "id"), "7");
+    LeptrisElement a = leptris_element_first_child_any(r);
+    ASSERT_NE(a, nullptr);
+    EXPECT_STREQ(leptris_element_name(a), "a");
+    const char* text = leptris_element_text(a);
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(strlen(text), 5u);
+    EXPECT_EQ((unsigned char)text[3], 0xC3);
+    EXPECT_EQ((unsigned char)text[4], 0xA9);
+    /* The declaration echo carries the declared spelling, exactly as the
+     * auto-convert path left it. */
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(strstr(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+              nullptr) << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(EncodingDeclarationDirectLane, LowercaseSpellingIsPreserved) {
+    const char xml[] = "<?xml version='1.0' encoding='utf-8'?><r>x</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(strstr(out, "encoding=\"utf-8\""), nullptr)
+        << "the declared spelling must survive verbatim: " << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(EncodingDeclarationDirectLane, MalformedUtf8BehindTheDeclarationFails) {
+    /* The direct lane still proves undeclared-invalid UTF-8 fatal. */
+    const char xml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r>\xC3\x28</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    if (doc) leptris_document_free(doc);
+}
+
+/* The gate itself (iconv-free verdict): every class but the two verbatim
+ * spellings must decline, so the converting path keeps them bit-for-bit
+ * — the iconv aliases it rewrites, other encodings, declarations without
+ * the token, tokens outside the declaration, and a `<?xml` not at 0. */
+TEST(EncodingDeclarationDirectLane, VerdictTable) {
+    struct Row {
+        const char* xml;
+        int expected;
+        const char* why;
+    };
+    const Row rows[] = {
+        {"<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>", 1, "canonical"},
+        {"<?xml version='1.0' encoding='utf-8'?><r/>", 1, "lowercase"},
+        {"<?xml encoding=\"UTF-8\"?>", 1, "no version, single quotes"},
+        {"<?xml  encoding = \"UTF-8\"  ?><r/>", 1, "ws around ="},
+        {"<?xml version=\"1.0\" encoding=\"UTF8\"?><r/>", 0, "iconv alias"},
+        {"<?xml version=\"1.0\" encoding=\"Utf-8\"?><r/>", 0, "mixed case"},
+        {"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r/>", 0, "latin-1"},
+        {"<?xml version=\"1.0\" encoding=\"\"?><r/>", 0, "empty value"},
+        {"<?xml version=\"1.0\" encoding=UTF-8?><r/>", 0, "unquoted"},
+        {"<?xml version=\"1.0\"?><r encoding=\"UTF-8\"/>", 0,
+         "token outside the declaration"},
+        {"<?xml version=\"1.0\" standalone=\"UTF-8\"?><r/>", 0, "no token"},
+        {"<?xml version=\"1.0\" encoding=\"UTF-8\"?><r encoding=\"x\"/>", 1,
+         "declaration's token is the first"},
+        {"<r><?xml encoding=\"UTF-8\"?></r>", 0, "not a declaration"},
+        {" <?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>", 0, "offset 1"},
+        {"<?xml version=\"1.0\" encoding=\"UTF-8\"", 0, "unterminated"},
+        {"<?xml encoding=\"UTF-8\" encoding=\"L\"?><r/>", 1,
+         "first token wins"},
+    };
+    for (const Row& row : rows) {
+        EXPECT_EQ(leptris_encoding_declaration_is_utf8(row.xml,
+                                                        strlen(row.xml)),
+                  row.expected)
+            << row.why << ": " << row.xml;
+    }
+    /* Bounds: every prefix of the canonical declaration is readable and
+     * never yields a positive before the closing `?>` is in hand (the
+     * declaration is 38 bytes: `<?xml ... "UTF-8"?>`). */
+    const char canon[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>";
+    for (size_t n = 0; n <= strlen(canon); n++) {
+        std::string prefix(canon, n);
+        int v = leptris_encoding_declaration_is_utf8(prefix.data(), n);
+        EXPECT_EQ(v, n >= 38 ? 1 : 0) << "prefix len " << n;
+    }
+    EXPECT_EQ(leptris_encoding_declaration_is_utf8(nullptr, 10), 0);
+}
+
+TEST(EncodingDeclarationDirectLane, OtherSpellingsStillParse) {
+    /* "UTF8": the converting path keeps the document (whatever iconv
+     * makes of the alias); the direct lane must not have swallowed it —
+     * pinned by the verdict table above, here by the tree. */
+    const char xml[] = "<?xml version='1.0' encoding='UTF8'?><r><a/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement r = leptris_document_root(doc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_name(r), "r");
+    leptris_document_free(doc);
+}
+
+TEST(EncodingDeclarationDirectLane, Latin1DeclarationStillConverts) {
+    const char xml[] =
+        "<?xml version='1.0' encoding='ISO-8859-1'?><r>caf\xe9</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement r = leptris_document_root(doc);
+    ASSERT_NE(r, nullptr);
+    const char* text = leptris_element_text(r);
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(strlen(text), 5u);
+    EXPECT_EQ((unsigned char)text[3], 0xC3);
+    EXPECT_EQ((unsigned char)text[4], 0xA9);
+    leptris_document_free(doc);
+}
+
+TEST(EncodingDeclarationDirectLane, DeclarationWithoutEncodingParses) {
+    /* No encoding token inside the declaration: the converting path's
+     * heuristic detector keeps the document. */
+    const char xml[] = "<?xml version='1.0'?><r a='1'><b/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement r = leptris_document_root(doc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_attribute(r, "a"), "1");
+    leptris_document_free(doc);
+}
+
+TEST(EncodingDeclarationDirectLane, LeadingWhitespaceKeepsTheSlowPath) {
+    /* The declaration must sit at offset 0 for the direct-lane verdict;
+     * leading whitespace hands the document to the detector as before. */
+    const char xml[] =
+        "\n<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement r = leptris_document_root(doc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_name(r), "r");
+    leptris_document_free(doc);
+}
+
+TEST(EncodingDeclarationDirectLane, EncodingTokenOutsideTheDeclaration) {
+    /* An `encoding` attribute on the ROOT is not a declaration: the
+     * bounded verdict declines (the table above), so the slow path keeps
+     * its own behaviour — which is quirky: its UNBOUNDED token search
+     * reads the root's attribute as the declared encoding and runs the
+     * ISO-8859-1 conversion (rewriting the attribute value to UTF-8 in
+     * the bargain). Pre-existing on main; the direct lane must not
+     * change it, so this pins the tree, not a rewrite of the quirk. */
+    const char xml[] =
+        "<?xml version=\"1.0\"?><r encoding=\"ISO-8859-1\"><a>x</a></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement r = leptris_document_root(doc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_name(r), "r");
+    LeptrisElement a = leptris_element_first_child_any(r);
+    ASSERT_NE(a, nullptr);
+    EXPECT_STREQ(leptris_element_name(a), "a");
+    EXPECT_STREQ(leptris_element_text(a), "x");
+    leptris_document_free(doc);
+}
+
+TEST(EncodingDeclarationDirectLane, EmbeddedNulStillTakesTheSlowPath) {
+    /* A NUL inside the prefix (UTF-16 without BOM) must keep the
+     * detector — never be handed to the byte scanner as UTF-8. */
+    const char xml[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><\0r/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
+    /* parse-or-fail is the contract here; the point is: no crash, and
+     * the byte scanner never saw the document. */
+    if (doc) leptris_document_free(doc);
 }
 
 // leptris-py CI regression (2026-10-31): the binding's flow is

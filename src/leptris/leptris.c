@@ -20,6 +20,7 @@
 #include "dom/pi.h"
 #include "dom/doctype.h"
 #include "encoding/utf16.h"
+#include "encoding/encoding.h"   /* declaration verdict (iconv-free) */
 #include "dtd/model.h"
 /* The flat/ headers are no longer included — flat_parser and
  * flat_promote are deleted. direct_parse (flat/direct_parse.c)
@@ -449,7 +450,9 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
      *   - Not the UTF-16 BOM byte sequence.
      *   - No NULL byte in the prefix (which would indicate UTF-16).
      *   - Doesn't start with "<?xml" (declaration may specify a
-     *     non-UTF-8 encoding → fall through to iconv). */
+     *     non-UTF-8 encoding — fall through to iconv), UNLESS the
+     *     declaration's encoding is UTF-8 verbatim (#2279 wave 3: the
+     *     gate below carries the rule). */
     if (xml && length > 0) {
         const unsigned char* d = (const unsigned char*)xml;
         size_t i = 0;
@@ -467,9 +470,20 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
                     * past leading whitespace, so an absolute-length
                     * check read d[i+4] one past the buffer
                     * (nightly-fuzz crash-aac3c9bb) */
-                   !(length - i >= 5 && d[i + 1] == '?' &&
-                     d[i + 2] == 'x' && d[i + 3] == 'm' &&
-                     d[i + 4] == 'l')) {
+                   (!(length - i >= 5 && d[i + 1] == '?' &&
+                      d[i + 2] == 'x' && d[i + 3] == 'm' &&
+                      d[i + 4] == 'l') ||
+                    /* #2279 wave 3: the UTF-8 declaration rides the
+                     * direct lane too — auto_convert copies "UTF-8" /
+                     * "utf-8" VERBATIM, so the detour only added a
+                     * malloc, a second full-buffer memcpy and the
+                     * standalone census pass (the direct lane's fused
+                     * copy-census does that work in the scratch copy's
+                     * own pass). Only meaningful at offset 0 —
+                     * parse_declaration's own rule; with leading
+                     * whitespace the slow path's detector must run. */
+                    (i == 0 &&
+                     leptris_encoding_declaration_is_utf8(xml, length)))) {
             /* Not a "<?xml" declaration. Check for embedded NUL bytes
              * in the first 64 bytes (UTF-16 without BOM indicator). */
             int has_nul = 0;
