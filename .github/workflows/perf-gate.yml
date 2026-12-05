@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       update_baseline:
-        description: 'Record current medians as the new baseline'
+        description: 'Record current medians as the new baseline (uploads the file; commit it through a PR)'
         type: boolean
         default: false
 
@@ -38,3 +38,24 @@ jobs:
         run: python3 scripts/perf_gate.py /tmp/runs.txt benchmarks/baseline.json
         env:
           UPDATE_BASELINE: ${{ inputs.update_baseline }}
+      # leptris#2307: the recorded baseline used to live only in this
+      # job's checkout, so the comparison branch never ran. Make the
+      # update path persist — as an artifact for a follow-up PR, never
+      # a direct commit to main.
+      - name: Recorded baseline — artifact (update_baseline dispatches only)
+        if: ${{ inputs.update_baseline }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-gate-baseline
+          path: benchmarks/baseline.json
+          if-no-files-found: error
+      - name: Recorded baseline — job summary (update_baseline dispatches only)
+        if: ${{ inputs.update_baseline }}
+        run: |
+          {
+            echo '### Performance baseline recorded'
+            echo '```json'
+            cat benchmarks/baseline.json
+            echo '```'
+            echo 'Commit this file through a PR to seed the gate.'
+          } >> "$GITHUB_STEP_SUMMARY"
