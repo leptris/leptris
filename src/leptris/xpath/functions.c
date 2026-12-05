@@ -2926,6 +2926,25 @@ static struct leptris_xpath_result* xpath_func_local_name(
     return result;
 }
 
+/* The namespace URI of a synthetic attribute node (leptris#2303). The
+ * attribute axis builds its nodes without one — resolving and copying
+ * a URI per node would tax every @-step for a function almost nobody
+ * calls, and the VM's axis stores NULL outright — so it is resolved
+ * here, at read time, through the owner's in-scope declarations,
+ * exactly as leptris_attribute_namespace_uri answers for the attribute
+ * itself. NULL when the attribute has no namespace. */
+static const char* xpath_attr_node_namespace_uri(LeptrisAttributeNode* an) {
+    if (an->namespace_uri) return an->namespace_uri;
+    if (!an->owner || !an->name) return NULL;
+    for (LeptrisAttribute a = leptris_element_first_attribute(an->owner);
+         a; a = leptris_attribute_next(a)) {
+        const char* n = leptris_attribute_get_name(a);
+        if (n && strcmp(n, an->name) == 0)
+            return leptris_attribute_namespace_uri(a);
+    }
+    return NULL;
+}
+
 /**
  * Get namespace URI of a node
  * XPath: namespace-uri(nodeset?)
@@ -2943,7 +2962,14 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
     /* Get context node if no argument */
     if (arg_count == 0) {
         node = context->context_node;
-        if (node) node_tag = (int)XPATH_NODE_TYPE(node);
+        if (node) {
+            node_tag = (int)XPATH_NODE_TYPE(node);
+            if (node_tag == LEPTRIS_NODE_ATTRIBUTE) {
+                const char* u = xpath_attr_node_namespace_uri(
+                    (LeptrisAttributeNode*)node);
+                synth_uri = u ? leptris_strdup(u) : NULL;
+            }
+        }
     } else if (arg_count == 1) {
         /* Use first node from nodeset */
         struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
@@ -2960,7 +2986,8 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
                     int tag = (int)XPATH_NODE_TYPE(node);
                     node_tag = tag;
                     if (tag == LEPTRIS_NODE_ATTRIBUTE) {
-                        const char* u = ((LeptrisAttributeNode*)node)->namespace_uri;
+                        const char* u = xpath_attr_node_namespace_uri(
+                            (LeptrisAttributeNode*)node);
                         synth_uri = u ? leptris_strdup(u) : NULL;
                     } else if (tag == LEPTRIS_NODE_NAMESPACE) {
                         const char* u = ((LeptrisNamespaceNode*)node)->uri;
