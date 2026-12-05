@@ -150,6 +150,38 @@ static __inline uint32_t leptris_port_bswap32(uint32_t w) {
 #  define LEPTRIS_ALWAYS_INLINE inline
 #endif
 
+/* ---- Code placement ------------------------------------------------------ */
+/* LEPTRIS_CODE_ALIGNED(N) pins a function's start address onto an N-byte
+ * boundary of the final image. These toolchains give a function 4 bytes
+ * of alignment by default, so its address — and the address of every loop
+ * in it — is decided by how much code the link happened to place in front
+ * of it: an edit in an unrelated translation unit re-rolls it. On an
+ * attr-heavy parse that lottery was worth ~10% (#2306: two binaries with
+ * instruction-identical parse loops, 417 µs vs 377 µs). MSVC aligns
+ * functions itself and ignores the attribute. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define LEPTRIS_CODE_ALIGNED(N) __attribute__((aligned(N)))
+#else
+#  define LEPTRIS_CODE_ALIGNED(N)
+#endif
+
+/* LEPTRIS_HOT marks a function on the parse hot path and pins its start
+ * to LEPTRIS_HOT_ALIGN bytes (a build may override the value; 0 = off).
+ * LEPTRIS_HOT_PINNED is 1 when the attribute is effective, so a spec can
+ * assert the pin where it exists and skip where the toolchain cannot
+ * place functions. 4096 is NOT a safe value: the run-time slide randomizes
+ * address bits from 14 up, and page-level pins measured erratic (#2306). */
+#ifndef LEPTRIS_HOT_ALIGN
+#  define LEPTRIS_HOT_ALIGN 64
+#endif
+#if LEPTRIS_HOT_ALIGN > 0 && (defined(__GNUC__) || defined(__clang__))
+#  define LEPTRIS_HOT LEPTRIS_CODE_ALIGNED(LEPTRIS_HOT_ALIGN)
+#  define LEPTRIS_HOT_PINNED 1
+#else
+#  define LEPTRIS_HOT
+#  define LEPTRIS_HOT_PINNED 0
+#endif
+
 /* ---- restrict-qualified pointer locals --------------------------------- */
 /* LEPTRIS_RESTRICT qualifies a POINTER DECLARATION (`T* LEPTRIS_RESTRICT
  * p`): every access to the object it designates in its scope goes

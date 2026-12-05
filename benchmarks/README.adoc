@@ -27,6 +27,32 @@ scoreboard claim). The same principle applies to any competitor
 option that changes the DOM content: configure the competitor to
 build the SAME tree, then compare speed.
 
+== The Layout Law (code placement)
+
+A parse row also measures WHERE the code lands. Two binaries built
+from the same loops with whole-program LTO differed by ~10% on
+`dom_parse_attr-heavy-5k` (417 µs vs 377 µs, paired and interleaved)
+while every parse function was instruction-identical: the toolchains
+align a function to 4 bytes by default, so an edit anywhere re-rolls
+every function's start address (leptris#2306). The engine pins its
+parse hot path to a 64-byte boundary (`LEPTRIS_HOT`, in
+`src/leptris/common/port.h`) and this directory pins the harness loop
+that drives it (`BENCH_HOT`, in `matrix/bench_matrix.cpp`).
+
+* A difference under ~2% between two binaries that are not both pinned
+  is not evidence of anything about the source.
+* A claim that a parity row is "unchanged" or "improved" needs a
+  paired, interleaved, same-machine run of both binaries built with
+  identical flags — never two separate runs, never a CI median against
+  a baseline from another runner class.
+* When a row moves more than ~3% and no loop of its own changed, build
+  a layout-control binary — the same tree with only the hot file
+  reverted — and run the pair interleaved. If the control is as fast
+  as the candidate, the source is innocent and the placement moved.
+* Do not pin to a page (4096) or larger: the run-time slide randomizes
+  address bits from 14 up, so page-level pins move the row from run to
+  run (measured: 370 µs in some rounds, ~390 µs in others).
+
 == Building Benchmarks
 
 [source,bash]

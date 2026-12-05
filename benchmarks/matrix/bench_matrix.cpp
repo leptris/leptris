@@ -194,7 +194,17 @@ static void write_yaml(const Library& lib, const char* out_dir) {
 
 // -- DOM Parse --
 
-static void bench_dom_parse(Library& lib, const std::vector<Fixture>& fixtures,
+// The engine pins its parse hot path to the same boundary (LEPTRIS_HOT,
+// src/leptris/common/port.h). The harness loop that drives it is pinned
+// here so a measurement does not inherit this file's layout either:
+// an unpinned harness moves with every unrelated edit in this file too.
+#if defined(__GNUC__) || defined(__clang__)
+#define BENCH_HOT __attribute__((aligned(64)))
+#else
+#define BENCH_HOT
+#endif
+
+BENCH_HOT static void bench_dom_parse(Library& lib, const std::vector<Fixture>& fixtures,
                             int iters) {
     for (const auto& fx : fixtures) {
         char id[128];

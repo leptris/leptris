@@ -585,7 +585,7 @@ static void* pool_alloc_arena_extension(LeptrisMemoryPool* pool, size_t size) {
     return ptr;
 }
 
-void* leptris_pool_alloc(LeptrisMemoryPool* pool, size_t size) {
+LEPTRIS_HOT void* leptris_pool_alloc(LeptrisMemoryPool* pool, size_t size) {
     if (!pool || size == 0) return NULL;
 
     /* Arena mode: parse-time allocations live in the one contiguous
@@ -696,7 +696,7 @@ void* leptris_pool_alloc_batch(LeptrisMemoryPool* pool, size_t item_size, size_t
 /* Allocate a node struct + content buffer with the split-on-oversize
  * behavior documented in the header (TODO 90 Phase 2b silent-drop
  * bug fix). */
-void* leptris_pool_alloc_node_with_content(LeptrisMemoryPool* pool,
+LEPTRIS_HOT void* leptris_pool_alloc_node_with_content(LeptrisMemoryPool* pool,
                                            size_t struct_size,
                                            size_t content_size,
                                            char** content_out) {

@@ -1411,7 +1411,7 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
  * samples in prologue spill traffic). Own frame = own allocation —
  * the hot fields stay in registers; the call cost is one frame per
  * TAG, not per attribute. */
-static LEPTRIS_NOINLINE int dp_parse_attrs(DParser* p,
+static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                                            LeptrisElement elem) {
     /* Reset the per-element caches so dp_add_attr_inline and the
      * xmlns wiring below can both run in O(1) per attr. */
@@ -2258,7 +2258,7 @@ static int dp_utf8_valid(const char* s, size_t len);
 static struct leptris_document* dp_fail_invalid_utf8(const char* s,
                                                      size_t len);
 
-static struct leptris_document* direct_parse_internal(char* buf, size_t len,
+static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, size_t len,
                                                       unsigned skip_flags,
                                                      int owns_buffer,
                                                      int drop_ws_text,
@@ -4634,7 +4634,7 @@ static int dp_il_eligible(size_t len) {
     return len >= dp_env_memo.min_len;
 }
 
-static struct leptris_document* dp_il_try(const char* xml, size_t len,
+static LEPTRIS_HOT struct leptris_document* dp_il_try(const char* xml, size_t len,
                                           int drop_ws, int keep_ent,
                                           int dtd_attrs) {
     /* Empty string counts as unset: MSVC's _putenv_s(k, "") (the
