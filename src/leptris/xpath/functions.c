@@ -17,6 +17,7 @@
 #include "../dom/cdata.h"
 #include "../dom/comment.h"
 #include "../common/port.h"
+#include "../common/qname.h"
 #include "../unicode/unicode.h"
 #include "../dtd/model.h"   /* ttdtd_lookup_attribute (id() §4.1) */
 #include <string.h>
@@ -2884,7 +2885,8 @@ static struct leptris_xpath_result* xpath_func_local_name(
         return result;
     }
 
-    /* Get local name (everything after last colon, or full name if no colon) */
+    /* The node's name: an element's local part, or another node's
+     * QName. */
     const char* full_name = NULL;
     if (node_tag == LEPTRIS_NODE_ELEMENT) {
         full_name = leptris_element_get_name((LeptrisElement)node);
@@ -2900,9 +2902,19 @@ static struct leptris_xpath_result* xpath_func_local_name(
         return result;
     }
 
-    /* Find last colon */
-    const char* last_colon = strrchr(full_name, ':');
-    const char* local_name = last_colon ? last_colon + 1 : full_name;
+    /* The local part under the parser's split (common/qname.h,
+     * leptris#2302). An element's name IS its local part — the parser
+     * split it at the FIRST ':' and a second one is data — so it is
+     * returned as is. (This stripped to the LAST ':' instead and
+     * answered "h" for <a:g:h>, where leptris_element_name() says
+     * "g:h".) Any other node's name is a QName: everything past the
+     * separating colon, or the whole name when none separates. */
+    const char* local_name = full_name;
+    if (node_tag != LEPTRIS_NODE_ELEMENT) {
+        const char* sep =
+            leptris_qname_separator(full_name, strlen(full_name));
+        if (sep) local_name = sep + 1;
+    }
 
     struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_STRING);
     if (!result) {

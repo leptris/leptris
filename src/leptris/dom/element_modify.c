@@ -8,6 +8,7 @@
 #include "../../include/leptris.h"
 #include "../leptris_internal.h"
 #include "../common/string_view.h"
+#include "../common/qname.h"
 #include "../memory/pool.h"
 #include "element.h"
 #include "element_index.h"
@@ -1267,9 +1268,10 @@ LeptrisStatus leptris_element_set_name(LeptrisElement elem, const char* name) {
     /* #2132 phase 2: colon-free renames intern — the shared slot
      * keeps the backpointer layout, so the element re-points at the
      * table's storage without a pool strdup. STRICTLY colon-free
-     * here: unlike create's split_qname (which no-ops on a trailing
-     * colon), this path's #817 block splits on ANY colon — those
-     * names must keep today's carve behavior byte-for-byte. */
+     * here: this gate must stay byte-for-byte for every name that
+     * carries a colon (create's split_qname and the #817 block below
+     * agree on which of those split — common/qname.h, leptris#2302);
+     * those names must keep today's carve behavior. */
     size_t sn_len = leptris_cstr_len16(name);
     struct leptris_name_intern* sn_ix =
         (sn_doc && sn_doc->pool && sn_len >= 1 && sn_len <= 254)
@@ -1315,11 +1317,14 @@ LeptrisStatus leptris_element_set_name(LeptrisElement elem, const char* name) {
      * UNQUALIFIED rename must not let the serializer resurrect the
      * old prefix (p:child renamed to child emitted p:child). A
      * qualified rename adopts the lexical prefix; its URI stays
-     * whatever is in scope (set_namespace rebinds explicitly). */
+     * whatever is in scope (set_namespace rebinds explicitly). The
+     * split is the parser's rule (common/qname.h): a trailing ':'
+     * leaves no LocalPart, so such a name is unqualified here exactly
+     * as create's split_qname already treats it (leptris#2302). */
     {
         const char* colon = strchr(nm, ':');
         LeptrisMemoryPool* npool = leptris_element_get_pool(elem);
-        if (colon && colon > nm) {
+        if (colon && leptris_qname_separates(nm, sn_len, colon)) {
             size_t pl = (size_t)(colon - nm);
             char* pfx = (char*)leptris_pool_alloc(
                 npool, pl + 1);
@@ -2088,14 +2093,15 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
          * creation (reserved prefixes then resolve on
          * declaration-free/mutation trees). #2274: the word scan
          * already knows whether a short name carries a ':' — memchr
-         * runs only when it does. */
+         * runs only when it does. An edge colon separates nothing
+         * (common/qname.h, leptris#2302). */
         {
             const char* colon = set_short
                 ? (leptris_word8_has(set_nw, ':')
                        ? (const char*)memchr(name_storage, ':', nlen)
                        : NULL)
                 : (const char*)memchr(name_storage, ':', nlen);
-            if (colon) {
+            if (leptris_qname_separates(name_storage, nlen, colon)) {
                 struct leptris_memory_pool* spool =
                     leptris_element_get_pool(elem);
                 struct leptris_attr_ns_cache* c =

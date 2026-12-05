@@ -1570,3 +1570,118 @@ TEST(ParseWellFormedness, InplaceEntrySplitsMultiColonNamesAlike) {
     EXPECT_STREQ(leptris_element_name(root), "b:c");
     leptris_document_free(doc);
 }
+
+/* ---- leptris#2302: the SAME rule for attribute names. The classic
+ * lane's attribute scan kept the LAST ':' as its separator (the
+ * interleaved lane already took the first), so <r a:b:c='1'/> stamped
+ * the prefix "a:b" and resolved NO namespace while an element name of
+ * the same spelling split at the first colon and resolved. QName:
+ * PrefixedAttName ::= Prefix ':' AttName, the Prefix is an NCName (no
+ * ':') — the first ':' IS the separator, a second one is local data
+ * and rides the namespace diagnostic. ------------------------------- */
+
+static LeptrisAttribute attr_named(LeptrisElement elem, const char* qname) {
+    for (LeptrisAttribute a = leptris_element_first_attribute(elem); a;
+         a = leptris_attribute_next(a)) {
+        if (std::strcmp(leptris_attribute_get_name(a), qname) == 0) return a;
+    }
+    return nullptr;
+}
+
+TEST(ParseWellFormedness, MultiColonAttributeNameSplitsAtTheFirstColon) {
+    const char xml[] = "<r xmlns:a='urn:a' a:b:c='1'/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    LeptrisAttribute attr = attr_named(root, "a:b:c");
+    ASSERT_NE(attr, nullptr);
+    /* The Name round-trips under its original spelling. */
+    EXPECT_STREQ(leptris_attribute_get_name(attr), "a:b:c");
+    /* The split lands on the FIRST colon — the element name's rule. */
+    ASSERT_NE(leptris_attribute_prefix(attr), nullptr);
+    EXPECT_STREQ(leptris_attribute_prefix(attr), "a");
+    const char* uri = leptris_attribute_namespace_uri(attr);
+    ASSERT_NE(uri, nullptr);
+    EXPECT_STREQ(uri, "urn:a");
+    /* And the second colon is the namespace diagnostic's business. */
+    EXPECT_GE(leptris_document_parse_diag_count(doc), 1u);
+    LeptrisDiagKind kind = LEPTRIS_DIAG_INVALID;
+    char msg[256] = {0};
+    ASSERT_TRUE(leptris_document_parse_diag(doc, 0, &kind, msg,
+                                            sizeof(msg)));
+    EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER) << msg;
+    EXPECT_NE(std::strstr(msg, "two colons in a QName"), nullptr) << msg;
+    EXPECT_NE(std::strstr(msg, "a:b:c"), nullptr) << msg;
+    leptris_document_free(doc);
+}
+
+/* No Prefix before a leading ':' and no LocalPart after a trailing
+ * one: neither separates, the whole spelling stays the attribute's
+ * Name and it has no prefix. */
+TEST(ParseWellFormedness, EdgeColonsAreNotSeparatorsForAttributes) {
+    struct Case { const char* xml; const char* name; };
+    const Case cases[] = {
+        { "<r :ab='1'/>", ":ab" },
+        { "<r ab:='1'/>", "ab:" },
+    };
+    for (const Case& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        ASSERT_NE(doc, nullptr) << c.xml << ": " << leptris_last_error();
+        LeptrisElement root = leptris_document_root(doc);
+        ASSERT_NE(root, nullptr);
+        LeptrisAttribute attr = attr_named(root, c.name);
+        ASSERT_NE(attr, nullptr) << c.xml;
+        EXPECT_STREQ(leptris_attribute_get_name(attr), c.name) << c.xml;
+        EXPECT_EQ(leptris_attribute_prefix(attr), nullptr) << c.xml;
+        EXPECT_EQ(leptris_document_parse_diag_count(doc), 0u) << c.xml;
+        leptris_document_free(doc);
+    }
+}
+
+/* The single-colon majority — prefixed and plain — is unchanged, and
+ * stays diagnostic-free. */
+TEST(ParseWellFormedness, OrdinaryAttributeNamesAreUnchanged) {
+    const char xml[] =
+        "<r xmlns:p='urn:p' p:q='1' plain='2' xml:lang='en'/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    LeptrisAttribute pq = attr_named(root, "p:q");
+    ASSERT_NE(pq, nullptr);
+    ASSERT_NE(leptris_attribute_prefix(pq), nullptr);
+    EXPECT_STREQ(leptris_attribute_prefix(pq), "p");
+    LeptrisAttribute plain = attr_named(root, "plain");
+    ASSERT_NE(plain, nullptr);
+    EXPECT_EQ(leptris_attribute_prefix(plain), nullptr);
+    LeptrisAttribute lang = attr_named(root, "xml:lang");
+    ASSERT_NE(lang, nullptr);
+    ASSERT_NE(leptris_attribute_prefix(lang), nullptr);
+    EXPECT_STREQ(leptris_attribute_prefix(lang), "xml");
+    EXPECT_EQ(leptris_document_parse_diag_count(doc), 0u);
+    leptris_document_free(doc);
+}
+
+/* The in-place entry runs the same attribute split (no pristine
+ * carve, the caller's buffer). */
+TEST(ParseWellFormedness, InplaceEntrySplitsMultiColonAttributeNamesAlike) {
+    char xml[] = "<r xmlns:a='urn:a' a:b:c='1'/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_inplace(
+        xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    LeptrisAttribute attr = attr_named(root, "a:b:c");
+    ASSERT_NE(attr, nullptr);
+    ASSERT_NE(leptris_attribute_prefix(attr), nullptr);
+    EXPECT_STREQ(leptris_attribute_prefix(attr), "a");
+    leptris_document_free(doc);
+}

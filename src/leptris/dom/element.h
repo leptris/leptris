@@ -35,6 +35,7 @@ typedef struct leptris_xsd_schema* LeptrisXsdSchema;
 #include "node.h"
 #include "../common/string_view.h"
 #include "../common/port.h"  /* LEPTRIS_CTZ64 — the S9 word window */
+#include "../common/qname.h"  /* the QName split rule (leptris#2302) */
 #include "compact.h"  /* Compressed pointer types */
 
 /* Forward decl: LeptrisMemoryPool is defined in memory/pool.h. */
@@ -828,12 +829,14 @@ static inline void leptris_elem_split_qname(LeptrisElement e,
             colon = strchr(nm, ':');
         }
     }
-    if (!colon) return;
     /* A colon with NO local part (a trailing ':') is not a QName
      * split — garbage tag names like the tokenizer's 'rdar:' keep
      * their whole token as the local name (html5lib semantics,
-     * webkit01:14); splitting produced an empty element name. */
-    if (colon[1] == '\0') return;
+     * webkit01:14); splitting produced an empty element name. Neither
+     * is one with NO Prefix (a leading ':', which used to split off an
+     * empty prefix where the parser splits nothing): the one rule,
+     * common/qname.h (leptris#2302). */
+    if (!leptris_qname_separates(nm, probe_len, colon)) return;
     /* Lane 18 P1: read the doc backpointer BEFORE the split moves
      * the name — then re-stamp it in a fresh slot so namebp
      * resolution survives (public creates no longer register in

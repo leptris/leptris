@@ -35,6 +35,7 @@
 #include "../common/chartype.h"
 #include "../common/entities.h"
 #include "../common/port.h"
+#include "../common/qname.h"
 #include "../common/simd_text.h"
 #include "dp_swar.h"   /* the 16-byte probes' word helpers (#2279) */
 #include "../dtd/model.h"
@@ -876,6 +877,24 @@ static LEPTRIS_NOINLINE struct leptris_raw_attr* dp_raw_refill(DParser* p) {
  * same-element attrs stay adjacent (the cp16 next edge's range). */
 #define DP_ATTR_CHUNK 32
 
+/* leptris#2284: a second ':' in the local part — the spelling is no
+ * QName (Namespaces 1.0: an NCName has no ':'). Still well-formed XML
+ * 1.0 (§2.3 ':' is a NameChar), so the document is usable and the
+ * event rides the recover-class parse diagnostic channel exactly like
+ * "Attribute %s redefined" — the channel the ns machinery reports
+ * non-conformant-but-usable input on — never a tag mismatch. The
+ * prefix and local part are the split's NUL-terminated scratch spans.
+ * Shared by the open tag, the attribute add, and the interleaved
+ * build. */
+static LEPTRIS_NOINLINE void dp_note_multicolon(DParser* p,
+                                                const char* prefix,
+                                                const char* local) {
+    if (!p->doc) return;
+    leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
+                      &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
+                      "QName %s:%s: two colons in a QName", prefix, local);
+}
+
 /* Inline attribute allocation. Takes the next slot from the
  * pre-allocated attr_block (bump pointer) when capacity remains,
  * else falls back to a per-attr pool_alloc. Both name and value
@@ -906,6 +925,8 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
     uint32_t name_hash = (uint32_t)(name_len_hash >> 32);
     int has_amp = (int)(ws_amp & 1u);
     int has_ws = (int)((ws_amp >> 1) & 1u);
+    /* Bit 2: a second ':' follows the split (leptris#2302). */
+    int name_multi = (int)((ws_amp >> 2) & 1u);
     /* Raw-view pointer (pre-normalization) — the #635 surface shows
      * source views; the normalized/entity-expanded replacements
      * below rebind val. */
@@ -989,6 +1010,19 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
      * the just-scanned name. Per-attr independent; order within the
      * element is irrelevant. Unprefixed names pay one NULL check. */
     if (name_colon) {
+        if (DP_UNLIKELY(name_multi)) {
+            /* A second ':' in the local part is the namespace
+             * diagnostic's business, exactly as for an element name
+             * (#2284). The name is NUL-terminated at its end here; the
+             * split's two spans are made NUL-terminated for the message
+             * and the separator byte restored — the view keeps the
+             * spelling. */
+            char* sep = (char*)name_colon;
+            char saved = *sep;
+            *sep = '\0';
+            dp_note_multicolon(p, name, sep + 1);
+            *sep = saved;
+        }
         struct leptris_attr_ns_cache* c =
             (struct leptris_attr_ns_cache*)leptris_pool_alloc(
                 p->pool, sizeof(*c));
@@ -1307,23 +1341,6 @@ static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
     *pos_io = pos;
     *dtd_io = dtd;
     return 0;
-}
-
-/* leptris#2284: a second ':' in the local part — the spelling is no
- * QName (Namespaces 1.0: an NCName has no ':'). Still well-formed XML
- * 1.0 (§2.3 ':' is a NameChar), so the document is usable and the
- * event rides the recover-class parse diagnostic channel exactly like
- * "Attribute %s redefined" — the channel the ns machinery reports
- * non-conformant-but-usable input on — never a tag mismatch. The
- * prefix and local part are the split's NUL-terminated scratch spans.
- * Shared by the classic open tag and the interleaved build. */
-static LEPTRIS_NOINLINE void dp_note_multicolon(DParser* p,
-                                                const char* prefix,
-                                                const char* local) {
-    if (!p->doc) return;
-    leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
-                      &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
-                      "QName %s:%s: two colons in a QName", prefix, local);
 }
 
 /* True when a split local part carries a further ':' (#2284). */
@@ -1740,8 +1757,13 @@ fast_exit:
             dh = 2166136261u ^ (unsigned char)name_start[0];
             dh *= 16777619u;
         }
+        /* The split point is the FIRST ':' of the name (leptris#2302 —
+         * the tag names' rule, common/qname.h); a later one is local
+         * data. Both verdicts ride the ':' branch the scan already
+         * takes, so the colon-free majority pays nothing. */
         const char* attr_colon =
             (name_start[0] == ':') ? name_start : NULL;
+        int attr_multi = 0;
         p->pos++;
         /* Class of the byte that ended the name — captured from the
          * scan's own table loads (single-pass scan: the byte after
@@ -1762,16 +1784,24 @@ fast_exit:
             unsigned k = leptris_chartype_table[(unsigned char)s[0]];
             for (;;) {
                 if (DP_UNLIKELY(!(k & DP_CT_NAME_CHAR))) break;
-                if (s[0] == ':') attr_colon = s;
+                if (s[0] == ':') {
+                    if (attr_colon) attr_multi = 1; else attr_colon = s;
+                }
                 unsigned k1 = leptris_chartype_table[(unsigned char)s[1]];
                 if (DP_UNLIKELY(!(k1 & DP_CT_NAME_CHAR))) { s += 1; k = k1; break; }
-                if (s[1] == ':') attr_colon = s + 1;
+                if (s[1] == ':') {
+                    if (attr_colon) attr_multi = 1; else attr_colon = s + 1;
+                }
                 unsigned k2 = leptris_chartype_table[(unsigned char)s[2]];
                 if (DP_UNLIKELY(!(k2 & DP_CT_NAME_CHAR))) { s += 2; k = k2; break; }
-                if (s[2] == ':') attr_colon = s + 2;
+                if (s[2] == ':') {
+                    if (attr_colon) attr_multi = 1; else attr_colon = s + 2;
+                }
                 unsigned k3 = leptris_chartype_table[(unsigned char)s[3]];
                 if (DP_UNLIKELY(!(k3 & DP_CT_NAME_CHAR))) { s += 3; k = k3; break; }
-                if (s[3] == ':') attr_colon = s + 3;
+                if (s[3] == ':') {
+                    if (attr_colon) attr_multi = 1; else attr_colon = s + 3;
+                }
                 s += 4;
                 k = leptris_chartype_table[(unsigned char)s[0]];
             }
@@ -1780,6 +1810,14 @@ fast_exit:
         }
         char* name_end = p->pos;
         size_t name_len = name_end - name_start;
+        /* A LEADING ':' has no Prefix and a TRAILING one no LocalPart:
+         * neither separates (common/qname.h), and without a split there
+         * is no second colon to report. */
+        if (attr_colon &&
+            !leptris_qname_separates(name_start, name_len, attr_colon)) {
+            attr_colon = NULL;
+            attr_multi = 0;
+        }
         if (need_dup_hash) {
             dh = 2166136261u ^ (unsigned char)name_start[0];
             dh *= 16777619u;
@@ -1976,7 +2014,8 @@ fast_exit:
                                          ((uint64_t)dh << 32),
                                      val_len,
                                      (uint32_t)has_amp |
-                                         ((uint32_t)has_ws << 1),
+                                         ((uint32_t)has_ws << 1) |
+                                         ((uint32_t)attr_multi << 2),
                                      attr_colon);
         if (arc < 0) return -1;
     }
@@ -4275,15 +4314,25 @@ static struct leptris_document* dp_il_build(
                      * accessors resolve. Without it xml:space and
                      * every declared prefix read as no-namespace
                      * (#1295). The lane bails on xmlns, so any
-                     * colon here is a genuine namespaced attr. */
+                     * colon here is a genuine namespaced attr. The
+                     * split is the classic lane's rule (common/qname.h,
+                     * leptris#2302), second colon and all; the name is
+                     * NUL-terminated in the scratch here. */
                     {
-                        const char* anm = scratch + a->name_off;
+                        char* anm = scratch + a->name_off;
                         const char* acolon =
-                            a->name_len >= 3
-                                ? (const char*)memchr(anm, ':',
-                                                      a->name_len)
-                                : NULL;
+                            leptris_qname_separator(anm, a->name_len);
                         if (acolon) {
+                            if (dp_local_has_colon(
+                                    acolon + 1,
+                                    a->name_len -
+                                        (size_t)(acolon - anm) - 1)) {
+                                char* sep = (char*)acolon;
+                                char saved = *sep;
+                                *sep = '\0';
+                                dp_note_multicolon(&pp, anm, sep + 1);
+                                *sep = saved;
+                            }
                             struct leptris_attr_ns_cache* nc =
                                 (struct leptris_attr_ns_cache*)
                                     leptris_pool_alloc(pool, sizeof(*nc));
