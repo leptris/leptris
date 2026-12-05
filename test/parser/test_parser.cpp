@@ -1387,3 +1387,178 @@ TEST(ParseRecover, PrefixMismatchedCloseRecoversUnderTheOpenName) {
         leptris_document_free(doc);
     }
 }
+
+/* ---- leptris#2284: ONE prefix-split rule for the open and the close
+ * tag — the FIRST ':' (QName: PrefixedName ::= Prefix ':' LocalPart;
+ * the Prefix is an NCName and cannot contain ':'). The open tag used to
+ * split at the LAST colon and the close tag at the first, so
+ * <a:b:c></a:b:c> — a well-formed XML 1.0 Name (§2.3 ':' is a
+ * NameChar) spelled IDENTICALLY on both sides — failed as a tag
+ * mismatch. Namespace-wise the name is ill-formed (an NCName has no
+ * ':'), which is the namespace diagnostic's job, not a well-formedness
+ * one: libxml2 accepts it without namespace processing. ---------------- */
+
+TEST(ParseWellFormedness, IdenticalMultiColonSpellingsAreNotAMismatch) {
+    const char* cases[] = {
+        "<a:b:c>text</a:b:c>",
+        "<r><a:b:c>x</a:b:c></r>",
+        "<a:b:c xmlns:a='urn:a'>x</a:b:c>",
+        "<a:b:c:d>x</a:b:c:d>",
+        "<a:b:c><d:e:f>y</d:e:f></a:b:c>",
+        /* A leading ':' has no Prefix, an empty LocalPart follows a
+         * trailing one — neither is a separator (both sides agree),
+         * and the Name is still a Name. */
+        "<:ab></:ab>",
+        "<ab:></ab:>",
+        "<a:></a:>",
+    };
+    for (const char* xml : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(xml, std::strlen(xml), &st);
+        EXPECT_EQ(st, LEPTRIS_OK) << xml << ": " << leptris_last_error();
+        EXPECT_NE(doc, nullptr) << xml;
+        if (doc) leptris_document_free(doc);
+    }
+}
+
+/* The split lands on the FIRST colon on both lanes (the classic parse
+ * and the interleaved build share the rule): prefix a, local part
+ * b:c. The second colon stays in the local part — it is data, not a
+ * separator. */
+TEST(ParseWellFormedness, MultiColonNameSplitsAtTheFirstColon) {
+    const char xml[] = "<a:b:c xmlns:a='urn:a'>x</a:b:c>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    EXPECT_STREQ(leptris_element_name(root), "b:c");
+    ASSERT_NE(leptris_element_prefix(root), nullptr);
+    EXPECT_STREQ(leptris_element_prefix(root), "a");
+    /* The prefix resolves through its declaration as before. */
+    ASSERT_NE(leptris_element_namespace(root), nullptr);
+    EXPECT_STREQ(leptris_namespace_uri(leptris_element_namespace(root)),
+                 "urn:a");
+    /* Round-trips under the original spelling. */
+    char* out = leptris_document_serialize(doc, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(std::strstr(out, "<a:b:c"), nullptr) << out;
+    EXPECT_NE(std::strstr(out, "</a:b:c>"), nullptr) << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+/* No Prefix before a leading colon, no LocalPart after a trailing one:
+ * the QName production has no separator there, so the whole spelling
+ * stays the element's Name (no prefix). */
+TEST(ParseWellFormedness, EdgeColonsAreNotSeparators) {
+    struct Case { const char* xml; const char* name; };
+    const Case cases[] = {
+        { "<:ab></:ab>", ":ab" },
+        { "<ab:></ab:>", "ab:" },
+        { "<a:></a:>", "a:" },
+    };
+    for (const Case& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        ASSERT_NE(doc, nullptr) << c.xml << ": " << leptris_last_error();
+        LeptrisElement root = leptris_document_root(doc);
+        ASSERT_NE(root, nullptr);
+        EXPECT_STREQ(leptris_element_name(root), c.name) << c.xml;
+        EXPECT_EQ(leptris_element_prefix(root), nullptr) << c.xml;
+        leptris_document_free(doc);
+    }
+}
+
+/* Under namespace processing the multi-colon name is reported on the
+ * namespace channel — a recover-class parse diagnostic naming the
+ * QName, like "Attribute %s redefined" — never as a tag mismatch. */
+TEST(ParseWellFormedness, MultiColonNameReportsTheNamespaceDiagnostic) {
+    const char xml[] = "<a:b:c xmlns:a='urn:a'>x</a:b:c>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    EXPECT_EQ(st, LEPTRIS_OK);
+    ASSERT_GE(leptris_document_parse_diag_count(doc), 1u);
+    LeptrisDiagKind kind = LEPTRIS_DIAG_INVALID;
+    char msg[256] = {0};
+    ASSERT_TRUE(leptris_document_parse_diag(doc, 0, &kind, msg,
+                                            sizeof(msg)));
+    EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER) << msg;
+    EXPECT_NE(std::strstr(msg, "two colons in a QName"), nullptr) << msg;
+    EXPECT_NE(std::strstr(msg, "a:b:c"), nullptr) << msg;
+    leptris_document_free(doc);
+}
+
+/* One diagnostic per multi-colon ELEMENT, each naming its own QName —
+ * and none for ordinary prefixed names. (Parser-emitted diagnostics
+ * carry no source position, like the mismatch/unclosed records.) */
+TEST(ParseWellFormedness, MultiColonDiagnosticIsPerElement) {
+    const char xml[] =
+        "<r xmlns:p='urn:p'><p:a>x</p:a><p:b:c>y</p:b:c>"
+        "<p:d:e>z</p:d:e></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    ASSERT_EQ(leptris_document_parse_diag_count(doc), 2u);
+    char msg[256] = {0};
+    ASSERT_TRUE(leptris_document_parse_diag(doc, 0, nullptr, msg,
+                                            sizeof(msg)));
+    EXPECT_NE(std::strstr(msg, "p:b:c"), nullptr) << msg;
+    memset(msg, 0, sizeof(msg));
+    ASSERT_TRUE(leptris_document_parse_diag(doc, 1, nullptr, msg,
+                                            sizeof(msg)));
+    EXPECT_NE(std::strstr(msg, "p:d:e"), nullptr) << msg;
+    leptris_document_free(doc);
+
+    /* The single-colon majority stays diagnostic-free. */
+    const char clean[] = "<p:a xmlns:p='urn:p'>x</p:a>";
+    LeptrisDocument d2 =
+        leptris_parse_string(clean, std::strlen(clean), &st);
+    ASSERT_NE(d2, nullptr);
+    EXPECT_EQ(leptris_document_parse_diag_count(d2), 0u);
+    leptris_document_free(d2);
+}
+
+/* The rule is about WHERE the split lands, not about leniency: the
+ * open and close spellings still have to agree. */
+TEST(ParseWellFormedness, DifferentMultiColonSpellingsStillMismatch) {
+    struct Case { const char* xml; const char* expected; const char* got; };
+    const Case cases[] = {
+        { "<a:b:c></a:b:d>", "expected </a:b:c>", "got </a:b:d>" },
+        { "<a:b:c></a:d:c>", "expected </a:b:c>", "got </a:d:c>" },
+        { "<a:b></a:b:c>", "expected </a:b>", "got </a:b:c>" },
+        { "<a:b:c></a:b>", "expected </a:b:c>", "got </a:b>" },
+    };
+    for (const Case& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        EXPECT_EQ(doc, nullptr) << c.xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << c.xml;
+        const char* err = leptris_last_error();
+        ASSERT_NE(err, nullptr) << c.xml;
+        EXPECT_NE(std::strstr(err, c.expected), nullptr) << err;
+        EXPECT_NE(std::strstr(err, c.got), nullptr) << err;
+        if (doc) leptris_document_free(doc);
+    }
+}
+
+/* The in-place entry (the caller's buffer, no pristine carve) runs the
+ * same open-tag split. */
+TEST(ParseWellFormedness, InplaceEntrySplitsMultiColonNamesAlike) {
+    char xml[] = "<a:b:c>text</a:b:c>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_inplace(
+        xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    EXPECT_STREQ(leptris_element_name(root), "b:c");
+    leptris_document_free(doc);
+}
