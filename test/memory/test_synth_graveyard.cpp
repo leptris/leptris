@@ -205,3 +205,69 @@ TEST(SynthGraveyard, Xslt30IterateAccumulationUnderRssBound) {
         << "KB/op) — the pre-fix #2265 accumulation parked ~190MB/op; "
         << "the bound is " << (kRssBoundPerOp / 1024) << "KB/op";
 }
+
+// ---- leptris#2305: nodes a predicate DROPS are released -------------------
+// The classic (tree-walking) evaluator marked ownership of an axis
+// result's synthetic attribute nodes on the STEP result — after the
+// step's predicates had already run on the axis result. The in-place
+// filter disposes a dropped node only for a set that owns it, so every
+// @*[...] evaluation leaked each filtered-out attribute node (struct,
+// name, value and URI copy). Linux CI's LSan found it through two specs
+// that use the form. The VM's attribute axis marks its result before
+// any predicate and never had the leak.
+//
+// One element with 50 attributes, 6000 evaluations of a predicate that
+// drops every node: the unfixed leak measured 12.4MB over HALF that
+// many evaluations (RSS, this machine); post-fix the dropped nodes park
+// on the bounded ring (SYNTH_PARK_CAP = 4096, about 1MB) and are
+// evicted from it, so growth is flat after warm-up. Only an UPPER bound
+// is asserted: RSS may legitimately shrink under memory pressure, and a
+// negative growth is not a failure.
+TEST(SynthGraveyard, PredicateDroppedAttributeNodesAreReleased) {
+    if (rss_bytes() < 0) GTEST_SKIP() << "no RSS reader on this platform";
+#if defined(SYNTH_GRAVEYARD_TESTS_ASAN)
+    GTEST_SKIP() << "ASan quarantines freed chunks: the RSS bound is "
+                    "meaningless here (Linux CI's LSan re-proves the leak)";
+#endif
+    std::string xml = "<r";
+    char attr[64];
+    for (int i = 0; i < 50; i++) {
+        std::snprintf(attr, sizeof(attr), " a%d=\"v%d\"", i, i);
+        xml += attr;
+    }
+    xml += "/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr) << "parse failed";
+
+    /* name() over a predicate that drops every attribute: the empty
+     * string, and exactly the path that leaked (a function evaluating
+     * its argument through the tree-walking evaluator). */
+    const char* expr = "name(/*/@*[name()='zzz'])";
+    auto eval_once = [&]() -> bool {
+        LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, expr);
+        if (!r) return false;
+        char* s = leptris_xpath_result_string(r);
+        bool empty = (s != nullptr && s[0] == '\0');
+        if (s) leptris_free_string(s);
+        leptris_xpath_result_free(r);
+        return empty;
+    };
+
+    const int kWarmup = 20;
+    const int kMeasured = 6000;
+    for (int i = 0; i < kWarmup; i++) ASSERT_TRUE(eval_once());
+    long base = rss_bytes();
+    for (int i = 0; i < kMeasured; i++) eval_once();
+    long growth = rss_bytes() - base;
+    const long kBound = 8L * 1024 * 1024;
+    if (growth >= 0) {
+        EXPECT_LT(growth, kBound)
+            << "RSS grew " << (growth / 1024) << "KB over " << kMeasured
+            << " evaluations of a predicate that drops 50 attribute nodes "
+               "each — the unfixed leak measured 12.4MB over half that "
+               "many; the post-fix steady state is the bounded park ring "
+               "(~1MB)";
+    }
+    leptris_document_free(doc);
+}
