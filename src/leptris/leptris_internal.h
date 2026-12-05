@@ -1179,6 +1179,15 @@ void leptris_set_parse_error_position(int line, int column);
 void leptris_set_parse_error_at(const char* buf, size_t len, size_t off,
                                 const char* reason);
 
+/* leptris#2293: the encoding entries' detect stage — a NUL byte in an
+ * 8-bit document (no wide-encoding signature in its first two bytes)
+ * is named at its offset; returns 1 with the channel set when found. */
+int leptris_set_parse_error_nul(const char* buf, size_t len);
+
+/* leptris#2293: a conversion failure names the encoding it attempted. */
+void leptris_set_parse_error_convert(const char* buf, size_t len,
+                                     const char* encoding);
+
 /* Set error with full context (message, input, position, snippet) */
 void leptris_set_error_with_context(
     leptris_error_code code,

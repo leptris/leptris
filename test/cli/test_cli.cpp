@@ -734,22 +734,32 @@ TEST(CliParseError, WellFormedParseIsUnchanged) {
         << j.out;
 }
 
-TEST(CliParseError, EmptyInputReportsTheParseStatus) {
-    /* An empty input returns LEPTRIS_ERROR_PARSE with nothing on the
-     * engine's error channel (engine gap, reported in #2291): the CLI
-     * falls back to the API's own status text, never a made-up
-     * diagnostic — and still never the generic line. (An empty FILE,
-     * not empty stdin: run_cli only redirects stdin when it has
-     * bytes to feed.) */
+TEST(CliParseError, EmptyInputNamesTheEmptyInput) {
+    /* #2293: the engine names the empty input and its position — the
+     * channel is populated on every entry, so the CLI prints the
+     * engine's own diagnostic (it used to be empty here and the CLI
+     * fell back to the bare status text, #2291) — still never the
+     * generic line. (An empty FILE, not empty stdin: run_cli only
+     * redirects stdin when it has bytes to feed.) */
     write_file("leptris_cli_diag_empty.xml", "");
     auto r = run_cli({"--no-color", "parse",
                       "leptris_cli_diag_empty.xml"});
     EXPECT_EQ(shell_status(r.exit_code), 1) << r.err;
-    EXPECT_NE(r.err.find("leptris_cli_diag_empty.xml: error: "
-                         "XML parse error"),
+    EXPECT_NE(r.err.find("leptris_cli_diag_empty.xml:1:1: error: "
+                         "XML parse error at byte 0: input is empty"),
               std::string::npos) << r.err;
     EXPECT_EQ(r.err.find("failed to parse XML"), std::string::npos)
         << r.err;
+
+    /* The JSON error object carries the same message and position. */
+    auto j = run_cli({"--no-color", "parse", "-f", "json",
+                      "leptris_cli_diag_empty.xml"});
+    EXPECT_EQ(shell_status(j.exit_code), 1) << j.err;
+    EXPECT_NE(j.err.find("{\"error\":{\"message\":\"XML parse error at "
+                         "byte 0: input is empty\","
+                         "\"code\":-2,\"file\":\"leptris_cli_diag_empty.xml\","
+                         "\"line\":1,\"column\":1}}"),
+              std::string::npos) << j.err;
 }
 
 TEST(CliParseError, XpathAndFormatPrintEngineDiagnostic) {

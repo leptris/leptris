@@ -27,7 +27,6 @@
 #include "common/entities.h"
 #include "common/port.h"
 #include "common/uri_base.h"
-#include "common/simd_text.h"   /* leptris_utf8_valid (#2293) */
 #include "leptris/flat/direct_parse.h"
 #include "leptris/memory/pool.h"
 #include "leptris/dom/root_doc_map.h"
@@ -421,27 +420,6 @@ LEPTRIS_API LeptrisNodeRef leptris_document_remove_pi(LeptrisDocument doc,
     return NULL;
 }
 
-/* leptris#2293: the encoding-detection failure owes the channel its
- * cause — this is the path a NUL byte in the first 64 bytes takes (the
- * fast path defers to encoding detection, the heuristic reads the NUL
- * as a wide-encoding marker, and the conversion then rejects the input
- * or produces text that is not UTF-8); both returned with the channel
- * EMPTY. Name the first NUL byte and where it sits; an input without
- * one names the conversion itself. */
-static void leptris_note_convert_failure(const char* xml, size_t length,
-                                         const char* encoding) {
-    const char* nul = xml ? (const char*)memchr(xml, 0, length) : NULL;
-    if (nul) {
-        leptris_set_parse_error_at(xml, length, (size_t)(nul - xml),
-                                   "NUL byte in input");
-        return;
-    }
-    char reason[160];
-    snprintf(reason, sizeof(reason), "cannot convert input from %s to UTF-8",
-             encoding ? encoding : "the detected encoding");
-    leptris_set_parse_error_at(xml, length, 0, reason);
-}
-
 /**
  * Parse XML string into document (Public API wrapper)
  *
@@ -584,18 +562,33 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
         return doc;
     }
 
+    /* leptris#2293: the detect stage. Everything past this point is an
+     * 8-bit document (converted, or parsed as UTF-8 without iconv), and
+     * #x0 is never an XML Char (§2.2) — name the NUL byte HERE, before
+     * any conversion, so the diagnostic is the same on every platform
+     * and iconv build. This is the path a NUL byte in the first 64 bytes
+     * takes (the fast path defers to detection); it used to be an
+     * accident of the heuristic and of the iconv at hand: glibc rejects
+     * the misdetected conversion (a silent NULL), BSD produces text that
+     * is not UTF-8 (a UTF-8 reject at an offset into the conversion
+     * product), and without iconv the NUL parsed as text. */
+    if (leptris_set_parse_error_nul(xml, length)) {
+        if (status) *status = LEPTRIS_ERROR_PARSE;
+        return NULL;
+    }
+
 #ifdef LEPTRIS_HAS_ICONV
     /* Include encoding support for other encodings */
     #include "encoding/encoding.h"
 
-    /* Auto-detect and convert to UTF-8 */
+    /* Auto-convert to UTF-8 */
     size_t utf8_len = 0;
     char* detected_encoding = NULL;
     char* utf8_xml = leptris_encoding_auto_convert(xml, length, &utf8_len, &detected_encoding);
 
     if (!utf8_xml) {
         if (status) *status = LEPTRIS_ERROR_PARSE;
-        leptris_note_convert_failure(xml, length, detected_encoding);
+        leptris_set_parse_error_convert(xml, length, detected_encoding);
         if (detected_encoding) free(detected_encoding);
         return NULL;
     }
@@ -620,16 +613,6 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
     if (doc) {
         doc->xml_buffer_needs_free = 1; /* the doc owns the conversion buffer */
     } else {
-        /* #2293: a conversion product that is not UTF-8 means the
-         * wide-encoding guess was wrong — the cause sits in the
-         * CALLER's buffer, where a NUL byte (not an XML Char, §2.2)
-         * drove the detection. Name that byte: the product's own byte
-         * offset (the in-place entry's UTF-8 reject) means nothing to
-         * the caller. A product that IS UTF-8 keeps the parser's
-         * own, more specific diagnostic. */
-        if (!leptris_utf8_valid(utf8_xml, utf8_len)) {
-            leptris_note_convert_failure(xml, length, detected_encoding);
-        }
         free(utf8_xml); /* no doc to adopt it */
     }
 
