@@ -94,6 +94,20 @@ char* leptris_encoding_to_utf8(leptris_encoding_t from_encoding,
 char* leptris_encoding_parse_declaration(const char* xml, size_t len);
 
 /**
+ * UTF-8-declaration verdict for the parse entry's direct-lane gate
+ *
+ * Returns 1 only when the leading XML declaration's encoding pseudo-
+ * attribute is spelled exactly "UTF-8" or "utf-8" — the spellings
+ * leptris_encoding_auto_convert copies verbatim — so the caller can skip
+ * the auto-convert detour. Never allocates; bounded by the declaration.
+ *
+ * @param xml XML string (the declaration must start at offset 0)
+ * @param len Length of XML string in bytes
+ * @return 1 when the declaration's encoding is UTF-8 verbatim, 0 otherwise
+ */
+int leptris_encoding_declaration_is_utf8(const char* xml, size_t len);
+
+/**
  * Auto-detect and convert XML to UTF-8
  *
  * This function checks the XML declaration for encoding attribute,
