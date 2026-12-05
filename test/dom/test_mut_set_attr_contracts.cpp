@@ -704,8 +704,11 @@ TEST(MutationSetAttrWordWindow, LengthsAroundTheWindowReadBackExactly) {
 }
 
 // ':' detection from the scan (names of 1..7 bytes) vs the byte path
-// (8+): the ns side-cache exists exactly for names that carry a colon,
-// wherever it sits, and the prefix is the part before the first one.
+// (8+): the ns side-cache exists exactly for names that SPLIT, and both
+// paths agree on which those are — the first ':' with a prefix on its
+// left and a local part on its right (common/qname.h, leptris#2302). An
+// edge colon is no separator: it used to stamp an EMPTY prefix for a
+// leading one and adopt the whole spelling for a trailing one.
 // (The public leptris_element_attribute answers NULL for an undeclared
 // prefix — #542 — so the name match itself goes through the internal
 // by-name lookup.)
@@ -718,9 +721,10 @@ TEST(MutationSetAttrWordWindow, ColonDetectionMatchesBytePath) {
 
     const char* names[] = {"a:b", ":ab", "ab:", "abcdefg", "a.b:c:d",
                            "abcdefg:h", "abcdefgh", "abcdefgh:i",
-                           "\xc3\xa9:x", "x:\xc3\xa9", "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9"};
-    const char* prefixes[] = {"a", "", "ab", NULL, "a.b", "abcdefg", NULL, "abcdefgh",
-                              "\xc3\xa9", "x", NULL};
+                           "\xc3\xa9:x", "x:\xc3\xa9", "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",
+                           ":abcdefgh", "abcdefgh:"};
+    const char* prefixes[] = {"a", NULL, NULL, NULL, "a.b", "abcdefg", NULL, "abcdefgh",
+                              "\xc3\xa9", "x", NULL, NULL, NULL};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         ASSERT_EQ(leptris_element_set_attribute(root, names[i], "v"), LEPTRIS_OK);
         LeptrisAttribute a = leptris_element_first_attribute(root);
