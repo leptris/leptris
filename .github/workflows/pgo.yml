@@ -409,7 +409,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────
   legs:
     name: USE leg — ${{ matrix.platform }}
-    if: github.event_name == 'workflow_call' || inputs.run_legs == true
+    if: inputs.run_legs == true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
 
@@ -671,10 +671,14 @@ jobs:
   # Attach the USE artifacts to the GitHub Release (workflow_call only).
   # The bindings keep compiling their own binaries; these tarballs are the
   # engine-side PGO'd reference builds the release page now carries.
+  # A called workflow sees the CALLER's event in github.event_name — a
+  # release train is `pull_request` — so these jobs key on their own
+  # inputs; `github.event_name == 'workflow_call'` never matched, and the
+  # attach skipped every train until the condition was corrected.
   # ─────────────────────────────────────────────────────────────────────────
   attach:
     name: Attach USE artifacts to release
-    if: github.event_name == 'workflow_call' && inputs.attach
+    if: inputs.attach
     needs: legs
     runs-on: ubuntu-latest
     timeout-minutes: 10
