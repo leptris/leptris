@@ -114,6 +114,21 @@ jobs:
           sudo apt-get install -y cmake ninja-build \
             libutf8proc-dev libpugixml-dev libxml2-dev
 
+      # The ubuntu-latest pool hands out different hosts: on 2026-12-05 the
+      # same source measured 14.4 and 32.2 µs on one row five hours apart,
+      # same image, same compiler (#2316). A row table is only readable
+      # against the host it came from, so the host goes into the summary
+      # with it.
+      - name: Host — what this proof is measured on
+        run: |
+          {
+            echo "### Host"
+            echo "- image: ${ImageOS:-?} ${ImageVersion:-?}"
+            echo "- cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
+            echo "- cores: $(nproc)"
+          } | tee host.md
+          cat host.md >> "$GITHUB_STEP_SUMMARY"
+
       # -frandom-seed pins GCC's path-derived local-symbol suffix (the
       # C3 reproducibility smoke's lesson) so the two PGO trees are
       # byte-comparable. LTO is OFF everywhere in this workflow (see the
@@ -132,13 +147,6 @@ jobs:
         run: |
           cmake -B build-off -S . ${CONFIG}
           cmake --build build-off -j 4
-
-      - name: Row battery — OFF (3 runs)
-        run: |
-          for k in 1 2 3; do
-            bash .github/scripts/pgo_battery.sh "$PWD" "$PWD/build-off" \
-              rows gcc "results-off/run$k"
-          done
 
       - name: GENERATE build + train (tree a)
         env:
@@ -173,9 +181,18 @@ jobs:
           ./build-a/cli/leptris parse benchmarks/data/small.xml > /dev/null
           echo "USE build parses: ok"
 
-      - name: Row battery — USE (3 runs)
+      # Interleaved (#2316). The pool's hosts differ from one another, and
+      # one host differs from itself over the minutes a training build
+      # takes. Measuring all of OFF and then all of USE puts that drift on
+      # one side only: on 2026-12-05 a row that read −4% read +9% on
+      # unchanged source. Alternating the two per run lands it on both
+      # sides alike. The gate still reads three runs per side (its
+      # least-noise rule per row is unchanged).
+      - name: Row battery — OFF/USE interleaved (3 runs each)
         run: |
           for k in 1 2 3; do
+            bash .github/scripts/pgo_battery.sh "$PWD" "$PWD/build-off" \
+              rows gcc "results-off/run$k"
             bash .github/scripts/pgo_battery.sh "$PWD" "$PWD/build-a" \
               rows gcc "results-use/run$k"
           done
