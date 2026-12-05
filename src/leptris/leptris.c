@@ -27,6 +27,7 @@
 #include "common/entities.h"
 #include "common/port.h"
 #include "common/uri_base.h"
+#include "common/simd_text.h"   /* leptris_utf8_valid (#2293) */
 #include "leptris/flat/direct_parse.h"
 #include "leptris/memory/pool.h"
 #include "leptris/dom/root_doc_map.h"
@@ -92,7 +93,13 @@
  * Returns 1 if the input has a DOCTYPE with internal subset, 0
  * otherwise (including no DOCTYPE at all). */
 struct leptris_document* leptris_parse(const char* xml, size_t len) {
-    if (!xml || len == 0) return NULL;
+    /* #2293: the gate owes the channel its cause — NULL / zero-length
+     * input returns LEPTRIS_ERROR_PARSE through every public entry,
+     * and used to leave leptris_last_error() empty. */
+    if (!xml || len == 0) {
+        leptris_set_parse_error_at(NULL, 0, 0, "input is empty");
+        return NULL;
+    }
 
     /* Fast path: try direct_parse first. It now handles DTD internal
      * subsets (custom entity declarations) via leptris_dtd_parse_-
@@ -414,6 +421,27 @@ LEPTRIS_API LeptrisNodeRef leptris_document_remove_pi(LeptrisDocument doc,
     return NULL;
 }
 
+/* leptris#2293: the encoding-detection failure owes the channel its
+ * cause — this is the path a NUL byte in the first 64 bytes takes (the
+ * fast path defers to encoding detection, the heuristic reads the NUL
+ * as a wide-encoding marker, and the conversion then rejects the input
+ * or produces text that is not UTF-8); both returned with the channel
+ * EMPTY. Name the first NUL byte and where it sits; an input without
+ * one names the conversion itself. */
+static void leptris_note_convert_failure(const char* xml, size_t length,
+                                         const char* encoding) {
+    const char* nul = xml ? (const char*)memchr(xml, 0, length) : NULL;
+    if (nul) {
+        leptris_set_parse_error_at(xml, length, (size_t)(nul - xml),
+                                   "NUL byte in input");
+        return;
+    }
+    char reason[160];
+    snprintf(reason, sizeof(reason), "cannot convert input from %s to UTF-8",
+             encoding ? encoding : "the detected encoding");
+    leptris_set_parse_error_at(xml, length, 0, reason);
+}
+
 /**
  * Parse XML string into document (Public API wrapper)
  *
@@ -422,6 +450,15 @@ LEPTRIS_API LeptrisNodeRef leptris_document_remove_pi(LeptrisDocument doc,
  */
 LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length, LeptrisStatus* status) {
     if (status) *status = LEPTRIS_OK;
+
+    /* #2293: NULL or zero-length input is the empty-input parse error
+     * of every public entry — paired with its diagnostic (the channel
+     * used to stay empty on this entry). */
+    if (!xml || length == 0) {
+        if (status) *status = LEPTRIS_ERROR_PARSE;
+        leptris_set_parse_error_at(NULL, 0, 0, "input is empty");
+        return NULL;
+    }
 
     /* Fast path: skip encoding detection for the overwhelmingly common
      * case — pure UTF-8 (or ASCII subset) input with no XML declaration.
@@ -558,6 +595,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
 
     if (!utf8_xml) {
         if (status) *status = LEPTRIS_ERROR_PARSE;
+        leptris_note_convert_failure(xml, length, detected_encoding);
         if (detected_encoding) free(detected_encoding);
         return NULL;
     }
@@ -582,6 +620,16 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
     if (doc) {
         doc->xml_buffer_needs_free = 1; /* the doc owns the conversion buffer */
     } else {
+        /* #2293: a conversion product that is not UTF-8 means the
+         * wide-encoding guess was wrong — the cause sits in the
+         * CALLER's buffer, where a NUL byte (not an XML Char, §2.2)
+         * drove the detection. Name that byte: the product's own byte
+         * offset (the in-place entry's UTF-8 reject) means nothing to
+         * the caller. A product that IS UTF-8 keeps the parser's
+         * own, more specific diagnostic. */
+        if (!leptris_utf8_valid(utf8_xml, utf8_len)) {
+            leptris_note_convert_failure(xml, length, detected_encoding);
+        }
         free(utf8_xml); /* no doc to adopt it */
     }
 
@@ -787,7 +835,11 @@ struct leptris_document* leptris_parse_with_options(
     size_t len,
     const leptris_parse_options* opts
 ) {
-    if (!xml || len == 0) return NULL;
+    /* #2293: same empty-input diagnostic as leptris_parse. */
+    if (!xml || len == 0) {
+        leptris_set_parse_error_at(NULL, 0, 0, "input is empty");
+        return NULL;
+    }
 
     /* For now, ignore options and use new parser
      * TODO: Implement options support in parser */

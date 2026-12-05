@@ -1171,6 +1171,14 @@ LEPTRIS_LOCAL void leptris_set_error(leptris_error_code code, const char* messag
 /* Set error with line/column position */
 void leptris_set_parse_error_position(int line, int column);
 
+/* leptris#2293: set a parse error located by BYTE OFFSET — the
+ * fail-label shape for entry lanes with no DParser: "XML parse error
+ * at byte N: <reason>" plus the 1-based line/column of that byte.
+ * buf may be NULL (the empty input); off is clamped to len for the
+ * line/column count. */
+void leptris_set_parse_error_at(const char* buf, size_t len, size_t off,
+                                const char* reason);
+
 /* Set error with full context (message, input, position, snippet) */
 void leptris_set_error_with_context(
     leptris_error_code code,
