@@ -2346,6 +2346,71 @@ TEST(DomAttributeNs, ReservedPrefixOnMutationCreatedAttribute) {
     leptris_document_free(doc);
 }
 
+/* leptris#2302: constructed and renamed names answer to the parser's
+ * QName split (common/qname.h) — the FIRST ':' with a Prefix on its
+ * left and a LocalPart on its right; an edge colon separates nothing.
+ * A leading ':' used to split off an EMPTY prefix on created elements
+ * and set attributes, and a rename to a trailing-colon name adopted
+ * the whole spelling as its prefix. */
+TEST(DomAttributeNs, EdgeColonsSeparateNothingOnConstructedNames) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+
+    /* Created elements: the spelling stays, the split follows. */
+    LeptrisElement lead = leptris_element_create(doc, ":ab");
+    ASSERT_NE(lead, nullptr);
+    EXPECT_STREQ(leptris_element_name(lead), ":ab");
+    EXPECT_EQ(leptris_element_prefix(lead), nullptr);
+    LeptrisElement trail = leptris_element_create(doc, "ab:");
+    ASSERT_NE(trail, nullptr);
+    EXPECT_STREQ(leptris_element_name(trail), "ab:");
+    EXPECT_EQ(leptris_element_prefix(trail), nullptr);
+    LeptrisElement multi = leptris_element_create(doc, "a:b:c");
+    ASSERT_NE(multi, nullptr);
+    EXPECT_STREQ(leptris_element_name(multi), "b:c");
+    ASSERT_NE(leptris_element_prefix(multi), nullptr);
+    EXPECT_STREQ(leptris_element_prefix(multi), "a");
+
+    /* Set attributes. */
+    ASSERT_EQ(leptris_element_set_attribute(root, ":ab", "1"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(root, "ab:", "2"), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_attribute(root, "a:b:c", "3"), LEPTRIS_OK);
+    LeptrisAttribute a = leptris_element_first_attribute(root);
+    ASSERT_NE(a, nullptr);
+    EXPECT_STREQ(leptris_attribute_get_name(a), ":ab");
+    EXPECT_EQ(leptris_attribute_prefix(a), nullptr);
+    a = leptris_attribute_next(a);
+    ASSERT_NE(a, nullptr);
+    EXPECT_STREQ(leptris_attribute_get_name(a), "ab:");
+    EXPECT_EQ(leptris_attribute_prefix(a), nullptr);
+    a = leptris_attribute_next(a);
+    ASSERT_NE(a, nullptr);
+    EXPECT_STREQ(leptris_attribute_get_name(a), "a:b:c");
+    ASSERT_NE(leptris_attribute_prefix(a), nullptr);
+    EXPECT_STREQ(leptris_attribute_prefix(a), "a");
+
+    /* A rename: a qualified name adopts its lexical prefix, a
+     * trailing-colon one is unqualified (it used to adopt "ab"). */
+    LeptrisElement e = leptris_element_create(doc, "p:x");
+    ASSERT_NE(e, nullptr);
+    ASSERT_NE(leptris_element_prefix(e), nullptr);
+    ASSERT_EQ(leptris_element_set_name(e, "ab:"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_name(e), "ab:");
+    EXPECT_EQ(leptris_element_prefix(e), nullptr);
+    ASSERT_EQ(leptris_element_set_name(e, ":ab"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_name(e), ":ab");
+    EXPECT_EQ(leptris_element_prefix(e), nullptr);
+    ASSERT_EQ(leptris_element_set_name(e, "q:y"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_name(e), "y");
+    ASSERT_NE(leptris_element_prefix(e), nullptr);
+    EXPECT_STREQ(leptris_element_prefix(e), "q");
+
+    leptris_document_free(doc);
+}
+
 TEST(DetachedInserts, BuildBeforeAttach) {
     LeptrisDocument doc = leptris_document_create();
     ASSERT_NE(doc, nullptr);

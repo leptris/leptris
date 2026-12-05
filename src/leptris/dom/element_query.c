@@ -27,6 +27,7 @@ struct leptris_namespace* leptris_namespace_new_pooled(const char* prefix,
 #include "entity_ref.h"
 #include "edges.h"
 #include "../common/string_view.h"
+#include "../common/qname.h"
 #include "../common/entities.h"
 #include "../common/port.h"
 #include "../common/uri_base.h"
@@ -317,7 +318,9 @@ LEPTRIS_API const char* leptris_attribute_prefix(LeptrisAttribute attr) {
     } else {
         colon = (const char*)memchr(n, ':', nl);
     }
-    if (!colon) return NULL;
+    /* No separating colon (an edge colon is none, common/qname.h):
+     * no prefix. */
+    if (!leptris_qname_separates(n, nl, colon)) return NULL;
     struct leptris_attr_ns_cache* c = attr_get_ns_cache(attr);
     if (c && c->prefix) return c->prefix;
     /* Not stamped (e.g. mutation-created before #542 setters run):
@@ -402,7 +405,7 @@ static struct leptris_attribute* find_attr_expanded_len(
         } else {
             colon = (const char*)memchr(n, ':', nl);
         }
-        if (!colon) goto next;                       /* no namespace */
+        if (!leptris_qname_separates(n, nl, colon)) goto next;  /* no namespace */
         {
             size_t pl = (size_t)(colon - n);
             if (nl - pl - 1 != ll || memcmp(colon + 1, local, ll) != 0)

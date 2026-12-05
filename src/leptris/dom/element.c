@@ -26,6 +26,7 @@
 #include "node.h"  /* For leptris_node_get_next_sibling */
 #include "../common/entities.h"
 #include "../common/string_view.h"
+#include "../common/qname.h"
 #include "../memory/pool.h"
 #include "../leptris_internal.h"
 #include <stdlib.h>
@@ -337,11 +338,14 @@ int leptris_element_add_attribute(LeptrisElement elem,
      * (the parse lane stamps in its own fused loop; this path
      * serves HTML-parsed and mutation-created attributes). The
      * reserved xml prefix resolves by definition on
-     * declaration-free trees through elem_resolve_attr_prefix. */
+     * declaration-free trees through elem_resolve_attr_prefix. The
+     * split is the parser's rule (common/qname.h, leptris#2302): an
+     * edge colon stamps nothing. */
     {
         const char* colon = (const char*)memchr(
             attr->name_view.data, ':', attr->name_view.length);
-        if (colon) {
+        if (leptris_qname_separates(attr->name_view.data,
+                                    attr->name_view.length, colon)) {
             struct leptris_attr_ns_cache* c =
                 (struct leptris_attr_ns_cache*)leptris_pool_alloc(
                     pool, sizeof(*c));

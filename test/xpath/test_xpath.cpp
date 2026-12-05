@@ -1529,6 +1529,47 @@ TEST(XPathResults, NameFunctionsOnAttributeNodeset) {
     leptris_document_free(doc);
 }
 
+/* leptris#2302: the name functions follow the parser's QName split
+ * (leptris#2284). An element's name IS its local part — a second ':' in
+ * it is data — and an attribute's local part is everything past the
+ * FIRST separating ':'. local-name() stripped up to the LAST ':' of
+ * whatever it was handed, so <a:g:h> answered "h" where
+ * leptris_element_name() says "g:h". */
+TEST(XPathResults, NameFunctionsFollowTheParserQnameSplit) {
+    const char xml[] =
+        "<a:g:h xmlns:a='urn:a' a:b:c='1' p:q='2' xmlns:p='urn:p' plain='3'"
+        " :lead='4'>x</a:g:h>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(st, LEPTRIS_OK);
+
+    auto expect = [&](const char* expr, const char* want) {
+        LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, expr);
+        ASSERT_NE(r, (LeptrisXPathResult)0) << expr;
+        char* s = leptris_xpath_result_string(r);
+        ASSERT_NE(s, nullptr) << expr;
+        EXPECT_STREQ(s, want) << expr;
+        leptris_free_string(s);
+        leptris_xpath_result_free(r);
+    };
+    /* The element: prefix a, local part g:h. */
+    expect("name(/*)", "a:g:h");
+    expect("local-name(/*)", "g:h");
+    expect("namespace-uri(/*)", "urn:a");
+    /* The multi-colon attribute: prefix a, local part b:c — the same
+     * split the element name of its spelling class gets. */
+    expect("name(/*/@*[name()='a:b:c'])", "a:b:c");
+    expect("local-name(/*/@*[name()='a:b:c'])", "b:c");
+    /* The single-colon majority and the edge colon are unchanged. */
+    expect("local-name(/*/@*[name()='p:q'])", "q");
+    expect("name(/*/@*[name()='p:q'])", "p:q");
+    expect("local-name(/*/@*[name()='plain'])", "plain");
+    expect("local-name(/*/@*[name()=':lead'])", ":lead");
+
+    leptris_document_free(doc);
+}
+
 TEST(XPathResults, TextNodeTestAsExpression) {
     /* Regression: bare text()/node() in expression position was
      * parsed as an unknown FUNCTION call, so a[text()] and
