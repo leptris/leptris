@@ -447,32 +447,43 @@ static LEPTRIS_ALWAYS_INLINE int dp_has_colon8(const char* s) {
     return (m & 0x80808080u) != 0;
 }
 
-/* Cold: the FIRST (last = 0) or LAST (last = 1) ':' of [s, s + len),
- * or NULL. Runs only when dp_has_colon8 saw a colon or the name runs
- * past the probe window (the prefixed-name and long-name minorities). */
+/* Cold: the FIRST ':' of [s, s + len), or NULL. Runs only when
+ * dp_has_colon8 saw a colon or the name runs past the probe window
+ * (the prefixed-name and long-name minorities). */
 static LEPTRIS_NOINLINE const char* dp_find_colon(const char* s,
-                                                  size_t len, int last) {
-    if (!last) {
-        for (size_t i = 0; i < len; i++) if (s[i] == ':') return s + i;
-        return NULL;
-    }
-    for (size_t i = len; i > 0; i--) if (s[i - 1] == ':') return s + i - 1;
+                                                  size_t len) {
+    for (size_t i = 0; i < len; i++) if (s[i] == ':') return s + i;
     return NULL;
 }
 
-/* Prefix-split point of a scanned name (#2255 catalog row): the open
- * tag splits at the LAST ':' (dp_split_hash_name's rule; #1842 slice
- * 3 fused that walk into the extent scan and #2255 dropped the FNV-1a
- * fold that also rode it — the ablated parse measured that chain at
- * ~4.7% of the row), the close tag's strip takes the FIRST. The old
- * per-close byte loop ran for every close tag (~6% of the row: its
- * "open was prefixed" guard has been always true since #1285 NULs
- * every '<'); now the colon-free majority pays one branchless 8-byte
- * probe and the loop is the minority path. */
-static LEPTRIS_ALWAYS_INLINE const char* dp_name_colon(const char* s,
-                                                       size_t len, int last) {
-    if (len > 8 || dp_has_colon8(s)) return dp_find_colon(s, len, last);
-    return NULL;
+/* Prefix-split point of a tag name — ONE rule for the open and the
+ * close tag (leptris#2284): the FIRST ':' that has a Prefix on its
+ * left and a LocalPart on its right. QName: PrefixedName ::=
+ * Prefix ':' LocalPart, where Prefix and LocalPart are NCNames — an
+ * NCName has no ':', so the first ':' IS the separator and a second
+ * one stays in the local part (data, and the namespace diagnostic's
+ * business — not a well-formedness failure: XML 1.0 §2.3 admits ':'
+ * in NameChar, libxml2 accepts the spelling without namespace
+ * processing). A LEADING ':' has no Prefix and a TRAILING one no
+ * LocalPart: neither is a separator, the spelling stays the Name.
+ *
+ * The open tag used to split at the LAST ':' (dp_split_hash_name's
+ * rule, #1842 slice 3 / #2255) and the close tag's strip at the
+ * first, so <a:b:c></a:b:c> — identical spellings — failed as a tag
+ * mismatch. Writes the prefix length to *prefix_len and returns 1
+ * when the name splits.
+ *
+ * Cost shape unchanged (#2255 catalog row): names under 3 bytes never
+ * split, the colon-free majority pays the branchless 8-byte probe,
+ * and the byte loop is the minority path. */
+static LEPTRIS_ALWAYS_INLINE int dp_qname_split(const char* s, size_t len,
+                                                size_t* prefix_len) {
+    if (len < 3) return 0;
+    if (len <= 8 && !dp_has_colon8(s)) return 0;
+    const char* c = dp_find_colon(s, len);
+    if (!c || c == s || c + 1 == s + len) return 0;
+    *prefix_len = (size_t)(c - s);
+    return 1;
 }
 
 static LEPTRIS_ALWAYS_INLINE void dp_scan_name(DParser* p) {
@@ -1215,9 +1226,35 @@ static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
     return 0;
 }
 
+/* leptris#2284: a second ':' in the local part — the spelling is no
+ * QName (Namespaces 1.0: an NCName has no ':'). Still well-formed XML
+ * 1.0 (§2.3 ':' is a NameChar), so the document is usable and the
+ * event rides the recover-class parse diagnostic channel exactly like
+ * "Attribute %s redefined" — the channel the ns machinery reports
+ * non-conformant-but-usable input on — never a tag mismatch. The
+ * prefix and local part are the split's NUL-terminated scratch spans.
+ * Shared by the classic open tag and the interleaved build. */
+static LEPTRIS_NOINLINE void dp_note_multicolon(DParser* p,
+                                                const char* prefix,
+                                                const char* local) {
+    if (!p->doc) return;
+    leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
+                      &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
+                      "QName %s:%s: two colons in a QName", prefix, local);
+}
+
+/* True when a split local part carries a further ':' (#2284). */
+static LEPTRIS_ALWAYS_INLINE int dp_local_has_colon(const char* local,
+                                                    size_t local_len) {
+    return memchr(local, ':', local_len) != NULL;
+}
+
 /* Fused prefix split + 16-bit FNV-1a of the local name (TODO 159
  * hash), one bounded walk instead of strchr + a second walk to NUL.
- * ':' resets the hash so it covers exactly the local part.
+ * The hash covers exactly the local part under the ONE split rule
+ * (#2284, dp_qname_split): the whole name when it does not split,
+ * else everything past the first ':' — a second ':' is local data
+ * and folds in.
  *
  * Deliberately noinline: inlining this into the element branch of
  * direct_parse_internal grew the hot attr loop's neighborhood and
@@ -1227,17 +1264,12 @@ static LEPTRIS_ALWAYS_INLINE int dp_split_hash_name(DParser* p,
                                LeptrisElement elem, char* name_start,
                                size_t name_len) {
     LeptrisMemoryPool* pool = p->pool;
-    char* colon = NULL;
+    size_t prefix_len = 0;
+    char* colon = dp_qname_split(name_start, name_len, &prefix_len)
+        ? name_start + prefix_len : NULL;
     uint16_t h = 0x811C;
-    /* A colon needs prefix (>=1) + ':' + local (>=1) = 3 bytes; 1-2
-     * byte names skip the colon test in the walk entirely. */
-    const int colon_possible = name_len >= 3;
-    for (const char* c = name_start; c < name_start + name_len; c++) {
-        if (colon_possible && DP_UNLIKELY(*c == ':')) {
-            colon = (char*)c;
-            h = 0x811C; /* restart on the local part */
-            continue;
-        }
+    for (const char* c = colon ? colon + 1 : name_start;
+         c < name_start + name_len; c++) {
         h ^= (unsigned char)*c;
         h *= 0x0193;
     }
@@ -1248,9 +1280,10 @@ static LEPTRIS_ALWAYS_INLINE int dp_split_hash_name(DParser* p,
         *colon = '\0';
         leptris_elem_set_prefix(elem, name_start, pool);
         elem_set_name(elem, colon + 1);
-        size_t local_len = name_len - (size_t)(colon + 1 - name_start);
+        size_t local_len = name_len - prefix_len - 1;
         elem->name_len = (local_len > 254) ? 0xFF : (uint8_t)local_len;
-
+        if (DP_UNLIKELY(dp_local_has_colon(colon + 1, local_len)))
+            dp_note_multicolon(p, name_start, colon + 1);
     } else {
         elem_set_name(elem, name_start);
         elem->name_len = (name_len > 254) ? 0xFF : (uint8_t)name_len;
@@ -2859,15 +2892,15 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
              * catalog-5000 parse by ablation) is gone: name_hash keeps
              * the carve-time 0 (the lazy sentinel) and elem_name_hash()
              * computes on the first XPath name probe. The prefix split
-             * point (the LAST ':' under dp_split_hash_name's
-             * name_len >= 3 rule) comes from dp_name_colon: a branchless
-             * 8-byte probe for the colon-free majority, the byte loop
-             * only for prefixed or long names. */
+             * point comes from dp_qname_split — ONE rule with the close
+             * tag (#2284): a branchless 8-byte probe for the colon-free
+             * majority, the byte loop only for prefixed or long names. */
             unsigned elem_delim;
             p.pos = dp_scan_name_end(p.pos, &elem_delim);
             size_t name_len = (size_t)(p.pos - name_start);
-            const char* name_colon = (name_len < 3)
-                ? NULL : dp_name_colon(name_start, name_len, 1);
+            size_t name_prefix_len = 0;
+            const int name_prefixed =
+                dp_qname_split(name_start, name_len, &name_prefix_len);
 
             /* No-attribute fast-out (Track D, text-shape profile
              * 2026-11-11: dp_parse_attrs was 5% of a ZERO-attr
@@ -2917,15 +2950,18 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             /* #1842 slice 3 / #2255: the split point came out of the
              * fused name scan — the second walk is gone; the hash is
              * lazy (carve-time 0 stays until the first name probe). */
-            if (name_colon) {
-                char* colon = (char*)name_colon;
+            if (name_prefixed) {
+                char* colon = name_start + name_prefix_len;
                 *colon = '\0';
                 leptris_elem_set_prefix(elem, name_start, p.pool);
                 elem_set_name(elem, colon + 1);
-                size_t local_len =
-                    name_len - (size_t)(colon + 1 - name_start);
+                size_t local_len = name_len - name_prefix_len - 1;
                 elem->name_len =
                     (local_len > 254) ? 0xFF : (uint8_t)local_len;
+                /* #2284: a further ':' in the local part is the
+                 * namespace diagnostic's business, never a mismatch. */
+                if (DP_UNLIKELY(dp_local_has_colon(colon + 1, local_len)))
+                    dp_note_multicolon(&p, name_start, colon + 1);
             } else {
                 elem_set_name(elem, name_start);
                 elem->name_len =
@@ -2955,14 +2991,14 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
         else if (next == '/') {
             /* Close tag. */
             p.pos += 2;
-            /* Scan name (includes prefix:local); dp_name_colon yields
-             * the first ':' for the prefix strip below (#2255) — one
-             * branchless 8-byte probe for the colon-free majority. */
+            /* Scan name (includes prefix:local); the prefix strip
+             * below takes dp_qname_split — ONE rule with the open tag
+             * (#2284) — one branchless 8-byte probe for the colon-free
+             * majority. */
             char* close_start = p.pos;
             unsigned close_delim;
             p.pos = dp_scan_name_end(p.pos, &close_delim);
             size_t close_len = p.pos - close_start;
-            const char* colon = dp_name_colon(close_start, close_len, 0);
             /* Wave 2: the scan handed back the stop byte's class — the
              * former `*p.pos != '>'` re-load (and the dp_skip_ws before
              * it, a no-op for `<a>`-style closes) collapse into one test
@@ -2990,12 +3026,14 @@ static struct leptris_document* direct_parse_internal(char* buf, size_t len,
             const char* close_local = close_start;
             size_t close_local_len = close_len;
             size_t close_prefix_len = 0;
-            /* The close tag's prefix span and local part — the colon
-             * position came out of the fused name scan (the former
-             * per-close byte loop / memchr is gone). */
-            if (colon) {
-                close_prefix_len = (size_t)(colon - close_start);
-                close_local = colon + 1;
+            /* The close tag's prefix span and local part — the same
+             * split the open tag made (dp_qname_split, #2284): the open
+             * tag used to split at the LAST ':' and this strip at the
+             * first, so a multi-colon Name with identical spellings
+             * (<a:b:c></a:b:c>) compared prefix "a:b" against "a" and
+             * failed as a mismatch. */
+            if (dp_qname_split(close_start, close_len, &close_prefix_len)) {
+                close_local = close_start + close_prefix_len + 1;
                 close_local_len = close_len - close_prefix_len - 1;
             }
             if ((open_prefix != NULL) != (close_prefix_len != 0))
