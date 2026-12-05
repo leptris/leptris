@@ -2130,7 +2130,7 @@ static LEPTRIS_NOINLINE LeptrisTextNode* dp_text_create_grow(
     return dp_text_fill(p, tn, content, content_len);
 }
 
-static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_create(
+static inline LeptrisTextNode* dp_text_create(
     DParser* p, const char* content, size_t content_len) {
     /* content_len is uint32 on the node (#1285 slice 4): a single
      * text run is capped at 4 GB. */
