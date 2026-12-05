@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+## [1.9.461] - 2026-12-05
+
+### Fixed
+
+- a predicate's dropped attribute nodes are released (#2305) (xpath)
+- namespace-uri() resolves an attribute's prefix through its owner (#2303) (xpath)
+- one split rule for every name (#2302) (qname)
+- the colon-lane probe converts byte order at the word/string boundary (#2279) (parse)
+- the NUL-byte diagnostic is platform-independent - named at the detect stage (#2293) (parse)
+- one prefix-split rule for open and close tags - the first colon (#2284) (parse)
+- every entry-lane parse failure populates the error channel (#2293) (parse)
+
+### Performance
+
+- dp_text_create stays a plain inline — the forced inline cost the pretty-ws row 6.5% (#2279) (parse)
+- the main loop's state survives the node stores — restrict-qualified carve/wiring, inline close-journal fill, two hoists (#2279) (parse)
+- the per-tag 16-byte probes — colon lanes for long names, the inline content-run scan (#2279) (parse)
+- a UTF-8 declaration rides the direct lane (#2279) (parse)
+
+
+
 ## [1.9.460] - 2026-12-04
 
 ### Fixed
