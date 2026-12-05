@@ -36,6 +36,7 @@
 #include "../common/entities.h"
 #include "../common/port.h"
 #include "../common/simd_text.h"
+#include "dp_swar.h"   /* the 16-byte probes' word helpers (#2279) */
 #include "../dtd/model.h"
 #include "../include/leptris/dtd.h"  /* leptris_dtd_free is LEPTRIS_API */
 #include "../dom/diag.h"
@@ -430,35 +431,6 @@ static LEPTRIS_ALWAYS_INLINE char* dp_scan_name_end(char* s,
     return s;
 }
 
-/* #2279 wave 3: ':' LANE MASK over the words at s — one bit per byte,
- * bit i set iff byte i of the word run is ':' (bit 0 = the first byte
- * in MEMORY order on both endiannesses). Per word the exact haszero
- * identity on the word XOR ':' (#2255's dp_has_colon8 form — the bytes
- * the subtraction can set above 0x80 are masked by ~x, so a set high
- * bit means a literal ':') yields one 0x80 per ':' byte; the
- * (h >> 7) & 0x01010101 fold turns those into one 0x01 per byte, and
- * the 0x01020408 multiply gathers byte j's bit into nibble bit j
- * (little-endian: the low byte of a word is its first byte in memory,
- * so the gather is already in memory order; big-endian words carry
- * their first byte in the HIGH byte, so the nibble is reversed — the
- * #2298 word/string boundary law).
- * n is 2 or 4 (8 or 16 bytes); the caller guarantees they are readable
- * (the scratch's zeroed slack — NUL is not ':'). */
-static LEPTRIS_ALWAYS_INLINE uint32_t dp_colon_lanes(const uint32_t* w,
-                                                      int n) {
-    uint32_t m = 0;
-    for (int i = 0; i < n; i++) {
-        uint32_t x = w[i] ^ 0x3A3A3A3Au;
-        uint32_t h = ((x - 0x01010101u) & ~x) & 0x80808080u;
-        uint32_t nib = (((h >> 7) & 0x01010101u) * 0x01020408u) >> 24;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        nib = ((nib & 5u) << 1) | ((nib >> 1) & 5u);
-#endif
-        m |= nib << (4 * i);
-    }
-    return m;
-}
-
 /* #2279 wave 3: the colon probe for names of up to 16 bytes. The 8-byte
  * dp_has_colon8 probe sent every LONGER name down the NOINLINE
  * dp_find_colon byte loop even when colon-free — on the users shape
@@ -468,15 +440,17 @@ static LEPTRIS_ALWAYS_INLINE uint32_t dp_colon_lanes(const uint32_t* w,
  * the per-word haszero presence test (no branch on the way, one
  * well-predicted branch out); a hit resolves through the lane mask
  * restricted to the name (bytes past it can be anything — the delimiter
- * is never ':' but the next tag may be prefixed) by ctz. Returns the
- * colon pointer or NULL; never reads past s + 16. */
+ * is never ':' but the next tag may be prefixed). The words are taken
+ * in memcpy loading order and dp_swar.h converts them at the boundary
+ * (the #2298 law — the first cut hand-reversed the nibble here and
+ * broke every prefixed name on big-endian). Returns the FIRST ':' of
+ * the name or NULL; never reads past s + 16 (probe16 is the caller's
+ * readability contract). The word count is a literal at each call: a
+ * runtime count leaves a dispatch on it in the generated code. */
 static LEPTRIS_ALWAYS_INLINE uint32_t dp_colon_hits(const uint32_t* w,
                                                      int n) {
     uint32_t m = 0;
-    for (int i = 0; i < n; i++) {
-        uint32_t x = w[i] ^ 0x3A3A3A3Au;
-        m |= ((x - 0x01010101u) & ~x) & 0x80808080u;
-    }
+    for (int i = 0; i < n; i++) m |= dp_swar_hits(w[i], ':');
     return m;
 }
 
@@ -487,15 +461,14 @@ static LEPTRIS_ALWAYS_INLINE const char* dp_colon_probe(const char* s,
     if (len > 8) {
         memcpy(w, s, sizeof(w));
         if (!dp_colon_hits(w, 4)) return NULL;
-        lanes = dp_colon_lanes(w, 4);
+        lanes = dp_swar_lanes(w, 4, ':', LEPTRIS_HOST_BIG_ENDIAN);
     } else {
         memcpy(w, s, 8);
         if (!dp_colon_hits(w, 2)) return NULL;
-        lanes = dp_colon_lanes(w, 2);
+        lanes = dp_swar_lanes(w, 2, ':', LEPTRIS_HOST_BIG_ENDIAN);
     }
-    /* len == 16: every probed byte is the name (1u << 16 would wrap). */
-    lanes &= (len >= 16) ? 0xFFFFu : ((1u << len) - 1u);
-    return lanes ? s + LEPTRIS_CTZ(lanes) : NULL;
+    int idx = dp_swar_lane_first(lanes, len);
+    return idx < 0 ? NULL : s + idx;
 }
 
 /* Cold: the FIRST ':' of [s, s + len), or NULL. Runs only for names

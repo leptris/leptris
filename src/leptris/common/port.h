@@ -99,6 +99,26 @@ static __inline uint64_t leptris_port_bswap64(uint64_t w) {
 #  define LEPTRIS_BSWAP64(w) leptris_port_bswap64((uint64_t)(w))
 #endif
 
+/* ---- Byte swap, 32-bit -------------------------------------------------- */
+/* The 32-bit form of the same boundary conversion, for the parser's
+ * SWAR word probes (flat/dp_swar.h): a memcpy-loaded word is in the
+ * host's loading order and the lane math is derived once for the
+ * little-endian order, so a big-endian host reverses the word where
+ * the string becomes a word (leptris#2279, leptris#2298). */
+#if defined(__GNUC__) || defined(__clang__)
+#  define LEPTRIS_BSWAP32(w) __builtin_bswap32((uint32_t)(w))
+#elif defined(_MSC_VER)
+#  define LEPTRIS_BSWAP32(w) _byteswap_ulong((unsigned long)(uint32_t)(w))
+#else
+static __inline uint32_t leptris_port_bswap32(uint32_t w) {
+    return ((w & UINT32_C(0x000000FF)) << 24) |
+           ((w & UINT32_C(0x0000FF00)) << 8) |
+           ((w >> 8) & UINT32_C(0x0000FF00)) |
+           (w >> 24);
+}
+#  define LEPTRIS_BSWAP32(w) leptris_port_bswap32((uint32_t)(w))
+#endif
+
 /* Host byte order as a 0/1 compile-time constant: 1 on big-endian.
  * The explicit defined() guards matter — a bare `__BYTE_ORDER__ ==
  * __ORDER_BIG_ENDIAN__` evaluates 0 == 0 on a compiler that defines

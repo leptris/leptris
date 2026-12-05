@@ -11,9 +11,159 @@ extern "C" {
 #include "cpu.h"
 }
 
+/* leptris#2279: the direct parser's SWAR word helpers (header inline;
+ * C++ linkage is fine — nothing here needs its symbol). */
+#include "../../src/leptris/flat/dp_swar.h"
+
+#include <cstring>
 #include <string>
 
 namespace {
+
+/* Load 16 bytes into four words exactly as memcpy would on a machine of
+ * the given byte order — the big-endian arm is what the s390x leg's
+ * words look like, so the boundary conversion runs on every host. */
+static void load_words(const unsigned char* s, int be, uint32_t* w) {
+    for (int i = 0; i < 4; i++) {
+        const unsigned char* p = s + 4 * i;
+        w[i] = be ? ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                      ((uint32_t)p[2] << 8) | (uint32_t)p[3]
+                  : (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                      ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    }
+}
+
+static uint32_t scalar_lanes(const unsigned char* s, int n, uint8_t c) {
+    uint32_t m = 0;
+    for (int i = 0; i < n; i++) m |= (uint32_t)(s[i] == c) << i;
+    return m;
+}
+
+static int scalar_first(uint32_t m, size_t len) {
+    for (size_t i = 0; i < len; i++)
+        if (m & (1u << i)) return (int)i;
+    return -1;
+}
+
+/* The colon lane probe (dp_colon_probe) in the direct parser rests on
+ * these: every byte at every position, in both loading orders, with the
+ * first-within-len derivation checked for every len. The first cut
+ * hand-reversed the big-endian nibble and broke every prefixed name on
+ * the s390x leg while green on every little-endian host. */
+TEST(SwarLanes, ColonLanesMatchTheScalarOracleInBothByteOrders) {
+    for (int be = 0; be <= 1; be++) {
+        for (int b = 0; b < 256; b++) {
+            for (int k = 0; k < 16; k++) {
+                unsigned char s[32];
+                memset(s, 'a', sizeof s);
+                s[k] = (unsigned char)b;
+                uint32_t w[4];
+                load_words(s, be, w);
+                for (int n : {2, 4}) {
+                    uint32_t lanes = dp_swar_lanes(w, n, ':', be);
+                    uint32_t want = scalar_lanes(s, n * 4, ':');
+                    ASSERT_EQ(lanes, want)
+                        << "be=" << be << " byte=" << b << " at " << k
+                        << " n=" << n;
+                    for (size_t len = 0; len <= (size_t)(n * 4); len++) {
+                        EXPECT_EQ(dp_swar_lane_first(lanes, len),
+                                  scalar_first(lanes, len))
+                            << "first: be=" << be << " byte=" << b
+                            << " at " << k << " len=" << len;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(SwarLanes, SeveralColonsPickTheFirstWithinTheName) {
+    for (int be = 0; be <= 1; be++) {
+        unsigned char s[32];
+        memset(s, 'a', sizeof s);
+        s[1] = ':'; s[5] = ':'; s[9] = ':'; s[14] = ':';
+        uint32_t w[4];
+        load_words(s, be, w);
+        uint32_t lanes = dp_swar_lanes(w, 4, ':', be);
+        EXPECT_EQ(lanes, (1u << 1) | (1u << 5) | (1u << 9) | (1u << 14));
+        /* len 0..16: the answer moves with the name's extent */
+        for (size_t len = 0; len <= 16; len++) {
+            EXPECT_EQ(dp_swar_lane_first(lanes, len), scalar_first(lanes, len))
+                << "be=" << be << " len=" << len;
+        }
+        /* a colon only PAST the name is no colon of the name */
+        EXPECT_EQ(dp_swar_lane_first(lanes, 1), -1);
+        EXPECT_EQ(dp_swar_lane_first(lanes, 2), 1);
+        EXPECT_EQ(dp_swar_lane_first(lanes, 6), 1);
+        /* The mask still reports every colon; the split takes the FIRST
+         * (leptris#2284) and a second one stays in the local part. */
+        EXPECT_EQ(dp_swar_lane_first(lanes & ~3u, 16), 5);
+    }
+}
+
+/* The hits identity's contract: EXACT as an "any byte equals c"
+ * verdict for every byte tuple; exact PER LANE whenever no byte equal
+ * to c ^ 0x01 follows a hit (the subtract's borrow chain lights such a
+ * byte too — bytes {'y','x'} probed for 'y' light both). For the ':'
+ * probe that byte is ';', not a name char, so the lane mask is exact
+ * over a name, and dp_swar_lane_first restricts the answer to the
+ * name's extent anyway. The spec below pins the per-lane exactness on
+ * the probe's own domain; this one pins the any-verdict universally. */
+TEST(SwarLanes, HitsAnyVerdictIsExactForEveryBytePair) {
+    for (int b = 0; b < 256; b++) {
+        unsigned char s[4] = {(unsigned char)b, 0x01, 0xC3, 0x3A};
+        uint32_t w;
+        memcpy(&w, s, 4);
+        for (int c = 0; c < 256; c++) {
+            int any = (s[0] == c) || (s[1] == c) || (s[2] == c) || (s[3] == c);
+            EXPECT_EQ(dp_swar_hits(w, (uint8_t)c) != 0, any)
+                << "bytes {" << b << ",01,C3,3A} probe " << c;
+        }
+    }
+    /* The compile-time verdict follows the host's loading order. */
+    int host_be = 0;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    host_be = 1;
+#endif
+    EXPECT_EQ(LEPTRIS_HOST_BIG_ENDIAN, host_be);
+}
+
+TEST(SwarLanes, ColonLanesAreExactOverTheNameAlphabet) {
+    /* Every name-char byte (and the high bytes) at every position, over
+     * a background of cycling name chars so borrows cross every
+     * adjacent pair, with a real colon planted at a second position:
+     * the per-lane mask and the first-within-len answers equal the
+     * scalar oracle in both loading orders. */
+    static unsigned char alpha[64 + 6 + 8];
+    int na = 0;
+    for (int c = 'a'; c <= 'z'; c++) alpha[na++] = (unsigned char)c;
+    for (int c = 'A'; c <= 'Z'; c++) alpha[na++] = (unsigned char)c;
+    for (int c = '0'; c <= '9'; c++) alpha[na++] = (unsigned char)c;
+    alpha[na++] = '_'; alpha[na++] = '-'; alpha[na++] = '.';
+    alpha[na++] = ':'; alpha[na++] = 0xC3; alpha[na++] = 0xA9;
+    alpha[na++] = 0xFF; alpha[na++] = 0x80;
+    for (int be = 0; be <= 1; be++) {
+        for (size_t k = 0; k < 16; k++) {
+            for (int a = 0; a < na; a++) {
+                unsigned char s[32];
+                for (size_t i = 0; i < 16; i++) s[i] = alpha[(i * 7) % na];
+                s[k] = alpha[a];
+                if (k != 11) s[11] = ':';   /* a real hit elsewhere */
+                uint32_t w[4];
+                load_words(s, be, w);
+                uint32_t lanes = dp_swar_lanes(w, 4, ':', be);
+                uint32_t want = scalar_lanes(s, 16, ':');
+                ASSERT_EQ(lanes, want) << "be=" << be << " at " << k
+                                       << " byte " << (int)alpha[a];
+                for (size_t len = 0; len <= 16; len++) {
+                    EXPECT_EQ(dp_swar_lane_first(lanes, len),
+                              scalar_first(lanes, len));
+                }
+            }
+        }
+    }
+}
 
 TEST(SimdText, CpuDetectReturnsValidLevel) {
     leptris_cpu_level lvl = leptris_cpu_detect();
