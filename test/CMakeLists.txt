@@ -376,6 +376,7 @@ leptris_add_test(test_xpath_conf xpath/test_xpath_conformance.cpp)
 # chain; the static base URI's fn:doc resolution).
 leptris_add_test(test_base_uri xpath/test_base_uri.cpp)
 leptris_add_test(test_bytecode_vm xpath/test_bytecode_vm.cpp)
+leptris_add_test(test_xpath_synthetic_nodes xpath/test_xpath_synthetic_nodes.cpp)
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 if(LEPTRIS_ENABLE_DUCET)
     target_compile_definitions(test_xslt PRIVATE LEPTRIS_HAS_DUCET=1)

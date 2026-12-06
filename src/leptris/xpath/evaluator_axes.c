@@ -102,6 +102,9 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
     LeptrisAttributeNode* attr_node = LEPTRIS_ALLOC(LeptrisAttributeNode);
     if (!attr_node) return NULL;
 
+    /* #2279: zero the whole struct — the tag is byte 0 and the
+     * padding behind it must never carry malloc bytes. */
+    memset(attr_node, 0, sizeof(*attr_node));
     attr_node->node_type = LEPTRIS_NODE_ATTRIBUTE;
 
     /* Handle name - copy from the single-representation view */
@@ -637,6 +640,9 @@ static void ns_axis_push(XPathNodeSet* result,
     if (!ns_axis_match(test, prefix)) return;
     LeptrisNamespaceNode* ns_node = LEPTRIS_ALLOC(LeptrisNamespaceNode);
     if (!ns_node) return;
+    /* #2279: zero the whole struct (tag is byte 0; no malloc bytes
+     * behind it — see node_as_attribute in evaluator_path.c). */
+    memset(ns_node, 0, sizeof(*ns_node));
     ns_node->node_type = LEPTRIS_NODE_NAMESPACE;
     ns_node->prefix = prefix ? leptris_strdup(prefix) : NULL;
     ns_node->uri = leptris_strdup(uri);

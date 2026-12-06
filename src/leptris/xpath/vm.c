@@ -830,6 +830,9 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
                  * create_attribute_node in evaluator_axes.c. */
                 LeptrisAttributeNode* an = LEPTRIS_ALLOC(LeptrisAttributeNode);
                 if (!an) { attr = leptris_attr_next(attr); continue; }
+                /* #2279: zero the whole struct — the tag is byte 0
+ * and the padding behind it must never carry malloc bytes. */
+                memset(an, 0, sizeof(*an));
                 an->node_type = LEPTRIS_NODE_ATTRIBUTE;
 
                 /* Copy name (single representation: from the view) */
