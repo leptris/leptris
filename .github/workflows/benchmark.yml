@@ -177,11 +177,15 @@ jobs:
   # all when it regressed ~10% on code placement alone.
   #
   # GATES at 10% (#2307): the issue asked for "a tolerance that can see a
-  # 10% swing". The job's own null run — identical engine code on both
-  # sides, three rounds — read −5.5%…+4.6% across its rows, so the noise
-  # floor of this comparison is about 5% and 10% keeps a margin above it.
-  # Five rounds per side (was three): a median of three is itself noisy
-  # on this pool, which also hands out hosts 2x apart (#2316).
+  # 10% swing". The job's first null run — identical engine code on both
+  # sides, three rounds — read −5.5%…+4.6% across its rows, so this
+  # comparison's noise floor is about 5% and 10% keeps a margin above it.
+  # Five rounds per side, read on each side's BEST round: the first gated
+  # null run (AMD EPYC 7763) was bimodal per process on BOTH sides —
+  # sax_parse_text-heavy-2MB 170, 132, 132, 133, 171 against 131, 173, 132,
+  # 171, 170 — and a median of five read +27.8% on unchanged code. The
+  # pool also hands out hosts 2x apart (#2316), so the host goes into the
+  # summary with the table.
   #
   # The candidate is the PR's merge commit and the base is the base branch's
   # tip, both fetched at run time. A change to bench_matrix.cpp itself is
@@ -269,7 +273,8 @@ jobs:
             cat runs/ab.md runs/ab.err
             echo
             echo "Gate: a comparable row more than 10% slower than the base fails this job."
-            echo "Rerun the job once before reading a red as a regression — the measured noise floor is about 5%."
+            echo "Each side is read on its best of five rounds — rows on this pool are bimodal per run, on both sides alike."
+            echo "Rerun the job once before reading a red as a regression."
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
 

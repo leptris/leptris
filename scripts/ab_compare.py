@@ -6,11 +6,20 @@ it was built beside, in one job, with identical flags.
                   [--threshold PCT] [--min-us US] [--gate] [--json OUT]
 
 Each file is one captured `bench_matrix` stdout (its "=== Summary" table).
-The row's leptris latency is the first column; the median over the files of
-a side is that side's number. delta = (cand - base) / base: positive means
-the candidate is SLOWER.
+The row's leptris latency is the first column; the BEST (lowest) over the
+files of a side is that side's number. delta = (cand - base) / base:
+positive means the candidate is SLOWER.
 
-A row whose base median is below --min-us is reported as too small to
+Why the best and not the median: on the shared pool a row can be bimodal
+per process on BOTH sides alike — the first gated null run (identical
+engine, five rounds, AMD EPYC 7763) read sax_parse_text-heavy-2MB as
+170, 132, 132, 133, 171 on the base and 131, 173, 132, 171, 170 on the
+candidate. A median of five then reports whichever state holds the
+majority: +27.8% on unchanged code. Each side's best round is the state
+both can reach; a real slowdown moves the whole distribution, the best
+round with it.
+
+A row whose base best is below --min-us is reported as too small to
 compare (the table truncates to whole microseconds, so a sub-microsecond
 row reads 0 and a percentage is meaningless).
 
@@ -20,7 +29,6 @@ when any comparable row is slower than --threshold.
 import argparse
 import json
 import re
-import statistics
 import sys
 
 ROW = re.compile(r"^\s*(\S+)\s+(\d+(?:\.\d+)?)\s*/")
@@ -44,7 +52,7 @@ def parse(path):
     return rows
 
 
-def medians(paths, label):
+def best(paths, label):
     per_row = {}
     for p in paths:
         rows = parse(p)
@@ -52,7 +60,7 @@ def medians(paths, label):
             sys.exit(f"ab-compare: no bench_matrix rows found in {label} file {p}")
         for name, value in rows.items():
             per_row.setdefault(name, []).append(value)
-    return {name: statistics.median(values) for name, values in per_row.items()}
+    return {name: min(values) for name, values in per_row.items()}
 
 
 def main():
@@ -62,14 +70,14 @@ def main():
     ap.add_argument("--threshold", type=float, default=10.0,
                     help="slowdown %% that counts as a regression (default 10)")
     ap.add_argument("--min-us", type=float, default=5.0,
-                    help="rows with a smaller base median are not compared (default 5)")
+                    help="rows with a smaller base best are not compared (default 5)")
     ap.add_argument("--gate", action="store_true",
                     help="exit 1 when a row regresses beyond --threshold")
     ap.add_argument("--json", metavar="OUT", help="also write the rows as JSON")
     args = ap.parse_args()
 
-    base = medians(args.base, "base")
-    cand = medians(args.cand, "cand")
+    base = best(args.base, "base")
+    cand = best(args.cand, "cand")
 
     result = []
     for name in sorted(set(base) | set(cand)):
@@ -93,7 +101,7 @@ def main():
     def us(value):
         return "-" if value is None else "%g" % value
 
-    print("| row | base µs | candidate µs | delta | verdict |")
+    print("| row | base best µs | candidate best µs | delta | verdict |")
     print("|---|---:|---:|---:|---|")
     for r in result:
         d = "-" if r["delta_pct"] is None else "%+.1f%%" % r["delta_pct"]
@@ -102,7 +110,7 @@ def main():
     comparable = [r for r in result if r["delta_pct"] is not None]
     regressed = [r for r in comparable if r["verdict"] == "REGRESSION"]
     print()
-    print("ab-compare: %d rows compared, %d regressed beyond %.1f%% (%d too small or missing)"
+    print("ab-compare: %d rows compared on each side's best round, %d regressed beyond %.1f%% (%d too small or missing)"
           % (len(comparable), len(regressed), args.threshold, len(result) - len(comparable)))
 
     if args.json:
