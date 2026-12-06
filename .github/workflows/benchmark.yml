@@ -176,9 +176,12 @@ jobs:
   # their list either — the attr-heavy parse row was not measured in CI at
   # all when it regressed ~10% on code placement alone.
   #
-  # REPORT-ONLY: the table lands in the job summary and as an artifact.
-  # Gating (ab_compare.py --gate) waits until per-row runner noise is known
-  # from real runs; the flag is one word.
+  # GATES at 10% (#2307): the issue asked for "a tolerance that can see a
+  # 10% swing". The job's own null run — identical engine code on both
+  # sides, three rounds — read −5.5%…+4.6% across its rows, so the noise
+  # floor of this comparison is about 5% and 10% keeps a margin above it.
+  # Five rounds per side (was three): a median of three is itself noisy
+  # on this pool, which also hands out hosts 2x apart (#2316).
   #
   # The candidate is the PR's merge commit and the base is the base branch's
   # tip, both fetched at run time. A change to bench_matrix.cpp itself is
@@ -207,6 +210,18 @@ jobs:
           sudo apt-get install -y cmake ninja-build \
             libutf8proc-dev libpugixml-dev libxml2-dev
 
+      # The pool hands out different hosts (#2316: a 2.7x spread on one row,
+      # same source). The table below is only readable against its host.
+      - name: Host — what this A/B is measured on
+        run: |
+          {
+            echo "### Host"
+            echo "- image: ${ImageOS:-?} ${ImageVersion:-?}"
+            echo "- cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
+            echo "- cores: $(nproc)"
+          } | tee host.md
+          cat host.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Build both engines and the matrix harness
         run: |
           for side in base cand; do
@@ -224,7 +239,7 @@ jobs:
       - name: Run the parity rows interleaved
         run: |
           mkdir -p runs
-          for r in 1 2 3; do
+          for r in 1 2 3 4 5; do
             for side in base cand; do
               out="$RUNNER_TEMP/out-$side-$r"
               mkdir -p "$out"
@@ -233,18 +248,30 @@ jobs:
             done
           done
 
+      # The gate's own exit status must be the step's. A group whose last
+      # command is an echo would report the echo's status, and a pipeline
+      # through tee hides the gate's — so the comparison runs first, its
+      # status is kept, and the step exits with it after the summary is
+      # written.
       - name: Compare against the base
         run: |
+          set +e
+          python3 cand/scripts/ab_compare.py \
+            --base runs/base-1.txt runs/base-2.txt runs/base-3.txt \
+                    runs/base-4.txt runs/base-5.txt \
+            --cand runs/cand-1.txt runs/cand-2.txt runs/cand-3.txt \
+                    runs/cand-4.txt runs/cand-5.txt \
+            --threshold 10 --gate --json runs/ab.json > runs/ab.md 2> runs/ab.err
+          rc=$?
           {
             echo "## Same-runner A/B — candidate against \`${{ github.base_ref }}\`"
             echo
-            python3 cand/scripts/ab_compare.py \
-              --base runs/base-1.txt runs/base-2.txt runs/base-3.txt \
-              --cand runs/cand-1.txt runs/cand-2.txt runs/cand-3.txt \
-              --json runs/ab.json | tee runs/ab.md
+            cat runs/ab.md runs/ab.err
             echo
-            echo "Report-only: a REGRESSION verdict here does not fail the PR."
+            echo "Gate: a comparable row more than 10% slower than the base fails this job."
+            echo "Rerun the job once before reading a red as a regression — the measured noise floor is about 5%."
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: Upload the A/B
         if: always()
