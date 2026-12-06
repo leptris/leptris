@@ -49,7 +49,7 @@ TEST(DomBasics, EmptyDocumentRoundTrips) {
 // unit corpus was self-closing-heavy and never caught it; sweep the
 // compare across all mask lengths plus the wide-family report.
 TEST(DomBasics, CloseTagCompareAcrossNameLengths) {
-    for (int len = 1; len <= 9; len++) {
+    for (int len = 1; len <= 17; len++) {
         std::string name(static_cast<size_t>(len), 'n');
         std::string xml = "<" + name + "><" + name + "/></" + name + ">";
         LeptrisStatus st = LEPTRIS_OK;
@@ -66,6 +66,31 @@ TEST(DomBasics, CloseTagCompareAcrossNameLengths) {
         leptris_parse_string(xml.data(), xml.size(), NULL);
     ASSERT_NE(doc, nullptr) << "80-child family failed to parse";
     leptris_document_free(doc);
+}
+
+/* #2279: the close-tag compare takes a two-word masked fast path for
+ * local names of 9..16 bytes (the users fixture has 30% of its names
+ * there; each paid a libc memcmp). A wrong close tag of the SAME
+ * length must still be rejected at every one of those lengths — a
+ * defect in the high-word mask would accept a mismatched name. Both
+ * bytes of the high word are exercised: the last byte and the first. */
+TEST(DomBasics, CloseTagCompareRejectsSameLengthMismatchAtEveryLength) {
+    for (int len = 1; len <= 17; len++) {
+        for (int flip : {0, 1}) {
+            std::string name(static_cast<size_t>(len), 'n');
+            std::string wrong = name;
+            wrong[flip ? len - 1 : 0] = 'm';
+            std::string xml =
+                "<" + name + "><" + name + "/></" + wrong + ">";
+            LeptrisStatus st = LEPTRIS_OK;
+            LeptrisDocument doc =
+                leptris_parse_string(xml.data(), xml.size(), &st);
+            EXPECT_EQ(doc, nullptr)
+                << "a close tag differing in byte " << (flip ? len - 1 : 0)
+                << " of a " << len << "-byte name was accepted";
+            if (doc) leptris_document_free(doc);
+        }
+    }
 }
 
 TEST(DomBasics, DocumentCreateHasNoRoot) {
