@@ -3270,6 +3270,34 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 memcpy(&a, open_name, 8);
                 memcpy(&b, close_local, 8);
                 if ((a & mask) != (b & mask)) goto close_mismatch;
+            } else if (close_local_len <= 16 &&
+                       (ho_probe_slack ||
+                        close_local + 16 <= p.end + 1)) {
+                /* #2279: two masked words for local names of 9..16
+                 * bytes — 30% of the users fixture's names sat here
+                 * and each paid a libc memcmp (setup dominates the
+                 * compare, the TODO 174 law). The low word is full
+                 * (len >= 9); the high word masks its live tail the
+                 * same memory-order way as above. The open name sits
+                 * EARLIER in the buffer than the close tag, so the
+                 * close-side range check covers both loads. */
+                size_t hi_len = close_local_len - 8;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                uint64_t hi_mask = (hi_len == 8)
+                    ? ~(uint64_t)0
+                    : (~(uint64_t)0 << (64 - hi_len * 8));
+#else
+                uint64_t hi_mask = (hi_len == 8)
+                    ? ~(uint64_t)0
+                    : ((1ull << (hi_len * 8)) - 1);
+#endif
+                uint64_t a0, a1, b0, b1;
+                memcpy(&a0, open_name, 8);
+                memcpy(&a1, open_name + 8, 8);
+                memcpy(&b0, close_local, 8);
+                memcpy(&b1, close_local + 8, 8);
+                if (a0 != b0 || (a1 & hi_mask) != (b1 & hi_mask))
+                    goto close_mismatch;
             } else if (memcmp(open_name, close_local,
                               close_local_len) != 0) {
                 goto close_mismatch;
