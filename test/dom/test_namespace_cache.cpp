@@ -12,26 +12,23 @@ namespace {
 
 class NamespaceCacheInitialization : public ::testing::Test {
 protected:
-    LeptrisMemoryPool* pool = nullptr;
+    LeptrisDocument doc = nullptr;
     LeptrisElement element = nullptr;
 
     void SetUp() override {
-        LeptrisArena* arena = leptris_arena_create(4096);
-        ASSERT_NE(arena, nullptr);
-        pool = leptris_pool_create_arena_backed(arena, 1);
-        if (!pool) leptris_arena_destroy(arena);
-        ASSERT_NE(pool, nullptr);
-        // Pool allocations are deliberately not zeroed. Poison the remaining
-        // arena so a new cache cannot pass by inheriting fresh OS zero pages.
-        std::memset(arena->base + arena->used, 0xa5, arena->size - arena->used);
-        element = static_cast<LeptrisElement>(
-            leptris_pool_alloc(pool, sizeof(*element)));
+        /* #2279: the ns side cache lives in the document-owned map
+         * (keyed by element behind the LEPTRIS_EFLAG_NSCACHE bit), so
+         * the fixture owns a real document — the map's pool and the
+         * element's document resolution (root-map registration on
+         * create) both come from it. */
+        doc = leptris_document_create();
+        ASSERT_NE(doc, nullptr);
+        element = leptris_element_create(doc, "e");
         ASSERT_NE(element, nullptr);
-        std::memset(element, 0, sizeof(*element));
     }
 
     void TearDown() override {
-        leptris_pool_destroy(pool);
+        leptris_document_free(doc);
     }
 
     void ExpectEmptyAuxiliaryState(const leptris_ns_cache* cache) {
@@ -55,7 +52,8 @@ protected:
 
 TEST_F(NamespaceCacheInitialization, PrefixSetterStartsWithEmptyAuxiliaryState) {
     char prefix[] = "p";
-    leptris_elem_set_prefix(element, prefix, pool);
+    leptris_elem_set_prefix(element, prefix,
+                             leptris_element_get_pool(element));
     const auto* cache = elem_get_ns_cache(element);
     ASSERT_NE(cache, nullptr);
     EXPECT_EQ(cache->prefix, prefix);
@@ -65,7 +63,8 @@ TEST_F(NamespaceCacheInitialization, PrefixSetterStartsWithEmptyAuxiliaryState) 
 
 TEST_F(NamespaceCacheInitialization, NamespaceSetterStartsWithEmptyAuxiliaryState) {
     char uri[] = "urn:example";
-    leptris_elem_set_ns_uri(element, uri, pool);
+    leptris_elem_set_ns_uri(element, uri,
+                             leptris_element_get_pool(element));
     const auto* cache = elem_get_ns_cache(element);
     ASSERT_NE(cache, nullptr);
     EXPECT_EQ(cache->prefix, nullptr);
@@ -74,7 +73,8 @@ TEST_F(NamespaceCacheInitialization, NamespaceSetterStartsWithEmptyAuxiliaryStat
 }
 
 TEST_F(NamespaceCacheInitialization, EnsureStartsEmptyAndPreservesExistingCache) {
-    auto* cache = leptris_elem_cache_ensure(element, pool);
+    auto* cache = leptris_elem_cache_ensure(element,
+                                      leptris_element_get_pool(element));
     ASSERT_NE(cache, nullptr);
     EXPECT_EQ(cache->prefix, nullptr);
     EXPECT_EQ(cache->namespace_uri, nullptr);
@@ -82,7 +82,8 @@ TEST_F(NamespaceCacheInitialization, EnsureStartsEmptyAndPreservesExistingCache)
 
     // Reusing a cache must preserve the state its consumers already stored.
     cache->child_gen = 7;
-    EXPECT_EQ(leptris_elem_cache_ensure(element, pool), cache);
+    EXPECT_EQ(leptris_elem_cache_ensure(element,
+                                      leptris_element_get_pool(element)), cache);
     EXPECT_EQ(cache->child_gen, 7u);
 }
 

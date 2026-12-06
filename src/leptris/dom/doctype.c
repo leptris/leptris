@@ -28,7 +28,6 @@ LeptrisDoctypeNode* leptris_doctype_create(const char* name,
 
     doctype->base.type = LEPTRIS_NODE_TYPE_DOCTYPE;
     doctype->base.frozen = 0;
-    doctype->base.version = 0;
     doctype->public_id = NULL;
     doctype->system_id = NULL;
     doctype->internal_subset = NULL;

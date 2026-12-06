@@ -33,15 +33,15 @@
  * create registers every new element so pre-attach ops can resolve
  * the doc; the walk made sequential appends O(chain) with chains
  * polluted by every element ever created). */
-#define ROOTMAP_FLAG 0x80u
+#define ROOTMAP_FLAG LEPTRIS_EFLAG_ROOTMAP
 
 static inline int rootmap_marked(LeptrisElement e) {
-    return (e->header.flags & ROOTMAP_FLAG) != 0;
+    return (e->base.eflags & ROOTMAP_FLAG) != 0;
 }
 
 static inline void rootmap_set(LeptrisElement e, int on) {
-    if (on) e->header.flags |= ROOTMAP_FLAG;
-    else e->header.flags &= (uint8_t)(~ROOTMAP_FLAG & 0xFFu);
+    if (on) e->base.eflags |= ROOTMAP_FLAG;
+    else e->base.eflags &= (uint8_t)(~ROOTMAP_FLAG & 0xFFu);
 }
 
 typedef struct root_doc_entry {

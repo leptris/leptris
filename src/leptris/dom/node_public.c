@@ -579,7 +579,7 @@ LEPTRIS_API LeptrisStatus leptris_node_unlink(LeptrisNodeRef node) {
     }
 
     if (node->type == LEPTRIS_NODE_TYPE_ELEMENT) {
-        if (parent->child_count > 0) parent->child_count--;
+        if (parent->base.aux > 0) parent->base.aux--;
     }
     /* Invalidate element index (mutation). */
     if (leptris_element_get_document(parent)) {

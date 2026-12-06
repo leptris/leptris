@@ -527,38 +527,37 @@ struct leptris_element {
      * XPath child-axis lookups and close-tag comparison to reject
      * non-matching names via 2-byte hash compare before strcmp.
      * Phase 2a of TODO 90 + TODO 159 fast-child-lookup. */
-    LeptrisCompactHeader header;        /* 2 bytes */
     uint16_t name_hash;               /* 2 bytes — FNV-1a of local name */
     uint8_t attr_count;                /* 1 byte */
     /* Local-name byte length, 0xFF = name longer than 254 bytes
-     * (callers fall back to strlen). Fills the last padding byte
-     * of this packed header — sizeof stays 64. Kills the per-element
+     * (callers fall back to strlen). Kills the per-element
      * strlen in the serializer (8% of text-heavy serialize) and the
      * close-tag comparison in the parser. */
     uint8_t name_len;                  /* 1 byte */
-    uint16_t child_count;              /* 2 bytes */
 
     /* Namespace side cache — self-relative int32 offset (#1285
      * slice 3a, the attrs' round-19 pattern): 0 = no namespace
      * activity (the dominant case, one NULL-check decode); compact
-     * encode + overflow-table fallback for >2GB spans. Reads go
-     * through elem_get_ns_cache()/elem_set_ns_cache(). */
+     * encode + overflow-table fallback for >2GB spans. #2279: a
+     * document-side map was measured here and cost the attr-heavy
+     * parity row +12.8% (one hash insert per attributed element) —
+     * the 4-byte slot stays; the cut is 44 -> 36, not 32. */
     int32_t ns_cache_off;
 
-    /* Tree edges (12 bytes; was 16 before TODO 155 Phase C).
-     * last_child_off is GONE — append operations walk the child list
-     * (O(child_count)) or use the parser-local cache during parse. */
+    /* Tree edges (20 bytes of int32 offsets; last_child_off is GONE —
+     * append operations walk the child list or use the parser-local
+     * cache during parse). */
     int32_t parent_off;
     int32_t first_child_off;
     int32_t next_sibling_off;
 
-    /* Attribute list (4 bytes; was 8 before TODO 155 Phase C). */
+    /* Attribute list head. */
     int32_t first_attribute_off;
 
-    /* (#1124) source offsets moved to the document-owned side table
-     * (leptris_elem_pos_record/_lookup, elem_pos.c) — #1285 slice
-     * 3a: cold diagnostics-only data was costing hot-path cache
-     * lines. 0-means-unknown semantics preserved (absent = 0). */
+    /* (#1124) source offsets moved to the document-owned journal
+     * (leptris_elem_pos_record/_lookup, elem_pos.c) — cold
+     * diagnostics-only data was costing hot-path cache lines.
+     * 0-means-unknown semantics preserved (absent = 0). */
 
     /* Element name — self-relative int32 byte offset to the
      * NUL-terminated name string (pool copy, dp block carve, or
@@ -569,10 +568,11 @@ struct leptris_element {
      * elem_name()/elem_set_name(). */
     int32_t name_off;
 
-    /* TODO 155 Phase A: `document` field is GONE — at 40 bytes the
-     * element shares a cache line with a neighbor. Non-root elements
-     * reach their document via leptris_element_get_document() in
-     * dom/root_doc_map.h. */
+    /* #2279 node-layout cut: `child_count` moved to base.aux (the
+     * uint16 slot that was alignment padding — elem_child_count());
+     * the element side-flags moved to base.eflags. The CompactHeader
+     * went with them (page_offset was write-only, never read; flags
+     * carried the side-flags above). */
 };
 
 /* Element-name accessors (#1285): the name string is reached via a
@@ -603,18 +603,102 @@ static inline void elem_set_name_doc(struct leptris_element* e, char* p,
         e->name_off = (int32_t)d;
 }
 
+/* Element side-flags (#2279): six bits of base's flag byte (the
+ * bits 2..7 the base reserves as eflags; frozen/raw own bits 0..1).
+ * The CompactHeader byte these replace stored the same flags plus a
+ * page_offset that was write-only (stored 0, never read). Values are
+ * masks within the 6-bit field — remapped from the old 0x10/0x20/0x40/
+ * 0x80 header.bits, which cannot all fit next to frozen/raw. */
+/* spare */
+#define LEPTRIS_EFLAG_SPARE1  0x01u
+#define LEPTRIS_EFLAG_SPARE2  0x02u
+/* #2294: "namespace explicitly cleared" — set by
+ * leptris_element_set_namespace(elem, "") (the #817 detach), cleared
+ * whenever the element gains a namespace again. Unlike an explicit
+ * xmlns="" DECLARATION (which is dropped at call time when no
+ * non-empty default is in scope, #1040), the intent must survive a
+ * later attachment: an element explicitly detached from namespaces
+ * and then parented under a default-namespaced element would
+ * otherwise be silently captured by that default. The serializer
+ * emits xmlns="" for a flagged element under a non-empty in-scope
+ * default, and leptris_element_get_namespace_uri reports no
+ * namespace. Parsed declarations never set it. */
+#define LEPTRIS_NS_CLEARED_FLAG 0x04u
+/* Lane 18: "this element's attributes are doc-index-served".
+ * elem->attr_count is uint8_t and wraps past 255; the walk-vs-index
+ * threshold must not oscillate with the wrapped count or high-attr
+ * elements periodically walk the whole chain (O(N) per set). Once
+ * set, never cleared: removals leave tombstones in the index and
+ * lookups stay correct. */
+#define LEPTRIS_ATTR_INDEXED_FLAG 0x08u
+/* Round 21: "elem->name is preceded by 8 bytes holding the owning
+ * document pointer" (mutation name-block carve layout). Lets
+ * get_document resolve UNATTACHED mutation elements with zero
+ * registration: the map is only consulted for roots and
+ * map-registered (parse/copy) elements; a stateless backpointer
+ * replaces the register-on-create / unregister-on-attach pair that
+ * cost ~11ns per append. */
+#define LEPTRIS_NAMEBP_FLAG 0x10u
+/* Round 20 (root_doc_map.c): "an entry for this element exists in
+ * the root->document map". */
+#define LEPTRIS_EFLAG_ROOTMAP 0x20u
+
+static inline int leptris_elem_ns_cleared(const LeptrisElement e) {
+    return (e->base.eflags & LEPTRIS_NS_CLEARED_FLAG) != 0;
+}
+
+static inline void leptris_elem_set_ns_cleared(LeptrisElement e, int on) {
+    if (!e) return;
+    if (on) e->base.eflags |= LEPTRIS_NS_CLEARED_FLAG;
+    else e->base.eflags &= (uint8_t)(~LEPTRIS_NS_CLEARED_FLAG & 0xFFu);
+}
+
+static inline int leptris_elem_has_namebp(const LeptrisElement e) {
+    return (e->base.eflags & LEPTRIS_NAMEBP_FLAG) != 0;
+}
+
+/* Cold document resolver — declared here because the ns-cache
+ * fallback below resolves through it; the mutation-tier inline
+ * resolver lives in root_doc_map.h (included at the foot). */
+struct leptris_document* leptris_element_get_document(LeptrisElement elem);
+
 /* Namespace side-cache accessors (#1285 slice 3a): the cache is
  * reached via a self-relative int32 offset (0 = none; overflow-table
- * fallback for >2GB spans) — the attrs' round-19 pattern. */
+ * fallback for >2GB spans) — the attrs' round-19 pattern. The -doc
+ * forms carry the owning document for the >2GB spill (the #1320
+ * doc-tagged encode — mutation carves run outside parse context);
+ * NULL falls back to the TLS-tagged inline encode. */
+static inline struct leptris_ns_cache* elem_get_ns_cache_doc(
+    struct leptris_element* e, struct leptris_document* doc) {
+    (void)doc;
+    return (struct leptris_ns_cache*)leptris_compact_int32_decode_inline(
+        e, e->ns_cache_off, &e->ns_cache_off);
+}
+static inline void elem_set_ns_cache_doc(struct leptris_element* e,
+                                         struct leptris_ns_cache* ns,
+                                         struct leptris_document* doc) {
+    if (!doc) {
+        e->ns_cache_off = leptris_compact_int32_encode_inline(
+            e, ns, &e->ns_cache_off);
+        return;
+    }
+    e->ns_cache_off = leptris_compact_int32_encode_doc(
+        e, ns, &e->ns_cache_off, doc);
+}
 static inline struct leptris_ns_cache* elem_get_ns_cache(
     struct leptris_element* e) {
     return (struct leptris_ns_cache*)leptris_compact_int32_decode_inline(
         e, e->ns_cache_off, &e->ns_cache_off);
 }
-static inline void elem_set_ns_cache(struct leptris_element* e,
-                                     struct leptris_ns_cache* ns) {
-    e->ns_cache_off = leptris_compact_int32_encode_inline(
-        e, ns, &e->ns_cache_off);
+
+/* child_count rides base.aux (#2279): the uint16 slot that was
+ * alignment padding on the 12-byte base. */
+static inline uint16_t elem_child_count(const struct leptris_element* e) {
+    return e->base.aux;
+}
+static inline void elem_set_child_count(struct leptris_element* e,
+                                        uint16_t n) {
+    e->base.aux = n;
 }
 
 /* #1124 source-offset journal (elem_pos.c). Parse lanes append at
@@ -630,8 +714,6 @@ int leptris_elem_pos_lookup(const struct leptris_document* doc,
                             const struct leptris_element* elem,
                             uint32_t* start_tag_end, uint32_t* element_end);
 
-struct leptris_document* leptris_element_get_document(LeptrisElement elem);
-
 /* #2278: the base URI of a node — the document URI resolved through
  * every xml:base on the root-to-node chain (XML Base; element_query.c).
  * A malloc'd string (free()); "" when the document carries no URI and
@@ -644,50 +726,6 @@ char* leptris_node_base_uri(LeptrisNodeRef nd);
  * non-elements here; element callers keep the element path. */
 struct leptris_document* leptris_leaf_owner_doc(LeptrisNode* n);
 LeptrisMemoryPool* leptris_element_get_pool(LeptrisElement elem);
-
-/* Round 21: header.flags bit 6 — "elem->name is preceded by 8 bytes
- * holding the owning document pointer" (mutation name-block carve
- * layout). Lets get_document resolve UNATTACHED mutation elements
- * with zero registration: the map is only consulted for roots and
- * map-registered (parse/copy) elements; a stateless backpointer
- * replaces the register-on-create / unregister-on-attach pair that
- * cost ~11ns per append. */
-#define LEPTRIS_NAMEBP_FLAG 0x40u
-
-/* Lane 18: header.flags bit 5 — "this element's attributes are
- * doc-index-served". elem->attr_count is uint8_t and wraps past
- * 255; the walk-vs-index threshold must not oscillate with the
- * wrapped count or high-attr elements periodically walk the whole
- * chain (O(N) per set). Once set, never cleared: removals leave
- * tombstones in the index and lookups stay correct. */
-#define LEPTRIS_ATTR_INDEXED_FLAG 0x20u
-
-/* #2294: header.flags bit 4 — "namespace explicitly cleared" — set by
- * leptris_element_set_namespace(elem, "") (the #817 detach), cleared
- * whenever the element gains a namespace again. Unlike an explicit
- * xmlns="" DECLARATION (which is dropped at call time when no
- * non-empty default is in scope, #1040), the intent must survive a
- * later attachment: an element explicitly detached from namespaces
- * and then parented under a default-namespaced element would
- * otherwise be silently captured by that default. The serializer
- * emits xmlns="" for a flagged element under a non-empty in-scope
- * default, and leptris_element_get_namespace_uri reports no
- * namespace. Parsed declarations never set it. */
-#define LEPTRIS_NS_CLEARED_FLAG 0x10u
-
-static inline int leptris_elem_ns_cleared(const LeptrisElement e) {
-    return (e->header.flags & LEPTRIS_NS_CLEARED_FLAG) != 0;
-}
-
-static inline void leptris_elem_set_ns_cleared(LeptrisElement e, int on) {
-    if (!e) return;
-    if (on) e->header.flags |= LEPTRIS_NS_CLEARED_FLAG;
-    else e->header.flags &= (uint8_t)(~LEPTRIS_NS_CLEARED_FLAG & 0xFFu);
-}
-
-static inline int leptris_elem_has_namebp(const LeptrisElement e) {
-    return (e->header.flags & LEPTRIS_NAMEBP_FLAG) != 0;
-}
 
 static inline struct leptris_document* leptris_elem_namebp_doc(
     const LeptrisElement e) {
@@ -755,6 +793,12 @@ static inline int leptris_elem_name_is(LeptrisElement e, const char* name,
 }
 
 /* Inline accessors — use these instead of direct field access. */
+static inline char* leptris_elem_prefix_doc(const LeptrisElement e,
+                                            struct leptris_document* doc) {
+    if (!e) return NULL;
+    struct leptris_ns_cache* nc = elem_get_ns_cache_doc(e, doc);
+    return nc ? nc->prefix : NULL;
+}
 static inline char* leptris_elem_prefix(const LeptrisElement e) {
     if (!e) return NULL;
     struct leptris_ns_cache* nc = elem_get_ns_cache(e);
@@ -768,36 +812,54 @@ static inline char* leptris_elem_ns_uri(const LeptrisElement e) {
 
 /* Allocate ns_cache if needed, then set the prefix. Pool required
  * for the one-time allocation. The cache struct is zeroed so all
- * fields (prefix, namespace_uri, declarations) start as NULL. */
-static inline void leptris_elem_set_prefix(LeptrisElement e, char* prefix,
-                                           LeptrisMemoryPool* pool) {
+ * fields (prefix, namespace_uri, declarations) start as NULL.
+ * The -doc form is for callers holding the document (parse lanes —
+ * during parse the root is not registered yet, so the resolver
+ * cannot answer); the plain forms resolve post-parse. */
+static inline void leptris_elem_set_prefix_doc(LeptrisElement e,
+                                               char* prefix,
+                                               LeptrisMemoryPool* pool,
+                                               struct leptris_document* doc) {
     if (!e) return;
-    struct leptris_ns_cache* nc = elem_get_ns_cache(e);
+    struct leptris_ns_cache* nc = elem_get_ns_cache_doc(e, doc);
     if (!nc) {
         if (!pool) return;
         nc = (struct leptris_ns_cache*)
             leptris_pool_alloc(pool, sizeof(struct leptris_ns_cache));
         if (!nc) return;
         memset(nc, 0, sizeof(*nc));
-        elem_set_ns_cache(e, nc);
+        elem_set_ns_cache_doc(e, nc, doc);
     }
     nc->prefix = prefix;
 }
+static inline void leptris_elem_set_prefix(LeptrisElement e, char* prefix,
+                                           LeptrisMemoryPool* pool) {
+    if (!e) return;
+    leptris_elem_set_prefix_doc(e, prefix, pool,
+                                leptris_element_get_document(e));
+}
 
 /* Allocate ns_cache if needed, then set the namespace URI. */
-static inline void leptris_elem_set_ns_uri(LeptrisElement e, char* uri,
-                                            LeptrisMemoryPool* pool) {
+static inline void leptris_elem_set_ns_uri_doc(LeptrisElement e, char* uri,
+                                               LeptrisMemoryPool* pool,
+                                               struct leptris_document* doc) {
     if (!e) return;
-    struct leptris_ns_cache* nc = elem_get_ns_cache(e);
+    struct leptris_ns_cache* nc = elem_get_ns_cache_doc(e, doc);
     if (!nc) {
         if (!pool) return;
         nc = (struct leptris_ns_cache*)
             leptris_pool_alloc(pool, sizeof(struct leptris_ns_cache));
         if (!nc) return;
         memset(nc, 0, sizeof(*nc));
-        elem_set_ns_cache(e, nc);
+        elem_set_ns_cache_doc(e, nc, doc);
     }
     nc->namespace_uri = uri;
+}
+static inline void leptris_elem_set_ns_uri(LeptrisElement e, char* uri,
+                                           LeptrisMemoryPool* pool) {
+    if (!e) return;
+    leptris_elem_set_ns_uri_doc(e, uri, pool,
+                                leptris_element_get_document(e));
 }
 
 /* #846: split a just-stored QName copy ("p:local") into prefix +
@@ -845,7 +907,12 @@ static inline void leptris_elem_split_qname(LeptrisElement e,
     struct leptris_document* bp_doc =
         leptris_elem_has_namebp(e) ? leptris_elem_namebp_doc(e) : NULL;
     *colon = '\0';
-    leptris_elem_set_prefix(e, nm, pool);
+    /* The split runs on the mutation path: bp_doc when the element
+     * carries a namebp slot (unattached), else the full resolver.
+     * Parse lanes never take this helper. */
+    leptris_elem_set_prefix_doc(
+        e, nm, pool,
+        bp_doc ? bp_doc : leptris_element_get_document(e));
     elem_set_name(e, colon + 1);
     if (bp_doc && pool) {
         char* local = elem_name(e);
@@ -859,14 +926,14 @@ static inline void leptris_elem_split_qname(LeptrisElement e,
             slot[sizeof(struct leptris_document*) + keep_len] = '\0';
             elem_set_name(e, slot + sizeof(struct leptris_document*));
         } else {
-            e->header.flags &=
+            e->base.eflags &=
                 (uint8_t)(~LEPTRIS_NAMEBP_FLAG & 0xFFu);
         }
     } else {
         /* The name moved into the name bytes: the Round-21
          * backpointer slot at name[-1] is no longer the doc — the
          * flag must not outlive the slot. */
-        e->header.flags &= (uint8_t)(~LEPTRIS_NAMEBP_FLAG & 0xFFu);
+        e->base.eflags &= (uint8_t)(~LEPTRIS_NAMEBP_FLAG & 0xFFu);
     }
     char* local = elem_name(e);
     size_t local_len = strlen(local);
@@ -885,20 +952,33 @@ static inline struct leptris_namespace* leptris_elem_namespaces(const LeptrisEle
 
 /* Ensure ns_cache exists (allocating if needed) and return it.
  * Used by mutation paths that append xmlns:* declarations. */
-static inline struct leptris_ns_cache* leptris_elem_cache_ensure(
-    LeptrisElement e, LeptrisMemoryPool* pool) {
+static inline struct leptris_ns_cache* leptris_elem_cache_ensure_doc(
+    LeptrisElement e, LeptrisMemoryPool* pool,
+    struct leptris_document* doc) {
     if (!e) return NULL;
-    struct leptris_ns_cache* nc = elem_get_ns_cache(e);
+    struct leptris_ns_cache* nc = elem_get_ns_cache_doc(e, doc);
     if (nc) return nc;
     if (!pool) return NULL;
     nc = (struct leptris_ns_cache*)
         leptris_pool_alloc(pool, sizeof(struct leptris_ns_cache));
     if (!nc) return NULL;
     memset(nc, 0, sizeof(*nc));
-    elem_set_ns_cache(e, nc);
+    elem_set_ns_cache_doc(e, nc, doc);
     return nc;
 }
+static inline struct leptris_ns_cache* leptris_elem_cache_ensure(
+    LeptrisElement e, LeptrisMemoryPool* pool) {
+    if (!e) return NULL;
+    return leptris_elem_cache_ensure_doc(
+        e, pool, leptris_element_get_document(e));
+}
 
+static inline struct leptris_namespace** leptris_elem_namespaces_ptr_doc(
+    LeptrisElement e, LeptrisMemoryPool* pool,
+    struct leptris_document* doc) {
+    struct leptris_ns_cache* c = leptris_elem_cache_ensure_doc(e, pool, doc);
+    return c ? &c->declarations : NULL;
+}
 static inline struct leptris_namespace** leptris_elem_namespaces_ptr(
     LeptrisElement e, LeptrisMemoryPool* pool) {
     struct leptris_ns_cache* c = leptris_elem_cache_ensure(e, pool);
@@ -932,23 +1012,23 @@ static inline struct leptris_namespace** leptris_elem_namespaces_ptr(
 #  endif
 #endif
 
-/* Size pins are per-wordsize (#1174): the LP64 layouts shrink on
- * ILP32 targets (armv7, i686) where pointers are 4 bytes. The
- * pinned structs hold only pointers and int-sized scalars, so i686
- * and armv7 produce identical layouts. */
+/* Size pins are per-wordsize (#1174): the LP64 layouts shrank on
+ * ILP32 targets (armv7, i686) where pointers are 4 bytes. #2279
+ * leaves the ELEMENT pointer-free (base 8 + 4-byte header + six
+ * int32 edges), so it pins at 36 on BOTH word sizes; the attribute
+ * still holds pointers and stays per-wordsize. */
 #if SIZE_MAX == UINT64_MAX
-LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_element) == 44,
-    "#1285: name char* -> int32 offset; last 8-aligned field gone -> 44");
+LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_element) == 36,
+    "#2279: base 8 + name_hash/attr_count/name_len 4 + ns_cache_off + five int32 edges = 36");
 
 LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_attribute) == 40,
     "round 19 attr layout: 16+16+4+2+2 = 40");
 #else
-/* ILP32: LeptrisNode 16->12 (#1285 slice 3b); attribute
+/* ILP32: LeptrisNode 16->12 (#1285 slice 3b), 8 (#2279); attribute
  * name_view 16->8 (value union stays 16 via inline_value[16]).
- * Name char* -> int32 is size-neutral here (pointers are 4 bytes):
- * base 12 + 8 + 6*4 = 44 bytes. */
-LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_element) == 44,
-    "#1285 ILP32: base 12 + 8 + 6*4 = 44 bytes");
+ * The element is pointer-free: same 32 bytes as LP64. */
+LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_element) == 36,
+    "#2279 ILP32: base 8 + 4 + six int32 edges = 36 bytes");
 
 LEPTRIS_STATIC_ASSERT(sizeof(struct leptris_attribute) == 32,
     "leptris_attribute ILP32 layout: 8+16+4+2+2 = 32");

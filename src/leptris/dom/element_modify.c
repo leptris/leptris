@@ -181,21 +181,19 @@ static char* mut_str_carve_word8(struct leptris_document* doc, uint64_t w,
  * Assigns EVERY leptris_element field the create branches do not
  * themselves set, so a carved slot — recycled from a previous
  * document or freshly malloc'd — never carries stale bits into a new
- * element. The branches assign base.type, header.flags (NAMEBP),
+ * element. The branches assign base.type, base.eflags (NAMEBP),
  * name_off (elem_set_name_doc), name_hash, and name_len; everything
- * else lands here. 44 bytes of plain stores, one write pass over the
+ * else lands here. 32 bytes of plain stores, one write pass over the
  * element, no memset call (the old bulk memset rewrote the same cache
  * lines create was about to write). Pin: MutCarve.
  * RecycledBlocksYieldFullyInitializedElements. */
 static inline void mut_elem_init_fields(LeptrisElement e) {
     e->base.frozen = 0u;
     e->base.raw = 0u;
-    e->base.version = 0u;
+    e->base.eflags = 0u;
+    e->base.aux = 0u;
     e->base.line = 0u;
-    e->header.page_offset = 0u;
-    e->header.flags = 0u;
     e->attr_count = 0u;
-    e->child_count = 0u;
     e->ns_cache_off = 0;
     e->parent_off = 0;
     e->first_child_off = 0;
@@ -359,7 +357,7 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
                  * gate AND the slot is shared — #846's in-place
                  * split must never see an interned slot. */
                 elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
-                elem->header.flags |= LEPTRIS_NAMEBP_FLAG;
+                elem->base.eflags |= LEPTRIS_NAMEBP_FLAG;
                 elem_set_name_doc(elem, (char*)shared, doc);
                 elem->name_hash = shared_hash;
                 elem->name_len =
@@ -371,7 +369,7 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
                 /* mut_elem_init_fields assigned the fields not set
                  * below (#2132: the block-acquire memset is gone). */
                 elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
-                elem->header.flags |= LEPTRIS_NAMEBP_FLAG;
+                elem->base.eflags |= LEPTRIS_NAMEBP_FLAG;
                 elem_set_name_doc(elem, name_copy, doc);
                 /* The fused pass already hashed these exact bytes —
                  * the recompute pass is gone (#2132 append-uniq).
@@ -761,10 +759,9 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
             leptris_elem_set_first_child(parent, (LeptrisNode*)child);
         }
         leptris_element_set_parent(child, parent);
-        parent->child_count++;
+        parent->base.aux++;
         s->parent = parent;
         s->child = (LeptrisNode*)child;
-        leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(parent));
         leptris_element_invalidate_child_cache(parent);
         /* The index invalidate's fast half: bump the version always
          * (the doc-order rank cache keys on it, #485); the index
@@ -962,10 +959,9 @@ LeptrisStatus leptris_element_insert_before(LeptrisElement sibling, LeptrisEleme
     /* Issue #213: maintain child_count for element children only,
      * matching leptris_element_append_child_internal. */
     if (((LeptrisNode*)new_node)->type == LEPTRIS_NODE_TYPE_ELEMENT) {
-        parent->child_count++;
+        parent->base.aux++;
     }
 
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(parent));
     leptris_element_invalidate_child_cache(parent);
 
     /* TODO 132: the sibling splice changed the element set — a cached
@@ -1083,10 +1079,9 @@ LeptrisStatus leptris_element_insert_after(LeptrisElement sibling, LeptrisElemen
     }
 
     if (((LeptrisNode*)new_node)->type == LEPTRIS_NODE_TYPE_ELEMENT) {
-        parent->child_count++;
+        parent->base.aux++;
     }
 
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(parent));
     leptris_element_invalidate_child_cache(parent);
 
     /* TODO 132: the sibling splice changed the element set — a cached
@@ -1149,7 +1144,7 @@ LeptrisStatus leptris_element_remove_child(LeptrisElement parent, LeptrisElement
             leptris_elem_set_parent((LeptrisElement)child, NULL);
             /* Issue #213 semantics: child_count counts ELEMENT
              * children only — removing a leaf must not decrement. */
-            parent->child_count--;
+            parent->base.aux--;
             break;
         case LEPTRIS_NODE_TYPE_TEXT:
             leptris_textnode_set_parent((LeptrisTextNode*)child, NULL);
@@ -1170,9 +1165,6 @@ LeptrisStatus leptris_element_remove_child(LeptrisElement parent, LeptrisElement
         default:
             break;
     }
-
-    /* COW: Increment version */
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(parent));
 
     leptris_element_invalidate_child_cache(parent);
 
@@ -1232,10 +1224,7 @@ LeptrisStatus leptris_element_remove_all_children(LeptrisElement elem) {
     /* Clear child pointers */
     leptris_elem_set_first_child(elem, NULL);
     leptris_elem_set_last_child(elem, NULL);
-    elem->child_count = 0;
-
-    /* COW: Increment version */
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
+    elem->base.aux = 0;
 
     leptris_element_invalidate_child_cache(elem);
 
@@ -1293,14 +1282,14 @@ LeptrisStatus leptris_element_set_name(LeptrisElement elem, const char* name) {
                 sn_doc, sn_ix, name, sn_len, &sn_shared_hash);
         }
     }
-    elem->header.flags &= (uint8_t)(~LEPTRIS_NAMEBP_FLAG & 0xFFu);
+    elem->base.eflags &= (uint8_t)(~LEPTRIS_NAMEBP_FLAG & 0xFFu);
     char* nm;
     if (sn_shared) {
         /* Interned: the slot carries the doc backpointer — namebp
          * resolves without root-map registration (the create path's
          * Lane-18 P1 contract). */
         nm = (char*)sn_shared;
-        elem->header.flags |= LEPTRIS_NAMEBP_FLAG;
+        elem->base.eflags |= LEPTRIS_NAMEBP_FLAG;
         elem_set_name_doc(elem, nm, sn_doc);
     } else if (sn_doc && sn_doc->pool) {
         /* Use pool allocation for consistency with parsing */
@@ -1350,9 +1339,6 @@ LeptrisStatus leptris_element_set_name(LeptrisElement elem, const char* name) {
         elem->name_len = (uint8_t)(strlen(local) > 254
                                        ? 0xFF : strlen(local));
     }
-
-    /* COW: Increment version */
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
 
     return LEPTRIS_OK;
 }
@@ -1956,11 +1942,11 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
     size_t set_slot = (size_t)-1;
     struct leptris_attribute* existing;
     if (set_doc &&
-        ((elem->header.flags & LEPTRIS_ATTR_INDEXED_FLAG) != 0 ||
+        ((elem->base.eflags & LEPTRIS_ATTR_INDEXED_FLAG) != 0 ||
          elem->attr_count > ATTR_INDEX_WALK_MAX)) {
         /* Lane 18: the flag latches — attr_count wraps at 255 and
          * must never flip a high-attr element back to the walk. */
-        elem->header.flags |= LEPTRIS_ATTR_INDEXED_FLAG;
+        elem->base.eflags |= LEPTRIS_ATTR_INDEXED_FLAG;
         /* #2274: the element's own table — NULL when it cannot be
          * built (allocation failure), and the chain walk answers. */
         if (set_doc->pool) {
@@ -2151,9 +2137,6 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
         }
     }
 
-    /* COW: Increment version */
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
-
     return LEPTRIS_OK;
 }
 
@@ -2226,8 +2209,7 @@ LeptrisStatus leptris_element_remove_attribute(LeptrisElement elem, const char* 
             }
 
             elem->attr_count--;
-            leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
-            return LEPTRIS_OK;
+                    return LEPTRIS_OK;
         }
 
         prev = attr;
@@ -2257,7 +2239,8 @@ int leptris_element_add_namespace(struct leptris_element* elem,
  * sets the document's has_namespaces resolution gate). */
 static int copy_element_namespaces_pooled(LeptrisElement copy,
                                           LeptrisElement source,
-                                          LeptrisMemoryPool* pool) {
+                                          LeptrisMemoryPool* pool,
+                                          struct leptris_document* doc) {
     int any_decl = 0;
     if (!pool) return 0;
     /* #2294: the explicit-detach intent survives an adoption copy. */
@@ -2266,14 +2249,14 @@ static int copy_element_namespaces_pooled(LeptrisElement copy,
     char* pfx = leptris_elem_prefix(source);
     if (pfx) {
         LeptrisStringView pv = leptris_sv_from_cstr(pfx);
-        leptris_elem_set_prefix(
-            copy, leptris_sv_to_cstr_pooled(&pv, pool), pool);
+        leptris_elem_set_prefix_doc(
+            copy, leptris_sv_to_cstr_pooled(&pv, pool), pool, doc);
     }
     char* uri = leptris_elem_ns_uri(source);
     if (uri) {
         LeptrisStringView uv = leptris_sv_from_cstr(uri);
-        leptris_elem_set_ns_uri(
-            copy, leptris_sv_to_cstr_pooled(&uv, pool), pool);
+        leptris_elem_set_ns_uri_doc(
+            copy, leptris_sv_to_cstr_pooled(&uv, pool), pool, doc);
     }
     for (int i = 0;; i++) {
         const char* np = leptris_element_namespace_decl_prefix(source, i);
@@ -2292,7 +2275,7 @@ static int copy_element_namespaces_pooled(LeptrisElement copy,
         if (!ns) break;
         ns->next = NULL;
         struct leptris_namespace** head =
-            leptris_elem_namespaces_ptr(copy, pool);
+            leptris_elem_namespaces_ptr_doc(copy, pool, doc);
         if (!head) break;
         if (!*head) {
             *head = ns;
@@ -2310,7 +2293,8 @@ static void copy_element_namespaces(LeptrisElement copy, LeptrisElement source,
                                     LeptrisElement parent) {
     LeptrisMemoryPool* pool = leptris_element_get_pool(parent);
     if (!pool) return;
-    copy_element_namespaces_pooled(copy, source, pool);
+    copy_element_namespaces_pooled(copy, source, pool,
+                                   leptris_element_get_document(parent));
 }
 
 /**
@@ -2926,7 +2910,8 @@ static LeptrisElement leptris_element_copy_subtree_bulk_internal(
     LeptrisElement source,
     LeptrisElement* copy_map,
     size_t* copy_index,
-    LeptrisMemoryPool* pool
+    LeptrisMemoryPool* pool,
+    struct leptris_document* doc
 ) {
     if (!source || !copy_map || !copy_index) return NULL;
 
@@ -2953,7 +2938,7 @@ static LeptrisElement leptris_element_copy_subtree_bulk_internal(
         char* src_uri = leptris_elem_ns_uri(source);
         if (src_uri) {
             LeptrisMemoryPool* p = leptris_element_get_pool(copy);
-            leptris_elem_set_ns_uri(copy, src_uri, p);
+            leptris_elem_set_ns_uri_doc(copy, src_uri, p, doc);
         }
     }
 
@@ -3033,7 +3018,7 @@ static LeptrisElement leptris_element_copy_subtree_bulk_internal(
         if (child_node->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             /* Recursively copy element child using bulk allocation */
             LeptrisElement child_copy = leptris_element_copy_subtree_bulk_internal(
-                copy, child, copy_map, copy_index, pool
+                copy, child, copy_map, copy_index, pool, doc
             );
 
             if (child_copy) {
@@ -3074,7 +3059,7 @@ static LeptrisElement leptris_element_copy_subtree_bulk_internal(
     leptris_elem_set_last_child(copy, (LeptrisNode*)last_child);
 
     /* Copy child count */
-    copy->child_count = source->child_count;
+    copy->base.aux = source->base.aux;
 
     return copy;
 }
@@ -3118,7 +3103,8 @@ LeptrisElement leptris_element_append_copy_bulk(LeptrisElement parent, LeptrisEl
     /* Copy the subtree using pre-allocated elements */
     size_t copy_index = 0;
     LeptrisElement copy = leptris_element_copy_subtree_bulk_internal(
-        NULL, source, copy_map, &copy_index, pool
+        NULL, source, copy_map, &copy_index, pool,
+        leptris_element_get_document(parent)
     );
 
     if (!copy) {
@@ -3158,7 +3144,7 @@ static LeptrisElement copy_subtree_detached(LeptrisElement source,
     if (!copy) return NULL;
     leptris_elem_set_parent(copy, parent_copy);
 
-    if (copy_element_namespaces_pooled(copy, source, pool))
+    if (copy_element_namespaces_pooled(copy, source, pool, doc))
         doc->has_namespaces = 1;
 
     struct leptris_attribute* last_attr = NULL;
@@ -3292,7 +3278,7 @@ static LeptrisElement copy_subtree_detached(LeptrisElement source,
     leptris_elem_set_first_child(copy, first);
     leptris_elem_set_last_child(copy, last);
     /* Issue #213 semantics: child_count counts ELEMENT children. */
-    copy->child_count = source->child_count;
+    copy->base.aux = source->base.aux;
     return copy;
 }
 
@@ -3465,6 +3451,8 @@ static inline void mv_edge32(void* base, void* target, int32_t* field,
 static int mv_ns_cache(LeptrisElement dst_e, LeptrisElement src_e,
                        struct leptris_document* dst,
                        LeptrisMemoryPool* pool, int* any_ns) {
+    /* The source cache lives in the SOURCE document's map; the copy
+     * registers in dst's. */
     struct leptris_ns_cache* src_nc = elem_get_ns_cache(src_e);
     if (!src_nc) {
         dst_e->ns_cache_off = 0;
@@ -3863,10 +3851,11 @@ static void mv_free_needs(struct mv_ns_need* head) {
  * prefix/URI appended to the moved element's declaration chain. */
 static int mv_synthesize_decls(LeptrisElement moved_top,
                                const struct mv_ns_need* needs,
-                               LeptrisMemoryPool* pool, int* any_ns) {
+                               LeptrisMemoryPool* pool,
+                               struct leptris_document* doc, int* any_ns) {
     if (!needs) return 1;
     struct leptris_namespace** head =
-        leptris_elem_namespaces_ptr(moved_top, pool);
+        leptris_elem_namespaces_ptr_doc(moved_top, pool, doc);
     if (!head) return 0;
     for (const struct mv_ns_need* n = needs; n; n = n->next) {
         struct leptris_namespace* ns = leptris_namespace_new_pooled(
@@ -3905,8 +3894,7 @@ static LeptrisElement mv_element(LeptrisElement src_e,
      * stamp is unresolvable against dst's buffer). */
     dst_e->base.frozen = src_e->base.frozen;
     dst_e->base.raw = src_e->base.raw;
-    dst_e->base.version = src_e->base.version;
-
+    
     /* Name: intern into dst's table (the create path's gate — the
      * stored name is the LOCAL part; colon'd >= 3-byte names carve a
      * PRIVATE writable slot so #846's in-place split contract never
@@ -3929,13 +3917,13 @@ static LeptrisElement mv_element(LeptrisElement src_e,
         }
     }
     if (shared) {
-        dst_e->header.flags |= LEPTRIS_NAMEBP_FLAG;
+        dst_e->base.eflags |= LEPTRIS_NAMEBP_FLAG;
         elem_set_name_doc(dst_e, (char*)shared, dst);
         dst_e->name_hash = shared_hash;
     } else {
         char* slot = leptris_dom_name_slot_carve(dst, src_name, name_len);
         if (slot) {
-            dst_e->header.flags |= LEPTRIS_NAMEBP_FLAG;
+            dst_e->base.eflags |= LEPTRIS_NAMEBP_FLAG;
             elem_set_name_doc(dst_e, slot, dst);
         } else {
             char* pooled = leptris_pool_strdup(pool, src_name);
@@ -3973,7 +3961,7 @@ static LeptrisElement mv_element(LeptrisElement src_e,
         last = mc;
     }
     mv_edge32(dst_e, first, &dst_e->first_child_off, dst);
-    dst_e->child_count = src_e->child_count;
+    dst_e->base.aux = src_e->base.aux;
 
     if (dst_parent) {
         mv_edge32(dst_e, dst_parent, &dst_e->parent_off, dst);
@@ -4028,8 +4016,7 @@ static void mv_detach_source(struct leptris_document* src,
         }
         /* child_count counts ELEMENT children (#213); the moved top
          * is an element. */
-        if (p->child_count) p->child_count--;
-        leptris_node_increment_version((LeptrisNode*)p);
+        if (p->base.aux) p->base.aux--;
         leptris_element_invalidate_child_cache(p);
     }
     /* The caller's handle is void per the contract — clear the edges
@@ -4096,7 +4083,8 @@ LEPTRIS_API LeptrisStatus leptris_document_adopt_move(
     LeptrisElement moved = mv_element(element, NULL, dest_doc,
                                       dest_doc->pool, &any_ns);
     if (moved) {
-        if (!mv_synthesize_decls(moved, needs, dest_doc->pool, &any_ns))
+        if (!mv_synthesize_decls(moved, needs, dest_doc->pool,
+                                dest_doc, &any_ns))
             moved = NULL;
     }
     mv_free_needs(needs);

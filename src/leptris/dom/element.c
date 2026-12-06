@@ -577,12 +577,12 @@ void leptris_element_set_namespace_uri(LeptrisElement elem, const char* uri) {
 /* Get child count */
 size_t leptris_element_child_count(LeptrisElement elem) {
     if (!elem) return 0;
-    return elem->child_count;
+    return elem->base.aux;
 }
 
 /* Get child by index */
 LeptrisElement leptris_element_get_child(LeptrisElement elem, uint16_t index) {
-    if (!elem || index >= elem->child_count) return NULL;
+    if (!elem || index >= elem->base.aux) return NULL;
 
     /* Walk the child linked list */
     LeptrisElement child = leptris_element_get_first_child(elem);
@@ -886,7 +886,7 @@ void leptris_element_append_child_hint_doc(LeptrisElement elem,
         }
 
         /* Increment child count */
-        elem->child_count++;
+        elem->base.aux++;
     } else {
         /* For non-element children (text, cdata, comment, pi), append to linked list */
         LeptrisNode* last =
@@ -936,8 +936,6 @@ void leptris_element_append_child_hint_doc(LeptrisElement elem,
         s->child = child;
     }
 
-    /* COW: Increment version on modification */
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
 }
 
 void leptris_element_prepend_child_internal(LeptrisElement elem, LeptrisNode* child) {
@@ -986,7 +984,7 @@ void leptris_element_prepend_child_internal(LeptrisElement elem, LeptrisNode* ch
         }
 
         /* Increment child count */
-        elem->child_count++;
+        elem->base.aux++;
     } else {
         /* For non-element children (text, cdata, comment, pi), insert at beginning */
         LeptrisNode* first = leptris_elem_first_child(elem);
@@ -1025,8 +1023,6 @@ void leptris_element_prepend_child_internal(LeptrisElement elem, LeptrisNode* ch
         /* Don't increment child_count for non-element children */
     }
 
-    /* COW: Increment version on modification */
-    leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
 }
 
 /* Helper function to calculate text length recursively */

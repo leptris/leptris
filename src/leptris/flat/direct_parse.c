@@ -682,7 +682,7 @@ static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(
             parent, child, &parent->first_child_off);
     }
     *last_slot = child;
-    if (is_elem) parent->child_count++;
+    if (is_elem) parent->base.aux++;
 }
 
 /* Wire child into parent's child chain. Uses compile-time offset
@@ -1380,7 +1380,7 @@ static LEPTRIS_ALWAYS_INLINE int dp_split_hash_name(DParser* p,
     elem->name_hash = h ? h : 1;
     if (colon) {
         *colon = '\0';
-        leptris_elem_set_prefix(elem, name_start, pool);
+        leptris_elem_set_prefix_doc(elem, name_start, pool, p->doc);
         elem_set_name(elem, colon + 1);
         size_t local_len = name_len - prefix_len - 1;
         elem->name_len = (local_len > 254) ? 0xFF : (uint8_t)local_len;
@@ -2025,7 +2025,8 @@ fast_exit:
 }
 static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
                                                 LeptrisElement elem) {
-    if (elem_get_ns_cache(elem)) return elem_get_ns_cache(elem);
+    if (elem_get_ns_cache_doc(elem, p->doc))
+        return elem_get_ns_cache_doc(elem, p->doc);
     struct leptris_ns_cache* c;
     if (p->nsc_cursor < p->nsc_end) {
         c = p->nsc_cursor++;
@@ -2047,7 +2048,7 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
     c->child_cached_gen = 0;
     c->child_idx = 0;
     c->child_node = NULL;
-    elem_set_ns_cache(elem, c);
+    elem_set_ns_cache_doc(elem, c, p->doc);
     return c;
 }
 
@@ -2112,7 +2113,6 @@ static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_fill(
     size_t content_len) {
     tn->base.type = LEPTRIS_NODE_TYPE_TEXT;
     tn->base.frozen = 1;   /* parse-created: set here, not after */
-    tn->base.version = 0;
     /* #815: the carve skips the memset dp_cpi_carve pays — a dirty
      * recycled pool page left raw set on ~5-7% of churn-parses and
      * serialize_text_internal then emitted text VERBATIM (raw < in
@@ -3145,7 +3145,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             if (name_prefixed) {
                 char* colon = name_start + name_prefix_len;
                 *colon = '\0';
-                leptris_elem_set_prefix(elem, name_start, p.pool);
+                leptris_elem_set_prefix_doc(elem, name_start, p.pool,
+                                           p.doc);
                 elem_set_name(elem, colon + 1);
                 size_t local_len = name_len - name_prefix_len - 1;
                 elem->name_len =
@@ -3213,7 +3214,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             const char* open_name = elem_name(open);
             size_t open_len = (open->name_len != 0xFF)
                 ? (size_t)open->name_len : strlen(open_name);
-            const char* open_prefix = leptris_elem_prefix(open);
+            const char* open_prefix =
+                leptris_elem_prefix_doc(open, p.doc);
             const char* close_local = close_start;
             size_t close_local_len = close_len;
             size_t close_prefix_len = 0;
@@ -3304,7 +3306,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                         const char* an = elem_name(ae);
                         size_t al = (ae->name_len != 0xFF)
                             ? (size_t)ae->name_len : strlen(an);
-                        const char* ap = leptris_elem_prefix(ae);
+                        const char* ap = leptris_elem_prefix_doc(ae, p.doc);
                         if (al != close_local_len ||
                             (ap != NULL) != (close_prefix_len != 0))
                             continue;

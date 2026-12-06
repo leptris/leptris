@@ -55,18 +55,28 @@ TEST(HeaderHygiene, NamespaceTypedefIsPointerSized) {
     EXPECT_EQ(sizeof(LeptrisNamespace), sizeof(void*));
 }
 
-// Pin the internal element struct size (#1285): the public
-// LeptrisElement is an opaque pointer; the struct it points to must
-// stay at 44 bytes after the name pointer became a self-relative
-// int32 offset (48 -> 44 — the last 8-aligned field is gone, so the
-// struct's alignment drops to 4 and the tail padding with it).
-// pugixml compact node: 12 B. The _Static_assert in element.h
-// guards compile-time; this pins it for the CI artifact too.
+// Pin the internal element struct size (#2279 node-layout cut): the
+// public LeptrisElement is an opaque pointer; the struct it points to
+// must stay at 36 bytes after base went 12 -> 8 (the write-only COW
+// version word is gone, type is a uint8, and child_count rides the
+// base's uint16 aux slot). The self-relative ns_cache_off stays: a
+// document-side map measured +12.8% on the attr-heavy parity row.
+// The _Static_assert in element.h guards compile-time; this pins it
+// for the CI artifact too.
 TEST(HeaderHygiene, ElementStructSizeTracked) {
     testing::Test::RecordProperty("element_struct_size_bytes",
                                    std::to_string(sizeof(struct leptris_element)));
-    EXPECT_EQ(sizeof(struct leptris_element), 44u)
-        << "#1285: name char* -> int32 offset must hold the element at 44 bytes";
+    EXPECT_EQ(sizeof(struct leptris_element), 36u)
+        << "#2279: base 8 + 4 + ns_cache_off + five int32 edges = 36";
+}
+
+TEST(HeaderHygiene, NodeBaseIsEightBytes) {
+    /* LeptrisNode: uint8 type, bit-flags byte (frozen/raw + element
+     * side-flags), uint16 aux (element: child_count), uint32 line. */
+    EXPECT_EQ(sizeof(LeptrisNode), 8u)
+        << "#2279: the write-only version:30 word is gone; base is 8 bytes";
+    EXPECT_EQ(offsetof(LeptrisNode, line), 4u);
+    EXPECT_EQ(offsetof(LeptrisNode, aux), 2u);
 }
 
 TEST(HeaderHygiene, StatusEnumValuesAreStable) {

@@ -664,7 +664,7 @@ LEPTRIS_API int leptris_element_set_attribute_uint(LeptrisElement elem, const ch
  */
 LEPTRIS_API LeptrisElement leptris_element_child(LeptrisElement elem, size_t index) {
     if (!elem) return NULL;
-    if (index >= elem->child_count) return NULL;
+    if (index >= elem->base.aux) return NULL;
 
     /* Lane-18 round 13: resume from the ns_cache child-iteration
      * slot when the generations agree — sequential indexed access
@@ -673,7 +673,7 @@ LEPTRIS_API LeptrisElement leptris_element_child(LeptrisElement elem, size_t ind
      * leptris_element_invalidate_child_cache bumps the generation on
      * every child-list mutation. */
     struct leptris_ns_cache* cc = elem_get_ns_cache(elem);
-    if (!cc && elem->child_count > 1) {
+    if (!cc && elem->base.aux > 1) {
         /* Lane-18 round 15: attr-free parents carry no parse-time
          * ns_cache (it exists only where the parse stamped
          * xmlns/prefix state), so the round-13 resume slot never
@@ -693,7 +693,8 @@ LEPTRIS_API LeptrisElement leptris_element_child(LeptrisElement elem, size_t ind
                 leptris_pool_alloc(pool, sizeof(*nc));
             if (nc) {
                 memset(nc, 0, sizeof(*nc));
-                elem_set_ns_cache((struct leptris_element*)elem, nc);
+                elem_set_ns_cache_doc((struct leptris_element*)elem, nc,
+                                      leptris_element_get_document(elem));
                 cc = nc;
             }
         }
@@ -1893,8 +1894,6 @@ LEPTRIS_API LeptrisStatus leptris_element_set_namespace(
         LeptrisStatus rc = LEPTRIS_OK;
         if (block_needed)
             rc = leptris_element_add_namespace_definition(elem, NULL, "");
-        if (rc == LEPTRIS_OK)
-            leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
         return rc;
     }
 
@@ -1913,7 +1912,6 @@ LEPTRIS_API LeptrisStatus leptris_element_set_namespace(
                 /* #2294: a real namespace supersedes an explicit
                  * detach. */
                 leptris_elem_set_ns_cleared(elem, 0);
-                leptris_node_increment_version(LEPTRIS_ELEMENT_AS_NODE(elem));
                 return LEPTRIS_OK;
             }
         }

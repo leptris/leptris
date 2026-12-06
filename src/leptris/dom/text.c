@@ -29,7 +29,6 @@ LeptrisTextNode* leptris_text_create(const char* content,
 
     node->base.type = LEPTRIS_NODE_TYPE_TEXT;
     node->base.frozen = 0;
-    node->base.version = 0;
     node->base.raw = 0;   /* uninitialized: see create_borrowed */
     node->parent_off = 0;
     node->next_sibling_off = 0;
@@ -76,7 +75,6 @@ LeptrisTextNode* leptris_text_create_borrowed(const char* content,
 
     node->base.type = LEPTRIS_NODE_TYPE_TEXT;
     node->base.frozen = 0;
-    node->base.version = 0;
     /* Pool memory is dirty (and ASAN's allocator fills 0xbe): an
      * uninitialized raw bit silently flips DOE/cdata behavior by
      * build configuration. */
