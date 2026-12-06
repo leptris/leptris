@@ -3894,7 +3894,7 @@ static LeptrisElement mv_element(LeptrisElement src_e,
      * stamp is unresolvable against dst's buffer). */
     dst_e->base.frozen = src_e->base.frozen;
     dst_e->base.raw = src_e->base.raw;
-    
+
     /* Name: intern into dst's table (the create path's gate — the
      * stored name is the LOCAL part; colon'd >= 3-byte names carve a
      * PRIVATE writable slot so #846's in-place split contract never

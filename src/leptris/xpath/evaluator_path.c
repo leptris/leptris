@@ -44,9 +44,12 @@ static LeptrisElement node_as_element(void* node) {
 static LeptrisAttributeNode* node_as_attribute(void* node) {
     if (!node) return NULL;
 
-    /* Check if first field is LEPTRIS_NODE_ATTRIBUTE */
-    LeptrisNodeType first_field = *(LeptrisNodeType*)node;
-    return (first_field == LEPTRIS_NODE_ATTRIBUTE) ? (LeptrisAttributeNode*)node : NULL;
+    /* #2279: the tag is the first BYTE. The word read this replaced
+     * pulled the synthetic struct's malloc padding into the compare —
+     * zero on a fresh page, garbage on CI (an XSD assertion lost the
+     * attribute's string value on Linux/Windows only). */
+    return (XPATH_NODE_TYPE(node) == LEPTRIS_NODE_ATTRIBUTE)
+        ? (LeptrisAttributeNode*)node : NULL;
 }
 
 /* ============================================================================
