@@ -46,7 +46,7 @@ Tests are Google Test binaries under `build/test/`. Use `--gtest_filter`:
 ```
 
 ### Full validation script
-`./scripts/validate.sh` does clean build → tests → CLI → DOM → XPath → benchmarks → memory leak check → element-size check (target ~96 bytes). Use this as a sanity check before claiming work is complete.
+`./scripts/validate.sh` does clean build → tests → CLI → DOM → XPath → benchmarks → memory leak check → element-size check (36 bytes). Use this as a sanity check before claiming work is complete.
 
 ### Memory leak checks
 - macOS: `leaks --atExit -- ./build/test/c/test_dom`
@@ -65,7 +65,7 @@ Core (src/leptris/)    →  DOM, parser, XPath engine, SAX, DTD, encoding, memor
 **The CLI never touches XML structures directly — it always goes through the public API in `src/include/leptris/`.** See `cli/CLI_ARCHITECTURE.md` for the design contract (MECE options, Open/Closed command registration, no `#ifdef` code guards — solve platform differences architecturally).
 
 ### Core subsystems (`src/leptris/`)
-- `dom/` — node tree: `node`, `element`, `text`, `comment`, `cdata`, `pi`, `doctype`. **Compact architecture**: elements are ~96 bytes via compressed pointers; all node types begin with `LeptrisNode` so they're safely castable.
+- `dom/` — node tree: `node`, `element`, `text`, `comment`, `cdata`, `pi`, `doctype`. **Compact architecture**: elements are 36 bytes via compressed pointers (base node 8 bytes, `src/leptris/dom/element.h` pins it); all node types begin with `LeptrisNode` so they're safely castable.
 - `parse/` — `parser_new.c` is the active parser; `compact_parser.c` is the compact-mode path. (Legacy `leptris_parse.c` / `parse_*.c` files at the subsystem root are older implementations — confirm which is wired in via `src/CMakeLists.txt` before editing.)
 - `xpath/` — split into `lexer`, `parser`, `evaluator` (with `_axes`, `_operators`, `_path`, `_types` companions), `functions`, and `xpath_variables`. The evaluator is the largest and most subtle piece; XPath 1.0 conformance is 438/438 against the W3C suite — don't regress it.
 - `sax/parser.c` — event-driven, no DOM construction.

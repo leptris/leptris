@@ -165,7 +165,7 @@ gcc -I"$INCLUDE_DIR" \
 ELEMENT_SIZE=$(/tmp/check_element_size 2>/dev/null | grep "sizeof" | awk '{print $NF}')
 echo "Element size: $ELEMENT_SIZE bytes"
 
-# Check if element size is reasonable (should be around 96 bytes)
+# Check if element size is reasonable (36 bytes since #2279; warn past 120)
 if [ ! -z "$ELEMENT_SIZE" ]; then
     if [ "$ELEMENT_SIZE" -lt 120 ]; then
         echo -e "${GREEN}✓ Element size is compact ($ELEMENT_SIZE bytes)${NC}"

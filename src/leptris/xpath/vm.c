@@ -147,7 +147,7 @@ static int node_is_element(void* node) {
     /* Unified tag space (issue #477): every node — real DOM node or
      * synthetic attribute/namespace/text node — is classified by its
      * first int; 0 is the public element tag, nothing else uses it. */
-    return *(LeptrisNodeType*)node == LEPTRIS_NODE_ELEMENT;
+    return *(const uint8_t*)node == LEPTRIS_NODE_ELEMENT;
 }
 
 struct leptris_xpath_result* vm_apply_axis_child(XPathContext* ctx, XPathVM* vm,
@@ -3092,7 +3092,7 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                     arg->value.nodeset_value &&
                     arg->value.nodeset_value->count > 0) {
                     void* first = arg->value.nodeset_value->nodes[0];
-                    LeptrisNodeType nt = *(LeptrisNodeType*)first;
+                    int nt = *(const uint8_t*)first;
                     if (nt == LEPTRIS_NODE_ATTRIBUTE) {
                         LeptrisAttributeNode* an = (LeptrisAttributeNode*)first;
                         if (op == XPATH_BC_FUNC_NAME) str = an->name;

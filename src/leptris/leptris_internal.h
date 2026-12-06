@@ -128,6 +128,7 @@ struct leptris_elem_pos_entry {
     uint32_t element_end;
 };
 
+
 struct leptris_document {
     struct leptris_element* root;             /* Root element (legacy API) */
 
@@ -580,7 +581,7 @@ void leptris_root_doc_drain_thread_caches(void);
 
 /* Attribute node structure - dedicated type for attribute nodes in XPath */
 typedef struct leptris_attribute_node {
-    LeptrisNodeType node_type;    /* Always LEPTRIS_NODE_ATTRIBUTE */
+    uint8_t node_type;    /* Always LEPTRIS_NODE_ATTRIBUTE */
     char* name;                  /* Attribute name */
     char* value;                 /* Attribute value */
     char* namespace_uri;         /* Namespace URI (can be NULL) */
@@ -589,7 +590,7 @@ typedef struct leptris_attribute_node {
 
 /* Namespace node structure - dedicated type for namespace nodes in XPath */
 typedef struct leptris_namespace_node {
-    LeptrisNodeType node_type;      /* Always LEPTRIS_NODE_NAMESPACE */
+    uint8_t node_type;      /* Always LEPTRIS_NODE_NAMESPACE */
     char* prefix;                  /* Namespace prefix (NULL = default) */
     char* uri;                     /* Namespace URI (required) */
     struct leptris_element* owner;           /* Owner element */
@@ -597,7 +598,7 @@ typedef struct leptris_namespace_node {
 
 /* Text node structure - for XPath text() function results (virtual text nodes) */
 typedef struct xpath_text_node {
-    LeptrisNodeType node_type;      /* Always LEPTRIS_NODE_TEXT */
+    uint8_t node_type;      /* Always LEPTRIS_NODE_TEXT */
     char* content;                 /* Text content */
     struct leptris_element* owner;           /* Parent element */
 } XPathTextNode;
@@ -627,7 +628,7 @@ typedef union xpath_node {
 } XPathNode;
 
 /* Type checking macros */
-#define XPATH_NODE_TYPE(node) (*(LeptrisNodeType*)(node))
+#define XPATH_NODE_TYPE(node) (*(uint8_t*)(node))
 #define IS_ELEMENT_NODE(node) ((node) && XPATH_NODE_TYPE(node) == LEPTRIS_NODE_ELEMENT)
 #define IS_ATTRIBUTE_NODE(node) ((node) && XPATH_NODE_TYPE(node) == LEPTRIS_NODE_ATTRIBUTE)
 #define IS_TEXT_NODE(node) ((node) && XPATH_NODE_TYPE(node) == LEPTRIS_NODE_TEXT)

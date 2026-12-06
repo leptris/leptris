@@ -38,7 +38,6 @@ LeptrisNode* leptris_node_create_pooled(LeptrisNodeTypeEnum type, size_t size, L
 
     node->type = type;
     node->frozen = 0;        /* COW: Initially mutable */
-    node->version = 0;       /* COW 2.2: Initial version */
 
     return node;
 }
@@ -294,18 +293,6 @@ void leptris_document_freeze_tree(struct leptris_document* doc) {
         : (LeptrisElement)doc->root;
     if (!root) return;
     leptris_node_freeze((LeptrisNode*)root);
-}
-
-/* Get node version */
-unsigned int leptris_node_get_version(LeptrisNode* node) {
-    return node ? node->version : 0;
-}
-
-/* Increment node version */
-void leptris_node_increment_version(LeptrisNode* node) {
-    if (node) {
-        node->version++;
-    }
 }
 
 /* Generic next_sibling accessor - handles all node types correctly

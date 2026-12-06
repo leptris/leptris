@@ -112,7 +112,7 @@ static inline struct leptris_document* leptris_element_get_document_mutation(
     LeptrisElement elem) {
     if (elem &&
         ((LeptrisNodeRef)elem)->type == LEPTRIS_NODE_TYPE_ELEMENT &&
-        (elem->header.flags & LEPTRIS_NAMEBP_FLAG) &&
+        (elem->base.eflags & LEPTRIS_NAMEBP_FLAG) &&
         elem->name_off != 0 &&
         elem->parent_off == 0)
         return ((struct leptris_document* const*)elem_name(elem))[-1];

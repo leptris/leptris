@@ -76,7 +76,8 @@ TEST(TextBorrowed, NodeStructIsBaseAndFiveInt32) {
                   "(int32-aligned) — no content pointer "
                   "(#1285 slice 4b, #1320)");
     EXPECT_EQ(sizeof(LeptrisTextNode), kAligned);
-    EXPECT_EQ(sizeof(LeptrisTextNode), (size_t)32);
+    /* #2279: base 12 -> 8 took the node to 28 (kAligned tracks it). */
+    EXPECT_EQ(sizeof(LeptrisTextNode), (size_t)28);
 }
 
 TEST(TextBorrowed, PublicAccessorsReturnCorrectContent) {

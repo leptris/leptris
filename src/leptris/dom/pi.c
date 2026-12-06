@@ -45,7 +45,6 @@ LeptrisPINode* leptris_pi_create(const char* target,
 
     node->base.type = LEPTRIS_NODE_TYPE_PI;
     node->base.frozen = 0;
-    node->base.version = 0;
     node->parent_off = 0;
     node->next_sibling_off = 0;
     node->target = target_storage;

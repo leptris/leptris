@@ -40,27 +40,44 @@ typedef struct leptris_node_vtable LeptrisNodeVTable;
  * CRITICAL: All node types MUST have this as their first member
  * This allows safe casting between node types
  *
- * Size: 8 bytes (vs 32 bytes in legacy design)
+ * Size: 8 bytes (#2279 node-layout cut; was 12 with a write-only COW
+ * version word — no reader ever consulted it, and the element
+ * side-flags moved into the same bit-flags byte from the dead
+ * CompactHeader).
  * - No parent/sibling pointers (stored in compressed form in node types)
  * - No reference counting (simpler ownership model)
  * - uint32_t line: source line number for error reporting and source
  *   maps (issue #223). 0 = unknown (e.g. programmatically-created
- *   nodes or parsers that don't track line). */
+ *   nodes or parsers that don't track line).
+ * - uint16_t aux: per-type 16-bit slot that would otherwise be
+ *   alignment padding. Elements store child_count here (uint16 —
+ *   see element.h); every other type leaves it 0. */
 typedef struct leptris_node {
-    LeptrisNodeTypeEnum type;           /* Node type discriminator (4 bytes) */
-    unsigned int frozen : 1;           /* COW: 0 = mutable, 1 = frozen (immutable) */
-    unsigned int raw : 1;              /* Text nodes: serialize VERBATIM — XSLT
+    uint8_t type;                      /* LeptrisNodeType value; all < 256 */
+    /* Bit-flags byte. frozen/raw are shared; bits 2..7 (eflags) are
+     * the ELEMENT side-flags — see element.h LEPTRIS_EFLAG_* (the
+     * CompactHeader page_offset word they replace was write-only). */
+    uint8_t frozen : 1;                /* COW: 0 = mutable, 1 = frozen (immutable) */
+    uint8_t raw : 1;                   /* Text nodes: serialize VERBATIM — XSLT
                                         * disable-output-escaping (§16.4) and
-                                        * method=html script/style content.
-                                        * Same bit-word as frozen; the total
-                                        * struct size is unchanged so the
-                                        * parse-time bulk strides hold. */
-    unsigned int version : 30;         /* COW 2.2: Node version for tracking modifications */
+                                        * method=html script/style content. */
+    uint8_t eflags : 6;                /* element side-flags only */
+    uint16_t aux;                      /* element: child_count; others: 0 */
     uint32_t line;                     /* Source line (1-based, 0 = unknown). Issue #223 */
     /* NOTE: Parent/sibling pointers stored in compressed form in specific node types.
      * #1285 slice 3b: binding_wrapper (#262) moved to the document-
-     * owned wrapper map — see leptris_internal.h; base is 12 bytes. */
+     * owned wrapper map — see leptris_internal.h. */
 } LeptrisNode;
+
+#if defined(__cplusplus) || defined(_MSC_VER)
+static_assert(sizeof(LeptrisNode) == 8,
+    "#2279: base must stay 8 bytes (type/flags/aux/line)");
+#else
+_Static_assert(sizeof(LeptrisNode) == 8,
+    "#2279: base must stay 8 bytes (type/flags/aux/line)");
+#endif
+
+
 
 /* ============================================================================
  * Node vtable — full design
@@ -134,13 +151,6 @@ int leptris_node_is_frozen(LeptrisNode* node);
  * add explicit `is_frozen` checks at each mutation entry point. */
 /* Freeze entire document tree (starting from root element) */
 void leptris_document_freeze_tree(struct leptris_document* doc);
-
-/* COW 2.2: Version tracking functions */
-/* Get node version (returns version number) */
-unsigned int leptris_node_get_version(LeptrisNode* node);
-
-/* Increment node version (called on modifications) */
-void leptris_node_increment_version(LeptrisNode* node);
 
 /* Type checking macros */
 #define LEPTRIS_NODE_IS_ELEMENT(node)   ((node) && (node)->type == LEPTRIS_NODE_TYPE_ELEMENT)
