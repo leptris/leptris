@@ -2,12 +2,36 @@
 
 ## [1.9.463] - 2026-12-06
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
+The node-layout release: nodes are smaller — the base node 12 → 8 bytes, the element 44 → 36, the text node 32 → 28 — the close-tag compare covers 16-byte names without a library call, and two word-wide node-tag reads that only failed on CI's allocator are fixed.
 
 ### Changed
 
-- (describe changes here)
+- **Nodes are smaller.** `LeptrisNode` goes 12 → 8 bytes: the `version:30` word was write-only (no reader existed; its twelve increment calls go with it), `type` is a `uint8`, `frozen`/`raw` share one bit-flags byte with the element side-flags the dead `CompactHeader` carried, and the `uint16` that was alignment padding now carries the element `child_count`. Every node type sheds four bytes — text nodes go 32 → 28.
+- **The element goes 44 → 36 bytes**, on both word sizes (the struct is pointer-free). The self-relative `ns_cache_off` stays on purpose: a document-side element→cache map was built and measured at +12.8% on the attr-heavy parity row (one hash insert per attributed element), and an append journal broke the RSS-bound specs — the four-byte slot is worth more than four bytes. Mutation pool stride 48 → 40.
+- **Close-tag compare, two masked words for 9..16-byte names.** 30% of the users fixture's element names sat in the `memcmp` fallback; they now compare as two masked words with the same memory-order rule as the 8-byte path (#1197). Users parse 410.5 → 406.6 µs (−0.95%; 1.313x → 1.296x against pugixml).
+
+### Performance
+
+Measured against 1.9.462, no-LTO, interleaved, best-of, coherent pugixml witnesses (Apple M1 Max):
+
+| row | 1.9.462 | 1.9.463 | |
+|---|---:|---:|---|
+| serialize_text | 503.5 µs | 474.1 µs | −5.8% |
+| mutation_append_10k | 150.6 µs | 146.6 µs | −2.7% |
+| mutation_append_10k_twocall | 132.4 µs | 128.9 µs | −2.6% |
+| serialize_attr | 490.7 µs | 478.7 µs | −2.4% |
+| dom_parse_attr-heavy-5k | 380.0 µs | 383.0 µs | +0.8% (witness −0.7%) |
+| dom_parse_catalog-5000 | 458.5 µs | 458.8 µs | 0.0% |
+
+### Fixed
+
+- **Two word-wide node-tag reads.** With the tag narrowed to a byte, `XPATH_NODE_TYPE` and `node_as_attribute()` still loaded the first WORD. The former broke `IS_ELEMENT_NODE` for every real node in a mixed nodeset; the latter read the synthetic node structs' malloc padding — zero on a fresh macOS page, garbage on CI Linux and Windows, which cost one XSD 1.1 row on every x86 leg (ibmData test15: an assertion on `@a/substring-after(., 'val')` lost the attribute's string value) and emptied `name(//child/@id/..)` under ASAN. Both read the byte; the three synthetic constructors that did not zero their struct now do. New `XPathSyntheticNodes` specs cover the `.` string value on an attribute, the per-node reads on every synthetic kind, and the context forms, after a dirtied heap.
+
+### Internal
+
+Not public ABI: the node-tag macro is byte-wide; the ns side-cache accessors are `-doc` forms (`elem_get_ns_cache_doc`, `leptris_elem_set_prefix_doc`, …) with the plain names as cold fallbacks; `leptris_node_get_version` / `leptris_node_increment_version` are gone (no callers).
+
+Nothing else changed: XSD 1.1 = 2211/2211, XSD 1.0 = 1046/1056, XPath 438/438, libxslt 205/205.
 
 
 ## [1.9.462] - 2026-12-05
