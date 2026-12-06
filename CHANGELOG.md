@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.9.463] - 2026-12-06
+
+<!-- Edit this section with the actual release notes. -->
+<!-- See https://keepachangelog.com for format guidance. -->
+
+### Changed
+
+- (describe changes here)
+
+
 ## [1.9.462] - 2026-12-05
 
 The code-placement release: the parse hot path's function starts are pinned, the Performance Gate compares again, every engine pull request carries a same-runner A/B against main, and the PGO attach job runs on a release train.
