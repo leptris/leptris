@@ -156,6 +156,17 @@ struct leptris_xpath_result* xpath_result_new(XPathResultType type);
  */
 void xpath_result_free(struct leptris_xpath_result* result);
 
+/**
+ * Hand a result to a caller: a nodeset that owns synthetic members and
+ * also carries document nodes lists its owned members explicitly and
+ * drops the per-kind flags, so releasing it never reads a member.
+ *
+ * @param result Result about to leave the engine
+ * @return The same result
+ */
+struct leptris_xpath_result* xpath_result_publish(
+    struct leptris_xpath_result* result);
+
 /* ============================================================================
  * Type Conversions (XPath 1.0 spec section 4)
  * ============================================================================ */

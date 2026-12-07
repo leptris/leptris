@@ -165,6 +165,14 @@ struct leptris_xpath_result* leptris_xpath_compiled_eval_ctx(
     LeptrisElement context, struct leptris_xpath_ns_map* ns,
     XPathVariableSet* vars, size_t pos, size_t size);
 
+/* The plain compiled eval, unpublished (leptris-ruby#702): the result
+ * keeps its nodeset's per-kind ownership flags, which the
+ * batch-context lane transfers into its merged set. Only entry points
+ * that hand a result to a library client publish. */
+struct leptris_xpath_result* leptris_xpath_compiled_eval_plain(
+    LeptrisXPathCompiled compiled, LeptrisDocument doc,
+    LeptrisElement context);
+
 /* Namespace support (in evaluator.c) */
 const char* xpath_context_resolve_prefix(XPathContext* context,
                                          const char* prefix);

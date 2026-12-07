@@ -211,7 +211,7 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
      * before returning (evicted entries wait for this). */
     xpath_ast_cache_release(ast);
 
-    return result;
+    return xpath_result_publish(result);
 }
 
 LEPTRIS_API LeptrisXPathResultType leptris_xpath_result_type(LeptrisXPathResult result) {
@@ -1131,8 +1131,11 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval_nodeset(
 
     for (size_t i = 0; i < count; i++) {
         if (!contexts[i]) continue;
+        /* Unpublished: this lane moves ownership between results
+         * through the nodeset's per-kind flags, and publishes the
+         * merged set once at the end. */
         struct leptris_xpath_result* r =
-            leptris_xpath_compiled_eval(compiled, doc, contexts[i]);
+            leptris_xpath_compiled_eval_plain(compiled, doc, contexts[i]);
         if (!r) continue;
         if ((int)r->type == (int)LEPTRIS_XPATH_NODESET &&
         r->value.nodeset_value) {
@@ -1163,7 +1166,7 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval_nodeset(
         xpath_result_new(XPATH_RESULT_NODESET);
     if (!out) { xpath_nodeset_free(merged); return NULL; }
     out->value.nodeset_value = merged;
-    return out;
+    return xpath_result_publish(out);
 }
 
 LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_nodeset(

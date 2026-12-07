@@ -822,6 +822,16 @@ struct leptris_xpath_result {
      * key on the canonical form instead (decimal-lex slice). OWNED
      * — freed in result_free, cleared in result_new (recycle). */
     char* decimal_lex;
+    /* The synthetic members a result handed to a caller frees —
+     * set by xpath_result_publish when the nodeset also carries
+     * document nodes. The nodeset's per-kind flags locate owned
+     * members by reading each member's type byte, which is a
+     * use-after-free once the document died under the result
+     * (leptris-ruby#702). NULL for internal results and for results
+     * made only of synthetic nodes: those keep the flags and never
+     * read a document node. Cleared in result_new (recycle). */
+    void** owned_nodes;
+    size_t owned_count;
 };
 
 /* Namespace mapping for XPath context (v0.8.0) */

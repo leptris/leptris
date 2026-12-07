@@ -3735,7 +3735,7 @@ static LeptrisXPathResult xq_eval_impl(
                          : 0;
         size_t len = tl * 2 + 5 + n + (dnl ? dnl + 10 : 0);
         char** ser = (char**)calloc(n ? n : 1, sizeof(char*));
-        if (!ser) return result;
+        if (!ser) return xpath_result_publish(result);
         for (size_t i = 0; i < n; i++) {
             LeptrisElement el = leptris_xpath_result_get(result, i);
             if (el)
@@ -3751,7 +3751,7 @@ static LeptrisXPathResult xq_eval_impl(
         if (!s) {
             for (size_t i = 0; i < n; i++) leptris_free_string(ser[i]);
             free(ser);
-            return result;
+            return xpath_result_publish(result);
         }
         size_t w2 = 0;
         memcpy(s + w2, "<", 1);
@@ -3794,7 +3794,7 @@ static LeptrisXPathResult xq_eval_impl(
      * libxml2-parity XPath printer stays for the XPath surface). */
     if (result && result->type == XPATH_RESULT_NUMBER && !result->is_int)
         result->xq_spelling = 1;
-    return result;
+    return xpath_result_publish(result);
 }
 
 /* ---- direct element constructors (TODO 11 slice B) ----
