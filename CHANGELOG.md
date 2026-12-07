@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.9.464] - 2026-12-07
+
+<!-- Edit this section with the actual release notes. -->
+<!-- See https://keepachangelog.com for format guidance. -->
+
+### Changed
+
+- (describe changes here)
+
+
 ### Fixed
 
 - **A result released after its document no longer reads the document's nodes (#2323).** A nodeset records ownership per kind, so releasing it read the type byte of every member to find the ones it owned — document nodes included. Once the document is freed that is a use-after-free (AddressSanitizer: `leptris_xpath_result_free`, freed by `leptris_pool_destroy`), and a document node whose reused memory reads as an owned kind was disposed as a synthetic node. Every GC'd binding runs this order at process exit. A result handed to a caller now lists the synthetic nodes it owns whenever it also carries document nodes, and its release reads no member; results made only of synthetic nodes and the engine's internal results keep the kind flags. The public contract is stated now: free a result before or after its document.
