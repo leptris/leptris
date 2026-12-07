@@ -903,6 +903,8 @@ struct leptris_xpath_result* xpath_result_new(XPathResultType type) {
     result->atomic_type = NULL;
     result->xq_spelling = 0;
     result->decimal_lex = NULL;   /* free-list recycling would leak it */
+    result->owned_nodes = NULL;
+    result->owned_count = 0;
 
     /* Initialize union based on type. XPATH_RESULT_CACHED is the
      * free-list sentinel — a fresh result never carries it. */
@@ -935,6 +937,17 @@ void xpath_result_free(struct leptris_xpath_result* result) {
     if (result->decimal_lex) {
         LEPTRIS_FREE(result->decimal_lex);
         result->decimal_lex = NULL;
+    }
+
+    /* A published result frees exactly the members it owns. Reading
+     * each member for its kind is not an option: the document nodes
+     * died with their document whenever the result outlived it. */
+    if (result->owned_nodes) {
+        for (size_t i = 0; i < result->owned_count; i++)
+            xpath_nodeset_dispose_node(result->owned_nodes[i]);
+        LEPTRIS_FREE(result->owned_nodes);
+        result->owned_nodes = NULL;
+        result->owned_count = 0;
     }
 
     /* Release the payload through locals: after this block the
@@ -972,6 +985,82 @@ void xpath_result_free(struct leptris_xpath_result* result) {
     } else {
         LEPTRIS_FREE(result);
     }
+}
+
+/* A result on its way to a caller. A nodeset that owns synthetic
+ * members AND carries document nodes must not find its owned members
+ * by reading them later: released after its document — what every
+ * GC'd binding does at process exit — that read is a use-after-free,
+ * and a document node whose freed bytes read as an owned kind gets
+ * disposed, which frees pointers read from dead storage
+ * (leptris-ruby#702). So the owned members are listed here, while
+ * every member is alive, and the per-kind flags drop. A result made
+ * only of synthetic nodes keeps the flags: it never reads a document
+ * node. Internal results are not published — the evaluator moves
+ * ownership between them through the flags. */
+struct leptris_xpath_result* xpath_result_publish(
+        struct leptris_xpath_result* result) {
+    if (!result || result->type != XPATH_RESULT_NODESET) return result;
+    XPathNodeSet* ns = result->value.nodeset_value;
+    if (!ns || result->owned_nodes) return result;
+    if (!(ns->owns_attributes || ns->owns_namespaces ||
+          ns->owns_synthetic_text))
+        return result;
+
+    int carries_document_node = 0;
+    size_t owned = 0;
+    for (size_t i = 0; i < ns->count; i++) {
+        void* node = ns->nodes[i];
+        if (!node) continue;
+        int ty = XPATH_NODE_TYPE(node);
+        if ((ty == LEPTRIS_NODE_ATTRIBUTE && ns->owns_attributes) ||
+            (ty == LEPTRIS_NODE_NAMESPACE && ns->owns_namespaces) ||
+            (ty == LEPTRIS_NODE_TEXT && ns->owns_synthetic_text)) {
+            owned++;
+        } else {
+            carries_document_node = 1;
+        }
+    }
+    if (!carries_document_node) return result;
+    if (owned == 0) {
+        /* A predicate kept the flag and dropped every owned member:
+         * nothing to list, and the release must still read nothing. */
+        ns->owns_attributes = 0;
+        ns->owns_namespaces = 0;
+        ns->owns_synthetic_text = 0;
+        return result;
+    }
+
+    void** list = (void**)LEPTRIS_ALLOC_N(void*, owned);
+    if (!list) return result;   /* out of memory: the flags stay */
+    size_t n = 0;
+    for (size_t i = 0; i < ns->count && n < owned; i++) {
+        void* node = ns->nodes[i];
+        if (!node) continue;
+        int ty = XPATH_NODE_TYPE(node);
+        if ((ty == LEPTRIS_NODE_ATTRIBUTE && ns->owns_attributes) ||
+            (ty == LEPTRIS_NODE_NAMESPACE && ns->owns_namespaces) ||
+            (ty == LEPTRIS_NODE_TEXT && ns->owns_synthetic_text))
+            list[n++] = node;
+    }
+    ns->owns_attributes = 0;
+    ns->owns_namespaces = 0;
+    ns->owns_synthetic_text = 0;
+    result->owned_nodes = list;
+    result->owned_count = n;
+    return result;
+}
+
+/* Test hook (leptris-ruby#702): 1 while the result's nodeset still
+ * releases its owned members through the per-kind flags. */
+int leptris_xpath_result_kind_ownership_for_tests(
+        struct leptris_xpath_result* result) {
+    if (!result || result->type != XPATH_RESULT_NODESET ||
+        !result->value.nodeset_value)
+        return 0;
+    XPathNodeSet* ns = result->value.nodeset_value;
+    return (ns->owns_attributes || ns->owns_namespaces ||
+            ns->owns_synthetic_text) ? 1 : 0;
 }
 
 /* ============================================================================

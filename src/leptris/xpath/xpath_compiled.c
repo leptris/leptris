@@ -130,7 +130,7 @@ struct leptris_xpath_result* leptris_xpath_compiled_eval_in(
     return result;
 }
 
-LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval(
+struct leptris_xpath_result* leptris_xpath_compiled_eval_plain(
         LeptrisXPathCompiled compiled, LeptrisDocument doc,
         LeptrisElement context) {
     if (!compiled || !doc) return NULL;
@@ -149,6 +149,13 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval(
 
     xpath_context_cleanup(xpath_ctx);
     return result;
+}
+
+LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval(
+        LeptrisXPathCompiled compiled, LeptrisDocument doc,
+        LeptrisElement context) {
+    return xpath_result_publish(
+        leptris_xpath_compiled_eval_plain(compiled, doc, context));
 }
 
 /* TODO.engine/02: the context-carrying variants. The ns/vars routes
@@ -209,8 +216,9 @@ static struct leptris_xpath_result* compiled_eval_context(
 LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval_ns(
         LeptrisXPathCompiled compiled, LeptrisDocument doc,
         LeptrisElement context, LeptrisXPathNsSet ns) {
-    return compiled_eval_context(compiled, doc, context,
-                                 (struct leptris_xpath_ns_map*)ns, NULL, 1, 1);
+    return xpath_result_publish(compiled_eval_context(
+        compiled, doc, context, (struct leptris_xpath_ns_map*)ns, NULL,
+        1, 1));
 }
 
 /* Combined ns + vars entry (public, issue 608): prefixed tests plus
@@ -219,9 +227,9 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval_ns_vars(
         LeptrisXPathCompiled compiled, LeptrisDocument doc,
         LeptrisElement context, LeptrisXPathNsSet ns,
         LeptrisXPathVariableSet variables) {
-    return compiled_eval_context(
+    return xpath_result_publish(compiled_eval_context(
         compiled, doc, context, (struct leptris_xpath_ns_map*)ns,
-        (XPathVariableSet*)variables, 1, 1);
+        (XPathVariableSet*)variables, 1, 1));
 }
 
 /* Full-context eval for the XSLT engine: the VM fast path when
@@ -260,8 +268,8 @@ struct leptris_xpath_result* leptris_xpath_compiled_eval_ctx(
 LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval_vars(
         LeptrisXPathCompiled compiled, LeptrisDocument doc,
         LeptrisElement context, LeptrisXPathVariableSet variables) {
-    return compiled_eval_context(compiled, doc, context, NULL,
-                                 (XPathVariableSet*)variables, 1, 1);
+    return xpath_result_publish(compiled_eval_context(
+        compiled, doc, context, NULL, (XPathVariableSet*)variables, 1, 1));
 }
 
 LEPTRIS_API const char* leptris_xpath_compiled_text(LeptrisXPathCompiled compiled) {

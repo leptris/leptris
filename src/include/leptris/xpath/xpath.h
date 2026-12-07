@@ -195,6 +195,12 @@ LEPTRIS_API char* leptris_xpath_result_string(LeptrisXPathResult result);
 /**
  * Free XPath result
  *
+ * Freeing it before or after its document is safe: the release never
+ * reads the document's nodes. Once the document is freed, a nodeset's
+ * document members are no longer valid to read; the synthetic
+ * attribute / namespace / text members a result owns stay readable
+ * until the result is freed.
+ *
  * @param result Result to free (can be NULL)
  */
 LEPTRIS_API void leptris_xpath_result_free(LeptrisXPathResult result);

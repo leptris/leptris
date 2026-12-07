@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **A result released after its document no longer reads the document's nodes (#2323).** A nodeset records ownership per kind, so releasing it read the type byte of every member to find the ones it owned — document nodes included. Once the document is freed that is a use-after-free (AddressSanitizer: `leptris_xpath_result_free`, freed by `leptris_pool_destroy`), and a document node whose reused memory reads as an owned kind was disposed as a synthetic node. Every GC'd binding runs this order at process exit. A result handed to a caller now lists the synthetic nodes it owns whenever it also carries document nodes, and its release reads no member; results made only of synthetic nodes and the engine's internal results keep the kind flags. The public contract is stated now: free a result before or after its document.
+
 ## [1.9.463] - 2026-12-06
 
 The node-layout release: nodes are smaller — the base node 12 → 8 bytes, the element 44 → 36, the text node 32 → 28 — the close-tag compare covers 16-byte names without a library call, and two word-wide node-tag reads that only failed on CI's allocator are fixed.
