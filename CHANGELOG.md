@@ -2,7 +2,7 @@
 
 ### Performance
 
-- **Close-tag compare: the prefix-free majority skips the QName split and the open prefix lookup (#2279).** The open tag records that its name carried a prefix in one of the two spare element side-flag bits; a prefix-free element compares its close name directly against the stored name span — for a colon-free open name that span compare is exactly the XML 1.0 §3.1 QName rule, since a close name carrying a colon cannot be byte-equal to it. Prefixed elements keep the split compare, and RECOVER re-splits after a mismatch, so #2282 ancestor matching and the mismatch diagnostics are unchanged. Users fixture parse 421.4 → 405.5 µs (interleaved best-of; −3.8%); with the fixture's whitespace runs stripped, 339.3 → 312.6 µs (−7.9%).
+- **Close-tag compare: the prefix-free majority skips the QName split and the open prefix lookup (#2279).** An open element carrying no namespace cache is prefix-free by construction — both name splits that find a colon attach a cache — so its stored name is the whole QName and comparing the raw close span against it is exactly the XML 1.0 §3.1 rule (a close name carrying a colon cannot be byte-equal to a colon-free name). Elements with a cache take the split compare as before; RECOVER re-splits after a mismatch, so #2282 ancestor matching and the mismatch diagnostics are unchanged. Users fixture parse 423.9 → 412.1 µs; with its whitespace runs stripped, 339.5 → 292.0 µs (per-side minima over ten process executions; cross-binary layout noise puts a ±5% band on absolute deltas).
 
 ## [1.9.464] - 2026-12-07
 
