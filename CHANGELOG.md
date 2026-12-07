@@ -2,13 +2,7 @@
 
 ## [1.9.464] - 2026-12-07
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
-
-### Changed
-
-- (describe changes here)
-
+One fix, found with AddressSanitizer while triaging a consumer's exit-time abort (leptris-ruby#702): releasing an XPath result after its document read freed memory. Every GC'd binding performs that order at process exit.
 
 ### Fixed
 
