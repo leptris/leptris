@@ -609,11 +609,8 @@ static inline void elem_set_name_doc(struct leptris_element* e, char* p,
  * page_offset that was write-only (stored 0, never read). Values are
  * masks within the 6-bit field — remapped from the old 0x10/0x20/0x40/
  * 0x80 header.bits, which cannot all fit next to frozen/raw. */
-/* #2279 wave 6: "this element's stored name carried a prefix" —
- * set wherever a prefix is written (the parse open paths and the
- * adoption copy); the parse close-tag compare reads it to skip the
- * close split and the prefix lookup for the prefix-free majority. */
-#define LEPTRIS_NAME_PREFIXED_FLAG 0x01u
+/* spare */
+#define LEPTRIS_EFLAG_SPARE1  0x01u
 #define LEPTRIS_EFLAG_SPARE2  0x02u
 /* #2294: "namespace explicitly cleared" — set by
  * leptris_element_set_namespace(elem, "") (the #817 detach), cleared
@@ -658,16 +655,6 @@ static inline void leptris_elem_set_ns_cleared(LeptrisElement e, int on) {
 
 static inline int leptris_elem_has_namebp(const LeptrisElement e) {
     return (e->base.eflags & LEPTRIS_NAMEBP_FLAG) != 0;
-}
-
-static inline int leptris_elem_name_prefixed(const LeptrisElement e) {
-    return (e->base.eflags & LEPTRIS_NAME_PREFIXED_FLAG) != 0;
-}
-
-static inline void leptris_elem_set_name_prefixed(LeptrisElement e, int on) {
-    if (!e) return;
-    if (on) e->base.eflags |= LEPTRIS_NAME_PREFIXED_FLAG;
-    else e->base.eflags &= (uint8_t)(~LEPTRIS_NAME_PREFIXED_FLAG & 0xFFu);
 }
 
 /* Cold document resolver — declared here because the ns-cache

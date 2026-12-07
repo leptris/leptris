@@ -1381,7 +1381,6 @@ static LEPTRIS_ALWAYS_INLINE int dp_split_hash_name(DParser* p,
     if (colon) {
         *colon = '\0';
         leptris_elem_set_prefix_doc(elem, name_start, pool, p->doc);
-        leptris_elem_set_name_prefixed(elem, 1);
         elem_set_name(elem, colon + 1);
         size_t local_len = name_len - prefix_len - 1;
         elem->name_len = (local_len > 254) ? 0xFF : (uint8_t)local_len;
@@ -3148,7 +3147,6 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 *colon = '\0';
                 leptris_elem_set_prefix_doc(elem, name_start, p.pool,
                                            p.doc);
-                leptris_elem_set_name_prefixed(elem, 1);
                 elem_set_name(elem, colon + 1);
                 size_t local_len = name_len - name_prefix_len - 1;
                 elem->name_len =
@@ -3212,23 +3210,25 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * element's name is the LOCAL part (prefix stripped) and
              * its prefix lives in the ns_cache.
              *
-             * #2279 wave 6: the prefix-free majority skips the close
-             * split and the prefix lookup — a prefix-free open name
-             * compared against the raw close span IS the QName rule
-             * (a close carrying a colon cannot compare equal to a
-             * colon-free open name). The prefixed case keeps the split
-             * compare; the recovery path re-splits after a mismatch
-             * (#2282 names ancestors by QName parts). */
+             * #2279 wave 6: an open element with no ns_cache is
+             * prefix-free by construction (both name splits that find a
+             * colon attach a cache), so its stored name is the whole
+             * QName and comparing the raw close span against it IS the
+             * QName rule — no close split, no prefix lookup. Elements
+             * WITH a cache take the split compare below; that is
+             * conservative-correct (a cache without a prefix only costs
+             * the split). RECOVER re-splits after a mismatch (#2282
+             * names ancestors by QName parts). */
             LeptrisElement open = p.open_stack[p.depth - 1];
             const char* open_name = elem_name(open);
             size_t open_len = (open->name_len != 0xFF)
                 ? (size_t)open->name_len : strlen(open_name);
-            const int open_prefixed = leptris_elem_name_prefixed(open);
+            const int open_has_cache = open->ns_cache_off != 0;
             const char* open_prefix = NULL;
             const char* close_local = close_start;
             size_t close_local_len = close_len;
             size_t close_prefix_len = 0;
-            if (DP_UNLIKELY(open_prefixed)) {
+            if (DP_UNLIKELY(open_has_cache)) {
                 open_prefix = leptris_elem_prefix_doc(open, p.doc);
                 /* The close tag's prefix span and local part — the
                  * same split the open tag made (dp_qname_split,
@@ -3339,7 +3339,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 }
                 {
                     int anc = -1;
-                    if (!open_prefixed) {
+                    if (!open_has_cache) {
                         /* The fast path skipped the split; recovery
                          * names ancestors by QName parts (#2282). */
                         if (dp_qname_split(close_start, close_len,
