@@ -2,17 +2,11 @@
 
 ## [1.9.465] - 2026-12-07
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
-
-### Changed
-
-- (describe changes here)
-
+The profiled-parse release: the close-tag compare stops re-deriving what the open tag already knew. On the canonical users fixture parse moves 386.0 → 371.7 µs against an unchanged pugixml (ratio 1.27 → 1.22); with the fixture's whitespace runs stripped, 286.5 → 267.5 µs (ratio 1.67 → 1.56).
 
 ### Performance
 
-- **Close-tag compare: the prefix-free majority skips the QName split and the open prefix lookup (#2279).** An open element carrying no namespace cache is prefix-free by construction — both name splits that find a colon attach a cache — so its stored name is the whole QName and comparing the raw close span against it is exactly the XML 1.0 §3.1 rule (a close name carrying a colon cannot be byte-equal to a colon-free name). Elements with a cache take the split compare as before; RECOVER re-splits after a mismatch, so #2282 ancestor matching and the mismatch diagnostics are unchanged. Users fixture parse 423.9 → 412.1 µs; with its whitespace runs stripped, 339.5 → 292.0 µs (per-side minima over ten process executions; cross-binary layout noise puts a ±5% band on absolute deltas).
+- **Close-tag compare: the prefix-free majority skips the QName split and the open prefix lookup (#2279).** An open element carrying no namespace cache is prefix-free by construction — both name splits that find a colon attach a cache — so its stored name is the whole QName and comparing the raw close span against it is exactly the XML 1.0 §3.1 rule (a close name carrying a colon cannot be byte-equal to a colon-free name). Elements with a cache take the split compare as before; RECOVER re-splits after a mismatch, so #2282 ancestor matching and the mismatch diagnostics are unchanged. Two batteries, each per-side minima over ten process executions: users fixture parse 423.9 → 412.1 and 386.0 → 371.7 µs; with its whitespace runs stripped, 339.5 → 292.0 and 286.5 → 267.5 µs (cross-binary layout noise puts a ±5% band on absolute deltas; the fully-prefixed shape's path is unchanged by construction).
 
 ## [1.9.464] - 2026-12-07
 
