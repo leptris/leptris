@@ -2251,6 +2251,7 @@ static int copy_element_namespaces_pooled(LeptrisElement copy,
         LeptrisStringView pv = leptris_sv_from_cstr(pfx);
         leptris_elem_set_prefix_doc(
             copy, leptris_sv_to_cstr_pooled(&pv, pool), pool, doc);
+        leptris_elem_set_name_prefixed(copy, 1);
     }
     char* uri = leptris_elem_ns_uri(source);
     if (uri) {
