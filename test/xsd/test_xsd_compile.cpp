@@ -2222,6 +2222,49 @@ TEST(XsdValidate, LocalAnonymousTypeShadowsGlobalSameNameElement) {
     EXPECT_EQ(validate_doc(sch, "<t:widget xmlns:t=\"urn:t\"/>"), 0);
 }
 
+/* Two elements each declare an inline anonymous simpleType on an
+ * attribute of the same name, with DIFFERENT enumerations (the NISO
+ * STS TBX module shape: five elements, one @value each). The slots
+ * must stay per declaration — a key on the attribute name alone
+ * merged them, and every declaration but the last-captured assessed
+ * its instances against the wrong enumeration. */
+TEST(XsdValidate, InlineAttributeSimpleTypeSlotIsPerDeclaration) {
+    const char* sch =
+        "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">"
+        "<xs:element name=\"gender\"><xs:complexType>"
+        "<xs:attribute name=\"value\" use=\"required\"><xs:simpleType>"
+        "<xs:restriction base=\"xs:NMTOKEN\">"
+        "<xs:enumeration value=\"masculine\"/>"
+        "<xs:enumeration value=\"feminine\"/>"
+        "</xs:restriction></xs:simpleType></xs:attribute>"
+        "</xs:complexType></xs:element>"
+        "<xs:element name=\"auth\"><xs:complexType>"
+        "<xs:attribute name=\"value\" use=\"required\"><xs:simpleType>"
+        "<xs:restriction base=\"xs:NMTOKEN\">"
+        "<xs:enumeration value=\"admittedTerm\"/>"
+        "<xs:enumeration value=\"preferredTerm\"/>"
+        "</xs:restriction></xs:simpleType></xs:attribute>"
+        "</xs:complexType></xs:element>"
+        "<xs:element name=\"root\"><xs:complexType>"
+        "<xs:choice minOccurs=\"0\" maxOccurs=\"unbounded\">"
+        "<xs:element ref=\"gender\"/><xs:element ref=\"auth\"/>"
+        "</xs:choice></xs:complexType></xs:element>"
+        "</xs:schema>";
+    /* each declaration's own enumeration admits its values */
+    EXPECT_EQ(validate_doc(
+                  sch, "<root><gender value=\"masculine\"/>"
+                       "<auth value=\"preferredTerm\"/></root>"), 1);
+    EXPECT_EQ(validate_doc(
+                  sch, "<root><gender value=\"feminine\"/></root>"), 1);
+    EXPECT_EQ(validate_doc(
+                  sch, "<root><auth value=\"admittedTerm\"/></root>"), 1);
+    /* and still rejects the other declaration's */
+    EXPECT_EQ(validate_doc(
+                  sch, "<root><gender value=\"preferredTerm\"/></root>"), 0);
+    EXPECT_EQ(validate_doc(
+                  sch, "<root><auth value=\"masculine\"/></root>"), 0);
+}
+
 TEST(XsdDatatypes, AnonymousInlineSimpleTypeOnParticle) {
     LeptrisStatus st = LEPTRIS_OK;
     const char* xsd =

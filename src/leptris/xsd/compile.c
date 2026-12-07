@@ -11755,8 +11755,36 @@ static int xsd_apply_default_attrs(struct leptris_xsd_schema* s) {
 /* Capture the attribute rows of a complexType or attributeGroup:
  * named rows, inline anonymous simpleTypes (synthesized slots),
  * refs to top-level attributes, and attributeGroup refs. */
-/* Named row with an inline anonymous simpleType rides a
- * synthesized "attribute:NAME" slot, the element-slot pattern. */
+/* Named row with an inline anonymous simpleType rides a synthesized
+ * slot, the element-slot pattern. The slot key carries the OWNING
+ * declaration: an attribute name is unique only within one element /
+ * attributeGroup / complexType, so a key on the attribute name alone
+ * ("attribute:NAME") merged every same-named inline anonymous
+ * simpleType of a namespace into one slot — the last capture won, and
+ * the other declarations assessed their instances against it (the
+ * NISO STS TBX module's five @value enumerations, each distinct). */
+static const char* xsd_inline_attr_owner(LeptrisElement ae,
+                                         const char** kind_out) {
+    for (LeptrisElement up = leptris_element_parent(ae); up;
+         up = leptris_element_parent(up)) {
+        const char* ul = NULL, *uu = NULL;
+        leptris_element_expanded_name(up, &ul, NULL, &uu);
+        if (!ul || !uu || strcmp(uu, XSD_NS) != 0) continue;
+        if (strcmp(ul, "schema") == 0) return NULL;
+        if (strcmp(ul, "element") != 0 &&
+            strcmp(ul, "attributeGroup") != 0 &&
+            strcmp(ul, "complexType") != 0)
+            continue;
+        /* an anonymous complexType keeps walking: its element is
+         * the named owner */
+        const char* nm = leptris_element_attribute(up, "name");
+        if (!nm || !nm[0]) continue;
+        if (kind_out) *kind_out = ul;
+        return nm;
+    }
+    return NULL;
+}
+
 static const char* xsd_inline_attr_type(
     struct leptris_xsd_schema* s, LeptrisElement ae,
     const char* attr_name) {
@@ -11770,7 +11798,13 @@ static const char* xsd_inline_attr_type(
         leptris_element_expanded_name(qe, &ql, NULL, NULL);
         if (!ql || strcmp(ql, "simpleType") != 0) continue;
         char synth[512];
-        snprintf(synth, sizeof(synth), "attribute:%s", attr_name);
+        const char* kind = NULL;
+        const char* owner = xsd_inline_attr_owner(ae, &kind);
+        if (owner)
+            snprintf(synth, sizeof(synth), "attribute:%s:%s:%s", kind,
+                     owner, attr_name);
+        else
+            snprintf(synth, sizeof(synth), "attribute:%s", attr_name);
         XsdSimple* captured = xsd_capture_simple(qe);
         if (!captured) return NULL;
         free(captured->name);
