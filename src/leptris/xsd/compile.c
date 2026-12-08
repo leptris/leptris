@@ -11757,9 +11757,9 @@ static int xsd_apply_default_attrs(struct leptris_xsd_schema* s) {
  * refs to top-level attributes, and attributeGroup refs. */
 /* Named row with an inline anonymous simpleType rides a synthesized
  * slot, the element-slot pattern. The slot key carries the OWNING
- * declaration: an attribute name is unique only within one element /
- * attributeGroup / complexType, so a key on the attribute name alone
- * ("attribute:NAME") merged every same-named inline anonymous
+ * declaration (#2330): an attribute name is unique only within one
+ * element / attributeGroup / complexType, so a key on the attribute name
+ * alone ("attribute:NAME") merged every same-named inline anonymous
  * simpleType of a namespace into one slot — the last capture won, and
  * the other declarations assessed their instances against it (the
  * NISO STS TBX module's five @value enumerations, each distinct). */
