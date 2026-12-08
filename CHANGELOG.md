@@ -2,10 +2,11 @@
 
 ## [1.9.466] - 2026-12-08
 
-Two fixes, both about a declaration capturing another's meaning: the XSD validator's inline anonymous attribute types no longer collapse into one slot, and the parse probe's second 16-byte window answers the users fixture's long content runs inline. Users fixture parse moves 372.9 → 356.5 µs against an unchanged pugixml (ratio 1.23 → 1.14).
+Three fixes: two XSD fixes about declarations capturing or losing each other's meaning — the inline anonymous attribute types no longer collapse into one slot, and the ref-check declaration set no longer caps at 512 entries — plus the parse probe's second 16-byte window answering the users fixture's long content runs inline. Users fixture parse moves 372.9 → 356.5 µs against an unchanged pugixml (ratio 1.23 → 1.14).
 
 ### Fixed
 
+- **XSD: the ref pre-check's declaration set capped at 512 entries (#2333).** The `src-element.2` pre-flight collected the schema set's declarations into a fixed 512-entry array and silently dropped the rest. Real multi-document schemas blow past it: ISOSTS.xsd carries ~280 own global elements and its imported MathML 2 module hundreds more, so the collector filled before the last import (tbx.xsd) was walked — every tbx-namespace ref reported "does not resolve", the compile failed softly with **zero registered globals**, and every root reported "not declared (strict)" while xmllint validated the same inputs. The set is now heap-grown (doubling) and freed after the walk. On the NISO STS / ISOSTS schema tree, ISOSTS.xsd and tbx.xsd compile clean and instances are assessed against real content models with verdict parity to xmllint on the same inputs.
 - **XSD: inline anonymous attribute simpleTypes were keyed on the attribute name alone (#2330).** An attribute name is unique only within one element or complexType, so every same-named inline anonymous `simpleType` of a schema merged into one slot and the last capture won: NISO STS 1.2's TBX module declares five `@value` attributes with distinct enumerations, and all but the last-captured assessed their instances against the wrong one (a valid `tbx:normativeAuthorization value="preferredTerm"` was rejected; libxml2 validates it). The slot now carries the nearest named owner — `attribute:element:auth:value` — through an anonymous-complexType-aware walk; a slot with no named owner keeps the old key.
 
 ### Performance
