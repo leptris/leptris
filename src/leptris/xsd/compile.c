@@ -3388,27 +3388,46 @@ struct xsd_decl {
     char name[128];
 };
 
+/* The pre-flight declaration set. Heap-grown: a fixed array capped
+ * resolution on real multi-document schemas (ISOSTS.xsd + MathML 2
+ * blows past 512 entries before its last import is walked), so
+ * declarations silently vanished and every ref into the dropped
+ * namespace reported src-element.2 (#2333). */
+struct xsd_decl_set {
+    struct xsd_decl* d;
+    int n;
+    int max;
+};
 
-
-static void xsd_decls_add(struct xsd_decl* decls, int* n, int max,
-                          const char* uri, const char* name) {
-    if (!name || !name[0] || *n >= max) return;
-    for (int i = 0; i < *n; i++) {
-        if (strcmp(decls[i].name, name) == 0 &&
-            strcmp(decls[i].uri, uri ? uri : "") == 0)
+static void xsd_decls_add(struct xsd_decl_set* set, const char* uri,
+                          const char* name) {
+    if (!name || !name[0]) return;
+    for (int i = 0; i < set->n; i++) {
+        if (strcmp(set->d[i].name, name) == 0 &&
+            strcmp(set->d[i].uri, uri ? uri : "") == 0)
             return;
     }
-    snprintf(decls[*n].uri, sizeof(decls[*n].uri), "%s", uri ? uri : "");
-    snprintf(decls[*n].name, sizeof(decls[*n].name), "%s", name);
-    (*n)++;
+    if (set->n >= set->max) {
+        int nmax = set->max ? set->max * 2 : 256;
+        struct xsd_decl* grown = (struct xsd_decl*)realloc(
+            set->d, (size_t)nmax * sizeof(struct xsd_decl));
+        if (!grown) return; /* keep what was collected */
+        set->d = grown;
+        set->max = nmax;
+    }
+    snprintf(set->d[set->n].uri, sizeof(set->d[set->n].uri), "%s",
+             uri ? uri : "");
+    snprintf(set->d[set->n].name, sizeof(set->d[set->n].name), "%s",
+             name);
+    set->n++;
 }
 
-static int xsd_decls_contain(struct xsd_decl* decls, int n,
+static int xsd_decls_contain(const struct xsd_decl_set* set,
                              const char* uri, const char* name) {
     if (!name || !name[0]) return 0;
-    for (int i = 0; i < n; i++) {
-        if (strcmp(decls[i].name, name) == 0 &&
-            strcmp(decls[i].uri, uri ? uri : "") == 0)
+    for (int i = 0; i < set->n; i++) {
+        if (strcmp(set->d[i].name, name) == 0 &&
+            strcmp(set->d[i].uri, uri ? uri : "") == 0)
             return 1;
     }
     return 0;
@@ -3435,10 +3454,10 @@ static void xsd_dirname_into(const char* path, char* out, size_t outsz) {
  * resolve. */
 static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
                                   const char* base_dir,
-                                  struct xsd_decl* decls, int* n, int max,
+                                  struct xsd_decl_set* set,
                                   char (*claimed)[256], int* nclaimed,
                                   int cmax, int depth) {
-    if (!root || depth > 8 || *n >= max) return;
+    if (!root || depth > 8) return;
     for (LeptrisNodeRef k = leptris_node_first_child(
              leptris_element_as_node(root));
          k; k = leptris_node_next_sibling(k)) {
@@ -3454,12 +3473,13 @@ static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
             strcmp(kl, "attributeGroup") == 0) {
             const char* nm = leptris_element_attribute(
                 (LeptrisElement)k, "name");
-            xsd_decls_add(decls, n, max, eff_tns, nm);
+            xsd_decls_add(set, eff_tns, nm);
         }
     }
-    /* cn, not n: the count pointer `n` is live across this loop —
-     * shadowing it passed the loop node as the decls count and the
-     * decls_add increment wrote node memory (#1717). */
+    /* cn, not n: the count (now set->n) is live across this loop —
+     * shadowing it with the loop node once passed the loop node as
+     * the decls count and the add increment wrote node memory
+     * (#1717). */
     for (LeptrisNodeRef cn = leptris_node_first_child(
              leptris_element_as_node(root));
          cn; cn = leptris_node_next_sibling(cn)) {
@@ -3514,7 +3534,7 @@ static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
                                      : sub_tns;
             char sub_base[4096];
             xsd_dirname_into(path, sub_base, sizeof(sub_base));
-            xsd_collect_decls_doc(subroot, eff, sub_base, decls, n, max,
+            xsd_collect_decls_doc(subroot, eff, sub_base, set,
                                   claimed, nclaimed, cmax, depth + 1);
         }
         /* leptris#1913/#1926: override and redefine bodies'
@@ -3522,7 +3542,7 @@ static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
          * derivation element as a pseudo-root (it has no
          * include/import children of its own). */
         if (strcmp(l, "override") == 0 || strcmp(l, "redefine") == 0)
-            xsd_collect_decls_doc(c, eff_tns, base_dir, decls, n, max,
+            xsd_collect_decls_doc(c, eff_tns, base_dir, set,
                                   claimed, nclaimed, cmax, depth + 1);
         leptris_document_free(sub);
     }
@@ -3530,7 +3550,7 @@ static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
 
 static int xsd_check_refs_walk(LeptrisElement root,
                                struct leptris_xsd_schema* s,
-                               struct xsd_decl* decls, int ndecls) {
+                               const struct xsd_decl_set* set) {
     if (!root) return 0;
     for (LeptrisNodeRef n = leptris_node_first_child(
              leptris_element_as_node(root));
@@ -3548,12 +3568,12 @@ static int xsd_check_refs_walk(LeptrisElement root,
             (strcmp(l, "element") == 0 || strcmp(l, "attribute") == 0 ||
              strcmp(l, "group") == 0 || strcmp(l, "attributeGroup") == 0);
         if (!is_ref_holder) {
-            if (xsd_check_refs_walk(c, s, decls, ndecls) != 0) return -1;
+            if (xsd_check_refs_walk(c, s, set) != 0) return -1;
             continue;
         }
         const char* ref = leptris_element_attribute(c, "ref");
         if (!ref || !ref[0]) {
-            if (xsd_check_refs_walk(c, s, decls, ndecls) != 0) return -1;
+            if (xsd_check_refs_walk(c, s, set) != 0) return -1;
             continue;
         }
         char ruri[256], rlocal[128];
@@ -3583,7 +3603,7 @@ static int xsd_check_refs_walk(LeptrisElement root,
              strcmp(rlocal, "schemaLocation") == 0 ||
              strcmp(rlocal, "noNamespaceSchemaLocation") == 0);
         if (!xml_builtin && !xsi_builtin &&
-            !xsd_decls_contain(decls, ndecls, ruri, rlocal)) {
+            !xsd_decls_contain(set, ruri, rlocal)) {
             char msg[512];
             snprintf(msg, sizeof(msg),
                      "src-element.2: The QName value '{%s}%s' does not "
@@ -3594,7 +3614,7 @@ static int xsd_check_refs_walk(LeptrisElement root,
             xsd_set_error(s, msg);
             return -1;
         }
-        if (xsd_check_refs_walk(c, s, decls, ndecls) != 0) return -1;
+        if (xsd_check_refs_walk(c, s, set) != 0) return -1;
     }
     return 0;
 }
@@ -3602,13 +3622,14 @@ static int xsd_check_refs_walk(LeptrisElement root,
 static int xsd_check_refs(struct leptris_xsd_schema* s,
                           LeptrisElement root) {
     if (!root) return 0;
-    struct xsd_decl decls[512];
-    int ndecls = 0;
+    struct xsd_decl_set set = {NULL, 0, 0};
     char claimed[32][256];
     int nclaimed = 0;
-    xsd_collect_decls_doc(root, s->target_ns, s->base_dir, decls,
-                          &ndecls, 512, claimed, &nclaimed, 32, 0);
-    return xsd_check_refs_walk(root, s, decls, ndecls);
+    xsd_collect_decls_doc(root, s->target_ns, s->base_dir, &set,
+                          claimed, &nclaimed, 32, 0);
+    int rc = xsd_check_refs_walk(root, s, &set);
+    free(set.d);
+    return rc;
 }
 
 /* ---- #2150 §4.3: xs:override -------------------------------------
