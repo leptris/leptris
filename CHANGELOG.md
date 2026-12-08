@@ -2,13 +2,11 @@
 
 ## [1.9.466] - 2026-12-08
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
+Two fixes, both about a declaration capturing another's meaning: the XSD validator's inline anonymous attribute types no longer collapse into one slot, and the parse probe's second 16-byte window answers the users fixture's long content runs inline. Users fixture parse moves 372.9 → 356.5 µs against an unchanged pugixml (ratio 1.23 → 1.14).
 
-### Changed
+### Fixed
 
-- (describe changes here)
-
+- **XSD: inline anonymous attribute simpleTypes were keyed on the attribute name alone (#2330).** An attribute name is unique only within one element or complexType, so every same-named inline anonymous `simpleType` of a schema merged into one slot and the last capture won: NISO STS 1.2's TBX module declares five `@value` attributes with distinct enumerations, and all but the last-captured assessed their instances against the wrong one (a valid `tbx:normativeAuthorization value="preferredTerm"` was rejected; libxml2 validates it). The slot now carries the nearest named owner — `attribute:element:auth:value` — through an anonymous-complexType-aware walk; a slot with no named owner keeps the old key.
 
 ### Performance
 
