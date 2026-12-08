@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.9.466] - 2026-12-08
+
+<!-- Edit this section with the actual release notes. -->
+<!-- See https://keepachangelog.com for format guidance. -->
+
+### Changed
+
+- (describe changes here)
+
+
 ### Performance
 
 - **Text-run probe: two 16-byte windows instead of one (#2279).** On amp-free documents a content run's end is answered inline up to 32 bytes (was 16). The users fixture's content runs are 2–20 bytes, so most of them cleared the first window and then paid the dispatched SIMD scan rescanning from byte 0 — two passes per long run. The CR guard stays conservative: a CR anywhere in the 32 bytes, or a run reaching past them, takes the exact scan as before. Users fixture parse 372.9 → 356.5 µs (per-side minima over ten process executions; ratio against pugixml 1.23 → 1.14); with its whitespace runs stripped, 267.0 → 257.2 µs (1.55 → 1.47).
