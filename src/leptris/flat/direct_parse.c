@@ -570,11 +570,27 @@ static LEPTRIS_ALWAYS_INLINE int dp_has_cr16(const char* s) {
  * census, saw_cr 0 by the guard). Returns the '<' offset, or -1 when
  * the run reaches past the window or a CR sits anywhere in it — both
  * take the exact dispatched scan, which rescans from s and computes
- * both flags itself. */
-static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe16(const char* s) {
+ * both flags itself.
+ *
+ * #2279 wave 7: two windows, 32 bytes. The users shape's content runs
+ * run 2-20 bytes, so most of them cleared the 16-byte window and then
+ * paid the dispatched scan rescanning from byte 0 — the probe and the
+ * scan were two passes over every long run. The second window answers
+ * 17..32-byte runs inline under the same readability contract (the
+ * scratch's 64-byte zeroed runway; NUL is neither '<' nor CR). The CR
+ * guard stays conservative: a CR anywhere in the 32 bytes takes the
+ * exact scan. */
+static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt32(const char* s) {
     ptrdiff_t off = dp_find_lt16(s);
+    if (off >= 0) return off;
+    off = dp_find_lt16(s + 16);
+    return off < 0 ? -1 : off + 16;
+}
+
+static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe32(const char* s) {
+    ptrdiff_t off = dp_find_lt32(s);
     if (off < 0) return -1;
-    if (dp_has_cr16(s)) return -1;
+    if (dp_has_cr16(s) || dp_has_cr16(s + 16)) return -1;
     return off;
 }
 
@@ -2343,7 +2359,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     /* #2279 wave 3: the amp-free verdict on its own. A document with no
      * '&' anywhere (machine-generated data, the serialbench users shape)
      * has saw_amp == 0 for every content run by census, so the inline
-     * content-run probe (dp_text_probe16) only has to guard CR — the
+     * content-run probe (dp_text_probe32) only has to guard CR — the
      * '&' half of the dispatched kernel's work is dead on this class. */
     int doc_no_amp = (amp_count_in == 0);
     /* Track D A3d: the pristine copy exists so doc->xml_buffer stays
@@ -2800,7 +2816,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                  * 16-byte read safe for any p.pos < p.end (NUL is not
                  * '<'); probe_slack states that contract. */
                 t_off = -1;
-                if (ho_probe_slack) t_off = dp_find_lt16(p.pos);
+                if (ho_probe_slack) t_off = dp_find_lt32(p.pos);
                 if (t_off < 0) {
                     t_off = leptris_text_scan_run_pristine(
                         p.pos, (size_t)(p.end - p.pos), '<',
@@ -2808,10 +2824,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 }
             } else if (doc_no_amp && ho_probe_slack) {
                 /* #2279 wave 3: amp-free documents answer short CONTENT
-                 * runs inline (dp_text_probe16); only runs that reach
-                 * past the 16-byte window, or carry a CR, pay the
+                 * runs inline (dp_text_probe32); only runs that reach
+                 * past the 32-byte window, or carry a CR, pay the
                  * dispatched scan. */
-                t_off = dp_text_probe16(p.pos);
+                t_off = dp_text_probe32(p.pos);
                 if (t_off < 0) {
                     t_off = leptris_text_scan_run(
                         p.pos, (size_t)(p.end - p.pos), '<', '&',

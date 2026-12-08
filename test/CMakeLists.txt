@@ -118,6 +118,9 @@ endif()
 target_compile_definitions(test_sch_corpus PRIVATE
     LEPTRIS_SCH_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/sch/conformance-cases")
 leptris_add_test(test_parser     parser/test_parser.cpp)
+# #2279 wave 7: the amp-free content-run probe's two 16-byte windows —
+# the boundary lengths, the CR refusal, and the markup cut.
+leptris_add_test(test_text_run_window parser/test_text_run_window.cpp)
 # leptris#2293: every LEPTRIS_ERROR_PARSE is paired with a populated
 # error channel (message + position) — the empty-input, invalid-UTF-8
 # and NUL-byte entry paths that used to fail silent.
