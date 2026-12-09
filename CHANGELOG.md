@@ -2,13 +2,11 @@
 
 ## [1.9.467] - 2026-12-09
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
+The #2279 wave-9 release: the content-run probe's CR guard no longer re-reads the bytes the '<' scan just read.
 
-### Changed
+### Performance
 
-- (describe changes here)
-
+- **Text-run probe: one pass for '<' and CR instead of two (#2279).** The wave-7 probe scanned the 32-byte window for '<' and then re-scanned the same 32 bytes for CR — the guard rode the users-shape profile at 9% as a leaf. The probe now builds both mask chains in a single walk of the eight words; the CR verdict gates the '<' lane resolution unchanged (a CR anywhere, or no '<' in the window, takes the exact scan — the wave-7 contract and its specs are untouched). Battery (per-side minima over ten process executions, balanced A M M A): users parse 358.2/358.4 → 353.5/353.2 µs (−1.4%, pugixml witness 305–310 µs); the same round also priced the name scans' SWAR classifier at **+12%** — the 4-wide chartype loop's perfectly-predicted branch chain and L1-resident table beat ~30 dependent ALU ops per name — and it was reverted (recorded on the issue).
 
 ## [1.9.466] - 2026-12-08
 
