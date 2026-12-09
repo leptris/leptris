@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.9.467] - 2026-12-09
+
+<!-- Edit this section with the actual release notes. -->
+<!-- See https://keepachangelog.com for format guidance. -->
+
+### Changed
+
+- (describe changes here)
+
+
 ## [1.9.466] - 2026-12-08
 
 Three fixes: two XSD fixes about declarations capturing or losing each other's meaning — the inline anonymous attribute types no longer collapse into one slot, and the ref-check declaration set no longer caps at 512 entries — plus the parse probe's second 16-byte window answering the users fixture's long content runs inline. Users fixture parse moves 372.9 → 356.5 µs against an unchanged pugixml (ratio 1.23 → 1.14).
