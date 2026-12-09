@@ -544,21 +544,6 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s) {
     return -1;
 }
 
-/* #2279 wave 3: '\r' presence over the 16 bytes at s — the content-run
- * probe's CR guard. The exact haszero identity per word on the word XOR
- * CR; one branch on the OR. Same 16-byte readability contract as
- * dp_find_lt16 (the scratch's zeroed slack — NUL is not CR). */
-static LEPTRIS_ALWAYS_INLINE int dp_has_cr16(const char* s) {
-    uint32_t w[4];
-    uint32_t m = 0;
-    memcpy(w, s, sizeof(w));
-    for (int i = 0; i < 4; i++) {
-        uint32_t x = w[i] ^ 0x0D0D0D0Du;
-        m |= (x - 0x01010101u) & ~x & 0x80808080u;
-    }
-    return m != 0;
-}
-
 /* #2279 wave 3: the inline 16-byte CONTENT-run probe for amp-free
  * documents (doc_no_amp). The ws-only runs have had their scalar lane
  * since #2255; the CONTENT runs (7,000 of 2-20 bytes on the users shape)
@@ -587,11 +572,35 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt32(const char* s) {
     return off < 0 ? -1 : off + 16;
 }
 
+/* #2279 wave 9: the text-run probe scans the 32 bytes ONCE for both
+ * '<' and CR (two mask chains per word) instead of paying the wave-7
+ * shape's second pass — dp_has_cr16 rode the profile at 9% as a leaf,
+ * re-reading every byte dp_find_lt32 had just read. Semantics are the
+ * wave-7 contract unchanged: the offset of the first '<' when the
+ * whole 32 bytes are CR-free, else -1 (a CR anywhere, or no '<' in
+ * the window, takes the exact scan). The words are taken in memcpy
+ * loading order and each hit lane converts at the boundary (#2298). */
 static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe32(const char* s) {
-    ptrdiff_t off = dp_find_lt32(s);
-    if (off < 0) return -1;
-    if (dp_has_cr16(s) || dp_has_cr16(s + 16)) return -1;
-    return off;
+    uint32_t w[8];
+    memcpy(w, s, sizeof(w));
+    uint32_t mcr = 0;
+    for (int i = 0; i < 8; i++) {
+        uint32_t xc = w[i] ^ 0x0D0D0D0Du;
+        mcr |= (xc - 0x01010101u) & ~xc & 0x80808080u;
+    }
+    if (DP_UNLIKELY(mcr)) return -1;
+    for (int i = 0; i < 8; i++) {
+        uint32_t xl = w[i] ^ 0x3C3C3C3Cu;
+        uint32_t m = (xl - 0x01010101u) & ~xl & 0x80808080u;
+        if (m) {
+            int b = LEPTRIS_CTZ(m) >> 3;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            b = 3 - b;   /* byte 0 of the word is its high byte */
+#endif
+            return (ptrdiff_t)(i * 4 + b);
+        }
+    }
+    return -1;
 }
 
 /* Compile-time offset tables for next_sibling and parent_off
