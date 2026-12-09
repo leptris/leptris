@@ -3517,3 +3517,47 @@ TEST(Plan1854, PackedBuildRejectsBadBlobs) {
 
     leptris_plan_free(plan);
 }
+
+// ---- #2340: the plan walk binds attr rows by NAME, not instance
+// order — a document whose attribute order is reversed relative to
+// the mapping's declaration order must hydrate every row. The
+// lutaml-model lane-divergence audit row (attrs/reordered):
+// mapping declares [name, value]; the instance carries
+// <simple value="42" name="n"/> and 1.9.466.0's plan lane read
+// `value` as the uninitialized marker.
+
+TEST(Plan2340, ReorderedInstanceAttributesCaptureByName) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char* xml = "<simple value=\"42\" name=\"n\"/>";
+    LeptrisDocument doc = parse(xml);
+    ASSERT_NE(doc, (LeptrisDocument)0);
+    LeptrisElement root = leptris_document_root(doc);
+
+    /* rows in the MAPPING's declaration order: [name, value] */
+    leptris_attr_plan attrs[2] = {};
+    attrs[0].wire_name = "name";
+    attrs[0].kind = LEPTRIS_PLAN_KIND_SCALAR;
+    attrs[0].type_tag = 1;
+    attrs[1].wire_name = "value";
+    attrs[1].kind = LEPTRIS_PLAN_KIND_SCALAR;
+    attrs[1].type_tag = 2;
+
+    leptris_element_plan plans[1] = {};
+    plans[0].element_name = "simple";
+    plans[0].attribute_count = 2;
+    plans[0].attribute_plans = attrs;
+    leptris_plan_spec spec = {};
+    spec.abi_version = leptris_plan_abi_version();
+    spec.plan_count = 1;
+    spec.plans = plans;
+
+    LeptrisPlan plan = leptris_plan_build(&spec, &st);
+    ASSERT_NE(plan, (LeptrisPlan)nullptr);
+    LeptrisPlanResult r = leptris_plan_walk(doc, root, plan, &st);
+    ASSERT_NE(r, (LeptrisPlanResult)nullptr);
+    EXPECT_STREQ(leptris_plan_value_attribute(r, "name"), "n");
+    EXPECT_STREQ(leptris_plan_value_attribute(r, "value"), "42");
+    leptris_plan_result_free(r);
+    leptris_plan_free(plan);
+    leptris_document_free(doc);
+}
