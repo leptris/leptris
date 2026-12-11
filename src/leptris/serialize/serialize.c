@@ -233,6 +233,22 @@ static const unsigned char leptris_escape_table[256] = {
  * document). */
 #define ESCAPE_FUSED_MAX 32
 
+/* Copy for the short spans the walker emits directly — element and
+ * attribute names, 2-13 bytes on the users document (#2279). A memcpy
+ * libcall for a handful of bytes costs more than the bytes: below 16
+ * a byte loop is a dozen cycles and never reads past `n` (names sit at
+ * arbitrary pool offsets, so no over-reading wide loads). */
+#define SER_COPY_SHORT_MAX 16
+
+static inline char* ser_copy_short(char* out, const char* s, size_t n) {
+    if (n > SER_COPY_SHORT_MAX) {
+        memcpy(out, s, n);
+        return out + n;
+    }
+    for (size_t k = 0; k < n; k++) out[k] = s[k];
+    return out + n;
+}
+
 static char* emit_escaped_inline(char* out, const char* content,
                                  size_t len, int attr_mode) {
     unsigned mode = attr_mode ? 3u : 1u;
@@ -1370,18 +1386,18 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                 }
                 *q++ = '<';
                 if (epl) {
-                    memcpy(q, epfx, epl - 1); q += epl - 1;
+                    q = ser_copy_short(q, epfx, epl - 1);
                     *q++ = ':';
                 }
-                memcpy(q, name, nl); q += nl;
+                q = ser_copy_short(q, name, nl);
                 *q++ = '>';
                 if (tc0 && tl0) q = emit_escaped_inline(q, tc0, tl0, 0);
                 *q++ = '<'; *q++ = '/';
                 if (epl) {
-                    memcpy(q, epfx, epl - 1); q += epl - 1;
+                    q = ser_copy_short(q, epfx, epl - 1);
                     *q++ = ':';
                 }
-                memcpy(q, name, nl); q += nl;
+                q = ser_copy_short(q, name, nl);
                 *q++ = '>';
                 if (trail) *q++ = '\n';
                 buf->size = (size_t)(q - buf->data);
@@ -1397,12 +1413,10 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
         char* ot = buf->data + buf->size;
         *ot++ = '<';
         if (epl) {
-            memcpy(ot, epfx, epl - 1);
-            ot += epl - 1;
+            ot = ser_copy_short(ot, epfx, epl - 1);
             *ot++ = ':';
         }
-        memcpy(ot, name, nl);
-        ot += nl;
+        ot = ser_copy_short(ot, name, nl);
         buf->size = (size_t)(ot - buf->data);
         buf->data[buf->size] = '\0';
 
@@ -1573,12 +1587,10 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
             char* out = buf->data + buf->size;
             *out++ = ' ';
             if (apl) {
-                memcpy(out, apfx, apl - 1);
-                out += apl - 1;
+                out = ser_copy_short(out, apfx, apl - 1);
                 *out++ = ':';
             }
-            memcpy(out, name_c, anl);
-            out += anl;
+            out = ser_copy_short(out, name_c, anl);
             *out++ = '=';
             *out++ = '"';
             for (size_t i = 0; i < vlen; i++) {
@@ -1704,10 +1716,10 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                 if (tc && tlen) te = emit_escaped_inline(te, tc, tlen, 0);
                 *te++ = '<'; *te++ = '/';
                 if (epl) {
-                    memcpy(te, epfx, epl - 1); te += epl - 1;
+                    te = ser_copy_short(te, epfx, epl - 1);
                     *te++ = ':';
                 }
-                memcpy(te, name, nl); te += nl;
+                te = ser_copy_short(te, name, nl);
                 *te++ = '>';
                 buf->size = (size_t)(te - buf->data);
                 buf->data[buf->size] = '\0';
@@ -1905,14 +1917,10 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                     *ct++ = '<';
                     *ct++ = '/';
                     if (pl2) {
-                        memcpy(ct, pfx2, pl2 - 1);
-                        ct += pl2 - 1;
+                        ct = ser_copy_short(ct, pfx2, pl2 - 1);
                         *ct++ = ':';
                     }
-                    if (pn) {
-                        memcpy(ct, pn, pnl2);
-                        ct += pnl2;
-                    }
+                    if (pn) ct = ser_copy_short(ct, pn, pnl2);
                     *ct++ = '>';
                     buf->size = (size_t)(ct - buf->data);
                     buf->data[buf->size] = '\0';
