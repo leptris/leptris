@@ -1,0 +1,4 @@
+source "https://rubygems.org"
+gem "png_conform", "0.1.7"
+gem "yeptris", "0.6.66.1"
+gem "leptris", "1.9.420.0"
