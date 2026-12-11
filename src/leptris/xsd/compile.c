@@ -726,6 +726,35 @@ static char* xsd_strdup(const char* s) {
     return out;
 }
 
+/* Register a sub-document as a schema unit (its canonical path). The
+ * registry grows by doubling and the cap MUST follow the allocation —
+ * the inline idiom this replaces grew the array without updating
+ * unit_cap, so at the 17th unit the realloc re-requested the same
+ * 16-slot size and the next write landed one pointer past the block
+ * (heap corruption, #2344; reached once #2336 let large include/import
+ * graphs compile end to end). Returns the unit id, or -1 when the
+ * registration failed (allocation failure — the capture keeps what it
+ * has; the caller's unit is simply not registered). */
+static int xsd_unit_register(struct leptris_xsd_schema* s,
+                             const char* canon) {
+    if (!s || !canon) return -1;
+    if (s->unit_count >= s->unit_cap) {
+        size_t ncap = s->unit_cap ? s->unit_cap * 2 : 8;
+        char** grown =
+            (char**)realloc(s->units, ncap * sizeof(char*));
+        if (!grown) return -1;
+        s->units = grown;
+        s->unit_cap = ncap;
+    }
+    char* un = xsd_strdup(canon);
+    if (!un) return -1;
+    int id = (int)s->unit_count;
+    s->units[s->unit_count] = un;
+    s->unit_count++;
+    s->current_unit = id;
+    return id;
+}
+
 /* Capture one xs:simpleType's restriction model (slice 2). */
 static XsdSimple* xsd_capture_simple(LeptrisElement st) {
     const char* name = leptris_element_attribute(st, "name");
@@ -9008,20 +9037,10 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                                 s->saw_alternative =
                                     xsd_doc_has_alternative(subroot, 0);
                             int saved_unit = s->current_unit;
-                            if (s->unit_count < s->unit_cap ||
-                                (s->units = (char**)realloc(
-                                     s->units,
-                                     (s->unit_cap
-                                          ? s->unit_cap * 2
-                                          : 8) *
-                                     sizeof(char*)))) {
-                                if (!s->unit_cap) s->unit_cap = 8;
-                                char* un = xsd_strdup(canon);
-                                if (un) {
-                                    s->units[s->unit_count++] = un;
-                                    s->current_unit =
-                                        (int)s->unit_count - 1;
-                                }
+                            int registered_unit =
+                                xsd_unit_register(s, canon);
+                            if (registered_unit >= 0) {
+                                s->current_unit = registered_unit;
                             }
                             XsdCm* saved_def = s->default_open;
                             int saved_empty = s->default_oc_empty;
@@ -14261,19 +14280,8 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
              * the unit pair: open044/open045's override/redefine
              * rows leaked the group onto the other document's
              * types). Same registration block as the chase. */
-            if (s->unit_count < s->unit_cap ||
-                (s->units = (char**)realloc(
-                     s->units,
-                     (s->unit_cap ? s->unit_cap * 2 : 8) *
-                         sizeof(char*)))) {
-                if (!s->unit_cap) s->unit_cap = 8;
-                char* un = xsd_strdup(canon);
-                if (un) {
-                    s->units[s->unit_count++] = un;
-                    s->current_unit = (int)s->unit_count - 1;
-                    member_unit = s->current_unit;
-                }
-            }
+            int registered_unit = xsd_unit_register(s, canon);
+            if (registered_unit >= 0) member_unit = registered_unit;
             int bad = xsd_check_structure(s, root, 0) != 0 ||
                       xsd_check_derivation(s, root) != 0 ||
                       xsd_check_refs(s, root) != 0 ||
