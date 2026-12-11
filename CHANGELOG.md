@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.9.468] - 2026-12-11
+
+### Fixed
+
+- **XSD: the unit registry grows its cap with its allocation (#2344).** The include/import chase registered every sub-document as a unit through a broken array-growth idiom — the realloc sized the array (8 → 16 slots) but never updated the cap, so at the 17th unit the realloc re-requested the same 16-slot size and the write landed one pointer past the 128-byte heap block. The corruption presented as `realloc(): invalid next size` / `[BUG] Aborted` at arbitrary later frames: metanorma/sts-ruby's ISOSTS.xsd compile aborted natively on 1.9.466+ (the crash was reachable since #2336 let large include/import graphs compile end to end), and consumer CI flapped because the corruption was detected at whichever frame was live. Both call sites (the capture chase and the FILE-face member chase) now share one grow-safe helper; a 20-import test walks past both allocation generations under ASAN.
+
+
+
 ## [1.9.467] - 2026-12-09
 
 The #2279 wave-9 release: the content-run probe's CR guard no longer re-reads the bytes the '<' scan just read.
