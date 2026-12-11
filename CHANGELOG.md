@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.9.468] - 2026-12-11
+
+### Fixed
+
+- the unit registry grows its cap with its allocation (xsd)
+
+
+
 ## [1.9.467] - 2026-12-09
 
 The #2279 wave-9 release: the content-run probe's CR guard no longer re-reads the bytes the '<' scan just read.
