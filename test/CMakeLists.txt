@@ -205,6 +205,9 @@ leptris_add_test(test_2256_user_pins xsd/test_2256_user_pins.cpp)
 # own globals pass the old fixed 512-entry array still resolves refs,
 # including into the LAST import.
 leptris_add_test(test_xsd_2333_decl_cap xsd/test_xsd_2333_decl_cap.cpp)
+# #2344: the unit registry grows past 16 units (20 imports) without
+# writing past its allocation, and every member resolves.
+leptris_add_test(test_xsd_2344_unit_growth xsd/test_xsd_2344_unit_growth.cpp)
 # #2148: the XSD 1.1 baseline lane — oracle is the pinned w3c/xsdtests
 # suite metadata (see xsd/xsd11-cases/MANIFEST.tsv header).
 leptris_add_test(test_xsd11_conformance xsd/test_xsd11_conformance.cpp)
