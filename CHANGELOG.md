@@ -2,12 +2,15 @@
 
 ## [1.9.469] - 2026-12-12
 
-<!-- Edit this section with the actual release notes. -->
-<!-- See https://keepachangelog.com for format guidance. -->
+The #2279 disposition release: the canonical users-shape rows are accepted at their measured floor (parse 1.145x, generation 1.16x — the campaign's full decision brief is on the issue), and the parser-redesign lane is chartered as its own follow-on.
 
-### Changed
+### Added
 
-- (describe changes here)
+- **Parser: the line-table contract is pinned on the bounded lane (#2350).** Two behavioral specs from the wave-11/12 rounds: the pristine carve's job on the `valws > 0` class — an attribute name terminated by a newline is NUL-clobbered in the scratch and every line still resolves against the input's newline set (`NewlineTerminatedNameNeedsPristine` extended to the census-armed class) — and line/column parity between the bounded lane and the classic lane for in-value newlines, with the true line arithmetic of the unit. The specs hold with and without the (reverted) wave-11 recorder; they pin why the carve exists.
+
+### Documentation
+
+- **leptris#2279 terminal record.** The every-row campaign against the current node contract closed at its measured floor: every candidate lever, both redesign premises (the events scanner's density claim fails on pretty-printed shapes — 1 event per 2.9 bytes, the sweep alone 37.4% of the parse), and the four line-map lessons are recorded with batteries. The generation op is decomposed as parse + serialize; the gen row inherits the parse floor.
 
 
 ## [1.9.468] - 2026-12-11
