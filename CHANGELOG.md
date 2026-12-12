@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.9.469] - 2026-12-12
+
+<!-- Edit this section with the actual release notes. -->
+<!-- See https://keepachangelog.com for format guidance. -->
+
+### Changed
+
+- (describe changes here)
+
+
 ## [1.9.468] - 2026-12-11
 
 ### Fixed
