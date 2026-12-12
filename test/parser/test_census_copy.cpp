@@ -366,6 +366,94 @@ TEST_F(CensusCopyLane, MultilineDocRoundTrips) {
     leptris_document_free(d);
 }
 
+TEST_F(CensusCopyLane, LineBreaksExactOnBoundedLaneWithValws) {
+    /* The bounded lane with valws > 0 keeps the pristine carve
+     * (doc->xml_buffer must stay byte-identical: dp_nul clobbers the
+     * newline that terminates a name/value — the
+     * NewlineTerminatedNameNeedsPristine shape — and the lazy line
+     * table reads xml_buffer). This spec pins that contract on the
+     * valws > 0 class: an LF inside an attribute value arms the
+     * census, the pristine carve stays, and every line resolves
+     * against the INPUT's newline set. #2279 wave 11 measured the
+     * census-time recorder that would have removed the carve at
+     * +7.2% (reverted) — this contract is why the carve exists. */
+    const char xml[] =
+        "<r>\n<e a\n='1'>text</e>\n<t/>\n</r>\n";
+    LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement r = leptris_document_root(d);
+    LeptrisElement e = leptris_element_first_child_any(r);
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(leptris_node_line(leptris_element_as_node(r)), 1);
+    EXPECT_EQ(leptris_node_line(leptris_element_as_node(e)), 2);
+    LeptrisNodeRef text = leptris_node_first_child(
+        leptris_element_as_node(e));
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(leptris_node_line(text), 3)
+        << "the clobbered newline (@6) must still end line 2";
+    LeptrisElement t = leptris_element_next_sibling_any(e);
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(leptris_node_line(leptris_element_as_node(t)), 4);
+    leptris_document_free(d);
+}
+
+TEST_F(CensusCopyLane, LineParityWithLfInAttrValues) {
+    /* LF inside attribute VALUES (valws > 0) + many lines: the
+     * recorded table must answer exactly what the classic lane's
+     * lazy scan answers. Same content, two sizes — the small parse
+     * rides the census table, the large parse (>1MB) rides the
+     * classic lane; corresponding nodes must agree. */
+    std::string unit = "<e a='p\nq' b='r\ns'>t\nu</e>\n";
+    std::string small = "<r>\n" + unit + "</r>\n";
+    std::string big = "<r>";
+    while (big.size() < 1100u * 1024u) big += "<z/>";
+    big += "\n" + unit + "</r>\n";
+    LeptrisDocument ds =
+        leptris_parse_string(small.data(), small.size(), NULL);
+    LeptrisDocument db = leptris_parse_string(big.data(), big.size(), NULL);
+    ASSERT_NE(ds, nullptr);
+    ASSERT_NE(db, nullptr);
+    LeptrisElement rs = leptris_document_root(ds);
+    LeptrisElement rb = leptris_document_root(db);
+    LeptrisElement es = leptris_element_first_child_any(rs);
+    ASSERT_NE(es, nullptr);
+    /* the classic lane's <e> is the LAST child (after 60k <z/>) */
+    LeptrisElement eb = nullptr;
+    for (LeptrisElement c = leptris_element_first_child_any(rb); c;
+         c = leptris_element_next_sibling_any(c))
+        if (leptris_element_next_sibling_any(c) == NULL) eb = c;
+    ASSERT_NE(eb, nullptr);
+    /* True lines of the unit (the z-pad adds no newlines):
+     *   1 <r> | 2 <e a='p | 3 q' b='r | 4 s'>t | 5 u</e>
+     * The element's line is its '<' (2); the text starts at `t`
+     * (4) — past the two in-value newlines. The census table
+     * (small) and the lazy scan (large) must agree on both. */
+    int ls_elem = leptris_node_line(leptris_element_as_node(es));
+    int lb_elem = leptris_node_line(leptris_element_as_node(eb));
+    ASSERT_EQ(ls_elem, 2);
+    ASSERT_EQ(lb_elem, 2);
+    LeptrisNodeRef ts = leptris_node_first_child(
+        leptris_element_as_node(es));
+    LeptrisNodeRef tb = leptris_node_first_child(
+        leptris_element_as_node(eb));
+    ASSERT_NE(ts, nullptr);
+    ASSERT_NE(tb, nullptr);
+    EXPECT_EQ(leptris_node_line(ts), 4)
+        << "text past the two in-value newlines (census table)";
+    EXPECT_EQ(leptris_node_line(tb), 4) << "classic lane agrees";
+    /* The element column contract is the START TAG'S END column:
+     * <e a='p\nq' b='r\ns'> closes on line 4 (`s'>` — the `>` is
+     * column 3, reported 1-based-after = 4). Identical on both lanes
+     * (text nodes carry no column by contract). */
+    LeptrisSourcePosition ps, pb;
+    leptris_node_source_position(leptris_element_as_node(es), &ps);
+    leptris_node_source_position(leptris_element_as_node(eb), &pb);
+    EXPECT_EQ(ps.col_start, 4) << "the start tag's end column";
+    EXPECT_EQ(ps.col_start, pb.col_start) << "column parity";
+    leptris_document_free(ds);
+    leptris_document_free(db);
+}
+
 TEST_F(CensusCopyLane, EntityInAttrValueLazilyExpands) {
     std::string s = "<r a='x&amp;y&amp;z'/>";
     LeptrisDocument d = leptris_parse_string(s.data(), s.size(), NULL);
