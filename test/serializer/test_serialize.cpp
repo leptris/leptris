@@ -1640,3 +1640,84 @@ TEST(SerializeCompactFastPath, DeepNestingSwarBoundariesAndMixedContent) {
     leptris_free_string(out);
     leptris_document_free(doc);
 }
+
+TEST(SerializeCompactFastPath, CarriageReturnInTextEscapesAsNumericRef) {
+    /* A decoded &#xD; is a literal CR byte in text content; the compact
+     * default must re-escape it as a numeric reference exactly like the
+     * general walker (serialize_text_internal -> emit_escaped_inline,
+     * which spells &#13;) — or the reparse normalizes it to LF and the
+     * value changes. Long spans keep the same contract through the
+     * SIMD delegation. (The canonical output re-spells &#xD; as &#13;
+     * and normalizes single-quoted attributes to double quotes — the
+     * general walker's own behavior.) */
+    struct { const char* xml; const char* want; } cases[] = {
+        {"<r>a&#xD;b</r>", "<r>a&#13;b</r>"},
+        {"<r>&#xD;</r>", "<r>&#13;</r>"},
+        {"<r a='k'>0123456789&#xD;0123456789</r>",
+         "<r a=\"k\">0123456789&#13;0123456789</r>"},
+    };
+    for (auto& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        ASSERT_NE(doc, nullptr) << c.xml;
+        char* out = leptris_document_serialize(doc, nullptr);
+        ASSERT_NE(out, nullptr);
+        EXPECT_STREQ(out, c.want) << c.xml;
+        /* And the value must survive a reparse. */
+        LeptrisDocument again =
+            leptris_parse_string(out, std::strlen(out), &st);
+        ASSERT_NE(again, nullptr) << out;
+        LeptrisElement rt = leptris_document_root(again);
+        ASSERT_NE(rt, nullptr);
+        const char* content = leptris_element_text(rt);
+        ASSERT_NE(content, nullptr);
+        EXPECT_NE(std::strchr(content, '\r'), nullptr) << c.xml;
+        leptris_document_free(again);
+        leptris_free_string(out);
+        leptris_document_free(doc);
+    }
+    /* Long span: 300 clean bytes + a CR inside. The CR re-spells as
+     * &#13; (the canonical numeric form) — the value round-trips. */
+    std::string xml = "<r>" + std::string(150, 'x') + "&#xD;" +
+                      std::string(150, 'y') + "</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    std::string want = "<r>" + std::string(150, 'x') + "&#13;" +
+                       std::string(150, 'y') + "</r>";
+    EXPECT_STREQ(out, want.c_str());
+    /* And the value must survive a reparse. */
+    LeptrisDocument again =
+        leptris_parse_string(out, std::strlen(out), &st);
+    ASSERT_NE(again, nullptr);
+    LeptrisElement rt = leptris_document_root(again);
+    ASSERT_NE(rt, nullptr);
+    const char* content = leptris_element_text(rt);
+    ASSERT_NE(content, nullptr);
+    EXPECT_EQ(std::string(content),
+              std::string(150, 'x') + "\r" + std::string(150, 'y'));
+    leptris_document_free(again);
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(SerializeCompactFastPath, LargeCleanTextSpanStaysMemcpyFast) {
+    /* The serialize_text matrix row: a large escape-free text span must
+     * take the vector-probe + single-memcpy delegation (>= 256 bytes),
+     * not byte-wise SWAR. Byte-identity pinned; performance is the
+     * same-runner A/B gate's row. */
+    std::string body;
+    for (int i = 0; i < 4000; i++) body += "0123456789abcdef";   /* 64 KB */
+    std::string xml = "<r>" + body + "</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::string(out), xml);
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
