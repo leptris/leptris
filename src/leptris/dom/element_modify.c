@@ -459,9 +459,53 @@ LeptrisElement leptris_element_create_child(LeptrisElement parent, const char* n
     if (!doc || !doc->pool) return NULL;
     LeptrisElement elem = leptris_element_create(doc, name);
     if (!elem) return NULL;
-    leptris_element_append_child_internal_doc(parent, (LeptrisNode*)elem, doc);
-    leptris_element_invalidate_child_cache(parent);
-    leptris_element_index_invalidate(doc);
+    /* The append-fuse splice (the #2255 row): the elem came from THIS
+     * document's create — same-document by construction whether it
+     * carved the mut block or took the pool fallback — and is
+     * parentless, childless, and typed ELEMENT by the create
+     * contract. Those are exactly the proofs the public fresh path
+     * establishes, so the whole append chain (type gate, unlink
+     * probe, hint/tail re-derivation, the internal+hint frames, the
+     * cross-TU set_parent call, and the unconditional index
+     * invalidate call) collapses to the splice + fixups, mirroring
+     * leptris_element_append_child's child_fresh branch inline. */
+    {
+        struct leptris_mut_tail* s =
+            &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
+        /* #1220: an empty child list must win over any cached tail —
+         * a recycled slot can validate spuriously (the stale chain
+         * still reads parent == parent). */
+        int list_empty = (leptris_elem_first_child(parent) == NULL);
+        LeptrisNode* tail = NULL;
+        if (!list_empty && s->parent == parent && s->child &&
+            leptris_node_parent_inline(s->child) == parent)
+            tail = s->child;
+        else if (!list_empty)
+            tail = leptris_elem_last_child(parent);
+        if (tail) {
+            /* Lane 18 P3: sequential appends' tail is an element —
+             * the offset store directly; the type-dispatching node
+             * setter only pays off for mixed-kind tails. */
+            if (tail->type == LEPTRIS_NODE_TYPE_ELEMENT)
+                leptris_elem_set_next_sibling((LeptrisElement)tail,
+                                              (LeptrisNode*)elem);
+            else
+                leptris_node_set_next_sibling(tail, (LeptrisNode*)elem);
+        } else {
+            leptris_elem_set_first_child(parent, (LeptrisNode*)elem);
+        }
+        leptris_elem_set_parent(elem, parent);
+        parent->base.aux++;
+        s->parent = parent;
+        s->child = (LeptrisNode*)elem;
+        leptris_element_invalidate_child_cache(parent);
+        /* The index invalidate's fast half, inline (the out-of-line
+         * call only added a frame around these two steps): the
+         * doc-order rank cache keys on the version bump (#485); the
+         * index itself is only freed when one was ever built. */
+        doc->mutation_version++;
+        if (doc->element_index) leptris_element_index_invalidate(doc);
+    }
     return elem;
 }
 
