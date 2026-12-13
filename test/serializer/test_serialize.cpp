@@ -1613,3 +1613,30 @@ TEST(SerializeNamespace, DetachSubtreeUnderDefaultNs) {
     leptris_free_string(serialized);
     leptris_document_free(doc);
 }
+
+TEST(SerializeCompactFastPath, DeepNestingSwarBoundariesAndMixedContent) {
+    /* Exercises every branch of serialize_element_compact:
+     * - depth > 64 (frame stack heap spill)
+     * - 8-byte SWAR escape boundaries for &, <, >, \r, ", \t, \n
+     * - 1..20 byte element and attribute names (ser_copy_short boundaries)
+     * - prefixed elements, xmlns declarations, empty elements, comments, PIs, CDATA */
+    std::string xml = "<r xmlns:p=\"urn:test\" a=\"01234567&amp;&lt;&gt;&quot;&#9;&#10;&#13;tail\">";
+    xml += "<p:tag1234567890123456>01234567&lt;&gt;&amp;abcdefgh&#13;end</p:tag1234567890123456>";
+    xml += "<m>01234567&amp;x<!--cm--><![CDATA[raw<>]]><?pi val?>tail&gt;</m>";
+    xml += "<e/><x>1</x><ab>12</ab><abc>123</abc><abcd>1234</abcd><abcdefgh>12345678</abcdefgh>";
+    for (int i = 0; i < 80; i++) xml += "<d>";
+    xml += "deep";
+    for (int i = 0; i < 80; i++) xml += "</d>";
+    xml += "</r>";
+
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_OK);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::string(out), xml);
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
