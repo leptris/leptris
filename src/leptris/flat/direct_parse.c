@@ -24,6 +24,7 @@
 #include "il_scan.h"
 #include "../memory/arena.h"
 #include "../dom/element.h"
+#include "../dom/edges.h"
 #include "../dom/root_doc_map.h"
 #include "../dom/text.h"
 #include "../dom/comment.h"
@@ -58,6 +59,10 @@ int leptris_element_add_namespace(struct leptris_element* elem,
                                   struct leptris_namespace* ns);
 
 #define DP_MAX_DEPTH 256
+#define DP_ELEM_PAGE_CAP 256u
+#define DP_TEXT_PAGE_CAP 256u
+#define DP_ATTR_PAGE_CAP 128u
+#define DP_CPI_PAGE_CAP  32u
 
 /* #1125 immutable buffer: the parser scans a scratch COPY of the
  * input — NUL-terminating names/values in place, exactly as the
@@ -125,19 +130,15 @@ typedef struct {
      * be use-after-scope (the Linux ASAN lane caught exactly that). */
     char strict_fail_msg[192];
     int had_declaration;
-    /* Bulk-allocated attribute block. Pre-allocated from pool so the
-     * common case is a bump-pointer off the block — no per-attr
-     * pool_alloc, no name interning, no value pool_strdup. Overflow
-     * falls back to per-attr pool_alloc. */
-    struct leptris_attribute* attr_block;
-    size_t attr_idx;
-    size_t attr_capacity;
-    /* Attr-diet fields: a running cursor replaces the per-attr
-     * `&block[idx++]` multiply (48-byte stride), and the parser-local
-     * counter replaces the per-attr elem->attr_count load-add-store
-     * (the element cache line only needs touching twice per tag). */
+    /* Per-kind bump-page cursors inside the non-compacting arena (#2352). */
+    struct leptris_element* elem_cursor;
+    struct leptris_element* elem_end;
+    size_t elem_page_cap;
+    size_t elem_count;
     struct leptris_attribute* attr_cursor;
     struct leptris_attribute* attr_end;
+    size_t attr_page_cap;
+    size_t attr_count;
     /* #1200 → lane-18 round 9: per-element attr-name hash table —
      * OPEN ADDRESSED (power-of-two slots, linear probe, 0 = empty),
      * O(1) expected per attr. The old append+linear-scan array was
@@ -165,23 +166,13 @@ typedef struct {
      * used < limit; 0 until the table exists (NULL slots then route to
      * dp_dup_seen_or_add exactly as before). */
     size_t attr_dup_limit;
-    /* Bulk text-node block (round 8): leptris_text_create_borrowed
-     * is an out-of-line call per text node — pool_alloc alone costs
-     * more than the field stores. Same carve pattern as the elem and
-     * attr blocks. Overflow falls back to the pool path. */
     struct leptris_text_node* text_cursor;
     struct leptris_text_node* text_end;
-    /* Comment/CDATA/PI bulk block (#450 endgame): carved from the
-     * same combined allocation as elem/text so sibling and parent
-     * edges stay intra-block (raw int32, < 2 GB). The per-node
-     * pool allocations these types previously used land in a
-     * different malloc REGION than the arena on macOS — distances
-     * beyond ±2 GB that no compact edge can hold raw. Overflow
-     * falls back to the pool path whose setters route far links
-     * through the overflow table. */
+    size_t text_page_cap;
     char* cpi_cursor;
     char* cpi_end;
     size_t cpi_stride;
+    size_t cpi_page_cap;
     unsigned cur_attr_count;
     /* 1 when the parser owns an over-allocated copy: probe windows
      * may read up to 48 bytes past p->end because the 64-byte zeroed
@@ -603,36 +594,6 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe32(const char* s) {
     return -1;
 }
 
-/* Compile-time offset tables for next_sibling and parent_off
- * across all node types. Eliminates the type-dispatched switch in
- * dp_wire_child — one array lookup + one store replaces 5-way branch.
- * TODO 158: branchless tree wiring.
- *
- * (#450) ALL node types use unscaled int32 sibling edges — every
- * compact-encoding range assumption broke at document scale; the
- * uniform encoding removes the overflow table from the parse path. */
-static const size_t dp_ns_off_int32[6] = {
-    offsetof(struct leptris_element,  next_sibling_off),
-    offsetof(LeptrisTextNode,        next_sibling_off),
-    offsetof(LeptrisCommentNode,     next_sibling_off),
-    offsetof(LeptrisCDATANode,       next_sibling_off),
-    offsetof(LeptrisPINode,          next_sibling_off),
-    offsetof(LeptrisEntityRefNode,   next_sibling_off),
-};
-static const size_t dp_par_off[6] = {
-    offsetof(struct leptris_element,  parent_off),
-    offsetof(LeptrisTextNode,        parent_off),
-    offsetof(LeptrisCommentNode,     parent_off),
-    offsetof(LeptrisCDATANode,       parent_off),
-    offsetof(LeptrisPINode,          parent_off),
-    offsetof(LeptrisEntityRefNode,   parent_off),
-};
-/* LeptrisNodeKind → table index: 0-4 identity, ENTITY_REF (10) → 5,
- * anything else → 6 (out of range, no edge). */
-static inline unsigned dp_edge_idx(unsigned t) {
-    return t <= 4u ? t : (t == 10u ? 5u : 6u);
-}
-
 /* Element source-offset journal append (wave 2). The out-of-line
  * leptris_elem_pos_record was 2.3% of the attr-heavy row and 5% of
  * pretty-ws — one real call per element for a capacity check and
@@ -655,11 +616,6 @@ static LEPTRIS_ALWAYS_INLINE int dp_pos_record(struct leptris_document* doc,
     return leptris_elem_pos_record(doc, elem, start_tag_end, element_end);
 }
 
-/* #2279 wave 3: the close-tag journal fill, inline for the same reason
- * as dp_pos_record — one real call per close tag (10,000 on the users
- * shape) for a bounds check and one store was ~2% of that parse. Same
- * entry bytes, same silent out-of-range contract as the shared
- * leptris_elem_pos_close_at. */
 static LEPTRIS_ALWAYS_INLINE void dp_pos_close_at(
     struct leptris_document* doc, int slot, uint32_t element_end) {
     if (DP_LIKELY(slot >= 0 && (size_t)slot < doc->elem_pos_count)) {
@@ -667,41 +623,19 @@ static LEPTRIS_ALWAYS_INLINE void dp_pos_close_at(
     }
 }
 
-/* Typed wire (#2255 catalog row): every classic-lane call site knows
- * its child's static type, so the parent-edge offset and the
- * element-ness are compile-time constants there — the child-side
- * type load, dp_edge_idx and the offset-table load leave the per-node
- * path. Only the PREVIOUS sibling's type is dynamic (text or element
- * alternating in mixed content), so that one table lookup stays.
- * par_off == (size_t)-1 means "no parent edge" (a type outside the
- * six edge-bearing kinds; the dynamic wrapper maps it).
- *
- * #2279 wave 3: the tail slot arrives as a pointer (the wrappers index
- * it with p->depth once) and the three node pointers are
- * restrict-qualified — distinct objects by construction (child, its
- * parent, its previous sibling) — so the edge stores cannot alias the
- * stack-resident DParser in the compiler's eyes and the main loop's
- * state survives them in registers. */
+/* Unified +8/+12 tree-edge wiring (#2352): parent_off and next_sibling_off
+ * sit at the same offsets in all six child-bearing node structs, so wiring
+ * reads neither prev_last->type nor an offset table. */
 static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(
     LeptrisNode** last_slot, LeptrisElement LEPTRIS_RESTRICT parent,
-    LeptrisNode* LEPTRIS_RESTRICT child, size_t par_off, int is_elem) {
-    if (par_off != (size_t)-1) {
-        int32_t* par_field = (int32_t*)((char*)child + par_off);
-        *par_field = leptris_compact_int32_encode_inline(
-            child, parent, par_field);
-    }
+    LeptrisNode* LEPTRIS_RESTRICT child, int is_elem) {
+    int32_t* par_field = &((LeptrisTreeNodeHdr*)child)->parent_off;
+    *par_field = leptris_compact_int32_encode_inline(child, parent, par_field);
     LeptrisNode* LEPTRIS_RESTRICT prev_last = *last_slot;
     if (prev_last) {
-        unsigned pi = dp_edge_idx((unsigned)prev_last->type);
-        if (pi < 6) {
-            /* All sibling edges: unscaled int32 byte offsets (#450 —
-             * cp16 ranges cannot hold cross-block sibling links on
-             * large documents). */
-            int32_t* sib_field =
-                (int32_t*)((char*)prev_last + dp_ns_off_int32[pi]);
-            *sib_field = leptris_compact_int32_encode_inline(
-                prev_last, child, sib_field);
-        }
+        int32_t* sib_field = &((LeptrisTreeNodeHdr*)prev_last)->next_sibling_off;
+        *sib_field = leptris_compact_int32_encode_inline(
+            prev_last, child, sib_field);
     } else {
         parent->first_child_off = leptris_compact_int32_encode_inline(
             parent, child, &parent->first_child_off);
@@ -710,42 +644,28 @@ static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(
     if (is_elem) parent->base.aux++;
 }
 
-/* Wire child into parent's child chain. Uses compile-time offset
- * tables for branchless type dispatch — no switch, no branch predict.
- * Edge encoding goes through leptris_compact_int32_encode_inline
- * (compact.h): #450 guarantees parse-created nodes live in the
- * combined arena-backed block, so the delta is a plain inlined
- * subtraction; documents beyond the 2 GiB window take the shared
- * encoder's overflow-table path. */
 static inline void dp_wire_child(DParser* p, LeptrisElement parent,
                                   LeptrisNode* child) {
-    unsigned ti = dp_edge_idx((unsigned)child->type);
+    if (!leptris_node_has_edges((unsigned)child->type)) return;
     dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child,
-                  ti < 6 ? dp_par_off[ti] : (size_t)-1,
-                  ti == 0);
+                  child->type == LEPTRIS_NODE_TYPE_ELEMENT);
 }
-/* Typed faces for the classic-lane call sites (#2255): the offset and
- * the element flag fold to constants at each site. */
 static LEPTRIS_ALWAYS_INLINE void dp_wire_elem(DParser* p,
                                                LeptrisElement parent,
                                                LeptrisElement child) {
     dp_wire_typed(&p->last_child_stack[p->depth - 1], parent,
-                  (LeptrisNode*)child,
-                  offsetof(struct leptris_element, parent_off), 1);
+                  (LeptrisNode*)child, 1);
 }
 static LEPTRIS_ALWAYS_INLINE void dp_wire_text(DParser* p,
                                                LeptrisElement parent,
                                                LeptrisTextNode* child) {
     dp_wire_typed(&p->last_child_stack[p->depth - 1], parent,
-                  (LeptrisNode*)child,
-                  offsetof(LeptrisTextNode, parent_off), 0);
+                  (LeptrisNode*)child, 0);
 }
 static LEPTRIS_ALWAYS_INLINE void dp_wire_cpi(DParser* p,
                                               LeptrisElement parent,
-                                              LeptrisNode* child,
-                                              size_t par_off) {
-    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child,
-                  par_off, 0);
+                                              LeptrisNode* child) {
+    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child, 0);
 }
 
 /* Append a node to the document-child chain (issue #580). The first
@@ -897,10 +817,52 @@ static LEPTRIS_NOINLINE struct leptris_raw_attr* dp_raw_refill(DParser* p) {
     return ra;
 }
 
-/* Fast-loop attr chunk (wave 2): when the census-sized bulk block runs
- * out mid-element, the loop carves pool chunks of this many slots so
- * same-element attrs stay adjacent (the cp16 next edge's range). */
-#define DP_ATTR_CHUNK 32
+/* Per-kind page refillers inside the non-compacting arena (#2352).
+ * Each carves a fixed-size page from the pool (falling back to one slot
+ * under tight OOM limits) and leaves the cursor past the returned slot. */
+static LEPTRIS_NOINLINE LeptrisElement dp_elem_refill(DParser* p) {
+    size_t n = p->elem_page_cap;
+    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+    LeptrisElement blk = (LeptrisElement)leptris_pool_alloc(
+        p->pool, n * sizeof(struct leptris_element));
+    if (DP_UNLIKELY(!blk)) {
+        n = 1;
+        blk = (LeptrisElement)leptris_pool_alloc(
+            p->pool, sizeof(struct leptris_element));
+        if (!blk) return NULL;
+    }
+    memset(blk, 0, n * sizeof(struct leptris_element));
+    p->elem_end = blk + n;
+    p->elem_cursor = blk + 1;
+    p->elem_count++;
+    return blk;
+}
+
+static LEPTRIS_NOINLINE struct leptris_attribute* dp_attr_refill(DParser* p) {
+    size_t n = p->attr_page_cap;
+    p->attr_page_cap = DP_ATTR_PAGE_CAP;
+    struct leptris_attribute* blk = (struct leptris_attribute*)leptris_pool_alloc(
+        p->pool, n * sizeof(struct leptris_attribute));
+    if (DP_UNLIKELY(!blk)) {
+        n = 1;
+        blk = (struct leptris_attribute*)leptris_pool_alloc(
+            p->pool, sizeof(struct leptris_attribute));
+        if (!blk) return NULL;
+    }
+    p->attr_end = blk + n;
+    p->attr_cursor = blk + 1;
+    return blk;
+}
+
+static LEPTRIS_ALWAYS_INLINE void dp_wire_attr_next(
+    struct leptris_attribute* tail, struct leptris_attribute* attr) {
+    ptrdiff_t d = (char*)attr - (char*)tail;
+    if (DP_LIKELY(d >= -262136 && d <= 262136)) {
+        tail->next_cp = (int16_t)(d >> 3);
+    } else {
+        leptris_attr_set_next(tail, attr);
+    }
+}
 
 /* leptris#2284: a second ':' in the local part — the spelling is no
  * QName (Namespaces 1.0: an NCName has no ':'). Still well-formed XML
@@ -985,12 +947,12 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
     }
     struct leptris_attribute* attr = p->attr_cursor;
     if (DP_UNLIKELY(attr >= p->attr_end)) {
-        attr = (struct leptris_attribute*)leptris_pool_alloc(
-            p->pool, sizeof(struct leptris_attribute));
+        attr = dp_attr_refill(p);
         if (!attr) return -1;
     } else {
         p->attr_cursor = attr + 1;
     }
+    p->attr_count++;
 
     attr->name_view = leptris_sv_from_ptr(name, name_len);
     leptris_attr_value_set_heap(attr, leptris_sv_from_ptr(val, vlen));
@@ -1127,9 +1089,7 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
          * only if cache is NULL (defensive — shouldn't happen). */
         struct leptris_attribute* tail = p->current_elem_last_attr;
         if (tail) {
-            /* Same-element attrs are adjacent block slots — direct
-             * cp16 store, no encoder call (TODO 183 Phase 5). */
-            tail->next_cp = (int16_t)(((char*)attr - (char*)tail) >> 3);
+            dp_wire_attr_next(tail, attr);
         } else {
             tail = (struct leptris_attribute*)((char*)elem + elem->first_attribute_off);
             while (leptris_attr_next(tail)) tail = leptris_attr_next(tail);
@@ -1618,21 +1578,15 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
             *val_end = quote;
             break;
         }
-        /* The add — the same bytes dp_add_attr_inline writes for a
-         * claimed attr (flags = 0: no '&', no literal ws, no ':'), in
-         * register-resident form. A claimed attr differs from a
-         * general-path attr in NOTHING but the scan that found it and
-         * where its per-element state lives. */
         struct leptris_attribute* attr = f_cursor;
         if (DP_UNLIKELY(attr >= f_end)) {
-            /* Bulk block exhausted (census under-count) — carve a
-             * pool chunk; the general loop continues from f_cursor. */
-            attr = (struct leptris_attribute*)leptris_pool_alloc(
-                p->pool, DP_ATTR_CHUNK * sizeof(*attr));
+            attr = dp_attr_refill(p);
             if (!attr) return -1;
-            f_end = attr + DP_ATTR_CHUNK;
+            f_cursor = p->attr_cursor;
+            f_end = p->attr_end;
+        } else {
+            f_cursor = attr + 1;
         }
-        f_cursor = attr + 1;
         attr->name_view = leptris_sv_from_ptr(a0, name_len);
         leptris_attr_value_set_heap(attr,
             leptris_sv_from_ptr(v0, (size_t)(val_end - v0)));
@@ -1678,12 +1632,8 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                 continue;
             }
         }
-        /* Wire: first attr of the element stamps the elem offset;
-         * later attrs link from the tail (adjacent block slots — raw
-         * cp16 store, the shared add's steady-state form). */
         if (f_tail) {
-            f_tail->next_cp =
-                (int16_t)(((char*)attr - (char*)f_tail) >> 3);
+            dp_wire_attr_next(f_tail, attr);
         } else {
             elem->first_attribute_off =
                 (int32_t)((char*)attr - (char*)elem);
@@ -1727,6 +1677,7 @@ fast_exit:
     p->pos = pos;
     p->attr_cursor = f_cursor;
     p->attr_end = f_end;
+    p->attr_count += f_count;
     p->current_elem_last_attr = f_tail;
     p->cur_attr_count = f_count;
     p->cur_elem_cache = f_cache;
@@ -2118,10 +2069,29 @@ static int dp_raw_attr(DParser* p, LeptrisElement elem,
  * zeroed node with base.type set; callers stamp line/frozen and the
  * content pointers (zero-copy into the document buffer). Returns
  * NULL on exhaustion — callers fall back to the pool constructors. */
+static LEPTRIS_NOINLINE void* dp_cpi_refill(DParser* p) {
+    size_t n = p->cpi_page_cap;
+    p->cpi_page_cap = DP_CPI_PAGE_CAP;
+    char* blk = (char*)leptris_pool_alloc(p->pool, n * p->cpi_stride);
+    if (DP_UNLIKELY(!blk)) {
+        n = 1;
+        blk = (char*)leptris_pool_alloc(p->pool, p->cpi_stride);
+        if (!blk) return NULL;
+    }
+    p->cpi_end = blk + n * p->cpi_stride;
+    p->cpi_cursor = blk + p->cpi_stride;
+    return (void*)blk;
+}
+
 static inline void* dp_cpi_carve(DParser* p, int node_type) {
-    if (p->cpi_cursor >= p->cpi_end) return NULL;
-    void* n = (void*)p->cpi_cursor;
-    p->cpi_cursor += p->cpi_stride;
+    void* n;
+    if (DP_UNLIKELY(p->cpi_cursor >= p->cpi_end)) {
+        n = dp_cpi_refill(p);
+        if (!n) return NULL;
+    } else {
+        n = (void*)p->cpi_cursor;
+        p->cpi_cursor += p->cpi_stride;
+    }
     memset(n, 0, p->cpi_stride);
     ((LeptrisNode*)n)->type = (unsigned char)node_type;
     return n;
@@ -2174,27 +2144,22 @@ static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_fill(
  * through it only on the chunk refill). */
 static LEPTRIS_NOINLINE LeptrisTextNode* dp_text_create_grow(
     DParser* p, const char* content, size_t content_len) {
-    /* The lt_count bound under-counts when comments/PIs/CDATA
-     * interleave with text (each can split a run, adding one).
-     * Grow by arena chunks instead of falling to the out-of-line
-     * pool path per node — one bump per 128 nodes. */
+    size_t n = p->text_page_cap;
+    p->text_page_cap = DP_TEXT_PAGE_CAP;
     LeptrisTextNode* tn = (LeptrisTextNode*)leptris_pool_alloc(
-        p->pool, 128 * sizeof(LeptrisTextNode));
+        p->pool, n * sizeof(LeptrisTextNode));
     if (!tn) {
-        /* The borrowed fallback leaves frozen = 0 (API contract); the
-         * parse-created stamp moves here so the hot sites need no
-         * test of their own (#2279 wave 3). */
         LeptrisTextNode* b = leptris_text_create_borrowed(
             content, content_len, p->pool, p->doc);
         if (b) b->base.frozen = 1;
         return b;
     }
-    p->text_end = tn + 128;
+    p->text_end = tn + n;
     p->text_cursor = tn + 1;
     return dp_text_fill(p, tn, content, content_len);
 }
 
-static inline LeptrisTextNode* dp_text_create(
+static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_create(
     DParser* p, const char* content, size_t content_len) {
     /* content_len is uint32 on the node (#1285 slice 4): a single
      * text run is capped at 4 GB. */
@@ -2390,69 +2355,45 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                        * this below with the arena-carved copy. */
     size_t quote_count = dq_count + sq_count;
     size_t est_elems = lt_count + 8;
-#define DP_ELEM_CHUNK 8u
     size_t elem_bytes = est_elems * sizeof(struct leptris_element);
-    /* Chunked zeroing over-allocation: elements are zeroed 64 at a
-     * time as the carve cursor advances (see the carve site), so the
-     * final chunk's memset may run past the last used element — up to
-     * one chunk past est_elems. */
-    size_t elem_pad = DP_ELEM_CHUNK * sizeof(struct leptris_element);
-    size_t attr_bytes = (quote_count / 2 + 64) * sizeof(struct leptris_attribute);
-    /* len bounds all text/name/value content copies (substrings of the
-     * document), but each text/comment NODE costs ~48-56 B of struct
-     * overhead regardless of content length — one per element on
-     * mixed-content docs, ~2x the per-item markup. Bound it per
-     * element (CI catch: a 134 KB item-heavy doc exhausted the arena
-     * at item 4144/5000 with 38 bytes left when this term was
-     * missing). */
+    size_t attr_est = quote_count / 2 + 64;
+    size_t attr_bytes = attr_est * sizeof(struct leptris_attribute);
+    size_t cpi_stride =
+        sizeof(LeptrisPINode) > sizeof(LeptrisCommentNode)
+            ? sizeof(LeptrisPINode) : sizeof(LeptrisCommentNode);
+    if (cpi_stride < sizeof(LeptrisCDATANode)) cpi_stride = sizeof(LeptrisCDATANode);
+    cpi_stride = (cpi_stride + 7u) & ~(size_t)7u;
+    size_t elem_page_cap = est_elems < DP_ELEM_PAGE_CAP ? est_elems : DP_ELEM_PAGE_CAP;
+    if (elem_page_cap < 8u) elem_page_cap = 8u;
+    size_t text_page_cap = lt_count < DP_TEXT_PAGE_CAP ? lt_count : DP_TEXT_PAGE_CAP;
+    if (text_page_cap < 8u) text_page_cap = 8u;
+    size_t attr_page_cap = attr_est < DP_ATTR_PAGE_CAP ? attr_est : DP_ATTR_PAGE_CAP;
+    if (attr_page_cap < 8u) attr_page_cap = 8u;
+    size_t cpi_page_cap = len < 4096u ? 4u : DP_CPI_PAGE_CAP;
+    size_t page_slack = elem_page_cap * sizeof(struct leptris_element)
+        + text_page_cap * sizeof(struct leptris_text_node)
+        + attr_page_cap * sizeof(struct leptris_attribute)
+        + cpi_page_cap * cpi_stride;
     size_t node_overhead = est_elems * 64;
     size_t text_room = (has_copy_sources ? len : 0) + node_overhead;
-    /* Mutation headroom + floor. The 64KB floor kept small parsed
-     * documents mutation-ready, but it also pushed EVERY small-doc
-     * span into the allocator's medium bin - the teardown pays
-     * madvise per document, 100ns+ against a ~1-2us parse. Scale
-     * the floor down for small docs (>= 8x content, >= 16KB) so
-     * tiny spans stay in the small bin; large documents keep the
-     * full 64KB. Small-doc mutations that overflow the span extend
-     * via tracked blocks (correct, slower) - the #1218 sizing
-     * lesson applies to PARSE-time allocations, which the
-     * elem/attr/text terms above already bound. */
     size_t slack = len / 2 +
         (len * 8 < 16 * 1024 ? 16 * 1024
          : len * 8 > 64 * 1024 ? 64 * 1024
          : len * 8);
-    /* Round 8: the scratch (+ pristine) live INSIDE the arena —
-     * size them in. Only ADD to the estimate (#1218: never
-     * undersize; over-reservation lands in retained slack). */
-    /* #1842 sprint 1: the element-position journal rides the same
-     * upfront sizing (it records one entry per element; starting at
-     * cap 32 paid ~17 doubling copies + live-prefix recopies on a
-     * 100k-element document). */
     size_t pos_bytes = (est_elems + 8) * sizeof(struct leptris_elem_pos_entry);
     size_t scratch_bytes = (len + 1 + 64 + 15u) & ~(size_t)15u;
     size_t pristine_bytes =
         (const_input && !can_skip_pristine)
             ? ((len + 1 + 15u) & ~(size_t)15u)
             : 0u;
-    /* Round 10: the owning pool struct carves the arena head. */
     size_t pool_bytes =
         (sizeof(LeptrisMemoryPool) + 15u) & ~(size_t)15u;
-    /* #2255 parse-family: the per-element ns_cache and the raw-attr
-     * journal (issue #635) are allocated from the SAME pool during
-     * the parse (dp_ensure_cache / dp_raw_attr). They were missing
-     * from this sizing, so attr-bearing documents exhausted the span
-     * mid-parse and every overflow paid a tracked arena-extension
-     * block: one malloc for the tracking node + the recycle walk,
-     * twice more at destroy — the attr-heavy-5k profile put ~7% of
-     * the row in malloc/free machinery. Bound them by the same
-     * census-derived estimates the blocks above use (attrs ≤
-     * quote_count/2 + 64, elements ≤ lt_count + 8). */
     size_t nsc_bytes = (est_elems * sizeof(struct leptris_ns_cache) + 15u)
         & ~(size_t)15u;
     size_t raw_bytes =
         ((quote_count / 2 + 64) * sizeof(struct leptris_raw_attr) + 15u)
         & ~(size_t)15u;
-    size_t arena_size = elem_bytes + elem_pad + attr_bytes + text_room
+    size_t arena_size = elem_bytes + page_slack + attr_bytes + text_room
         + slack + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes
         + nsc_bytes + raw_bytes;
     LeptrisArena* arena = leptris_arena_create(arena_size);
@@ -2517,52 +2458,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
      * query still answers exactly. */
     if (const_input && can_skip_pristine) pristine = scratch;
 
-    /* 3. Bulk-allocate element + attribute blocks as ONE contiguous
-     * arena bump. Layout: [ elem_block | attr_block ]
-     *
-     * attr capacity follows the quote-derived estimate (each attr
-     * value contributes exactly 2 quote chars). Overflow falls back
-     * to per-attr pool alloc — which now bumps the same arena. */
-    size_t attr_capacity = quote_count / 2 + 64;
-    /* Text-node upper bound: every text node is followed by a '<'
-     * (lt_count), so the count can never exceed it. Attr-heavy docs
-     * over-reserve (~56 B per tag) — bounded, and the retained arena
-     * absorbs it after the first parse of each size. */
-    size_t text_bytes = lt_count * sizeof(struct leptris_text_node);
-    size_t cpi_stride =
-        sizeof(LeptrisPINode) > sizeof(LeptrisCommentNode)
-            ? sizeof(LeptrisPINode) : sizeof(LeptrisCommentNode);
-    if (cpi_stride < sizeof(LeptrisCDATANode)) cpi_stride = sizeof(LeptrisCDATANode);
-    cpi_stride = (cpi_stride + 7u) & ~(size_t)7u;
-    size_t cpi_bytes = lt_count * cpi_stride;  /* each markup node starts with '<' */
-    char* combined = (char*)leptris_pool_alloc(
-        pool, elem_bytes + elem_pad + attr_bytes + text_bytes + cpi_bytes);
-    if (!combined) {
-        leptris_pool_destroy(pool);
-        return NULL;
-    }
-    LeptrisElement elem_block = (LeptrisElement)combined;
-    /* Sub-blocks sit AFTER the pad — the final chunk memset may
-     * write into it, and it must never touch carved attr/text/cpi
-     * nodes (this exact overlap wiped doc-level PIs). */
-    char* elem_end = combined + elem_bytes + elem_pad;
-    struct leptris_attribute* attr_block =
-        (struct leptris_attribute*)(elem_end);
-    struct leptris_text_node* text_block =
-        (struct leptris_text_node*)(elem_end + attr_bytes);
-    char* cpi_block = elem_end + attr_bytes + text_bytes;
-    /* No memset on attr_block — dp_add_attr_inline initializes every
-     * field of each attr it uses. (Elements keep the bulk memset:
-     * carve-time zeroing measured 1-2 us SLOWER — interleaved in-loop
-     * stores cost more than the streaming pass saves, even though the
-     * reservation tail is ~2x the carved elements on mixed docs.) */
-    size_t elem_idx = 0;
-    size_t elem_zeroed = 0;
-
-    /* 4. Create document. Pool-allocated to save one malloc per
-     * parse (TODO 154 Phase B). The doc_pool_allocated flag tells
-     * leptris_document_free to skip the LEPTRIS_FREE(doc) — pool
-     * destroy reclaims it. */
+    /* 3. Create document right after scratch/pristine so per-kind node
+     * pages carve contiguously behind it in document order (#2352). */
     struct leptris_document* doc = (struct leptris_document*)
         leptris_pool_alloc(pool, sizeof(struct leptris_document));
     if (!doc) {
@@ -2628,27 +2525,32 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.encoding = NULL;
     p.standalone = -1;
     p.had_declaration = 0;
-    p.attr_block = attr_block;
-    p.attr_idx = 0;
-    p.attr_capacity = attr_capacity;
-    p.attr_cursor = attr_block;
-    p.attr_end = attr_block + attr_capacity;
+    p.elem_cursor = NULL;
+    p.elem_end = NULL;
+    p.elem_page_cap = elem_page_cap;
+    p.elem_count = 0;
+    p.attr_cursor = NULL;
+    p.attr_end = NULL;
+    p.attr_page_cap = attr_page_cap;
+    p.attr_count = 0;
     p.attr_dup_slots = NULL;
     p.attr_dup_gens = NULL;
     p.attr_dup_gen = 0;   /* dp_parse_attrs bumps to 1 before any probe */
     p.attr_dup_used = 0;
     p.attr_dup_mask = 0;
     p.attr_dup_limit = 0;   /* no table yet: the inline probe defers */
-    p.text_cursor = text_block;
-    p.text_end = text_block + lt_count;
-    p.cpi_cursor = cpi_block;
-    p.cpi_end = cpi_block + cpi_bytes;
+    p.text_cursor = NULL;
+    p.text_end = NULL;
+    p.text_page_cap = text_page_cap;
+    p.cpi_cursor = NULL;
+    p.cpi_end = NULL;
+    p.cpi_stride = cpi_stride;
+    p.cpi_page_cap = cpi_page_cap;
     p.raw_cursor = NULL;
     p.raw_end = NULL;
     p.raw_last = NULL;
     p.nsc_cursor = NULL;
     p.nsc_end = NULL;
-    p.cpi_stride = cpi_stride;
     p.probe_slack = 1;  /* the scratch always carries zeroed slack */
     p.drop_ws_text = drop_ws_text;
     p.keep_entity_refs = keep_entity_refs;
@@ -3059,32 +2961,13 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * the element reports the line where '<' appeared. */
             uint32_t elem_off = ho_line_offsets_ok
                 ? (uint32_t)(p.pos - p.buf) + 1u : 0u;
-            LeptrisElement elem;
-            if (elem_idx < est_elems) {
-                if (elem_idx >= elem_zeroed) {
-                    /* Zero 64 elements per streaming pass instead of
-                     * one bulk memset of the whole (2x-over-reserved
-                     * on paired-tag documents) block — 17% of a
-                     * text-heavy parse was bzero. The pad reservation
-                     * makes the final chunk safe. */
-                    memset(&elem_block[elem_zeroed], 0,
-                           DP_ELEM_CHUNK *
-                               sizeof(struct leptris_element));
-                    elem_zeroed += DP_ELEM_CHUNK;
-                }
-                elem = &elem_block[elem_idx++];
-            } else {
-                /* Bulk block exhausted — fall back to pool_alloc.
-                 * Pool pages are contiguous, so compact-pointer
-                 * offsets remain valid as long as the pool's first
-                 * page is large enough to hold both the bulk block
-                 * and these overflow elements. direct_parse sizes
-                 * the first page for exactly this (see page_size
-                 * calculation above). */
-                elem = (LeptrisElement)leptris_pool_alloc(
-                    pool, sizeof(struct leptris_element));
+            LeptrisElement elem = p.elem_cursor;
+            if (DP_UNLIKELY(elem >= p.elem_end)) {
+                elem = dp_elem_refill(&p);
                 if (!elem) goto fail;
-                memset(elem, 0, sizeof(struct leptris_element));
+            } else {
+                p.elem_cursor = elem + 1;
+                p.elem_count++;
             }
             elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
             elem->base.line = elem_off;
@@ -3482,8 +3365,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 cn->base.line = markup_off;
                 cn->base.frozen = 1;  /* at creation — TODO 187 */
                 if (p.depth > 0) {
-                    dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cn,
-                                   offsetof(LeptrisCommentNode, parent_off));
+                    dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cn);
                 } else {
                     /* Doc-level comment: a tree child of the document
                      * node (#580) — the carved node chains directly,
@@ -3524,8 +3406,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 cd->base.line = markup_off;
                 cd->base.frozen = 1;  /* at creation — TODO 187 */
                 if (p.depth > 0) {
-                    dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cd,
-                                   offsetof(LeptrisCDATANode, parent_off));
+                    dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cd);
                 }
                 p.pos += 3;
             } else {
@@ -3648,8 +3529,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             pi->base.line = pi_off;
             pi->base.frozen = 1;  /* at creation — TODO 187 */
             if (p.depth > 0) {
-                dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)pi,
-                                   offsetof(LeptrisPINode, parent_off));
+                dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)pi);
             } else {
                 /* Doc-level PI: a tree child of the document node
                  * (#580) — the carved node chains directly. */
@@ -3757,10 +3637,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         static LEPTRIS_THREAD_LOCAL int dbg_ok = -1;
         if (dbg_ok < 0) dbg_ok = getenv("LEPTRIS_DEBUG_PARSE") != NULL;
         if (dbg_ok) {
-            size_t dbg_attr_idx =
-                (size_t)(p.attr_cursor - p.attr_block);
             fprintf(stderr, "dp ok: arena_used=%zu arena_cap=%zu elem_idx=%zu attr_idx=%zu\n",
-                    arena->used, arena->size, elem_idx, dbg_attr_idx);
+                    arena->used, arena->size, p.elem_count, p.attr_count);
         }
     }
 
@@ -3792,9 +3670,9 @@ fail:
             fprintf(stderr, "dp fail: pos=%ld off=%ld depth=%d arena_used=%zu arena_cap=%zu elem_idx=%zu attr_idx=%zu lt=%zu q=%zu est=%zu attrcap=%zu\n",
                     (long)(p.pos - p.buf), (long)(p.end - p.pos), p.depth,
                     arena ? arena->used : 0, arena ? arena->size : 0,
-                    elem_idx, (size_t)(p.attr_cursor - p.attr_block),
+                    p.elem_count, p.attr_count,
                     lt_count, quote_count, est_elems,
-                    attr_capacity);
+                    attr_est);
         }
     }
     /* The eagerly-built line-break table is malloc'd, not pool-owned

@@ -574,3 +574,56 @@ TEST_F(CensusCopyLane, DeclarationAndNamespacesRoundTrip) {
     leptris_free_string(out);
     leptris_document_free(d);
 }
+
+TEST_F(CensusCopyLane, MultiPageCarveAndCrossPageAttrLinkOver256KB) {
+    /* #2352 phase 1: exercise per-kind bump-page refills across all four
+     * regions (>256 elems, >256 texts, >128 attrs, >32 comments/PIs/CDATA)
+     * plus a single element whose attribute list straddles an attr-page
+     * refill separated by >256 KB of pool-normalized attribute data
+     * (forces cp16 next_cp overflow encoding between attr 127 and 128). */
+    std::string xml = "<root>";
+    xml += "<wide";
+    std::string big_val(280 * 1024, 'x');
+    big_val[10] = '\n'; /* forces §3.3.3 pool-copy normalization into arena */
+    for (int i = 0; i < 140; i++) {
+        xml += " a" + std::to_string(i) + "=\"";
+        if (i == 127) xml += big_val;
+        else xml += "v" + std::to_string(i);
+        xml += "\"";
+    }
+    xml += "/>";
+    for (int i = 0; i < 300; i++) {
+        xml += "<n>t" + std::to_string(i) + "</n>";
+        if (i < 40) xml += "<!--c" + std::to_string(i) + "-->";
+        if (i < 10) xml += "<?p" + std::to_string(i) + " d?>";
+        if (i < 10) xml += "<![CDATA[cd" + std::to_string(i) + "]]>";
+    }
+    xml += "</root>";
+
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(st, LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    LeptrisElement wide = leptris_element_first_child_any(root);
+    ASSERT_NE(wide, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(wide), 140u);
+    EXPECT_STREQ(leptris_element_attribute(wide, "a0"), "v0");
+    EXPECT_STREQ(leptris_element_attribute(wide, "a128"), "v128");
+    EXPECT_STREQ(leptris_element_attribute(wide, "a139"), "v139");
+    const char* v127 = leptris_element_attribute(wide, "a127");
+    ASSERT_NE(v127, nullptr);
+    EXPECT_EQ(std::strlen(v127), big_val.size());
+    EXPECT_EQ(v127[10], ' ');
+
+    /* Verify element handles remain intact across all 300 elements. */
+    size_t n_count = 0;
+    for (LeptrisElement c = leptris_element_next_sibling_any(wide); c;
+         c = leptris_element_next_sibling_any(c)) {
+        n_count++;
+    }
+    EXPECT_EQ(n_count, 300u);
+    leptris_document_free(d);
+}

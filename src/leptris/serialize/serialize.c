@@ -11,6 +11,7 @@
 #include "serialize.h"
 #include "../include/leptris.h"     /* LEPTRIS_API (visibility attribute) */
 #include "../dom/node.h"            /* LeptrisNodeVTable + leptris_node_vtable_for */
+#include "../dom/edges.h"           /* unified +8/+12 tree-edge offsets */
 #include "../leptris_internal.h"
 #include "../common/entities.h"
 #include "../common/string_view.h"
@@ -1179,12 +1180,8 @@ static inline int ser_flagged_fused_reset(LeptrisElement e,
  * actually visits inlined (#2279): the out-of-line switch was 7% of the
  * users serialize profile — one call per node for a two-instruction
  * offset decode. Every other type keeps the shared switch. */
-static inline LeptrisNode* ser_next_sibling(LeptrisNode* n) {
-    if (n->type == LEPTRIS_NODE_TYPE_TEXT)
-        return leptris_textnode_next_sibling((LeptrisTextNode*)n);
-    if (n->type == LEPTRIS_NODE_TYPE_ELEMENT)
-        return leptris_elem_next_sibling((LeptrisElement)n);
-    return leptris_node_get_next_sibling(n);
+static LEPTRIS_ALWAYS_INLINE LeptrisNode* ser_next_sibling(LeptrisNode* n) {
+    return leptris_node_next_sibling_inline(n);
 }
 
 void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, int is_root) {

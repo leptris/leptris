@@ -15,6 +15,7 @@
 #include "comment.h"
 #include "pi.h"
 #include "entity_ref.h"
+#include "edges.h"
 #include "../leptris_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -307,64 +308,13 @@ void leptris_document_freeze_tree(struct leptris_document* doc) {
  * This function dispatches based on node type to access the correct field.
  */
 LeptrisNode* leptris_node_get_next_sibling(LeptrisNode* node) {
-    if (!node) return NULL;
-
-    switch (node->type) {
-        case LEPTRIS_NODE_TYPE_ELEMENT:
-            /* Element nodes encode sibling as int32_t offset (TODO 90 Phase 2b). */
-            return leptris_elem_next_sibling((LeptrisElement)node);
-        case LEPTRIS_NODE_TYPE_TEXT:
-            return leptris_textnode_next_sibling((LeptrisTextNode*)node);
-        case LEPTRIS_NODE_TYPE_CDATA:
-            return leptris_cdata_next_sibling((LeptrisCDATANode*)node);
-        case LEPTRIS_NODE_TYPE_COMMENT:
-            return leptris_comment_next_sibling((LeptrisCommentNode*)node);
-        case LEPTRIS_NODE_TYPE_PI:
-            return leptris_pi_next_sibling((LeptrisPINode*)node);
-        case LEPTRIS_NODE_TYPE_ENTITY_REF:
-            return leptris_entity_ref_next_sibling((LeptrisEntityRefNode*)node);
-        case LEPTRIS_NODE_TYPE_DOCTYPE:
-        default:
-            /* DOCTYPE and other node types don't have siblings in this implementation */
-            return NULL;
-    }
+    return leptris_node_next_sibling_inline(node);
 }
 
-/* Set next_sibling pointer for any node type
- *
- * Generic setter that handles the type-specific offset for next_sibling.
- * Used for mixed content linking (elements, text, CDATA, comments, PIs).
- *
- * @param node The node whose next_sibling to set
- * @param sibling The node to link as next_sibling (can be NULL)
- */
 void leptris_node_set_next_sibling(LeptrisNode* node, LeptrisNode* sibling) {
-    if (!node) return;
-
-    switch (node->type) {
-        case LEPTRIS_NODE_TYPE_ELEMENT:
-            leptris_elem_set_next_sibling((LeptrisElement)node, sibling);
-            break;
-        case LEPTRIS_NODE_TYPE_TEXT:
-            leptris_textnode_set_next_sibling((LeptrisTextNode*)node, sibling);
-            break;
-        case LEPTRIS_NODE_TYPE_CDATA:
-            leptris_cdata_set_next_sibling((LeptrisCDATANode*)node, sibling);
-            break;
-        case LEPTRIS_NODE_TYPE_COMMENT:
-            leptris_comment_set_next_sibling((LeptrisCommentNode*)node, sibling);
-            break;
-        case LEPTRIS_NODE_TYPE_PI:
-            leptris_pi_set_next_sibling((LeptrisPINode*)node, sibling);
-            break;
-        case LEPTRIS_NODE_TYPE_ENTITY_REF:
-            leptris_entity_ref_set_next_sibling((LeptrisEntityRefNode*)node, sibling);
-            break;
-        case LEPTRIS_NODE_TYPE_DOCTYPE:
-        default:
-            /* DOCTYPE and other node types don't have siblings */
-            break;
-    }
+    if (!node || !leptris_node_has_edges((unsigned)node->type)) return;
+    int32_t* f = &((LeptrisTreeNodeHdr*)node)->next_sibling_off;
+    *f = leptris_compact_int32_encode_inline(node, sibling, f);
 }
 
 /* ============================================================================
