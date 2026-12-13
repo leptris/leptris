@@ -2386,6 +2386,18 @@ static LEPTRIS_ALWAYS_INLINE void dp_pl_init_elem(
     elem->name_len = (name_len > 254) ? 0xFF : (uint8_t)name_len;
 }
 
+static LEPTRIS_NOINLINE int dp_pl_multi_attr(DParser* p, LeptrisElement elem,
+                                             char* name_end) {
+    p->pos = name_end;
+    int sc = dp_parse_attrs(p, elem);
+    if (DP_UNLIKELY(p->pool->first_big_alloc != NULL)) {
+        p->attr_cursor = p->attr_end = NULL;
+        p->nsc_cursor = p->nsc_end = NULL;
+        p->raw_cursor = p->raw_end = NULL;
+    }
+    return sc;
+}
+
 static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
     DParser* p, LeptrisArena* arena, int doc_no_amp, int doc_no_cr,
     int ho_pos_record, int ho_max_depth) {
@@ -2416,6 +2428,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
     LeptrisElement cur_parent = open_stack[depth - 1];
     LeptrisNode* cur_last = last_stack[depth - 1];
     const int fast_text = doc_no_amp && doc_no_cr;
+    int multi_attr_seen = 0;
     int rc = 0;
 
     while (pos < end) {
@@ -2651,44 +2664,48 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 continue;
             }
 
-            /* Inline single clean attribute fast path (<user id="123">). */
+            /* Attribute-bearing element: inline single clean attribute
+             * (<user id="123"> or <item id="123"/>), else delegate to
+             * dp_parse_attrs in place without leaving dp_page_loop. */
             if (DP_LIKELY(delim & CT_WS)) {
+                if (DP_UNLIKELY(multi_attr_seen)) goto multi_attr;
                 char* a0 = name_end + 1;
                 while (*a0 == ' ') a0++;
                 unsigned ak = ct[(unsigned char)*a0];
-                if (DP_UNLIKELY(!(ak & (CT_NAME_START | CT_UTF8)))) {
-                    rc = 1;
-                    goto sync_exit;
-                }
+                if (DP_UNLIKELY(!(ak & (CT_NAME_START | CT_UTF8))))
+                    goto multi_attr;
                 char* s = a0;
                 for (;;) {
-                    if (DP_UNLIKELY(*s == ':')) { rc = 1; goto sync_exit; }
+                    if (DP_UNLIKELY(*s == ':')) goto multi_attr;
                     s++;
                     ak = ct[(unsigned char)*s];
                     if (!(ak & DP_CT_NAME_CHAR)) break;
                 }
-                if (DP_UNLIKELY(!(ak & CT_ATTR_EQ))) { rc = 1; goto sync_exit; }
+                if (DP_UNLIKELY(!(ak & CT_ATTR_EQ))) goto multi_attr;
                 size_t anlen = (size_t)(s - a0);
                 if (DP_UNLIKELY(anlen >= 5 && a0[0] == 'x' && a0[1] == 'm' &&
-                                a0[2] == 'l' && a0[3] == 'n' && a0[4] == 's')) {
-                    rc = 1;
-                    goto sync_exit;
-                }
+                                a0[2] == 'l' && a0[3] == 'n' && a0[4] == 's'))
+                    goto multi_attr;
                 char q = s[1];
-                if (DP_UNLIKELY(q != '"' && q != '\'')) {
-                    rc = 1;
-                    goto sync_exit;
-                }
+                if (DP_UNLIKELY(q != '"' && q != '\'')) goto multi_attr;
                 const unsigned char* vtab =
                     (q == '"') ? dp_val_stop_dq : dp_val_stop_sq;
                 char* v0 = s + 2;
                 char* v = v0;
                 while (!vtab[(unsigned char)*v]) v++;
-                if (DP_UNLIKELY(vtab[(unsigned char)*v] != 1 || v[1] != '>')) {
+                if (DP_UNLIKELY(vtab[(unsigned char)*v] != 1)) goto multi_attr;
+                int single_sc = 0;
+                if (v[1] == '>') {
+                    single_sc = 0;
+                } else if (v[1] == '/' && v[2] == '>') {
+                    single_sc = 1;
+                } else {
+                    goto multi_attr;
+                }
+                if (DP_UNLIKELY(!single_sc && depth >= ho_max_depth)) {
                     rc = 1;
                     goto sync_exit;
                 }
-                if (DP_UNLIKELY(depth >= ho_max_depth)) { rc = 1; goto sync_exit; }
 
                 /* Ensure all four arena slots before mutating any scratch byte. */
                 if (DP_UNLIKELY(elem_cur >= elem_end)) {
@@ -2771,6 +2788,14 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 cur_last = (LeptrisNode*)elem;
                 cur_parent->base.aux++;
 
+                if (single_sc) {
+                    pos = v + 3;
+                    if (ho_pos_record) {
+                        uint32_t ste = (uint32_t)(pos - buf);
+                        dp_pos_record(doc, elem, ste, ste);
+                    }
+                    continue;
+                }
                 pos = v + 2;
                 last_stack[depth - 1] = cur_last;
                 open_stack[depth] = elem;
@@ -2781,6 +2806,70 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 cur_last = NULL;
                 depth++;
                 continue;
+
+            multi_attr:
+                multi_attr_seen = 1;
+                if (DP_UNLIKELY(elem_cur >= elem_end)) {
+                    size_t cap = p->elem_page_cap;
+                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    struct leptris_element* blk =
+                        (struct leptris_element*)leptris_arena_alloc(
+                            arena, cap * sizeof(struct leptris_element));
+                    if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
+                    elem_cur = blk;
+                    elem_end = blk + cap;
+                }
+                {
+                    struct leptris_element* elem = elem_cur++;
+                    elem_count++;
+                    *tag_lt = '\0';
+                    dp_pl_init_elem(elem, cur_parent, name_start, name_len,
+                                    (uint32_t)(tag_lt - buf) + 1u);
+                    p->attr_cursor = attr_cur;
+                    p->attr_end = attr_end;
+                    p->nsc_cursor = nsc_cur;
+                    p->nsc_end = nsc_end;
+                    p->raw_cursor = raw_cur;
+                    p->raw_end = raw_end;
+                    p->attr_count = attr_count;
+                    int sc = dp_pl_multi_attr(p, elem, name_end);
+                    pos = p->pos;
+                    attr_cur = p->attr_cursor;
+                    attr_end = p->attr_end;
+                    nsc_cur = p->nsc_cursor;
+                    nsc_end = p->nsc_end;
+                    raw_cur = p->raw_cursor;
+                    raw_end = p->raw_end;
+                    attr_count = p->attr_count;
+                    if (DP_UNLIKELY(sc < 0)) { rc = -1; goto sync_exit; }
+                    *name_end = '\0';
+                    if (cur_last) {
+                        ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
+                            (int32_t)((char*)elem - (char*)cur_last);
+                    } else {
+                        cur_parent->first_child_off =
+                            (int32_t)((char*)elem - (char*)cur_parent);
+                    }
+                    cur_last = (LeptrisNode*)elem;
+                    cur_parent->base.aux++;
+                    uint32_t ste = (uint32_t)(pos - buf);
+                    if (sc) {
+                        if (ho_pos_record) dp_pos_record(doc, elem, ste, ste);
+                        continue;
+                    }
+                    if (DP_UNLIKELY(depth >= ho_max_depth)) {
+                        rc = -1;
+                        goto sync_exit;
+                    }
+                    last_stack[depth - 1] = cur_last;
+                    open_stack[depth] = elem;
+                    if (ho_pos_record)
+                        pos_stack[depth] = dp_pos_record(doc, elem, ste, 0u);
+                    cur_parent = elem;
+                    cur_last = NULL;
+                    depth++;
+                    continue;
+                }
             }
         }
 
@@ -3155,8 +3244,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     (void)ho_drop_ws_text; (void)ho_keep_entity_refs; (void)ho_recover;
     while (p.pos < p.end) {
         if (ho_page_loop && p.depth > 0) {
-            if (dp_page_loop(&p, arena, doc_no_amp, doc_no_cr,
-                             ho_pos_record, ho_max_depth) == 0) {
+            int pl_rc = dp_page_loop(&p, arena, doc_no_amp, doc_no_cr,
+                                     ho_pos_record, ho_max_depth);
+            if (pl_rc < 0) goto fail;
+            if (pl_rc == 0) {
                 if (p.pos >= p.end) break;
                 continue;
             }
