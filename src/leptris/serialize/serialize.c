@@ -28,15 +28,22 @@
 /* Initial buffer capacity */
 #define INITIAL_BUFFER_CAPACITY 1024
 
+/* #2352: seed the document serializer's buffer from the input length —
+ * a round-trip serialization is within a few bytes of the input size,
+ * so the default 1 KB start plus doubling reallocs (~9 memmoves of up
+ * to 300 KB on the users fixture) collapse to one exact allocation. */
+#define DOCUMENT_SEED_SLACK 4096
+
 /* ============================================================================
  * Buffer Management
  * ============================================================================ */
 
-SerializeBuffer* buffer_create(int indent_spaces) {
+static SerializeBuffer* buffer_create_cap(int indent_spaces, size_t initial_cap) {
     SerializeBuffer* buf = LEPTRIS_ALLOC(SerializeBuffer);
     if (!buf) return NULL;
 
-    buf->capacity = INITIAL_BUFFER_CAPACITY;
+    if (initial_cap < INITIAL_BUFFER_CAPACITY) initial_cap = INITIAL_BUFFER_CAPACITY;
+    buf->capacity = initial_cap;
     buf->data = LEPTRIS_ALLOC_N(char, buf->capacity);
     if (!buf->data) {
         LEPTRIS_FREE(buf);
@@ -53,19 +60,18 @@ SerializeBuffer* buffer_create(int indent_spaces) {
     buf->indent_text = 0;
     buf->expand_empty = 0;
     buf->at_line_start = 0;
-    /* Leave the xhtml mode OFF until a caller with extended options
-     * enables it — an unset flag here otherwise serializes empties as
-     * <x></x> wherever the malloc garbage is nonzero (Linux ASAN). */
     buf->xhtml = 0;
     buf->xhtml_encoding = NULL;
     buf->ws_mixed = 0;
-    buf->cdata_names = NULL;   /* callers with cdata-section-elements
-                                * install theirs; every other buffer
-                                * must read "none", not heap garbage */
+    buf->cdata_names = NULL;
     buf->cdata_count = 0;
     buf->alloc_failed = 0;
 
     return buf;
+}
+
+SerializeBuffer* buffer_create(int indent_spaces) {
+    return buffer_create_cap(indent_spaces, INITIAL_BUFFER_CAPACITY);
 }
 
 void buffer_ensure_capacity(SerializeBuffer* buf, size_t needed) {
@@ -182,6 +188,23 @@ char* buffer_to_string(SerializeBuffer* buf) {
         memcpy(result, buf->data, buf->size + 1);
     }
 
+    return result;
+}
+
+/* Transfer ownership of buf->data directly when it is already close to
+ * exact size (avoids a full-document malloc + memcpy + free on seeded
+ * round-trip serializations). Always consumes and frees buf. */
+static char* buffer_detach_string(SerializeBuffer* buf) {
+    if (!buf) return NULL;
+    if (buf->data && buf->capacity <= buf->size * 2 + 16384u) {
+        buf->data[buf->size] = '\0';
+        char* result = buf->data;
+        buf->data = NULL;
+        LEPTRIS_FREE(buf);
+        return result;
+    }
+    char* result = buffer_to_string(buf);
+    buffer_free(buf);
     return result;
 }
 
@@ -1184,8 +1207,521 @@ static LEPTRIS_ALWAYS_INLINE LeptrisNode* ser_next_sibling(LeptrisNode* n) {
     return leptris_node_next_sibling_inline(n);
 }
 
+/* #2352 compact-XML serializer fast path: dedicated register-promoted
+ * walker for the default compact XML mode (no indent, no HTML/XHTML, no
+ * cdata-section-elements, no expand-empty). Uses a stack-local frame
+ * array (depth <= 64), register output pointers, inline short-name
+ * copies, 8-byte SWAR escape-free text emission, and unified +12 sibling
+ * hops. Output is byte-identical to serialize_element_internal. */
+static LEPTRIS_ALWAYS_INLINE char* ser_copy_short(char* out, const char* s,
+                                                  size_t n) {
+    if (n <= 16) {
+        if (n >= 8) {
+            uint64_t a, b;
+            memcpy(&a, s, 8);
+            memcpy(&b, s + n - 8, 8);
+            memcpy(out, &a, 8);
+            memcpy(out + n - 8, &b, 8);
+            return out + n;
+        }
+        if (n >= 4) {
+            uint32_t a, b;
+            memcpy(&a, s, 4);
+            memcpy(&b, s + n - 4, 4);
+            memcpy(out, &a, 4);
+            memcpy(out + n - 4, &b, 4);
+            return out + n;
+        }
+        if (n >= 2) {
+            out[0] = s[0];
+            out[1] = s[1];
+            if (n == 3) out[2] = s[2];
+            return out + n;
+        }
+        if (n == 1) out[0] = s[0];
+        return out + n;
+    }
+    memcpy(out, s, n);
+    return out + n;
+}
+
+static LEPTRIS_ALWAYS_INLINE uint64_t ser_has_byte8(uint64_t w, uint64_t rep) {
+    uint64_t x = w ^ rep;
+    return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+}
+
+static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_fast(char* out,
+                                                      const char* s,
+                                                      size_t n) {
+    const char* p = s;
+    const char* end = s + n;
+    while ((size_t)(end - p) >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        uint64_t m = ser_has_byte8(w, 0x2626262626262626ULL) |
+                     ser_has_byte8(w, 0x3C3C3C3C3C3C3C3CULL) |
+                     ser_has_byte8(w, 0x3E3E3E3E3E3E3E3EULL);
+        if (m == 0) {
+            memcpy(out, &w, 8);
+            out += 8;
+            p += 8;
+            continue;
+        }
+        for (int k = 0; k < 8; k++) {
+            char c = p[k];
+            if (!(leptris_escape_table[(unsigned char)c] & 1)) {
+                *out++ = c;
+            } else if (c == '&') {
+                memcpy(out, "&amp;", 5); out += 5;
+            } else if (c == '<') {
+                memcpy(out, "&lt;", 4); out += 4;
+            } else {
+                memcpy(out, "&gt;", 4); out += 4;
+            }
+        }
+        p += 8;
+    }
+    while (p < end) {
+        char c = *p++;
+        if (!(leptris_escape_table[(unsigned char)c] & 1)) {
+            *out++ = c;
+        } else if (c == '&') {
+            memcpy(out, "&amp;", 5); out += 5;
+        } else if (c == '<') {
+            memcpy(out, "&lt;", 4); out += 4;
+        } else {
+            memcpy(out, "&gt;", 4); out += 4;
+        }
+    }
+    return out;
+}
+
+static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
+                                                         const char* s,
+                                                         size_t n) {
+    const char* p = s;
+    const char* end = s + n;
+    while ((size_t)(end - p) >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        uint64_t m = ser_has_byte8(w, 0x2626262626262626ULL) |
+                     ser_has_byte8(w, 0x3C3C3C3C3C3C3C3CULL) |
+                     ser_has_byte8(w, 0x3E3E3E3E3E3E3E3EULL) |
+                     ser_has_byte8(w, 0x0D0D0D0D0D0D0D0DULL);
+        if (m == 0) {
+            memcpy(out, &w, 8);
+            out += 8;
+            p += 8;
+            continue;
+        }
+        for (int k = 0; k < 8; k++) {
+            char c = p[k];
+            if (c == '\r') {
+                memcpy(out, "&#13;", 5); out += 5;
+            } else if (!(leptris_escape_table[(unsigned char)c] & 1)) {
+                *out++ = c;
+            } else if (c == '&') {
+                memcpy(out, "&amp;", 5); out += 5;
+            } else if (c == '<') {
+                memcpy(out, "&lt;", 4); out += 4;
+            } else {
+                memcpy(out, "&gt;", 4); out += 4;
+            }
+        }
+        p += 8;
+    }
+    while (p < end) {
+        char c = *p++;
+        if (c == '\r') {
+            memcpy(out, "&#13;", 5); out += 5;
+        } else if (!(leptris_escape_table[(unsigned char)c] & 1)) {
+            *out++ = c;
+        } else if (c == '&') {
+            memcpy(out, "&amp;", 5); out += 5;
+        } else if (c == '<') {
+            memcpy(out, "&lt;", 4); out += 4;
+        } else {
+            memcpy(out, "&gt;", 4); out += 4;
+        }
+    }
+    return out;
+}
+
+static LEPTRIS_ALWAYS_INLINE const char* ser_text_content_fast(
+    const LeptrisTextNode* t) {
+    int32_t off = t->content_off;
+    if (off == 0) return NULL;
+    if (off == LEPTRIS_COMPACT_INT32_EMPTY) return "";
+    if (off != LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
+        return (const char*)((const char*)t + (ptrdiff_t)off);
+    return (const char*)leptris_compact_int32_decode(
+        (void*)t, off, &t->content_off);
+}
+
+static LEPTRIS_NOINLINE char* ser_compact_grow(SerializeBuffer* buf,
+                                               char* out, size_t need,
+                                               char** out_end_io) {
+    buf->size = (size_t)(out - buf->data);
+    buffer_ensure_capacity(buf, need + 1);
+    if (buf->alloc_failed) return NULL;
+    *out_end_io = buf->data + buf->capacity;
+    return buf->data + buf->size;
+}
+
+typedef struct {
+    LeptrisElement e;
+    const char* name;
+    size_t nl;
+    const char* epfx;
+    size_t epl;
+    int defns;
+} SerCompactFrame;
+
+static int ser_compact_anc_defns(LeptrisElement e) {
+    for (LeptrisElement a = leptris_element_get_parent(e); a;
+         a = leptris_element_get_parent(a)) {
+        for (struct leptris_namespace* ns = leptris_elem_namespaces(a);
+             ns; ns = ns->next) {
+            if (!ns->prefix || !ns->prefix[0])
+                return ns->uri && ns->uri[0];
+        }
+    }
+    return 0;
+}
+
+static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
+                                                  SerializeBuffer* buf) {
+    SerCompactFrame stack_buf[64];
+    SerCompactFrame* st = stack_buf;
+    size_t st_cap = 64;
+    int sp = 0;
+
+    char* out = buf->data + buf->size;
+    char* out_end = buf->data + buf->capacity;
+    LeptrisNode* cur = (LeptrisNode*)root_elem;
+
+#define SER_RESERVE(need_expr) do {                                        \
+        size_t _need = (need_expr);                                        \
+        if ((size_t)(out_end - out) < _need) {                             \
+            out = ser_compact_grow(buf, out, _need, &out_end);             \
+            if (!out) goto done;                                           \
+        }                                                                  \
+    } while (0)
+
+    for (;;) {
+        if (cur->type != LEPTRIS_NODE_TYPE_ELEMENT) {
+            if (cur->type == LEPTRIS_NODE_TYPE_TEXT) {
+                LeptrisTextNode* tn = (LeptrisTextNode*)cur;
+                const char* tc = ser_text_content_fast(tn);
+                size_t tl = tc ? tn->content_len : 0;
+                if (tc && tl) {
+                    if (!tn->base.raw) {
+                        SER_RESERVE(5 * tl + 1);
+                        out = ser_emit_text_fast(out, tc, tl);
+                    } else {
+                        SER_RESERVE(tl + 1);
+                        memcpy(out, tc, tl);
+                        out += tl;
+                    }
+                }
+            } else {
+                buf->size = (size_t)(out - buf->data);
+                buf->data[buf->size] = '\0';
+                serialize_node_internal(cur, buf);
+                out = buf->data + buf->size;
+                out_end = buf->data + buf->capacity;
+            }
+            goto advance;
+        }
+
+        LeptrisElement e = (LeptrisElement)cur;
+        const char* name = elem_name(e);
+        size_t nl = (e->name_len != 0xFF) ? (size_t)e->name_len : strlen(name);
+        const char* epfx = NULL;
+        size_t epl = 0;
+        struct leptris_namespace* ns_decls = NULL;
+        if (e->ns_cache_off != 0) {
+            struct leptris_ns_cache* nc = elem_get_ns_cache(e);
+            if (nc) {
+                epfx = nc->prefix;
+                if (epfx && epfx[0]) epl = strlen(epfx) + 1;
+                ns_decls = nc->declarations;
+            }
+        }
+
+        int parent_defns = sp > 0 ? st[sp - 1].defns : 0;
+        LeptrisNode* fc = leptris_elem_first_child(e);
+
+        /* Fused single-text leaf fast path (no attrs, no ns decls, no ns reset). */
+        if (e->first_attribute_off == 0 && !ns_decls && fc &&
+            fc->type == LEPTRIS_NODE_TYPE_TEXT &&
+            ((const LeptrisTreeNodeHdr*)fc)->next_sibling_off == 0) {
+            int flagged_reset = 0;
+            if (!epl && leptris_elem_ns_cleared(e)) {
+                flagged_reset = sp > 0 ? parent_defns : ser_compact_anc_defns(e);
+            }
+            if (!flagged_reset) {
+                LeptrisTextNode* tn0 = (LeptrisTextNode*)fc;
+                const char* tc0 = ser_text_content_fast(tn0);
+                size_t tl0 = tc0 ? tn0->content_len : 0;
+                SER_RESERVE(2 * (epl + nl) + 6 * tl0 + 6);
+                *out++ = '<';
+                if (epl) {
+                    out = ser_copy_short(out, epfx, epl - 1);
+                    *out++ = ':';
+                }
+                out = ser_copy_short(out, name, nl);
+                *out++ = '>';
+                if (tc0 && tl0) out = ser_emit_text_cr_fast(out, tc0, tl0);
+                *out++ = '<';
+                *out++ = '/';
+                if (epl) {
+                    out = ser_copy_short(out, epfx, epl - 1);
+                    *out++ = ':';
+                }
+                out = ser_copy_short(out, name, nl);
+                *out++ = '>';
+                goto advance;
+            }
+        }
+
+        /* Open tag name. */
+        SER_RESERVE(1 + epl + nl + 3);
+        *out++ = '<';
+        if (epl) {
+            out = ser_copy_short(out, epfx, epl - 1);
+            *out++ = ':';
+        }
+        out = ser_copy_short(out, name, nl);
+
+        /* Namespace declarations. */
+        int own_defns = -1;
+        for (struct leptris_namespace* ns = ns_decls; ns; ns = ns->next) {
+            const char* prefix = ns->prefix ? ns->prefix : "";
+            size_t pnl = ns->prefix ? strlen(ns->prefix) : 0;
+            const char* uri = ns->uri ? ns->uri : "";
+            size_t ul = ns->uri ? strlen(ns->uri) : 0;
+            if (!pnl && own_defns < 0) own_defns = (uri[0] != '\0');
+            SER_RESERVE(7 + pnl + 2 + 6 * ul + 2);
+            *out++ = ' ';
+            memcpy(out, "xmlns", 5);
+            out += 5;
+            if (pnl) { *out++ = ':'; out = ser_copy_short(out, prefix, pnl); }
+            *out++ = '=';
+            *out++ = '"';
+            for (size_t i = 0; i < ul; i++) {
+                switch (uri[i]) {
+                    case '<':  memcpy(out, "&lt;", 4);   out += 4; break;
+                    case '>':  memcpy(out, "&gt;", 4);   out += 4; break;
+                    case '&':  memcpy(out, "&amp;", 5);  out += 5; break;
+                    case '"':  memcpy(out, "&quot;", 6); out += 6; break;
+                    default:   *out++ = uri[i]; break;
+                }
+            }
+            *out++ = '"';
+        }
+
+        /* Default namespace undeclaration check. */
+        if (!epl && own_defns < 0) {
+            int need_reset = 0;
+            int eff_defns = sp > 0
+                ? parent_defns
+                : (leptris_elem_ns_cleared(e) ? ser_compact_anc_defns(e) : 0);
+            if (eff_defns) {
+                if (leptris_elem_ns_cleared(e)) {
+                    need_reset = 1;
+                } else {
+                    const char* ens = leptris_element_get_namespace_uri(e);
+                    need_reset = (!ens || !ens[0]);
+                }
+            }
+            if (need_reset) {
+                SER_RESERVE(10);
+                memcpy(out, " xmlns=\"\"", 9);
+                out += 9;
+            }
+        }
+
+        /* Attributes. */
+        if (e->first_attribute_off != 0) {
+            for (struct leptris_attribute* attr = leptris_elem_first_attribute(e);
+                 attr; attr = leptris_attr_next(attr)) {
+                if (attr_has_entities(attr)) {
+                    struct leptris_document* d = leptris_element_get_document(e);
+                    LeptrisMemoryPool* pool = d ? d->pool : NULL;
+                    LeptrisStringView av = leptris_attr_value_sv(attr);
+                    char* resolved = pool
+                        ? leptris_decode_entities_view(&av, pool) : NULL;
+                    if (resolved) {
+                        leptris_attr_value_set_heap(
+                            attr, leptris_sv_from_cstr(resolved));
+                        attr_set_entities(attr, 0);
+                    }
+                }
+                LeptrisStringView vsv = leptris_attr_value_sv(attr);
+                const char* val = vsv.data ? vsv.data : "";
+                size_t vlen = vsv.length;
+                const char* name_c = attr_cname(attr);
+                size_t anl = attr->name_view.length;
+                const char* apfx = attr->ns_cache_off ? attr_get_prefix(attr) : NULL;
+                size_t apl = (apfx && apfx[0]) ? strlen(apfx) + 1 : 0;
+                if (apl && anl > apl &&
+                    memcmp(name_c, apfx, apl - 1) == 0 &&
+                    name_c[apl - 1] == ':') {
+                    name_c += apl;
+                    anl -= apl;
+                }
+                SER_RESERVE(1 + apl + anl + 2 + 6 * vlen + 2);
+                *out++ = ' ';
+                if (apl) {
+                    out = ser_copy_short(out, apfx, apl - 1);
+                    *out++ = ':';
+                }
+                out = ser_copy_short(out, name_c, anl);
+                *out++ = '=';
+                *out++ = '"';
+                const char* vp = val;
+                const char* vend = val + vlen;
+                while ((size_t)(vend - vp) >= 8) {
+                    uint64_t w;
+                    memcpy(&w, vp, 8);
+                    uint64_t m = ser_has_byte8(w, 0x2626262626262626ULL) |
+                                 ser_has_byte8(w, 0x3C3C3C3C3C3C3C3CULL) |
+                                 ser_has_byte8(w, 0x3E3E3E3E3E3E3E3EULL) |
+                                 ser_has_byte8(w, 0x2222222222222222ULL) |
+                                 ser_has_byte8(w, 0x0909090909090909ULL) |
+                                 ser_has_byte8(w, 0x0A0A0A0A0A0A0A0AULL) |
+                                 ser_has_byte8(w, 0x0D0D0D0D0D0D0D0DULL);
+                    if (m == 0) {
+                        memcpy(out, &w, 8);
+                        out += 8;
+                        vp += 8;
+                        continue;
+                    }
+                    break;
+                }
+                while (vp < vend) {
+                    char c = *vp++;
+                    switch (c) {
+                        case '<':  memcpy(out, "&lt;", 4);   out += 4; break;
+                        case '>':  memcpy(out, "&gt;", 4);   out += 4; break;
+                        case '&':  memcpy(out, "&amp;", 5);  out += 5; break;
+                        case '"':  memcpy(out, "&quot;", 6); out += 6; break;
+                        case '\t': memcpy(out, "&#9;", 4);   out += 4; break;
+                        case '\n': memcpy(out, "&#10;", 5);  out += 5; break;
+                        case '\r': memcpy(out, "&#13;", 5);  out += 5; break;
+                        default:   *out++ = c; break;
+                    }
+                }
+                *out++ = '"';
+            }
+        }
+
+        if (!fc) {
+            SER_RESERVE(3);
+            *out++ = '/';
+            *out++ = '>';
+            goto advance;
+        }
+
+        if (fc->type == LEPTRIS_NODE_TYPE_TEXT &&
+            ((const LeptrisTreeNodeHdr*)fc)->next_sibling_off == 0) {
+            LeptrisTextNode* tn = (LeptrisTextNode*)fc;
+            const char* tc = ser_text_content_fast(tn);
+            size_t tlen = tc ? tn->content_len : 0;
+            SER_RESERVE(2 + epl + nl + 6 * tlen + 3);
+            *out++ = '>';
+            if (tc && tlen) out = ser_emit_text_cr_fast(out, tc, tlen);
+            *out++ = '<';
+            *out++ = '/';
+            if (epl) {
+                out = ser_copy_short(out, epfx, epl - 1);
+                *out++ = ':';
+            }
+            out = ser_copy_short(out, name, nl);
+            *out++ = '>';
+            goto advance;
+        }
+
+        if ((size_t)sp == st_cap) {
+            size_t nc = st_cap * 2;
+            SerCompactFrame* grown = (st == stack_buf)
+                ? (SerCompactFrame*)malloc(nc * sizeof(SerCompactFrame))
+                : (SerCompactFrame*)realloc(st, nc * sizeof(SerCompactFrame));
+            if (!grown) {
+                SER_RESERVE(4 + epl + nl);
+                *out++ = '>';
+                *out++ = '<';
+                *out++ = '/';
+                if (epl) {
+                    out = ser_copy_short(out, epfx, epl - 1);
+                    *out++ = ':';
+                }
+                out = ser_copy_short(out, name, nl);
+                *out++ = '>';
+                goto done;
+            }
+            if (st == stack_buf)
+                memcpy(grown, stack_buf, st_cap * sizeof(SerCompactFrame));
+            st = grown;
+            st_cap = nc;
+        }
+
+        SER_RESERVE(2);
+        *out++ = '>';
+        st[sp].e = e;
+        st[sp].name = name;
+        st[sp].nl = nl;
+        st[sp].epfx = epfx;
+        st[sp].epl = epl;
+        st[sp].defns = own_defns >= 0 ? own_defns : parent_defns;
+        sp++;
+        cur = fc;
+        continue;
+
+    advance:
+        if (sp == 0 && cur == (LeptrisNode*)root_elem) goto done;
+        for (;;) {
+            LeptrisNode* nsib = leptris_node_next_sibling_inline(cur);
+            if (nsib) {
+                cur = nsib;
+                break;
+            }
+            if (sp == 0) goto done;
+            sp--;
+            SER_RESERVE(4 + st[sp].epl + st[sp].nl);
+            *out++ = '<';
+            *out++ = '/';
+            if (st[sp].epl) {
+                out = ser_copy_short(out, st[sp].epfx, st[sp].epl - 1);
+                *out++ = ':';
+            }
+            if (st[sp].name)
+                out = ser_copy_short(out, st[sp].name, st[sp].nl);
+            *out++ = '>';
+            if (sp == 0 && (LeptrisNode*)st[sp].e == (LeptrisNode*)root_elem)
+                goto done;
+            cur = (LeptrisNode*)st[sp].e;
+        }
+    }
+
+done:
+#undef SER_RESERVE
+    if (out) {
+        buf->size = (size_t)(out - buf->data);
+        buf->data[buf->size] = '\0';
+    }
+    if (st != stack_buf) free(st);
+}
+
 void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, int is_root) {
     if (!root_elem || !elem_name(root_elem)) return;
+
+    if (buf->indent_spaces == 0 && !buf->html_method && !buf->xhtml &&
+        buf->cdata_count == 0 && !buf->expand_empty && !buf->indent_text) {
+        serialize_element_compact(root_elem, buf);
+        return;
+    }
 
     /* Heap-grown frames (TODO 194e follow-up): a fixed 512-deep
      * array needed a recursive fallback walker that duplicated the
@@ -2271,8 +2807,10 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
         encoding = options->encoding;
     }
 
-    /* Create buffer with indent support */
-    SerializeBuffer* buf = buffer_create(indent_spaces);
+    size_t seed = (doc->xml_buffer_len > INITIAL_BUFFER_CAPACITY)
+        ? (doc->xml_buffer_len + DOCUMENT_SEED_SLACK)
+        : INITIAL_BUFFER_CAPACITY;
+    SerializeBuffer* buf = buffer_create_cap(indent_spaces, seed);
     if (!buf) return NULL;
     /* #1309: the document's HTML mode (HTML parse entries,
      * create_html) defaults the serialization method; the extended
@@ -2456,10 +2994,7 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
     }
     }
 
-    char* result = buffer_to_string(buf);
-    buffer_free(buf);
-
-    return result;
+    return buffer_detach_string(buf);
 }
 
 /* Public entry (ABI-frozen options only — issue #568): reads
