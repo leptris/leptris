@@ -330,6 +330,54 @@ void leptris_copy_census_neon(char* dst, const char* src, size_t len,
     }
 }
 
+void leptris_copy_census_cr_neon(char* dst, const char* src, size_t len,
+                                 int* saw_high, int* amp_any,
+                                 int* ctlws_any, int* cr_any) {
+    const char* p = src;
+    const char* end = src + len;
+    char* q = dst;
+    const uint8x16_t kamp = vdupq_n_u8('&');
+    const uint8x16_t kctl = vdupq_n_u8(0x20);
+    const uint8x16_t kcr = vdupq_n_u8('\r');
+    uint8x16_t acc_h = vdupq_n_u8(0);
+    uint8x16_t acc_a = vdupq_n_u8(0);
+    uint8x16_t acc_w = vdupq_n_u8(0);
+    uint8x16_t acc_c = vdupq_n_u8(0);
+
+    while (end - p >= 32) {
+        uint8x16_t v0 = vld1q_u8((const uint8_t*)p);
+        uint8x16_t v1 = vld1q_u8((const uint8_t*)p + 16);
+        vst1q_u8((uint8_t*)q, v0);
+        vst1q_u8((uint8_t*)q + 16, v1);
+        acc_a = vorrq_u8(acc_a, vceqq_u8(v0, kamp));
+        acc_a = vorrq_u8(acc_a, vceqq_u8(v1, kamp));
+        acc_w = vorrq_u8(acc_w, vcltq_u8(v0, kctl));
+        acc_w = vorrq_u8(acc_w, vcltq_u8(v1, kctl));
+        acc_c = vorrq_u8(acc_c, vceqq_u8(v0, kcr));
+        acc_c = vorrq_u8(acc_c, vceqq_u8(v1, kcr));
+        acc_h = vorrq_u8(acc_h, vshrq_n_u8(v0, 7));
+        acc_h = vorrq_u8(acc_h, vshrq_n_u8(v1, 7));
+        p += 32;
+        q += 32;
+    }
+    *saw_high = vmaxvq_u8(acc_h) != 0;
+    *amp_any = vmaxvq_u8(acc_a) != 0;
+    *ctlws_any = vmaxvq_u8(acc_w) != 0;
+    *cr_any = vmaxvq_u8(acc_c) != 0;
+    while (p < end) {
+        unsigned char ch = (unsigned char)*p;
+        *q = (char)ch;
+        if (ch >= 0x80) *saw_high = 1;
+        if (ch == '&') *amp_any = 1;
+        if (ch < 0x20) {
+            *ctlws_any = 1;
+            if (ch == '\r') *cr_any = 1;
+        }
+        p++;
+        q++;
+    }
+}
+
 #endif /* LEPTRIS_ARCH_ARM && __aarch64__ */
 
 /* Structural span scan (TODO 193 Phase 1). Marker detection is 8

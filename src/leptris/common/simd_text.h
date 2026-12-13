@@ -102,6 +102,15 @@ void leptris_copy_census_scalar(char* dst, const char* src, size_t len,
                                 int* saw_high, int* amp_any,
                                 int* ctlws_any);
 
+/* #2352: copy + census with separate CR detection so pretty-printed
+ * LF-only documents prove CR-free without disabling the pristine carve. */
+void leptris_copy_census_cr(char* dst, const char* src, size_t len,
+                            int* saw_high, int* amp_any, int* ctlws_any,
+                            int* cr_any);
+void leptris_copy_census_cr_scalar(char* dst, const char* src, size_t len,
+                                   int* saw_high, int* amp_any, int* ctlws_any,
+                                   int* cr_any);
+
 /* Copy [src, src+len) to dst while counting c0/c1/c2 occurrences —
  * one fused memory pass (falls back to memcpy + count3 where no
  * SIMD path is compiled). The parser's owns-copy path gets its
@@ -201,6 +210,12 @@ void leptris_copy_census_neon(char* dst, const char* src, size_t len,
                               int* saw_high, int* amp_any, int* ctlws_any);
 void leptris_copy_census_avx2(char* dst, const char* src, size_t len,
                               int* saw_high, int* amp_any, int* ctlws_any);
+void leptris_copy_census_cr_neon(char* dst, const char* src, size_t len,
+                                 int* saw_high, int* amp_any, int* ctlws_any,
+                                 int* cr_any);
+void leptris_copy_census_cr_avx2(char* dst, const char* src, size_t len,
+                                 int* saw_high, int* amp_any, int* ctlws_any,
+                                 int* cr_any);
 size_t leptris_text_scan_events_neon(const char* buf, size_t len,
                                      LeptrisScanEvent* events, size_t max);
 ptrdiff_t leptris_text_scan_run_avx2(const char* s, size_t len, char term,
