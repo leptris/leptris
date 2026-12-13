@@ -37,6 +37,11 @@ LEPTRIS_API int leptris_sax_parse(const char* xml, size_t len,
 
     LeptrisSAXParser* p = leptris_sax_parser_create(handler, user_data);
     if (!p) return -1;
+    /* one_shot == 2: callback-only one-shot (leptris_sax_parse) —
+     * element names use inline frame buffers and attr scratch resets
+     * after start_element when end_prefix_mapping is unused. pull.c
+     * sets one_shot == 1 and retains scratch for parser lifetime. */
+    p->one_shot = 2;
 
     int rc = leptris_sax_parser_feed(p, xml, len, 1);
     int has_error = p->has_error;
@@ -77,6 +82,7 @@ LEPTRIS_API LeptrisSAXParser* leptris_sax_parser_create(LeptrisSAXHandler* handl
     parser->consumed_offset = 0;
     parser->pending_attr_name = NULL;
     parser->streaming = 1;  /* TODO 116 Phase B: streaming is the default. */
+    parser->one_shot = 0;
     parser->start_emitted = 0;
     parser->end_emitted = 0;
 

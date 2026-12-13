@@ -663,3 +663,33 @@ TEST_F(SaxParser, XmlnsDeclarationsDeliveredInEvents) {
     }
     EXPECT_TRUE(saw);
 }
+
+TEST_F(SaxParser, NamespacePrefixMappingSurvivesNestedSelfClosingChild) {
+    /* One-shot scratch reuse must not clobber an enclosing element's
+     * xmlns:* attribute strings before end_prefix_mapping fires at
+     * the outer close tag. */
+    struct PfxLog {
+        std::vector<std::string> events;
+        static void on_start_pfx(void* ud, const char* pfx, const char* uri) {
+            static_cast<PfxLog*>(ud)->events.push_back(
+                std::string("+") + pfx + "=" + uri);
+        }
+        static void on_end_pfx(void* ud, const char* pfx) {
+            static_cast<PfxLog*>(ud)->events.push_back(std::string("-") + pfx);
+        }
+    } plog;
+    LeptrisSAXHandler ph;
+    std::memset(&ph, 0, sizeof(ph));
+    ph.start_prefix_mapping = PfxLog::on_start_pfx;
+    ph.end_prefix_mapping = PfxLog::on_end_pfx;
+
+    const char xml[] =
+        "<outer xmlns:alpha=\"urn:outer\">"
+        "<inner a=\"0123456789\" b=\"abcdefghij\"/>"
+        "<inner2 c=\"zzzzzzzzzz\"/>"
+        "</outer>";
+    ASSERT_EQ(leptris_sax_parse(xml, std::strlen(xml), &ph, &plog), 0);
+    ASSERT_EQ(plog.events.size(), 2u);
+    EXPECT_EQ(plog.events[0], "+alpha=urn:outer");
+    EXPECT_EQ(plog.events[1], "-alpha");
+}
