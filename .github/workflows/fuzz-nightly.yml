@@ -64,6 +64,16 @@ jobs:
             -print_final_stats=1 \
             corpus/ corpus/gen/
 
+      - name: Fuzz parser — page-loop soak lane (2 minutes, #2352 phase 3)
+        env:
+          LEPTRIS_PAGE_LOOP: "1"
+        run: |
+          ./build/fuzz_parse \
+            -max_total_time=120 \
+            -max_len=65536 \
+            -print_final_stats=1 \
+            corpus/ corpus/gen/
+
       - name: Fuzz mutation engine (2 minutes)
         run: |
           ./build/fuzz_mutate \
