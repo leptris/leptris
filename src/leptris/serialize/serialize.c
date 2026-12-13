@@ -1310,19 +1310,24 @@ static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
     return out;
 }
 
-/* Reservation need for a text span: the 5x worst case (&amp; etc.)
- * unless the span is provably escape-free (the huge-clean shape pays
- * a full realloc + copy for the over-reservation otherwise — the
- * serialize_text row's residual vs main after the delegation). The
- * probe is the same vector pass emit_escaped_inline runs anyway. */
-static LEPTRIS_ALWAYS_INLINE size_t ser_text_reserve_need(const char* s,
-                                                          size_t n) {
+/* Single-pass probe + reservation sizing for a text span:
+ * - Short (< ESCAPE_SIMD_RUN): 5*n+1, clean=0 -> 8-byte SWAR emitter.
+ * - Long (>= ESCAPE_SIMD_RUN): ONE vector probe; if escape-free, sets
+ *   *clean=1 and returns n+1 so the caller emits via plain memcpy with
+ *   no second scan and no 5x over-reservation realloc. */
+static LEPTRIS_ALWAYS_INLINE size_t ser_text_probe_need(const char* s,
+                                                        size_t n,
+                                                        int* clean) {
+    *clean = 0;
     if (n < ESCAPE_SIMD_RUN) return 5 * n + 1;
     int saw_lt = 0, saw_gt = 0;
     ptrdiff_t amp = leptris_text_scan_run(s, n, '&', '<', '>',
                                           &saw_lt, &saw_gt);
     ptrdiff_t cr = leptris_text_find(s, n, '\r');
-    if (amp < 0 && !saw_lt && !saw_gt && cr < 0) return n + 1;
+    if (amp < 0 && !saw_lt && !saw_gt && cr < 0) {
+        *clean = 1;
+        return n + 1;
+    }
     return 5 * n + 1;
 }
 
@@ -1395,8 +1400,14 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 size_t tl = tc ? tn->content_len : 0;
                 if (tc && tl) {
                     if (!tn->base.raw) {
-                        SER_RESERVE(ser_text_reserve_need(tc, tl));
-                        out = ser_emit_text_cr_fast(out, tc, tl);
+                        int clean = 0;
+                        SER_RESERVE(ser_text_probe_need(tc, tl, &clean));
+                        if (clean) {
+                            memcpy(out, tc, tl);
+                            out += tl;
+                        } else {
+                            out = ser_emit_text_cr_fast(out, tc, tl);
+                        }
                     } else {
                         SER_RESERVE(tl + 1);
                         memcpy(out, tc, tl);
@@ -1443,8 +1454,10 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 LeptrisTextNode* tn0 = (LeptrisTextNode*)fc;
                 const char* tc0 = ser_text_content_fast(tn0);
                 size_t tl0 = tc0 ? tn0->content_len : 0;
-                SER_RESERVE(2 * (epl + nl) + 6 +
-                            ser_text_reserve_need(tc0, tl0));
+                int clean0 = 0;
+                size_t tneed0 = (tc0 && tl0)
+                    ? ser_text_probe_need(tc0, tl0, &clean0) : 0;
+                SER_RESERVE(2 * (epl + nl) + 6 + tneed0);
                 *out++ = '<';
                 if (epl) {
                     out = ser_copy_short(out, epfx, epl - 1);
@@ -1452,7 +1465,14 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 }
                 out = ser_copy_short(out, name, nl);
                 *out++ = '>';
-                if (tc0 && tl0) out = ser_emit_text_cr_fast(out, tc0, tl0);
+                if (tc0 && tl0) {
+                    if (clean0) {
+                        memcpy(out, tc0, tl0);
+                        out += tl0;
+                    } else {
+                        out = ser_emit_text_cr_fast(out, tc0, tl0);
+                    }
+                }
                 *out++ = '<';
                 *out++ = '/';
                 if (epl) {
@@ -1609,10 +1629,19 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
             LeptrisTextNode* tn = (LeptrisTextNode*)fc;
             const char* tc = ser_text_content_fast(tn);
             size_t tlen = tc ? tn->content_len : 0;
-            SER_RESERVE(5 + epl + nl +
-                        ser_text_reserve_need(tc, tlen));
+            int clean = 0;
+            size_t tneed = (tc && tlen)
+                ? ser_text_probe_need(tc, tlen, &clean) : 0;
+            SER_RESERVE(5 + epl + nl + tneed);
             *out++ = '>';
-            if (tc && tlen) out = ser_emit_text_cr_fast(out, tc, tlen);
+            if (tc && tlen) {
+                if (clean) {
+                    memcpy(out, tc, tlen);
+                    out += tlen;
+                } else {
+                    out = ser_emit_text_cr_fast(out, tc, tlen);
+                }
+            }
             *out++ = '<';
             *out++ = '/';
             if (epl) {
