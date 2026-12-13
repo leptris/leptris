@@ -627,3 +627,32 @@ TEST_F(CensusCopyLane, MultiPageCarveAndCrossPageAttrLinkOver256KB) {
     EXPECT_EQ(n_count, 300u);
     leptris_document_free(d);
 }
+
+TEST(CopyCensusCrKernel, MatchesScalarAcrossOffsetsAndClasses) {
+    /* #2352 phase 2: verify leptris_copy_census_cr agrees with its scalar
+     * oracle across every byte lane (0..96) for CR, LF, tab, '&', and
+     * high-bit bytes. */
+    const unsigned char probes[] = {'\r', '\n', '\t', '&', 0x80, 0xFF, 'a'};
+    for (size_t len : {0u, 1u, 15u, 16u, 31u, 32u, 33u, 63u, 64u, 97u}) {
+        for (unsigned char ch : probes) {
+            for (size_t pos = 0; pos < (len ? len : 1u); pos += (len > 35 ? 7 : 1)) {
+                std::string src(len, 'x');
+                if (len) src[pos] = (char)ch;
+                std::vector<char> dst_d(len + 1, '\0'), dst_s(len + 1, '\0');
+                int dh = -1, da = -1, dw = -1, dc = -1;
+                int sh = -1, sa = -1, sw = -1, sc = -1;
+                leptris_copy_census_cr(dst_d.data(), src.data(), len,
+                                       &dh, &da, &dw, &dc);
+                leptris_copy_census_cr_scalar(dst_s.data(), src.data(), len,
+                                              &sh, &sa, &sw, &sc);
+                ASSERT_EQ(std::string(dst_d.data(), len), src);
+                ASSERT_EQ(std::string(dst_d.data(), len),
+                          std::string(dst_s.data(), len));
+                ASSERT_EQ(dh, sh) << "len=" << len << " ch=" << (int)ch << " pos=" << pos;
+                ASSERT_EQ(da, sa) << "len=" << len << " ch=" << (int)ch << " pos=" << pos;
+                ASSERT_EQ(dw, sw) << "len=" << len << " ch=" << (int)ch << " pos=" << pos;
+                ASSERT_EQ(dc, sc) << "len=" << len << " ch=" << (int)ch << " pos=" << pos;
+            }
+        }
+    }
+}
