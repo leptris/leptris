@@ -1250,55 +1250,18 @@ static LEPTRIS_ALWAYS_INLINE uint64_t ser_has_byte8(uint64_t w, uint64_t rep) {
     return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
 }
 
-static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_fast(char* out,
-                                                      const char* s,
-                                                      size_t n) {
-    const char* p = s;
-    const char* end = s + n;
-    while ((size_t)(end - p) >= 8) {
-        uint64_t w;
-        memcpy(&w, p, 8);
-        uint64_t m = ser_has_byte8(w, 0x2626262626262626ULL) |
-                     ser_has_byte8(w, 0x3C3C3C3C3C3C3C3CULL) |
-                     ser_has_byte8(w, 0x3E3E3E3E3E3E3E3EULL);
-        if (m == 0) {
-            memcpy(out, &w, 8);
-            out += 8;
-            p += 8;
-            continue;
-        }
-        for (int k = 0; k < 8; k++) {
-            char c = p[k];
-            if (!(leptris_escape_table[(unsigned char)c] & 1)) {
-                *out++ = c;
-            } else if (c == '&') {
-                memcpy(out, "&amp;", 5); out += 5;
-            } else if (c == '<') {
-                memcpy(out, "&lt;", 4); out += 4;
-            } else {
-                memcpy(out, "&gt;", 4); out += 4;
-            }
-        }
-        p += 8;
-    }
-    while (p < end) {
-        char c = *p++;
-        if (!(leptris_escape_table[(unsigned char)c] & 1)) {
-            *out++ = c;
-        } else if (c == '&') {
-            memcpy(out, "&amp;", 5); out += 5;
-        } else if (c == '<') {
-            memcpy(out, "&lt;", 4); out += 4;
-        } else {
-            memcpy(out, "&gt;", 4); out += 4;
-        }
-    }
-    return out;
-}
-
+/* Text emission for the compact fast path. Contract = serialize_text_
+ * internal: & < > escaped, literal \r escaped as &#13;, every other
+ * byte raw. Long spans (>= ESCAPE_SIMD_RUN) delegate to
+ * emit_escaped_inline — its vector probe + single memcpy beats
+ * byte-wise SWAR ~3.4x at multi-KB sizes (the serialize_text matrix
+ * row measured 192 -> 647 us before this delegation). Below the
+ * threshold the 8-byte SWAR loop wins (no per-span probe setup on the
+ * 2-20 byte runs that dominate mixed documents). */
 static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
                                                          const char* s,
                                                          size_t n) {
+    if (n >= ESCAPE_SIMD_RUN) return emit_escaped_inline(out, s, n, 0);
     const char* p = s;
     const char* end = s + n;
     while ((size_t)(end - p) >= 8) {
@@ -1345,6 +1308,22 @@ static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
         }
     }
     return out;
+}
+
+/* Reservation need for a text span: the 5x worst case (&amp; etc.)
+ * unless the span is provably escape-free (the huge-clean shape pays
+ * a full realloc + copy for the over-reservation otherwise — the
+ * serialize_text row's residual vs main after the delegation). The
+ * probe is the same vector pass emit_escaped_inline runs anyway. */
+static LEPTRIS_ALWAYS_INLINE size_t ser_text_reserve_need(const char* s,
+                                                          size_t n) {
+    if (n < ESCAPE_SIMD_RUN) return 5 * n + 1;
+    int saw_lt = 0, saw_gt = 0;
+    ptrdiff_t amp = leptris_text_scan_run(s, n, '&', '<', '>',
+                                          &saw_lt, &saw_gt);
+    ptrdiff_t cr = leptris_text_find(s, n, '\r');
+    if (amp < 0 && !saw_lt && !saw_gt && cr < 0) return n + 1;
+    return 5 * n + 1;
 }
 
 static LEPTRIS_ALWAYS_INLINE const char* ser_text_content_fast(
@@ -1416,8 +1395,8 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 size_t tl = tc ? tn->content_len : 0;
                 if (tc && tl) {
                     if (!tn->base.raw) {
-                        SER_RESERVE(5 * tl + 1);
-                        out = ser_emit_text_fast(out, tc, tl);
+                        SER_RESERVE(ser_text_reserve_need(tc, tl));
+                        out = ser_emit_text_cr_fast(out, tc, tl);
                     } else {
                         SER_RESERVE(tl + 1);
                         memcpy(out, tc, tl);
@@ -1464,7 +1443,8 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 LeptrisTextNode* tn0 = (LeptrisTextNode*)fc;
                 const char* tc0 = ser_text_content_fast(tn0);
                 size_t tl0 = tc0 ? tn0->content_len : 0;
-                SER_RESERVE(2 * (epl + nl) + 6 * tl0 + 6);
+                SER_RESERVE(2 * (epl + nl) + 6 +
+                            ser_text_reserve_need(tc0, tl0));
                 *out++ = '<';
                 if (epl) {
                     out = ser_copy_short(out, epfx, epl - 1);
@@ -1629,7 +1609,8 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
             LeptrisTextNode* tn = (LeptrisTextNode*)fc;
             const char* tc = ser_text_content_fast(tn);
             size_t tlen = tc ? tn->content_len : 0;
-            SER_RESERVE(2 + epl + nl + 6 * tlen + 3);
+            SER_RESERVE(5 + epl + nl +
+                        ser_text_reserve_need(tc, tlen));
             *out++ = '>';
             if (tc && tlen) out = ser_emit_text_cr_fast(out, tc, tlen);
             *out++ = '<';
