@@ -20,9 +20,9 @@ struct leptris_memory_pool;
  * edges (#450, #168) plus the detached-owner backpointer (#519). */
 typedef struct leptris_entity_ref_node {
     LeptrisNode base;                   /* MUST be first */
+    int32_t parent_off;                 /* +8: unified across all 6 tree-node kinds */
+    int32_t next_sibling_off;           /* +12: unified across all 6 tree-node kinds */
     char* name;                         /* Entity name ("foo" in &foo;) */
-    int32_t next_sibling_off;           /* 0 = NULL (compact int32) */
-    int32_t parent_off;                 /* Byte offset to parent element */
     struct leptris_document* owner_doc; /* Owning document when detached */
 } LeptrisEntityRefNode;
 

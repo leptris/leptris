@@ -28,6 +28,7 @@
 #include "cdata.h"
 #include "comment.h"
 #include "pi.h"
+#include "entity_ref.h"
 
 namespace {
 
@@ -205,6 +206,25 @@ TEST(HeaderHygiene, NonElementNodeSiblingRoundTrip) {
     LeptrisPINode* pi = (LeptrisPINode*)buf;
     leptris_pi_set_next_sibling(pi, sibling);
     EXPECT_EQ(leptris_pi_next_sibling(pi), sibling);
+}
+
+TEST(HeaderHygiene, TreeEdgeOffsetsUnified) {
+    /* #2352 phase 1: parent_off (+8) and next_sibling_off (+12) sit
+     * at the same offsets in every child-bearing node kind, so edge
+     * walks and wires need no type dispatch. Any struct reshuffle
+     * that moves an edge breaks this pin. */
+    EXPECT_EQ(offsetof(struct leptris_element, parent_off), 8u);
+    EXPECT_EQ(offsetof(struct leptris_element, next_sibling_off), 12u);
+    EXPECT_EQ(offsetof(LeptrisTextNode, parent_off), 8u);
+    EXPECT_EQ(offsetof(LeptrisTextNode, next_sibling_off), 12u);
+    EXPECT_EQ(offsetof(LeptrisCommentNode, parent_off), 8u);
+    EXPECT_EQ(offsetof(LeptrisCommentNode, next_sibling_off), 12u);
+    EXPECT_EQ(offsetof(LeptrisCDATANode, parent_off), 8u);
+    EXPECT_EQ(offsetof(LeptrisCDATANode, next_sibling_off), 12u);
+    EXPECT_EQ(offsetof(LeptrisPINode, parent_off), 8u);
+    EXPECT_EQ(offsetof(LeptrisPINode, next_sibling_off), 12u);
+    EXPECT_EQ(offsetof(LeptrisEntityRefNode, parent_off), 8u);
+    EXPECT_EQ(offsetof(LeptrisEntityRefNode, next_sibling_off), 12u);
 }
 
 // FFI Helper API (TODO 138): document_encoding, attribute index

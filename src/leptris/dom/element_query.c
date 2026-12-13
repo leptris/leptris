@@ -721,16 +721,7 @@ LEPTRIS_API LeptrisElement leptris_element_child(LeptrisElement elem, size_t ind
             }
             i++;
         }
-        /* Type-dispatched raw hop (edges.h tables, #450): text nodes
-         * interleave with elements and carry next_sibling_off at a
-         * different struct offset — a single-offset cast here reads
-         * garbage (the segfault this comment replaced). */
-        size_t ti = leptris_edge_idx((unsigned)cur->type);
-        if (ti >= 6) { cur = NULL; continue; }
-        const int32_t* f =
-            (const int32_t*)((char*)cur + leptris_edge_sib_off[ti]);
-        cur = (LeptrisNode*)leptris_compact_int32_decode_inline(
-            (void*)cur, *f, f);
+        cur = leptris_node_next_sibling_inline(cur);
     }
     return NULL;
 }

@@ -48,17 +48,10 @@
  * LP64 struct keeps its 40 bytes (padding absorbs it). */
 typedef struct leptris_text_node {
     LeptrisNode base;                   /* MUST be first */
+    int32_t parent_off;               /* +8: unified across all 6 tree-node kinds */
+    int32_t next_sibling_off;         /* +12: unified across all 6 tree-node kinds */
     int32_t content_off;              /* Self-relative offset to NUL-terminated content (0=NULL, EMPTY=static "") */
     uint32_t content_len;             /* Byte length (excl. NUL); 4 GB cap */
-    /* (#450) int32 sibling edge — was cp16 (±256 KB). Text nodes
-     * link to ELEMENT siblings across the parse-time element↔text
-     * block gap, which scales with document size and regularly
-     * exceeds cp16's range on large documents; the raw store
-     * truncated and walks decoded into stale arena memory. int32
-     * absorbs the struct's existing padding: sizeof is unchanged.
-     * 0 = NULL. */
-    int32_t next_sibling_off;
-    int32_t parent_off;               /* Byte offset to parent element (0=NULL) */
     int32_t owner_doc_off;            /* Byte offset to owning document (0=unstamped; #1320) */
 } LeptrisTextNode;
 

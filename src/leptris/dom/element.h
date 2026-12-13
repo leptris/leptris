@@ -518,61 +518,21 @@ struct leptris_ns_cache {
 };
 
 struct leptris_element {
-    /* Compact base node (12 bytes) - MUST be first for casting. */
+    /* Compact base node (8 bytes) - MUST be first for casting. */
     LeptrisNode base;
 
-    /* Packed header + counts + name_hash (7 bytes, fills the 8-byte
-     * tail of base's alignment slot). The name_hash is a 16-bit FNV-1a
-     * of the element's local name, computed at parse time. Used by
-     * XPath child-axis lookups and close-tag comparison to reject
-     * non-matching names via 2-byte hash compare before strcmp.
-     * Phase 2a of TODO 90 + TODO 159 fast-child-lookup. */
-    uint16_t name_hash;               /* 2 bytes — FNV-1a of local name */
-    uint8_t attr_count;                /* 1 byte */
-    /* Local-name byte length, 0xFF = name longer than 254 bytes
-     * (callers fall back to strlen). Kills the per-element
-     * strlen in the serializer (8% of text-heavy serialize) and the
-     * close-tag comparison in the parser. */
-    uint8_t name_len;                  /* 1 byte */
-
-    /* Namespace side cache — self-relative int32 offset (#1285
-     * slice 3a, the attrs' round-19 pattern): 0 = no namespace
-     * activity (the dominant case, one NULL-check decode); compact
-     * encode + overflow-table fallback for >2GB spans. #2279: a
-     * document-side map was measured here and cost the attr-heavy
-     * parity row +12.8% (one hash insert per attributed element) —
-     * the 4-byte slot stays; the cut is 44 -> 36, not 32. */
-    int32_t ns_cache_off;
-
-    /* Tree edges (20 bytes of int32 offsets; last_child_off is GONE —
-     * append operations walk the child list or use the parser-local
-     * cache during parse). */
+    /* Unified tree edges at +8/+12 across all six child-bearing node types. */
     int32_t parent_off;
-    int32_t first_child_off;
     int32_t next_sibling_off;
 
-    /* Attribute list head. */
+    int32_t first_child_off;
     int32_t first_attribute_off;
-
-    /* (#1124) source offsets moved to the document-owned journal
-     * (leptris_elem_pos_record/_lookup, elem_pos.c) — cold
-     * diagnostics-only data was costing hot-path cache lines.
-     * 0-means-unknown semantics preserved (absent = 0). */
-
-    /* Element name — self-relative int32 byte offset to the
-     * NUL-terminated name string (pool copy, dp block carve, or
-     * mut-block slot): 0 = no name; >2GB deltas spill to the
-     * overflow table. The same encoding as the tree edges above;
-     * replacing the 8-byte pointer with it took the struct
-     * 48 -> 40 bytes (#1285). Reads/writes go through
-     * elem_name()/elem_set_name(). */
     int32_t name_off;
+    int32_t ns_cache_off;
 
-    /* #2279 node-layout cut: `child_count` moved to base.aux (the
-     * uint16 slot that was alignment padding — elem_child_count());
-     * the element side-flags moved to base.eflags. The CompactHeader
-     * went with them (page_offset was write-only, never read; flags
-     * carried the side-flags above). */
+    uint16_t name_hash;               /* 2 bytes — FNV-1a of local name */
+    uint8_t attr_count;                /* 1 byte */
+    uint8_t name_len;                  /* 1 byte; 0xFF = >=255, fall back to strlen */
 };
 
 /* Element-name accessors (#1285): the name string is reached via a
