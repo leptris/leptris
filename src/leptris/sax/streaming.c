@@ -44,6 +44,8 @@
 #include "sax_internal.h"
 #include "../common/string_view.h"
 #include "../common/entities.h"
+#include "../common/simd_text.h"
+#include "../common/port.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -155,28 +157,37 @@ static void sxs_carry_reset(LeptrisSAXParser* p) { p->carry_len = 0; }
  * nested attr-carrying elements pushed usage across a growth boundary
  * mid-element. Blocks here are allocated once and never moved, so
  * handed-out pointers stay valid for the parser's lifetime. */
-static const char* sxs_scratch_append(LeptrisSAXParser* p,
-                                      const char* src, size_t n) {
+static LEPTRIS_NOINLINE const char* sxs_scratch_grow(LeptrisSAXParser* p,
+                                                     const char* src,
+                                                     size_t n) {
     SaxScratchBlock* b = p->scratch_tail;
-    if (!b || b->len + n + 1 > b->cap) {
-        size_t cap = b ? b->cap * 2 : 256;
-        while (cap < n + 1) cap *= 2;
-        SaxScratchBlock* nb =
-            (SaxScratchBlock*)malloc(sizeof(SaxScratchBlock) + cap);
-        if (!nb) return NULL;
-        nb->next = NULL;
-        nb->cap = cap;
-        nb->len = 0;
-        if (b) b->next = nb;
-        else p->scratch = nb;
-        p->scratch_tail = nb;
-        b = nb;
+    size_t cap = b ? b->cap * 2 : 4096;
+    while (cap < n + 1) cap *= 2;
+    SaxScratchBlock* nb =
+        (SaxScratchBlock*)malloc(sizeof(SaxScratchBlock) + cap);
+    if (!nb) return NULL;
+    nb->next = NULL;
+    nb->cap = cap;
+    nb->len = n + 1;
+    if (b) b->next = nb;
+    else p->scratch = nb;
+    p->scratch_tail = nb;
+    if (n) memcpy(nb->data, src, n);
+    nb->data[n] = '\0';
+    return nb->data;
+}
+
+static LEPTRIS_ALWAYS_INLINE const char* sxs_scratch_append(
+    LeptrisSAXParser* p, const char* src, size_t n) {
+    SaxScratchBlock* b = p->scratch_tail;
+    if (b && b->len + n + 1 <= b->cap) {
+        char* out = b->data + b->len;
+        if (n) memcpy(out, src, n);
+        out[n] = '\0';
+        b->len += n + 1;
+        return out;
     }
-    if (n) memcpy(b->data + b->len, src, n);
-    b->data[b->len + n] = '\0';
-    const char* result = b->data + b->len;
-    b->len += n + 1;
-    return result;
+    return sxs_scratch_grow(p, src, n);
 }
 
 /* Materialize the current carry as a NUL-terminated scratch string.
@@ -361,7 +372,10 @@ static void sxs_emit_characters(LeptrisSAXParser* p, const char* text, size_t le
 }
 
 static void sxs_emit_prefix_mappings(LeptrisSAXParser* p, SaxElementFrame* f, int is_start) {
-    if (!f->attrs || !p->handler) return;
+    if (!f->attrs || !p->handler || f->attr_count == 0) return;
+    if (is_start ? !p->handler->start_prefix_mapping
+                 : !p->handler->end_prefix_mapping)
+        return;
     for (size_t i = 0; i < f->attr_count * 2; i += 2) {
         const char* an = f->attrs[i];
         const char* av = f->attrs[i + 1];
@@ -624,7 +638,8 @@ static int sxs_step_elem_open_name(LeptrisSAXParser* p, int is_final) {
         }
         const char* nb = p->pos;
         while (p->pos < p->end && sxs_is_name_char(*p->pos)) p->pos++;
-        if (sxs_elem_push_oneshot(p, nb, (size_t)(p->pos - nb)) < 0) {
+        if ((p->one_shot == 2 ? sxs_elem_push(p, nb, (size_t)(p->pos - nb))
+                              : sxs_elem_push_oneshot(p, nb, (size_t)(p->pos - nb))) < 0) {
             return SAX_STEP_ERR;
         }
         p->column += (int)(p->pos - nb);
@@ -686,6 +701,201 @@ static int sxs_step_elem_open_name(LeptrisSAXParser* p, int is_final) {
  * ============================================================================ */
 
 static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
+    if (p->one_shot && is_final) {
+        const char* pos = p->pos;
+        const char* const end = p->end;
+        const int track_pos = !(p->skip_flags & LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS);
+        const int dup_on = !(p->skip_flags & LEPTRIS_PARSE_SKIP_DUP_DETECTION);
+        int line = p->line;
+        int col = p->column;
+        SaxElementFrame* f = sxs_elem_top(p);
+        size_t nl_lens[SAX_ATTRS_INLINE / 2];
+
+        for (;;) {
+            while (pos < end && sxs_is_ws(*pos)) {
+                if (track_pos) {
+                    if (*pos == '\n') { line++; col = 1; }
+                    else col++;
+                }
+                pos++;
+            }
+            if (pos >= end) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "Unterminated opening tag");
+                return SAX_STEP_ERR;
+            }
+            char c = *pos;
+            if (c == '>') {
+                p->pos = pos + 1;
+                p->line = line;
+                p->column = col;
+                if (f) {
+                    sxs_emit_prefix_mappings(p, f, 1);
+                    sxs_emit_start_element(p, f);
+                    if (p->one_shot == 2 &&
+                        (!p->handler || !p->handler->end_prefix_mapping) &&
+                        p->scratch && p->scratch == p->scratch_tail) {
+                        p->scratch->len = 0;
+                    }
+                }
+                p->state = SAX_ST_ELEM_CONTENT;
+                return SAX_STEP_OK;
+            }
+            if (c == '/') {
+                if (pos + 1 < end && pos[1] == '>') {
+                    p->pos = pos + 2;
+                    p->line = line;
+                    p->column = col;
+                    if (f) {
+                        sxs_emit_prefix_mappings(p, f, 1);
+                        sxs_emit_start_element(p, f);
+                        sxs_emit_end_element(p, f);
+                        sxs_emit_prefix_mappings(p, f, 0);
+                    }
+                    sxs_elem_pop(p);
+                    if (p->one_shot == 2 &&
+                        (!p->handler || !p->handler->end_prefix_mapping) &&
+                        p->scratch && p->scratch == p->scratch_tail) {
+                        p->scratch->len = 0;
+                    }
+                    p->state = (p->elem_depth == 0)
+                        ? SAX_ST_TOPLEVEL : SAX_ST_ELEM_CONTENT;
+                    return SAX_STEP_OK;
+                }
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, pos + 1 >= end
+                    ? "Unterminated opening tag" : "Expected attribute name");
+                return SAX_STEP_ERR;
+            }
+            if (!sxs_is_name_start(c)) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "Expected attribute name");
+                return SAX_STEP_ERR;
+            }
+            int attr_line = line;
+            int attr_col = col;
+            const char* nb = pos++;
+            while (pos < end && sxs_is_name_char(*pos)) pos++;
+            size_t nlen = (size_t)(pos - nb);
+            if (track_pos) col += (int)nlen;
+
+            while (pos < end && sxs_is_ws(*pos)) {
+                if (track_pos) {
+                    if (*pos == '\n') { line++; col = 1; }
+                    else col++;
+                }
+                pos++;
+            }
+            if (pos >= end || *pos != '=') {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "Expected '=' after attribute name");
+                return SAX_STEP_ERR;
+            }
+            pos++; /* '=' does not advance column (matches sxs_step_attr_eq) */
+
+            while (pos < end && sxs_is_ws(*pos)) {
+                if (track_pos) {
+                    if (*pos == '\n') { line++; col = 1; }
+                    else col++;
+                }
+                pos++;
+            }
+            if (pos >= end) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "Expected attribute value");
+                return SAX_STEP_ERR;
+            }
+            char quote = *pos;
+            if (!sxs_is_quote(quote)) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "Expected quote for attribute value");
+                return SAX_STEP_ERR;
+            }
+            if (track_pos) col++;
+            pos++;
+
+            const char* vb = pos;
+            int has_amp = 0;
+            if (track_pos) {
+                while (pos < end && *pos != quote) {
+                    char vc = *pos;
+                    if (vc == '&') has_amp = 1;
+                    if (vc == '\n') { line++; col = 1; }
+                    else col++;
+                    pos++;
+                }
+            } else {
+                while (pos < end && *pos != quote) {
+                    if (*pos == '&') has_amp = 1;
+                    pos++;
+                }
+            }
+            if (pos >= end) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "Unterminated attribute value");
+                return SAX_STEP_ERR;
+            }
+            size_t vlen = (size_t)(pos - vb);
+            if (track_pos) col++;
+            pos++;
+
+            const char* nm = sxs_scratch_append(p, nb, nlen);
+            if (!nm) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "out of memory");
+                return SAX_STEP_ERR;
+            }
+            const char* val;
+            if (has_amp) {
+                LeptrisStringView sv = leptris_sv_from_ptr(vb, vlen);
+                char* decoded = leptris_decode_entities_view(&sv, NULL);
+                if (decoded) {
+                    val = sxs_scratch_append(p, decoded, strlen(decoded));
+                    free(decoded);
+                } else {
+                    val = sxs_scratch_append(p, vb, vlen);
+                }
+            } else {
+                val = sxs_scratch_append(p, vb, vlen);
+            }
+            if (!val) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "out of memory");
+                return SAX_STEP_ERR;
+            }
+
+            if (dup_on && f) {
+                size_t cnt = f->attr_count;
+                char** attrs = f->attrs;
+                char first = nb[0];
+                char last = nb[nlen - 1];
+                for (size_t i = 0; i < cnt; i++) {
+                    const char* existing = attrs[i * 2];
+                    if (existing[0] != first) continue;
+                    if (i < SAX_ATTRS_INLINE / 2) {
+                        if (nl_lens[i] != nlen) continue;
+                        if (existing[nlen - 1] != last) continue;
+                        if (nlen > 2 && memcmp(existing + 1, nb + 1, nlen - 2) != 0)
+                            continue;
+                    } else if (strcmp(existing, nm) != 0) {
+                        continue;
+                    }
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "Attribute %s redefined", nm);
+                    if (p->handler && p->handler->error)
+                        p->handler->error(p->user_data, msg, attr_line, attr_col);
+                    break;
+                }
+            }
+            if (f && f->attr_count < SAX_ATTRS_INLINE / 2)
+                nl_lens[f->attr_count] = nlen;
+            if (sxs_elem_add_attr(p, nm, val) < 0) {
+                p->pos = pos; p->line = line; p->column = col;
+                sxs_set_error(p, "out of memory");
+                return SAX_STEP_ERR;
+            }
+        }
+    }
     /* Skip whitespace. */
     while (p->pos < p->end && sxs_is_ws(*p->pos)) {
         sxs_pos_putc(p, *p->pos);
@@ -982,6 +1192,140 @@ static int sxs_step_attr_value(LeptrisSAXParser* p, int is_final) {
  * ============================================================================ */
 
 static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
+    if (p->one_shot && is_final) {
+        const char* pos = p->pos;
+        const char* const end = p->end;
+        const int track_pos = !(p->skip_flags & LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS);
+        for (;;) {
+            if (pos >= end) {
+                p->pos = pos;
+                sxs_set_error(p, "Unterminated element");
+                return SAX_STEP_ERR;
+            }
+            if (*pos != '<') {
+                const char* start = pos;
+                /* Short-span inline scan before dispatched SIMD (saves
+                 * indirect-call + vector setup on 2-16 B pretty-ws runs). */
+                const char* lim = (size_t)(end - pos) < 24 ? end : pos + 24;
+                const char* q = pos;
+                int hit_lt = 0;
+                while (q < lim) {
+                    char ch = *q;
+                    if (ch == '<') { hit_lt = 1; break; }
+                    if (ch == '&') {
+                        p->pos = pos;
+                        p->state = SAX_ST_TEXT;
+                        return SAX_STEP_OK;
+                    }
+                    q++;
+                }
+                if (hit_lt) {
+                    pos = q;
+                } else if (q >= end) {
+                    pos = end;
+                } else {
+                    int saw_amp = 0, saw_nul = 0;
+                    ptrdiff_t lt_off = leptris_text_scan_run(
+                        q, (size_t)(end - q), '<', '&', '\0',
+                        &saw_amp, &saw_nul);
+                    if (saw_amp || p->carry_len != 0) {
+                        p->pos = pos;
+                        p->state = SAX_ST_TEXT;
+                        return SAX_STEP_OK;
+                    }
+                    pos = (lt_off >= 0) ? (q + lt_off) : end;
+                }
+                if (p->carry_len != 0) {
+                    p->pos = start;
+                    p->state = SAX_ST_TEXT;
+                    return SAX_STEP_OK;
+                }
+                size_t tlen = (size_t)(pos - start);
+                if (tlen > 0 && p->handler && p->handler->characters) {
+                    p->handler->characters(p->user_data, start, tlen);
+                }
+                if (pos >= end) {
+                    p->pos = pos;
+                    sxs_set_error(p, "Unterminated element");
+                    return SAX_STEP_ERR;
+                }
+                continue;
+            }
+            if (end - pos < 2) {
+                p->pos = pos;
+                sxs_set_error(p, "Unterminated element");
+                return SAX_STEP_ERR;
+            }
+            char kind = pos[1];
+            if (kind == '/') {
+                SaxElementFrame* f = sxs_elem_top(p);
+                if (f && (size_t)(end - pos) >= 3 + f->name_len &&
+                    pos[2 + f->name_len] == '>' &&
+                    memcmp(pos + 2, f->name, f->name_len) == 0) {
+                    pos += 3 + f->name_len;
+                    if (track_pos) p->column += (int)f->name_len;
+                    sxs_emit_end_element(p, f);
+                    sxs_emit_prefix_mappings(p, f, 0);
+                    sxs_elem_pop(p);
+                    if (p->elem_depth == 0) {
+                        p->pos = pos;
+                        p->state = SAX_ST_TOPLEVEL;
+                        return SAX_STEP_OK;
+                    }
+                    continue;
+                }
+                p->pos = pos + 2;
+                p->state = SAX_ST_CLOSING_TAG;
+                sxs_carry_reset(p);
+                return SAX_STEP_OK;
+            }
+            if (sxs_is_name_start(kind)) {
+                if (track_pos) p->column++;
+                const char* nb = pos + 1;
+                const char* q = nb + 1;
+                while (q < end && sxs_is_name_char(*q)) q++;
+                size_t nlen = (size_t)(q - nb);
+                if ((p->one_shot == 2 ? sxs_elem_push(p, nb, nlen)
+                                      : sxs_elem_push_oneshot(p, nb, nlen)) < 0) {
+                    p->pos = q;
+                    return SAX_STEP_ERR;
+                }
+                if (track_pos) p->column += (int)nlen;
+                if (q < end) {
+                    if (*q == '>') {
+                        SaxElementFrame* nf = sxs_elem_top(p);
+                        if (nf) sxs_emit_start_element(p, nf);
+                        pos = q + 1;
+                        continue;
+                    }
+                    if (*q == '/' && q + 1 < end && q[1] == '>') {
+                        SaxElementFrame* nf = sxs_elem_top(p);
+                        if (nf) {
+                            sxs_emit_start_element(p, nf);
+                            sxs_emit_end_element(p, nf);
+                        }
+                        sxs_elem_pop(p);
+                        pos = q + 2;
+                        if (p->elem_depth == 0) {
+                            p->pos = pos;
+                            p->state = SAX_ST_TOPLEVEL;
+                            return SAX_STEP_OK;
+                        }
+                        continue;
+                    }
+                }
+                p->pos = q;
+                int rc = sxs_step_attr_list(p, 1);
+                if (rc != SAX_STEP_OK || p->state != SAX_ST_ELEM_CONTENT)
+                    return rc;
+                pos = p->pos;
+                continue;
+            }
+            /* '!', '?', or malformed '<': fall through to general handler. */
+            p->pos = pos;
+            break;
+        }
+    }
     if (p->pos >= p->end) {
         return is_final ? (sxs_set_error(p, "Unterminated element"), SAX_STEP_ERR)
                         : SAX_STEP_NEED_MORE;
@@ -1076,21 +1420,19 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
 
 static int sxs_step_text(LeptrisSAXParser* p, int is_final) {
     const char* start = p->pos;
-    /* memchr finds the span end at libc speeds; the loop form costs
-     * a load+compare+branch per byte. Position accounting is
-     * unaffected — this state never updates line/column per text
-     * byte (tag states own the counters). */
-    {
-        const char* lt = (const char*)memchr(p->pos, '<',
-                                             (size_t)(p->end - p->pos));
-        p->pos = lt ? lt : p->end;
-    }
+    int saw_amp = 0, saw_nul = 0;
+    ptrdiff_t lt_off = leptris_text_scan_run(
+        p->pos, (size_t)(p->end - p->pos), '<', '&', '\0',
+        &saw_amp, &saw_nul);
+    p->pos = (lt_off >= 0) ? (p->pos + lt_off) : p->end;
     size_t len = (size_t)(p->pos - start);
 
-    if (p->carry_len == 0 && (len == 0 || !memchr(start, '&', len))) {
-        /* Fast path: no pending reference and none in this span —
-         * zero-copy emit, exactly the pre-expansion behavior. */
-        if (len > 0) sxs_emit_characters(p, start, len);
+    if (p->carry_len == 0 && !saw_amp) {
+        /* Fast path: one-pass SIMD scan proved no '&' before '<' —
+         * deliver directly without sxs_emit_characters's redundant memchr. */
+        if (len > 0 && p->handler && p->handler->characters) {
+            p->handler->characters(p->user_data, start, len);
+        }
     } else {
         /* Entity references must not be split across chunk
          * boundaries. Accumulate into carry, deliver only up to the
@@ -1528,6 +1870,20 @@ int leptris_sax_streaming_feed(LeptrisSAXParser* p,
                               int is_final) {
     /* Emit start_document on the very first chunk. */
     sxs_emit_start_document(p);
+
+    /* One-shot final feed with no prior buffered bytes: scan the caller's
+     * buffer directly without copying into input_buf. */
+    if (p->one_shot && is_final && p->input_len == 0 && p->carry_len == 0) {
+        p->pos = xml;
+        p->end = xml + len;
+        int rc = sxs_dispatch(p, 1);
+        if (rc == 0 && p->state == SAX_ST_TOPLEVEL &&
+            p->elem_depth == 0 && p->pos >= p->end && !p->end_emitted) {
+            sxs_emit_end_document(p);
+            p->state = SAX_ST_DONE;
+        }
+        return rc;
+    }
 
     /* If the previous step stashed partial bytes in carry because
      * there weren't enough to disambiguate (TOPLEVEL needs up to 9

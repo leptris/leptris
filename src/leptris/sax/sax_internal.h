@@ -34,7 +34,7 @@ typedef struct SaxScratchBlock {
 
 /* One element frame on the explicit nesting stack (TODO 116). */
 #define SAX_NAME_INLINE 48u   /* names <= 47 bytes: no allocation */
-#define SAX_ATTRS_INLINE 12u  /* up to 6 attributes inline */
+#define SAX_ATTRS_INLINE 36u  /* up to 17 attributes + NULL inline */
 
 typedef struct SaxElementFrame {
     /* Name storage: inline for the common short-name case (round 14:
