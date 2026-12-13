@@ -112,6 +112,57 @@ std::string shape_str(const char* xml, bool lane) {
 
 } // namespace
 
+TEST(PageLoopParity, FixturesByteIdentical) {
+    /* #2352 phase 2: the env-gated page loop must produce the exact
+     * classic tree on every parity fixture — serialize bytes AND
+     * node-shape walks (attr_count is invisible to the serializer). */
+    static const char* const fixtures[] = {
+        "<a><b/><c/></a>",
+        "<r>\n  <a x='1'>text</a>\n  <b/>\n</r>\n",
+        "<users><user id=\"1\"><name>User 1</name></user>"
+        "<user id=\"2\"><name>User 2</name></user></users>\n",
+        "<r><p:child xmlns:p='urn:t' p:a='1'>v</p:child></r>",
+        "<r><!-- c --><![CDATA[raw<>]]><?pi d?>t</r>",
+        "<r>a&amp;b<c>&lt;x&gt;</c></r>",
+        "<r>\n</r>\n",
+        "<deep><l1><l2><l3><l4>bottom</l4></l3></l2></l1></deep>",
+        "<r attr='v'/>",
+        "<r><self a=\"1\"/><plain>t</plain><tail>x</tail></r>",
+        "<ns xmlns='urn:def'><child>in default</child></ns>",
+        "<r><e><e><e><e>t</e></e></e></e></r>",
+    };
+    for (const char* xml : fixtures) {
+        unset_env("LEPTRIS_PAGE_LOOP");
+        std::string classic = parse_str(xml, false);
+        std::string classic_shape = shape_str(xml, false);
+        set_env("LEPTRIS_PAGE_LOOP", "1");
+        std::string paged = parse_str(xml, true);
+        std::string paged_shape = shape_str(xml, true);
+        unset_env("LEPTRIS_PAGE_LOOP");
+        ASSERT_EQ(classic, paged) << xml;
+        ASSERT_EQ(classic_shape, paged_shape) << xml;
+    }
+}
+
+TEST(PageLoopParity, MalformedInputsMatchClassicVerdicts) {
+    /* The bail-out contract: every non-handled construct defers to
+     * classic, so strict verdicts must match exactly. */
+    static const char* const malformed[] = {
+        "<r>&amp;</r>",
+        "<r>",
+        "<r></wrong>",
+        "<a><b></a>",
+    };
+    for (const char* xml : malformed) {
+        unset_env("LEPTRIS_PAGE_LOOP");
+        std::string classic = parse_str(xml, false);
+        set_env("LEPTRIS_PAGE_LOOP", "1");
+        std::string paged = parse_str(xml, true);
+        unset_env("LEPTRIS_PAGE_LOOP");
+        ASSERT_EQ(classic, paged) << xml;
+    }
+}
+
 TEST(InterleavedParity, FixturesByteIdentical) {
     for (const char* f : kFixtures) {
         std::string classic = parse_str(f, false);

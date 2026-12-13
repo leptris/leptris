@@ -301,6 +301,39 @@ jobs:
           LEPTRIS_IL_MIN: "0"
         run: ctest --test-dir build --output-on-failure --build-config Release --parallel 4
 
+  test-page-loop-lane:
+    # #2352 phase 3 soak leg: the env-gated page loop is invisible to the
+    # default suite (only runs under LEPTRIS_PAGE_LOOP=1). This job forces
+    # the gate so any lane divergence — tree shape, diagnostics, bail-out
+    # correctness — fails CI before the default flip.
+    name: Test suite with page-loop lane forced
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libutf8proc-dev
+
+      - name: Configure
+        run: |
+          cmake -B build -S . -G Ninja \
+            -DBUILD_TESTING=ON \
+            -DLEPTRIS_BUILD_CLI=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLEPTRIS_ENABLE_ICONV=OFF
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Run tests (LEPTRIS_PAGE_LOOP=1)
+        env:
+          LEPTRIS_PAGE_LOOP: "1"
+        run: ctest --test-dir build --output-on-failure --build-config Release --parallel 4
+
   test-amalgamated:
     name: Amalgamated build (single TU)
     runs-on: ubuntu-latest

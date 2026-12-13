@@ -133,6 +133,8 @@ typedef struct {
     /* Per-kind bump-page cursors inside the non-compacting arena (#2352). */
     struct leptris_element* elem_cursor;
     struct leptris_element* elem_end;
+    struct leptris_element* raw_elem_cursor;
+    struct leptris_element* raw_elem_end;
     size_t elem_page_cap;
     size_t elem_count;
     struct leptris_attribute* attr_cursor;
@@ -2248,6 +2250,563 @@ static int dp_utf8_valid(const char* s, size_t len);
 static struct leptris_document* dp_fail_invalid_utf8(const char* s,
                                                      size_t len);
 
+static int dp_page_loop_enabled(void);
+
+/* ============================================================================
+ * #2352 Phase 2 — Register-promoted page loop (behind LEPTRIS_PAGE_LOOP=1).
+ *
+ * Runs while depth > 0 inside an arena < 0x70000000 on strict non-RECOVER
+ * owned-scratch parses. Keeps pos/end/buf/doc/cur_parent/cur_last/depth and
+ * per-kind page cursors in local scalar variables (never address-taken),
+ * eliminates memset on element pages, uses direct intra-arena int32 edge
+ * offsets, 64-bit SWAR '<' scanning for both ws and content text, leaf
+ * element fusion (<name>text</name>), and inline single-attribute tags.
+ *
+ * Returns:
+ *   0 — closed back to depth == 0 or reached end; caller checks p->pos/depth.
+ *   1 — cold construct at p->pos (no scratch bytes mutated for it); caller
+ *       processes that single token in classic and may re-enter.
+ * ============================================================================ */
+static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt(char* s, char* end) {
+    char* p = s;
+    for (int iter = 0; iter < 8; iter++) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        uint64_t x = w ^ 0x3C3C3C3C3C3C3C3CULL;
+        uint64_t m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+        if (m) {
+            if (LEPTRIS_HOST_BIG_ENDIAN) m = LEPTRIS_BSWAP64(m);
+            char* hit = p + (LEPTRIS_CTZ64(m) >> 3);
+            return hit < end ? hit : end;
+        }
+        p += 8;
+        if (DP_UNLIKELY(p >= end)) return end;
+    }
+    int a = 0, c = 0;
+    ptrdiff_t off = leptris_text_scan_run_pristine(
+        p, (size_t)(end - p), '<', &a, &c);
+    return off >= 0 ? p + off : end;
+}
+
+static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt_guarded(char* s, char* end,
+                                                         int* saw_special) {
+    char* p = s;
+    for (int iter = 0; iter < 8; iter++) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        uint64_t x1 = w ^ 0x3C3C3C3C3C3C3C3CULL; /* '<' */
+        uint64_t x2 = w ^ 0x2626262626262626ULL; /* '&' */
+        uint64_t x3 = w ^ 0x0D0D0D0D0D0D0D0DULL; /* '\r' */
+        uint64_t m = (((x1 - 0x0101010101010101ULL) & ~x1) |
+                      ((x2 - 0x0101010101010101ULL) & ~x2) |
+                      ((x3 - 0x0101010101010101ULL) & ~x3)) &
+                     0x8080808080808080ULL;
+        if (m) {
+            if (LEPTRIS_HOST_BIG_ENDIAN) m = LEPTRIS_BSWAP64(m);
+            char* hit = p + (LEPTRIS_CTZ64(m) >> 3);
+            if (hit >= end) return end;
+            if (*hit != '<') *saw_special = 1;
+            return hit;
+        }
+        p += 8;
+        if (DP_UNLIKELY(p >= end)) return end;
+    }
+    *saw_special = 1;
+    return p;
+}
+
+static LEPTRIS_ALWAYS_INLINE int dp_pl_name_eq(const char* a, const char* b,
+                                               size_t len) {
+    if (len <= 8) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        uint64_t mask = (len == 8) ? ~(uint64_t)0
+                                   : (~(uint64_t)0 << (64 - len * 8));
+#else
+        uint64_t mask = (len == 8) ? ~(uint64_t)0 : ((1ull << (len * 8)) - 1);
+#endif
+        uint64_t wa, wb;
+        memcpy(&wa, a, 8);
+        memcpy(&wb, b, 8);
+        return ((wa ^ wb) & mask) == 0;
+    }
+    if (len <= 16) {
+        size_t hi = len - 8;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        uint64_t hmask = (hi == 8) ? ~(uint64_t)0
+                                   : (~(uint64_t)0 << (64 - hi * 8));
+#else
+        uint64_t hmask = (hi == 8) ? ~(uint64_t)0 : ((1ull << (hi * 8)) - 1);
+#endif
+        uint64_t a0, a1, b0, b1;
+        memcpy(&a0, a, 8);
+        memcpy(&a1, a + 8, 8);
+        memcpy(&b0, b, 8);
+        memcpy(&b1, b + 8, 8);
+        return a0 == b0 && ((a1 ^ b1) & hmask) == 0;
+    }
+    return memcmp(a, b, len) == 0;
+}
+
+static LEPTRIS_ALWAYS_INLINE void dp_pl_init_text(
+    LeptrisTextNode* LEPTRIS_RESTRICT tn,
+    LeptrisElement LEPTRIS_RESTRICT parent,
+    const char* content, size_t clen, uint32_t line_off,
+    struct leptris_document* doc) {
+    tn->base.type = LEPTRIS_NODE_TYPE_TEXT;
+    tn->base.frozen = 1;
+    tn->base.raw = 0;
+    tn->base.eflags = 0;
+    tn->base.aux = 0;
+    tn->base.line = line_off;
+    tn->parent_off = (int32_t)((char*)parent - (char*)tn);
+    tn->next_sibling_off = 0;
+    tn->content_off = (int32_t)(content - (char*)tn);
+    tn->content_len = (uint32_t)clen;
+    tn->owner_doc_off = (int32_t)((char*)doc - (char*)tn);
+}
+
+static LEPTRIS_ALWAYS_INLINE void dp_pl_init_elem(
+    struct leptris_element* LEPTRIS_RESTRICT elem,
+    LeptrisElement LEPTRIS_RESTRICT parent,
+    const char* name_start, size_t name_len, uint32_t line_off) {
+    elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
+    elem->base.frozen = 1;
+    elem->base.raw = 0;
+    elem->base.eflags = 0;
+    elem->base.aux = 0;
+    elem->base.line = line_off;
+    elem->parent_off = (int32_t)((char*)parent - (char*)elem);
+    elem->next_sibling_off = 0;
+    elem->first_child_off = 0;
+    elem->first_attribute_off = 0;
+    elem->name_off = (int32_t)(name_start - (char*)elem);
+    elem->ns_cache_off = 0;
+    elem->name_hash = 0;
+    elem->attr_count = 0;
+    elem->name_len = (name_len > 254) ? 0xFF : (uint8_t)name_len;
+}
+
+static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
+    DParser* p, LeptrisArena* arena, int doc_no_amp, int doc_no_cr,
+    int ho_pos_record, int ho_max_depth) {
+    char* pos = p->pos;
+    char* const end = p->end;
+    char* const buf = p->buf;
+    struct leptris_document* const doc = p->doc;
+    const unsigned char* const ct = leptris_chartype_table;
+
+    struct leptris_element* elem_cur = p->raw_elem_cursor;
+    struct leptris_element* elem_end = p->raw_elem_end;
+    LeptrisTextNode* text_cur = p->text_cursor;
+    LeptrisTextNode* text_end = p->text_end;
+    struct leptris_attribute* attr_cur = p->attr_cursor;
+    struct leptris_attribute* attr_end = p->attr_end;
+    struct leptris_ns_cache* nsc_cur = p->nsc_cursor;
+    struct leptris_ns_cache* nsc_end = p->nsc_end;
+    struct leptris_raw_attr* raw_cur = p->raw_cursor;
+    struct leptris_raw_attr* raw_end = p->raw_end;
+
+    size_t elem_count = p->elem_count;
+    size_t attr_count = p->attr_count;
+
+    LeptrisElement* const open_stack = p->open_stack;
+    LeptrisNode** const last_stack = p->last_child_stack;
+    int* const pos_stack = p->pos_slot_stack;
+    int depth = p->depth;
+    LeptrisElement cur_parent = open_stack[depth - 1];
+    LeptrisNode* cur_last = last_stack[depth - 1];
+    const int fast_text = doc_no_amp && doc_no_cr;
+    int rc = 0;
+
+    while (pos < end) {
+        if (*pos != '<') {
+            char* text_start = pos;
+            char* lt;
+            if (fast_text) {
+                lt = dp_pl_find_lt(pos, end);
+            } else {
+                int spec = 0;
+                lt = dp_pl_find_lt_guarded(pos, end, &spec);
+                if (DP_UNLIKELY(spec)) { rc = 1; goto sync_exit; }
+            }
+            size_t tlen = (size_t)(lt - text_start);
+            if (DP_LIKELY(tlen > 0)) {
+                LeptrisTextNode* tn = text_cur;
+                if (DP_UNLIKELY(tn >= text_end)) {
+                    size_t cap = p->text_page_cap;
+                    p->text_page_cap = DP_TEXT_PAGE_CAP;
+                    tn = (LeptrisTextNode*)leptris_arena_alloc(
+                        arena, cap * sizeof(LeptrisTextNode));
+                    if (DP_UNLIKELY(!tn)) { rc = 1; goto sync_exit; }
+                    text_end = tn + cap;
+                }
+                text_cur = tn + 1;
+                dp_pl_init_text(tn, cur_parent, text_start, tlen,
+                                (uint32_t)(text_start - buf) + 1u, doc);
+                if (cur_last) {
+                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
+                        (int32_t)((char*)tn - (char*)cur_last);
+                } else {
+                    cur_parent->first_child_off =
+                        (int32_t)((char*)tn - (char*)cur_parent);
+                }
+                cur_last = (LeptrisNode*)tn;
+            }
+            pos = lt;
+            continue;
+        }
+
+        if (DP_UNLIKELY(end - pos < 2)) { rc = 1; goto sync_exit; }
+        char next = pos[1];
+
+        if (next == '/') {
+            LeptrisElement open = cur_parent;
+            uint8_t olen8 = open->name_len;
+            if (DP_UNLIKELY(olen8 == 0xFF)) { rc = 1; goto sync_exit; }
+            if (DP_UNLIKELY(open->ns_cache_off != 0)) {
+                struct leptris_ns_cache* nc = elem_get_ns_cache_doc(open, doc);
+                if (nc && nc->prefix != NULL) { rc = 1; goto sync_exit; }
+                if (nc && nc->declarations != NULL) { rc = 1; goto sync_exit; }
+            }
+            int32_t noff = open->name_off;
+            if (DP_UNLIKELY(noff == 0 ||
+                            noff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H)) {
+                rc = 1;
+                goto sync_exit;
+            }
+            size_t olen = (size_t)olen8;
+            const char* oname = (const char*)open + (ptrdiff_t)noff;
+            if (DP_UNLIKELY(pos + 2 + olen >= end ||
+                            pos[2 + olen] != '>' ||
+                            !dp_pl_name_eq(oname, pos + 2, olen))) {
+                rc = 1;
+                goto sync_exit;
+            }
+            *pos = '\0';
+            pos += 3 + olen;
+            if (ho_pos_record) {
+                dp_pos_close_at(doc, pos_stack[depth - 1],
+                                (uint32_t)(pos - buf));
+            }
+            depth--;
+            last_stack[depth] = NULL;
+            if (DP_UNLIKELY(depth == 0)) { rc = 0; goto sync_exit; }
+            cur_parent = open_stack[depth - 1];
+            cur_last = last_stack[depth - 1];
+            continue;
+        }
+
+        if (DP_LIKELY(ct[(unsigned char)next] & (CT_NAME_START | CT_UTF8))) {
+            char* tag_lt = pos;
+            char* name_start = pos + 1;
+            unsigned delim;
+            char* name_end = dp_scan_name_end(name_start, &delim);
+            size_t name_len = (size_t)(name_end - name_start);
+            size_t pfx_len = 0;
+            if (DP_UNLIKELY(dp_qname_split(name_start, name_len, &pfx_len, 1))) {
+                rc = 1;
+                goto sync_exit;
+            }
+
+            if (DP_LIKELY(delim & CT_ATTR_GT)) {
+                if (DP_UNLIKELY(depth >= ho_max_depth)) { rc = 1; goto sync_exit; }
+                struct leptris_element* elem = elem_cur;
+                if (DP_UNLIKELY(elem >= elem_end)) {
+                    size_t cap = p->elem_page_cap;
+                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    elem = (struct leptris_element*)leptris_arena_alloc(
+                        arena, cap * sizeof(struct leptris_element));
+                    if (DP_UNLIKELY(!elem)) { rc = 1; goto sync_exit; }
+                    elem_end = elem + cap;
+                }
+                elem_cur = elem + 1;
+                elem_count++;
+
+                char* after_gt = name_end + 1;
+                uint32_t ste = (uint32_t)(after_gt - buf);
+                *tag_lt = '\0';
+                *name_end = '\0';
+
+                dp_pl_init_elem(elem, cur_parent, name_start, name_len,
+                                (uint32_t)(tag_lt - buf) + 1u);
+                if (cur_last) {
+                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
+                        (int32_t)((char*)elem - (char*)cur_last);
+                } else {
+                    cur_parent->first_child_off =
+                        (int32_t)((char*)elem - (char*)cur_parent);
+                }
+                cur_last = (LeptrisNode*)elem;
+                cur_parent->base.aux++;
+
+                if (fast_text && after_gt < end) {
+                    if (*after_gt != '<') {
+                        char* lt = dp_pl_find_lt(after_gt, end);
+                        LeptrisTextNode* tn = text_cur;
+                        if (DP_UNLIKELY(tn >= text_end)) {
+                            size_t cap = p->text_page_cap;
+                            p->text_page_cap = DP_TEXT_PAGE_CAP;
+                            tn = (LeptrisTextNode*)leptris_arena_alloc(
+                                arena, cap * sizeof(LeptrisTextNode));
+                            if (DP_UNLIKELY(!tn)) {
+                                last_stack[depth - 1] = cur_last;
+                                open_stack[depth] = elem;
+                                if (ho_pos_record)
+                                    pos_stack[depth] = dp_pos_record(doc, elem, ste, 0u);
+                                cur_parent = elem;
+                                cur_last = NULL;
+                                depth++;
+                                pos = after_gt;
+                                rc = 1;
+                                goto sync_exit;
+                            }
+                            text_end = tn + cap;
+                        }
+                        text_cur = tn + 1;
+                        dp_pl_init_text(tn, elem, after_gt,
+                                        (size_t)(lt - after_gt),
+                                        (uint32_t)(after_gt - buf) + 1u, doc);
+                        elem->first_child_off =
+                            (int32_t)((char*)tn - (char*)elem);
+
+                        if (DP_LIKELY(lt < end && lt[1] == '/' &&
+                                      (size_t)(end - lt) >= name_len + 3 &&
+                                      lt[2 + name_len] == '>' &&
+                                      dp_pl_name_eq(name_start, lt + 2,
+                                                    name_len))) {
+                            *lt = '\0';
+                            pos = lt + 3 + name_len;
+                            if (ho_pos_record)
+                                dp_pos_record(doc, elem, ste,
+                                              (uint32_t)(pos - buf));
+                            continue;
+                        }
+                        /* Container followed by leading text/whitespace:
+                         * push elem with tn already wired, resume at lt. */
+                        last_stack[depth - 1] = cur_last;
+                        open_stack[depth] = elem;
+                        if (ho_pos_record)
+                            pos_stack[depth] = dp_pos_record(doc, elem, ste, 0u);
+                        cur_parent = elem;
+                        cur_last = (LeptrisNode*)tn;
+                        depth++;
+                        pos = lt;
+                        continue;
+                    }
+                    if (after_gt + 2 + name_len < end &&
+                        after_gt[1] == '/' &&
+                        after_gt[2 + name_len] == '>' &&
+                        dp_pl_name_eq(name_start, after_gt + 2, name_len)) {
+                        *after_gt = '\0';
+                        pos = after_gt + 3 + name_len;
+                        if (ho_pos_record)
+                            dp_pos_record(doc, elem, ste, (uint32_t)(pos - buf));
+                        continue;
+                    }
+                }
+
+                last_stack[depth - 1] = cur_last;
+                open_stack[depth] = elem;
+                if (ho_pos_record)
+                    pos_stack[depth] = dp_pos_record(doc, elem, ste, 0u);
+                cur_parent = elem;
+                cur_last = NULL;
+                depth++;
+                pos = after_gt;
+                continue;
+            }
+
+            if (delim & CT_ATTR_SLASH) {
+                if (DP_UNLIKELY(name_end[1] != '>')) { rc = 1; goto sync_exit; }
+                struct leptris_element* elem = elem_cur;
+                if (DP_UNLIKELY(elem >= elem_end)) {
+                    size_t cap = p->elem_page_cap;
+                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    elem = (struct leptris_element*)leptris_arena_alloc(
+                        arena, cap * sizeof(struct leptris_element));
+                    if (DP_UNLIKELY(!elem)) { rc = 1; goto sync_exit; }
+                    elem_end = elem + cap;
+                }
+                elem_cur = elem + 1;
+                elem_count++;
+
+                *tag_lt = '\0';
+                *name_end = '\0';
+                dp_pl_init_elem(elem, cur_parent, name_start, name_len,
+                                (uint32_t)(tag_lt - buf) + 1u);
+                if (cur_last) {
+                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
+                        (int32_t)((char*)elem - (char*)cur_last);
+                } else {
+                    cur_parent->first_child_off =
+                        (int32_t)((char*)elem - (char*)cur_parent);
+                }
+                cur_last = (LeptrisNode*)elem;
+                cur_parent->base.aux++;
+                pos = name_end + 2;
+                if (ho_pos_record) {
+                    uint32_t ste = (uint32_t)(pos - buf);
+                    dp_pos_record(doc, elem, ste, ste);
+                }
+                continue;
+            }
+
+            /* Inline single clean attribute fast path (<user id="123">). */
+            if (DP_LIKELY(delim & CT_WS)) {
+                char* a0 = name_end + 1;
+                while (*a0 == ' ') a0++;
+                unsigned ak = ct[(unsigned char)*a0];
+                if (DP_UNLIKELY(!(ak & (CT_NAME_START | CT_UTF8)))) {
+                    rc = 1;
+                    goto sync_exit;
+                }
+                char* s = a0;
+                for (;;) {
+                    if (DP_UNLIKELY(*s == ':')) { rc = 1; goto sync_exit; }
+                    s++;
+                    ak = ct[(unsigned char)*s];
+                    if (!(ak & DP_CT_NAME_CHAR)) break;
+                }
+                if (DP_UNLIKELY(!(ak & CT_ATTR_EQ))) { rc = 1; goto sync_exit; }
+                size_t anlen = (size_t)(s - a0);
+                if (DP_UNLIKELY(anlen >= 5 && a0[0] == 'x' && a0[1] == 'm' &&
+                                a0[2] == 'l' && a0[3] == 'n' && a0[4] == 's')) {
+                    rc = 1;
+                    goto sync_exit;
+                }
+                char q = s[1];
+                if (DP_UNLIKELY(q != '"' && q != '\'')) {
+                    rc = 1;
+                    goto sync_exit;
+                }
+                const unsigned char* vtab =
+                    (q == '"') ? dp_val_stop_dq : dp_val_stop_sq;
+                char* v0 = s + 2;
+                char* v = v0;
+                while (!vtab[(unsigned char)*v]) v++;
+                if (DP_UNLIKELY(vtab[(unsigned char)*v] != 1 || v[1] != '>')) {
+                    rc = 1;
+                    goto sync_exit;
+                }
+                if (DP_UNLIKELY(depth >= ho_max_depth)) { rc = 1; goto sync_exit; }
+
+                /* Ensure all four arena slots before mutating any scratch byte. */
+                if (DP_UNLIKELY(elem_cur >= elem_end)) {
+                    size_t cap = p->elem_page_cap;
+                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    struct leptris_element* blk =
+                        (struct leptris_element*)leptris_arena_alloc(
+                            arena, cap * sizeof(struct leptris_element));
+                    if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
+                    elem_cur = blk;
+                    elem_end = blk + cap;
+                }
+                if (DP_UNLIKELY(attr_cur >= attr_end)) {
+                    size_t cap = p->attr_page_cap;
+                    p->attr_page_cap = DP_ATTR_PAGE_CAP;
+                    struct leptris_attribute* blk =
+                        (struct leptris_attribute*)leptris_arena_alloc(
+                            arena, cap * sizeof(struct leptris_attribute));
+                    if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
+                    attr_cur = blk;
+                    attr_end = blk + cap;
+                }
+                if (DP_UNLIKELY(nsc_cur >= nsc_end)) {
+                    struct leptris_ns_cache* blk =
+                        (struct leptris_ns_cache*)leptris_arena_alloc(
+                            arena, 64 * sizeof(struct leptris_ns_cache));
+                    if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
+                    nsc_cur = blk;
+                    nsc_end = blk + 64;
+                }
+                if (DP_UNLIKELY(raw_cur >= raw_end)) {
+                    struct leptris_raw_attr* blk =
+                        (struct leptris_raw_attr*)leptris_arena_alloc(
+                            arena, 128 * sizeof(struct leptris_raw_attr));
+                    if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
+                    raw_cur = blk;
+                    raw_end = blk + 128;
+                }
+
+                struct leptris_element* elem = elem_cur++;
+                struct leptris_attribute* attr = attr_cur++;
+                struct leptris_ns_cache* nc = nsc_cur++;
+                struct leptris_raw_attr* ra = raw_cur++;
+                elem_count++;
+                attr_count++;
+
+                *tag_lt = '\0';
+                *name_end = '\0';
+                *s = '\0';
+                *v = '\0';
+
+                attr->name_view.data = a0;
+                attr->name_view.length = anlen;
+                attr->value.heap.data = v0;
+                attr->value.heap.length = (size_t)(v - v0);
+                attr->ns_cache_off = 0;
+                attr->next_cp = 0;
+                attr->name_hash = 0;
+
+                ra->qname = a0;
+                ra->value = v0;
+                ra->next = NULL;
+
+                memset(nc, 0, sizeof(*nc));
+                nc->raw_attrs = ra;
+
+                dp_pl_init_elem(elem, cur_parent, name_start, name_len,
+                                (uint32_t)(tag_lt - buf) + 1u);
+                elem->first_attribute_off = (int32_t)((char*)attr - (char*)elem);
+                elem->ns_cache_off = (int32_t)((char*)nc - (char*)elem);
+                elem->attr_count = 1;
+
+                if (cur_last) {
+                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
+                        (int32_t)((char*)elem - (char*)cur_last);
+                } else {
+                    cur_parent->first_child_off =
+                        (int32_t)((char*)elem - (char*)cur_parent);
+                }
+                cur_last = (LeptrisNode*)elem;
+                cur_parent->base.aux++;
+
+                pos = v + 2;
+                last_stack[depth - 1] = cur_last;
+                open_stack[depth] = elem;
+                if (ho_pos_record)
+                    pos_stack[depth] = dp_pos_record(
+                        doc, elem, (uint32_t)(pos - buf), 0u);
+                cur_parent = elem;
+                cur_last = NULL;
+                depth++;
+                continue;
+            }
+        }
+
+        rc = 1;
+        goto sync_exit;
+    }
+
+sync_exit:
+    if (depth > 0) last_stack[depth - 1] = cur_last;
+    p->pos = pos;
+    p->depth = depth;
+    p->raw_elem_cursor = elem_cur;
+    p->raw_elem_end = elem_end;
+    p->text_cursor = text_cur;
+    p->text_end = text_end;
+    p->attr_cursor = attr_cur;
+    p->attr_end = attr_end;
+    p->nsc_cursor = nsc_cur;
+    p->nsc_end = nsc_end;
+    p->raw_cursor = raw_cur;
+    p->raw_end = raw_end;
+    p->elem_count = elem_count;
+    p->attr_count = attr_count;
+    return rc;
+}
+
 static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, size_t len,
                                                       unsigned skip_flags,
                                                      int owns_buffer,
@@ -2336,6 +2895,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
      * content-run probe (dp_text_probe32) only has to guard CR — the
      * '&' half of the dispatched kernel's work is dead on this class. */
     int doc_no_amp = (amp_count_in == 0);
+    int doc_no_cr = (valws_count_in == 0);
     /* Track D A3d: the pristine copy exists so doc->xml_buffer stays
      * byte-identical to the input — the lazy line table (#223)
      * counts '\n' against it, and dp_nul may clobber a newline that
@@ -2414,17 +2974,9 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         return NULL;
     }
     if (census_in_copy) {
-        /* #2132 bounded lane: the mandatory scratch copy IS the
-         * census — one memory pass instead of the standalone
-         * count3_high walk the entry used to pay. The encoding gate
-         * rides the verdict (same contract as the entry gate: a
-         * declared non-UTF-8 encoding is exempt — leptris-ruby#514 —
-         * and RECOVER keeps the #1660 best-effort contract by
-         * skipping the fatal check entirely). #2293: the reject is
-         * no longer silent — it names the malformed sequence and its
-         * byte exactly as the entry gate does. */
-        leptris_copy_census(scratch, buf, len, &census_saw_high,
-                            &census_amp, &census_valws);
+        int census_cr = 0;
+        leptris_copy_census_cr(scratch, buf, len, &census_saw_high,
+                               &census_amp, &census_valws, &census_cr);
         if (!recover && !dp_declares_non_utf8(buf, len) &&
             census_saw_high && !dp_utf8_valid(buf, len)) {
             leptris_pool_destroy(pool);
@@ -2433,6 +2985,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         has_copy_sources = (census_amp != 0 || census_valws != 0);
         pristine_text = (census_amp == 0 && census_valws == 0);
         doc_no_amp = (census_amp == 0);
+        doc_no_cr = (census_cr == 0);
         can_skip_pristine = (census_valws == 0);
     } else {
         memcpy(scratch, buf, len);
@@ -2527,6 +3080,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.had_declaration = 0;
     p.elem_cursor = NULL;
     p.elem_end = NULL;
+    p.raw_elem_cursor = NULL;
+    p.raw_elem_end = NULL;
     p.elem_page_cap = elem_page_cap;
     p.elem_count = 0;
     p.attr_cursor = NULL;
@@ -2592,9 +3147,20 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     const int ho_max_depth =
         g_leptris_max_depth > 0 ? g_leptris_max_depth : DP_MAX_DEPTH;
     const int ho_probe_slack = p.probe_slack;
+    const int ho_page_loop = dp_page_loop_enabled() &&
+        !ho_recover && !ho_drop_ws_text && !ho_keep_entity_refs &&
+        ho_line_offsets_ok && ho_probe_slack &&
+        arena->size < 0x70000000u;
 #define P_LINE_OFFSETS_OK line_offsets_ok
     (void)ho_drop_ws_text; (void)ho_keep_entity_refs; (void)ho_recover;
     while (p.pos < p.end) {
+        if (ho_page_loop && p.depth > 0) {
+            if (dp_page_loop(&p, arena, doc_no_amp, doc_no_cr,
+                             ho_pos_record, ho_max_depth) == 0) {
+                if (p.pos >= p.end) break;
+                continue;
+            }
+        }
         /* Top-level whitespace: a TEXT child of the document node —
          * chained like prolog comments/PIs so /node() counts it and
          * identity transforms copy it (#580 chain completion,
@@ -2778,7 +3344,6 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 has_cr |= saw_cr2;
                 lt = (n_off >= 0) ? (char*)(nq + n_off) : NULL;
             }
-        text_done:
             p.pos = lt ? lt : p.end;
             size_t tlen = p.pos - text_start;
 
@@ -4527,6 +5092,7 @@ void leptris_il_run_free(IlCtx* c, char* scratch) {
 static struct {
     int interleaved;
     size_t min_len;
+    int page_loop;
 } dp_env_memo;
 
 static leptris_mutex_t g_dp_env_lock = LEPTRIS_MUTEX_INIT;
@@ -4567,6 +5133,10 @@ static void dp_env_memo_init(void) {
         else min_len = 0;   /* explicit 0 disables */
     }
     dp_env_memo.min_len = min_len;
+    /* #2352 phase 2 (LEPTRIS_PAGE_LOOP=1, default OFF — soak lane):
+     * register-promoted page loop over the phase-1 per-kind bump pages. */
+    const char* ploop = getenv("LEPTRIS_PAGE_LOOP");
+    dp_env_memo.page_loop = ploop && ploop[0] == '1';
 }
 
 /* Slow path: first parse after process start (or after a reset).
@@ -4579,6 +5149,11 @@ static void dp_env_memo_ensure(void) {
         dp_env_ready_store(1);
     }
     LEPTRIS_MUTEX_UNLOCK(&g_dp_env_lock);
+}
+
+static LEPTRIS_ALWAYS_INLINE int dp_page_loop_enabled(void) {
+    if (!dp_env_ready_load()) dp_env_memo_ensure();
+    return dp_env_memo.page_loop;
 }
 
 /* #2132: cheap IL-eligibility probe mirroring dp_il_try's env gate.

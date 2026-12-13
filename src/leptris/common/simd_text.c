@@ -138,6 +138,26 @@ void leptris_copy_census_scalar(char* dst, const char* src, size_t len,
     *ctlws_any = w;
 }
 
+void leptris_copy_census_cr_scalar(char* dst, const char* src, size_t len,
+                                   int* saw_high, int* amp_any,
+                                   int* ctlws_any, int* cr_any) {
+    int h = 0, a = 0, w = 0, cr = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        dst[i] = (char)ch;
+        if (ch >= 0x80) h = 1;
+        if (ch == '&') a = 1;
+        if (ch < 0x20) {
+            w = 1;
+            if (ch == '\r') cr = 1;
+        }
+    }
+    *saw_high = h;
+    *amp_any = a;
+    *ctlws_any = w;
+    *cr_any = cr;
+}
+
 /* ---- Dispatch ---------------------------------------------------------- */
 
 /* Resolved pointer — initialized on first use (thread-safe enough:
@@ -154,6 +174,8 @@ static void (*g_copy3_fn)(char*, const char*, size_t, char, char, char,
                           size_t*, size_t*, size_t*) = NULL;
 static void (*g_copy_census_fn)(char*, const char*, size_t,
                                 int*, int*, int*) = NULL;
+static void (*g_copy_census_cr_fn)(char*, const char*, size_t,
+                                   int*, int*, int*, int*) = NULL;
 static int (*g_utf8_fn)(const char*, size_t) = NULL;
 static ptrdiff_t (*g_scan_run_fn)(const char*, size_t, char, char, char,
                                   int*, int*) = NULL;
@@ -237,6 +259,7 @@ static void dispatch_init(void) {
         g_count_fn = leptris_text_count_char_avx2;
         g_count3_high_fn = leptris_text_count3_high_avx2;
         g_copy_census_fn = leptris_copy_census_avx2;
+        g_copy_census_cr_fn = leptris_copy_census_cr_avx2;
         g_scan_run_fn = leptris_text_scan_run_avx2;
         g_pristine_fn = leptris_text_scan_run_pristine_avx2;
         g_utf8_fn = leptris_utf8_valid_avx2;
@@ -252,6 +275,7 @@ static void dispatch_init(void) {
         g_count3_high_fn = leptris_text_count3_high_neon;
         g_copy3_fn = leptris_copy_count3_neon;
         g_copy_census_fn = leptris_copy_census_neon;
+        g_copy_census_cr_fn = leptris_copy_census_cr_neon;
         g_scan_run_fn = leptris_text_scan_run_neon;
         g_pristine_fn = leptris_text_scan_run_pristine_neon;
         g_utf8_fn = leptris_utf8_valid_neon;
@@ -264,6 +288,7 @@ static void dispatch_init(void) {
     g_count_fn = count_scalar;
     g_count3_high_fn = count3_high_scalar;
     g_copy_census_fn = leptris_copy_census_scalar;
+    g_copy_census_cr_fn = leptris_copy_census_cr_scalar;
     g_scan_run_fn = scan_run_scalar;
     g_pristine_fn = pristine_scalar;
     g_utf8_fn = leptris_utf8_valid_scalar;
@@ -372,6 +397,14 @@ void leptris_copy_census(char* dst, const char* src, size_t len,
     if (!g_copy_census_fn) dispatch_init();
     if (!g_copy_census_fn) g_copy_census_fn = leptris_copy_census_scalar;
     g_copy_census_fn(dst, src, len, saw_high, amp_any, ctlws_any);
+}
+
+void leptris_copy_census_cr(char* dst, const char* src, size_t len,
+                            int* saw_high, int* amp_any, int* ctlws_any,
+                            int* cr_any) {
+    if (!g_copy_census_cr_fn) dispatch_init();
+    if (!g_copy_census_cr_fn) g_copy_census_cr_fn = leptris_copy_census_cr_scalar;
+    g_copy_census_cr_fn(dst, src, len, saw_high, amp_any, ctlws_any, cr_any);
 }
 
 ptrdiff_t leptris_text_scan_run(const char* s, size_t len, char term,
