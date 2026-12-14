@@ -421,6 +421,20 @@ LEPTRIS_API const char* leptris_xpath_result_node_value(
     return NULL;
 }
 
+LEPTRIS_API LeptrisElement leptris_xpath_result_node_owner(
+    LeptrisXPathResult result, size_t index) {
+    void* node = xp_result_node(result, index);
+    if (!node) return NULL;
+    int tag = (int)XPATH_NODE_TYPE(node);
+    if (tag == LEPTRIS_NODE_ATTRIBUTE) {
+        return ((LeptrisAttributeNode*)node)->owner;
+    }
+    if (tag == LEPTRIS_NODE_NAMESPACE) {
+        return ((LeptrisNamespaceNode*)node)->owner;
+    }
+    return NULL;
+}
+
 LEPTRIS_API int leptris_xpath_result_boolean(LeptrisXPathResult result) {
     if (!result) return 0;
 

@@ -3806,6 +3806,21 @@ LEPTRIS_API const char* leptris_xpath_result_node_value(
     LeptrisXPathResult result, size_t index);
 
 /**
+ * Get the owning element of a synthetic attribute or namespace node
+ * in a nodeset result
+ *
+ * @param result XPath result (NODESET type)
+ * @param index Node index (0-based)
+ * @return Owning element handle for attribute and namespace nodes;
+ *         NULL for element/text/comment/other nodes or out-of-range index
+ *
+ * Memory: Handle is document-owned and remains valid until
+ *         leptris_document_free() (outlives the XPath result). Do not free.
+ */
+LEPTRIS_API LeptrisElement leptris_xpath_result_node_owner(
+    LeptrisXPathResult result, size_t index);
+
+/**
  * Get boolean value (for BOOLEAN results or type conversion)
  *
  * @param result XPath result

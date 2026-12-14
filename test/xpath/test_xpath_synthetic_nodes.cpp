@@ -133,4 +133,74 @@ TEST(XPathSyntheticNodes, ContextFormsOnAttributeNode) {
     leptris_document_free(doc);
 }
 
+/* leptris_xpath_result_node_owner: the owner element of a synthetic
+ * attribute/namespace node, for consumers that must resolve a
+ * prefix against the owner's in-scope declarations (moxml#679: a
+ * result-set attribute answers its namespace through the owner). */
+TEST(XPathSyntheticNodes, ResultNodeOwnerAnswersOwnerElement) {
+    churn_heap();
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = parse(kXml, &st);
+    ASSERT_NE(doc, nullptr);
+
+    /* The element from //child — the expected owner of its attrs. */
+    LeptrisXPathResult er = leptris_xpath_eval(doc, nullptr, "//child");
+    ASSERT_NE(er, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(er), 1u);
+    LeptrisElement child = leptris_xpath_result_get(er, 0);
+    ASSERT_NE(child, nullptr);
+
+    LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, "//child/@p:k");
+    ASSERT_NE(r, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(r), 1u);
+    EXPECT_EQ(leptris_xpath_result_node_owner(r, 0), child);
+    leptris_xpath_result_free(r);
+
+    /* Exact moxml#679 expression (relative from root, wildcard @*). */
+    LeptrisElement doc_root = leptris_document_root(doc);
+    LeptrisXPathResult mr = leptris_xpath_eval(
+        doc, doc_root, "*[local-name()='child']/@*[local-name()='k']");
+    ASSERT_NE(mr, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(mr), 1u);
+    EXPECT_STREQ(leptris_xpath_result_node_name(mr, 0), "p:k");
+    EXPECT_EQ(leptris_xpath_result_node_owner(mr, 0), child);
+    leptris_xpath_result_free(mr);
+
+    /* Namespace nodes: the owner is the element whose scope the
+     * node reports (p is declared on root, per the standing model
+     * above). */
+    LeptrisXPathResult nr = leptris_xpath_eval(doc, nullptr, "//child/namespace::p");
+    ASSERT_NE(nr, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(nr), 1u);
+    LeptrisXPathResult rr = leptris_xpath_eval(doc, nullptr, "//root");
+    ASSERT_NE(rr, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(rr), 1u);
+    LeptrisElement root = leptris_xpath_result_get(rr, 0);
+    EXPECT_EQ(leptris_xpath_result_node_owner(nr, 0), root);
+    leptris_xpath_result_free(nr);
+    leptris_xpath_result_free(rr);
+
+    /* Element and text entries carry no owner face. */
+    LeptrisXPathResult tr = leptris_xpath_eval(doc, nullptr, "//child/text()");
+    ASSERT_NE(tr, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(tr), 1u);
+    EXPECT_EQ(leptris_xpath_result_node_owner(tr, 0), nullptr);
+    leptris_xpath_result_free(tr);
+    EXPECT_EQ(leptris_xpath_result_node_owner(er, 0), nullptr);
+    leptris_xpath_result_free(er);
+
+    /* Out-of-range and non-nodeset results answer NULL, like the
+     * other per-node reads. */
+    LeptrisXPathResult a = leptris_xpath_eval(doc, nullptr, "//child/@plain");
+    ASSERT_NE(a, nullptr);
+    EXPECT_EQ(leptris_xpath_result_node_owner(a, 99), nullptr);
+    leptris_xpath_result_free(a);
+    LeptrisXPathResult s = leptris_xpath_eval(doc, nullptr, "count(//child)");
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(leptris_xpath_result_node_owner(s, 0), nullptr);
+    leptris_xpath_result_free(s);
+
+    leptris_document_free(doc);
+}
+
 } // namespace
