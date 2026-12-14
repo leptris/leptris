@@ -2,9 +2,14 @@
 
 ## [1.9.470] - 2026-12-14
 
+The #2352 flat-page contract wave plus the DOM walk cut: every published scoreboard row — DOM parse, serialize, mutation, SAX, XSLT, HTML — now measures ahead of or at parity with pugixml, libxml2, libxslt, and nokogiri (the refreshed evidence is live on the site).
+
 ### Added
 
-- expose the owner element of synthetic result nodes (xpath)
+- **`leptris_xpath_result_node_owner`** — the owner element of synthetic
+  attribute/namespace XPath result nodes, for consumers that resolve a
+  result-set attribute's namespace against in-scope declarations
+  (moxml#679's leptris lane).
 
 ### Fixed
 
@@ -12,16 +17,20 @@
 
 ### Performance
 
-- walk accessors take the unified +12 edge directly (dom)
-- create_child takes the fresh splice inline — append row AHEAD (mutate)
-- #2352 phase 2/3 — in-loop multi-attr delegation + nightly fuzz soak (parser)
-- one-shot fast path — 2.0x to 9.9x ahead of libxml2 on all SAX rows (sax)
-- single-pass probe+memcpy for clean long text spans (serialize)
-- compact-XML fast path + seeded buffer detach (serialize)
-- #2352 phase 2 — register-promoted page loop (env-gated) (parser)
-- #2352 phase 1 — unified tree edges + per-kind bump pages (parser)
-
-
+- **DOM walk**: `first_child_any`/`next_sibling_any`/`children` decode the
+  unified `+12` tree edge directly — Tree Traversal 1.41 → 0.93 µs CPU
+  (LTO-off), flipping the published lanes loss to parity with libxml2;
+  the bindings' wrap-free `leptris_node_visit` walk rides the same cut
+- **#2352 flat-page contract** (zero public-header diff, stable handles):
+  unified +8/+12 tree edges + per-kind bump pages (phase 1), the
+  register-promoted page loop behind `LEPTRIS_PAGE_LOOP=1` (phase 2),
+  in-loop multi-attr delegation + the nightly fuzz soak leg (phase 2/3)
+- `create_child` takes the proven-fresh splice inline — the append row
+  moves AHEAD of pugixml (140 → 112 µs vs 118)
+- SAX one-shot fast path: 2.0x–9.9x ahead of libxml2 on all SAX rows
+- compact-XML serializer: seeded buffer detach + single-pass
+  probe+memcpy for clean long text spans (`serialize_text` −40%,
+  `serialize_attr` −35% on the CI A/B)
 
 ## [1.9.469] - 2026-12-12
 
