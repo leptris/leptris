@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+## [1.9.470] - 2026-12-14
+
+### Added
+
+- expose the owner element of synthetic result nodes (xpath)
+
+### Fixed
+
+- compact text spans delegate to the vector emitter (serialize)
+
+### Performance
+
+- walk accessors take the unified +12 edge directly (dom)
+- create_child takes the fresh splice inline — append row AHEAD (mutate)
+- #2352 phase 2/3 — in-loop multi-attr delegation + nightly fuzz soak (parser)
+- one-shot fast path — 2.0x to 9.9x ahead of libxml2 on all SAX rows (sax)
+- single-pass probe+memcpy for clean long text spans (serialize)
+- compact-XML fast path + seeded buffer detach (serialize)
+- #2352 phase 2 — register-promoted page loop (env-gated) (parser)
+- #2352 phase 1 — unified tree edges + per-kind bump pages (parser)
+
+
+
 ## [1.9.469] - 2026-12-12
 
 The #2279 disposition release: the canonical users-shape rows are accepted at their measured floor (parse 1.145x, generation 1.16x — the campaign's full decision brief is on the issue), and the parser-redesign lane is chartered as its own follow-on.
