@@ -298,14 +298,9 @@ void leptris_document_freeze_tree(struct leptris_document* doc) {
 
 /* Generic next_sibling accessor - handles all node types correctly
  *
- * CRITICAL: Each node type has next_sibling at a different offset!
- * - Element: offset +32 bytes (after parent, first_child, last_child fields)
- * - Text:    offset +12 bytes (after base + content)
- * - CDATA:   offset +12 bytes (after base + content)
- * - Comment: offset +12 bytes (after base + content)
- * - PI:      offset +16 bytes (after base + target + data)
- *
- * This function dispatches based on node type to access the correct field.
+ * #2354 unified the layout: every child-bearing node kind places
+ * next_sibling_off at +12 (pinned by the static asserts in dom/edges.h),
+ * so this is a thin wrapper over the checked inline read.
  */
 LeptrisNode* leptris_node_get_next_sibling(LeptrisNode* node) {
     return leptris_node_next_sibling_inline(node);
@@ -332,7 +327,7 @@ static void node_visit_rec(LeptrisNode* n, int depth,
     visitor(user_data, (LeptrisNodeRef)n, 1, depth);
     if (!is_elem) return;
     for (LeptrisNode* c = leptris_elem_first_child((LeptrisElement)n); c;
-         c = leptris_node_get_next_sibling(c))
+         c = leptris_tree_node_next_sibling(c))
         node_visit_rec(c, depth + 1, visitor, user_data, entering_only);
     if (!entering_only)
         visitor(user_data, (LeptrisNodeRef)n, 0, depth);
@@ -351,7 +346,7 @@ static void node_visit_impl(LeptrisNodeRef root, LeptrisNodeVisitor visitor,
         if (!start) start = (LeptrisNode*)d->new_dom_root;
         if (!start) start = (LeptrisNode*)d->root;
         for (LeptrisNode* c = start; c;
-             c = leptris_node_get_next_sibling(c))
+             c = leptris_node_next_sibling_inline(c))
             node_visit_rec(c, 0, visitor, user_data, entering_only);
         return;
     }

@@ -37,6 +37,7 @@ typedef struct leptris_xsd_schema* LeptrisXsdSchema;
 #include "../common/port.h"  /* LEPTRIS_CTZ64 — the S9 word window */
 #include "../common/qname.h"  /* the QName split rule (leptris#2302) */
 #include "compact.h"  /* Compressed pointer types */
+#include <string.h>
 
 /* Forward decl: LeptrisMemoryPool is defined in memory/pool.h. */
 struct leptris_memory_pool;
@@ -1023,6 +1024,21 @@ static inline LeptrisNode* leptris_elem_first_child(const LeptrisElement e) {
         : NULL;
 }
 
+/* Unified +12 next_sibling_off read (layout pinned by 12 static
+ * asserts in dom/edges.h). Keeps element.h's inline child/sibling
+ * walkers out of node.c's out-of-line leptris_node_get_next_sibling. */
+static LEPTRIS_ALWAYS_INLINE LeptrisNode* leptris_node_next_sibling_fast(
+    LeptrisNode* node) {
+    if (!node) return NULL;
+    unsigned t = (unsigned)node->type;
+    if (t > 4u && t != 10u) return NULL;
+    int32_t off;
+    memcpy(&off, (const char*)node + 12, sizeof(off));
+    if (off == 0) return NULL;
+    return (LeptrisNode*)leptris_compact_int32_decode_inline(
+        (void*)node, off, (const int32_t*)((const char*)node + 12));
+}
+
 static inline LeptrisNode* leptris_elem_last_child(const LeptrisElement e) {
     /* TODO 155 Phase C: last_child_off removed. Walk the child list
      * to find the tail. O(child_count); the typical element has few
@@ -1033,7 +1049,7 @@ static inline LeptrisNode* leptris_elem_last_child(const LeptrisElement e) {
     LeptrisNode* c = leptris_elem_first_child(e);
     if (!c) return NULL;
     while (1) {
-        LeptrisNode* next = leptris_node_get_next_sibling(c);
+        LeptrisNode* next = leptris_node_next_sibling_fast(c);
         if (!next) return c;
         c = next;
     }
@@ -1158,7 +1174,7 @@ static inline LeptrisElement leptris_element_get_first_child(LeptrisElement elem
         if (node->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             return (LeptrisElement)node;
         }
-        node = leptris_node_get_next_sibling(node);
+        node = leptris_node_next_sibling_fast(node);
     }
     return NULL;
 }
@@ -1175,7 +1191,7 @@ static inline LeptrisElement leptris_element_get_last_child(LeptrisElement elem)
         if (node->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             last_elem = (LeptrisElement)node;
         }
-        node = leptris_node_get_next_sibling(node);
+        node = leptris_node_next_sibling_fast(node);
     }
     return last_elem;
 }
@@ -1194,7 +1210,7 @@ static inline LeptrisElement leptris_element_get_next_sibling(LeptrisElement ele
 
     /* Slow path: skip non-element nodes (text, comments, etc.) */
     while (next && next->type != LEPTRIS_NODE_TYPE_ELEMENT) {
-        next = leptris_node_get_next_sibling(next);
+        next = leptris_node_next_sibling_fast(next);
     }
 
     return (LeptrisElement)next;
