@@ -26,9 +26,10 @@ LEPTRIS_API int leptris_node_get_type(LeptrisNodeRef node) {
 }
 
 LEPTRIS_API LeptrisNodeRef leptris_node_first_child(LeptrisNodeRef node) {
-    /* Use the internal accessor that returns ANY child type (text,
-     * element, CDATA, etc.) — the public leptris_element_get_first_child
-     * would skip non-element children and break node-level traversal. */
+    if (!node) return NULL;
+    if (node->type == LEPTRIS_NODE_TYPE_ELEMENT) {
+        return (LeptrisNodeRef)leptris_elem_first_child((LeptrisElement)node);
+    }
     return (LeptrisNodeRef)leptris_node_first_child_internal((LeptrisNode*)node);
 }
 
@@ -37,8 +38,7 @@ LEPTRIS_API LeptrisNodeRef leptris_node_last_child(LeptrisNodeRef node) {
 }
 
 LEPTRIS_API LeptrisNodeRef leptris_node_next_sibling(LeptrisNodeRef node) {
-    if (!node) return NULL;
-    return (LeptrisNodeRef)leptris_node_get_next_sibling(node);
+    return (LeptrisNodeRef)leptris_node_next_sibling_inline(node);
 }
 
 LEPTRIS_API LeptrisNodeRef leptris_node_previous_sibling(LeptrisNodeRef node) {
@@ -49,14 +49,14 @@ LEPTRIS_API LeptrisNodeRef leptris_node_previous_sibling(LeptrisNodeRef node) {
      * parent for any node; we then walk the parent's child chain to
      * find the node immediately preceding this one. O(N) over the
      * number of siblings, which is acceptable for typical docs. */
-    LeptrisElement parent = leptris_node_parent(node);
+    LeptrisElement parent = leptris_node_parent_inline(node);
     if (!parent) return NULL;
 
     LeptrisNodeRef prev = NULL;
     LeptrisNodeRef child = (LeptrisNodeRef)leptris_elem_first_child(parent);
     while (child && child != node) {
         prev = child;
-        child = (LeptrisNodeRef)leptris_node_get_next_sibling(child);
+        child = (LeptrisNodeRef)leptris_tree_node_next_sibling(child);
     }
     /* If child == node, we found it; return prev. If child == NULL,
      * node isn't in parent's chain (corrupt tree) -- return NULL. */

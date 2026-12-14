@@ -58,8 +58,12 @@ static const char* elem_resolve_attr_prefix(LeptrisElement elem,
 LEPTRIS_API const char* leptris_element_name(LeptrisElement elem) {
     if (!elem) return "";
 
-    /* Use compact accessor to get element name */
-    const char* name = leptris_element_get_name(elem);
+    /* Decode through elem_name directly — the old path re-entered the
+     * out-of-line leptris_element_get_name validator per read, one
+     * extra call boundary on every walk step. */
+    LeptrisNode* node = (LeptrisNode*)elem;
+    if (node->type != LEPTRIS_NODE_TYPE_ELEMENT) return "";
+    const char* name = elem_name(elem);
     return name ? name : "";
 }
 
@@ -88,11 +92,13 @@ static struct leptris_document* element_owning_document(LeptrisElement elem) {
 LEPTRIS_API const char* leptris_element_text(LeptrisElement elem) {
     if (!elem) return "";
 
-    LeptrisNode* child = leptris_node_first_child_internal((LeptrisNode*)elem);
+    LeptrisNode* child = (((const LeptrisNode*)elem)->type == LEPTRIS_NODE_TYPE_ELEMENT)
+        ? leptris_elem_first_child(elem)
+        : leptris_node_first_child_internal((LeptrisNode*)elem);
     if (!child) return "";
 
     /* Path 1: single character-data child — hand back its own storage. */
-    if (!leptris_node_get_next_sibling(child)) {
+    if (!leptris_node_next_sibling_inline(child)) {
         if (child->type == LEPTRIS_NODE_TYPE_TEXT) {
             const char* content = leptris_text_get_content((LeptrisTextNode*)child);
             return content ? content : "";
@@ -757,16 +763,23 @@ LEPTRIS_API LeptrisElement leptris_element_root(LeptrisElement elem) {
 /**
  * Get first child element regardless of name (Public API)
  */
+/* Child/sibling chains only ever hold edge-bearing node kinds
+ * (element/text/comment/cdata/pi/entity_ref; a doctype lives on the
+ * document, never in a chain), so these walkers hop through the
+ * unchecked +12 read in edges.h — the checked variant re-tests
+ * leptris_node_has_edges per step, and the walkers below also skip
+ * the get_first_child/get_next_sibling wrapper layer, whose
+ * element-skip loop this code would otherwise run twice. */
+
 LEPTRIS_API LeptrisElement leptris_element_first_child_any(LeptrisElement elem) {
     if (!elem) return NULL;
 
-    /* Iterate through children until we find an element */
-    LeptrisNode* child = (LeptrisNode*)leptris_element_get_first_child(elem);
+    LeptrisNode* child = leptris_elem_first_child(elem);
     while (child) {
         if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             return (LeptrisElement)child;
         }
-        child = leptris_node_get_next_sibling(child);
+        child = leptris_tree_node_next_sibling(child);
     }
 
     return NULL;
@@ -778,15 +791,13 @@ LEPTRIS_API LeptrisElement leptris_element_first_child_any(LeptrisElement elem) 
 LEPTRIS_API LeptrisElement leptris_element_last_child_any(LeptrisElement elem) {
     if (!elem) return NULL;
 
-    /* Iterate through children to find the last element */
     LeptrisElement last_elem = NULL;
-
-    LeptrisNode* child = (LeptrisNode*)leptris_element_get_first_child(elem);
+    LeptrisNode* child = leptris_elem_first_child(elem);
     while (child) {
         if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             last_elem = (LeptrisElement)child;
         }
-        child = leptris_node_get_next_sibling(child);
+        child = leptris_tree_node_next_sibling(child);
     }
 
     return last_elem;
@@ -798,15 +809,12 @@ LEPTRIS_API LeptrisElement leptris_element_last_child_any(LeptrisElement elem) {
 LEPTRIS_API LeptrisElement leptris_element_next_sibling_any(LeptrisElement elem) {
     if (!elem) return NULL;
 
-    /* Use compact accessor to get next sibling */
-    LeptrisNode* sibling = (LeptrisNode*)leptris_element_get_next_sibling(elem);
-
-    /* Keep traversing until we find an element (skip text/comment nodes) */
+    LeptrisNode* sibling = leptris_elem_next_sibling(elem);
     while (sibling) {
         if (sibling->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             return (LeptrisElement)sibling;
         }
-        sibling = leptris_node_get_next_sibling(sibling);
+        sibling = leptris_tree_node_next_sibling(sibling);
     }
 
     return NULL;
@@ -826,12 +834,12 @@ LEPTRIS_API size_t leptris_element_children(
     if (!elem || !out_children || max_count == 0) return 0;
 
     size_t written = 0;
-    LeptrisNode* child = (LeptrisNode*)leptris_element_get_first_child(elem);
+    LeptrisNode* child = leptris_elem_first_child(elem);
     while (child && written < max_count) {
         if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             out_children[written++] = (LeptrisElement)child;
         }
-        child = leptris_node_get_next_sibling(child);
+        child = leptris_tree_node_next_sibling(child);
     }
     return written;
 }
@@ -855,7 +863,7 @@ LEPTRIS_API size_t leptris_node_children(LeptrisNodeRef parent,
             out_nodes[written] = (LeptrisNodeRef)child;
         }
         written++;
-        child = leptris_node_get_next_sibling(child);
+        child = leptris_node_next_sibling_inline(child);
     }
     return out_nodes ? ((written < max_count) ? written : max_count) : written;
 }
@@ -875,7 +883,7 @@ LEPTRIS_API size_t leptris_node_children_ex(LeptrisNodeRef parent,
                 out_kinds[written] = (LeptrisNodeKind)child->type;
         }
         written++;
-        child = leptris_node_get_next_sibling(child);
+        child = leptris_node_next_sibling_inline(child);
     }
     return out_nodes ? ((written < max_count) ? written : max_count) : written;
 }
@@ -892,7 +900,7 @@ LEPTRIS_API LeptrisElement leptris_element_previous_sibling_any(LeptrisElement e
     if (!parent) return NULL;
 
     /* Find previous sibling by walking from parent's first child */
-    LeptrisNode* child = (LeptrisNode*)leptris_element_get_first_child(parent);
+    LeptrisNode* child = leptris_elem_first_child(parent);
     LeptrisElement prev = NULL;
 
     while (child && child != (LeptrisNode*)elem) {
@@ -900,7 +908,7 @@ LEPTRIS_API LeptrisElement leptris_element_previous_sibling_any(LeptrisElement e
         if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
             prev = (LeptrisElement)child;
         }
-        child = leptris_node_get_next_sibling(child);
+        child = leptris_tree_node_next_sibling(child);
     }
 
     return prev;
