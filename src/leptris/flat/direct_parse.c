@@ -524,13 +524,17 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s) {
     uint32_t w[4];
     memcpy(w, s, sizeof(w));
     for (int i = 0; i < 4; i++) {
-        uint32_t x = w[i] ^ 0x3C3C3C3Cu;
+        /* #2298 law: the word is converted to LE lane order at the load
+         * boundary, so lane 0 is memory byte 0. The haszero subtraction
+         * can mark a 0x01 lane that follows a match in lane order (the
+         * borrow chain), never one before it — taking the lowest lane is
+         * the FIRST '<' in memory order on every host. */
+        uint32_t v = w[i];
+        if (LEPTRIS_HOST_BIG_ENDIAN) v = LEPTRIS_BSWAP32(v);
+        uint32_t x = v ^ 0x3C3C3C3Cu;
         uint32_t m = (x - 0x01010101u) & ~x & 0x80808080u;
         if (m) {
             int b = LEPTRIS_CTZ(m) >> 3;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-            b = 3 - b;   /* byte 0 of the word is its high byte */
-#endif
             return (ptrdiff_t)(i * 4 + b);
         }
     }
@@ -578,18 +582,19 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe32(const char* s) {
     memcpy(w, s, sizeof(w));
     uint32_t mcr = 0;
     for (int i = 0; i < 8; i++) {
-        uint32_t xc = w[i] ^ 0x0D0D0D0Du;
+        uint32_t v = w[i];
+        if (LEPTRIS_HOST_BIG_ENDIAN) v = LEPTRIS_BSWAP32(v);
+        uint32_t xc = v ^ 0x0D0D0D0Du;
         mcr |= (xc - 0x01010101u) & ~xc & 0x80808080u;
     }
     if (DP_UNLIKELY(mcr)) return -1;
     for (int i = 0; i < 8; i++) {
-        uint32_t xl = w[i] ^ 0x3C3C3C3Cu;
+        uint32_t v = w[i];
+        if (LEPTRIS_HOST_BIG_ENDIAN) v = LEPTRIS_BSWAP32(v);
+        uint32_t xl = v ^ 0x3C3C3C3Cu;
         uint32_t m = (xl - 0x01010101u) & ~xl & 0x80808080u;
         if (m) {
             int b = LEPTRIS_CTZ(m) >> 3;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-            b = 3 - b;   /* byte 0 of the word is its high byte */
-#endif
             return (ptrdiff_t)(i * 4 + b);
         }
     }
@@ -2273,10 +2278,15 @@ static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt(char* s, char* end) {
     for (int iter = 0; iter < 8; iter++) {
         uint64_t w;
         memcpy(&w, p, 8);
+        /* #2298 law: convert to LE lane order at the load so the lowest
+         * marked lane is the first '<' in memory order. A big-endian
+         * borrow chain runs toward EARLIER memory bytes and marks a
+         * preceding 0x01 lane ('=' ^ '<') — taking that mark as the hit
+         * would stop the text run before the '<' and stall the loop. */
+        if (LEPTRIS_HOST_BIG_ENDIAN) w = LEPTRIS_BSWAP64(w);
         uint64_t x = w ^ 0x3C3C3C3C3C3C3C3CULL;
         uint64_t m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
         if (m) {
-            if (LEPTRIS_HOST_BIG_ENDIAN) m = LEPTRIS_BSWAP64(m);
             char* hit = p + (LEPTRIS_CTZ64(m) >> 3);
             return hit < end ? hit : end;
         }
@@ -2295,6 +2305,7 @@ static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt_guarded(char* s, char* end,
     for (int iter = 0; iter < 8; iter++) {
         uint64_t w;
         memcpy(&w, p, 8);
+        if (LEPTRIS_HOST_BIG_ENDIAN) w = LEPTRIS_BSWAP64(w);
         uint64_t x1 = w ^ 0x3C3C3C3C3C3C3C3CULL; /* '<' */
         uint64_t x2 = w ^ 0x2626262626262626ULL; /* '&' */
         uint64_t x3 = w ^ 0x0D0D0D0D0D0D0D0DULL; /* '\r' */
@@ -2303,7 +2314,6 @@ static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt_guarded(char* s, char* end,
                       ((x3 - 0x0101010101010101ULL) & ~x3)) &
                      0x8080808080808080ULL;
         if (m) {
-            if (LEPTRIS_HOST_BIG_ENDIAN) m = LEPTRIS_BSWAP64(m);
             char* hit = p + (LEPTRIS_CTZ64(m) >> 3);
             if (hit >= end) return end;
             if (*hit != '<') *saw_special = 1;

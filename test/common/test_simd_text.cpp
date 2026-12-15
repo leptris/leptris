@@ -165,6 +165,42 @@ TEST(SwarLanes, ColonLanesAreExactOverTheNameAlphabet) {
     }
 }
 
+/* The first-hit law (#2298): the haszero subtraction's borrow chain can
+ * light a 0x01 lane on the side the borrow runs toward — toward LATER
+ * lanes in LE lane order, toward EARLIER memory bytes when a
+ * big-endian-loaded word is probed raw. Converting the word to LE lane
+ * order at the load boundary (LEPTRIS_BSWAP32) makes the LOWEST set lane
+ * the FIRST matching byte in memory order on every host. The s390x
+ * phase-4 page-loop hang was a raw big-endian load: '=' directly before
+ * '<' marked the '=' lane, the scan stopped before the '<' and the loop
+ * stalled on itself. */
+TEST(SwarLanes, ConvertedWordLowestLaneIsTheFirstHitInMemoryOrder) {
+    static const unsigned char alpha[] = {'<', '=', 'A', 0x3C, 0x3D, 0x01,
+                                          0x00, 0xFF, 0x80, 0xBC};
+    const int na = (int)sizeof(alpha);
+    for (int be = 0; be <= 1; be++) {
+        for (int a = 0; a < na; a++)
+            for (int b = 0; b < na; b++)
+                for (int c = 0; c < na; c++)
+                    for (int d = 0; d < na; d++) {
+                        unsigned char s[4] = {alpha[a], alpha[b], alpha[c],
+                                              alpha[d]};
+                        uint32_t raw[4];
+                        load_words(s, be, raw);
+                        uint32_t v = be ? LEPTRIS_BSWAP32(raw[0]) : raw[0];
+                        uint32_t m = dp_swar_hits(v, '<');
+                        int lane = m ? (int)(LEPTRIS_CTZ(m) >> 3) : -1;
+                        int want = -1;
+                        for (int i = 0; i < 4; i++)
+                            if (s[i] == '<') { want = i; break; }
+                        ASSERT_EQ(lane, want)
+                            << "be=" << be << " bytes " << (int)s[0] << ","
+                            << (int)s[1] << "," << (int)s[2] << ","
+                            << (int)s[3];
+                    }
+    }
+}
+
 TEST(SimdText, CpuDetectReturnsValidLevel) {
     leptris_cpu_level lvl = leptris_cpu_detect();
     EXPECT_GE(lvl, LEPTRIS_CPU_SCALAR);

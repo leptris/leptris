@@ -199,6 +199,19 @@ TEST(PageLoopParity, FixturesByteShapeAndPositionsIdentical) {
         "<ns xmlns='urn:def'><child>in default</child></ns>",
         "<r><e><e><e><e>t</e></e></e></e></r>",
         "<r><longname1234567890>val12345678901234567890</longname1234567890></r>",
+        /* #2352 phase 4: '=' (0x3D -> x = 0x01) directly before '<' is the
+         * haszero borrow-chain false-positive shape: a big-endian borrow
+         * runs toward earlier memory bytes and can mark the '=' lane
+         * ahead of the true '<' hit (s390x phase-4 hang). */
+        "<r>AB==</r>",
+        "<r>x=<c/></r>",
+        "<r>AB==<c>x</c></r>",
+        /* Several '<' inside one probe word: the returned hit must be the
+         * FIRST in memory order, not the last (lane-order conversion). */
+        "<r>abcd<a><b>x</b></a></r>",
+        "<r>pq=\r\nrs</r>",
+        /* Guarded (amp-bearing) scan path with the same predecessor. */
+        "<r>AB==&amp;x</r>",
     };
     for (const char* xml : fixtures) {
         std::string classic = parse_page_loop_str(xml, false);
