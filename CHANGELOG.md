@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-15
+
+### Fixed
+
+- SWAR first-hit probes convert byte order at the load boundary (s390x hung on AB==<) (parser)
+
+### Performance
+
+- #2352 phase 4 — LEPTRIS_PAGE_LOOP default ON (1.10.0) (parser)
+
+
+
 ## [1.9.470] - 2026-12-14
 
 The #2352 flat-page contract wave plus the DOM walk cut: every published scoreboard row — DOM parse, serialize, mutation, SAX, XSLT, HTML — now measures ahead of or at parity with pugixml, libxml2, libxslt, and nokogiri (the refreshed evidence is live on the site).

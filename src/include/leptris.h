@@ -4345,9 +4345,9 @@ LEPTRIS_API const char* leptris_xinclude_get_encoding(LeptrisElement include_ele
 /* Keep in sync with project(VERSION) in the root CMakeLists.txt —
  * CI's export-surface gate diffs the header against the binary. */
 #define LIBLEPTRIS_VERSION_MAJOR 1
-#define LIBLEPTRIS_VERSION_MINOR 9
-#define LIBLEPTRIS_VERSION_PATCH 470
-#define LIBLEPTRIS_VERSION_STRING "1.9.470"
+#define LIBLEPTRIS_VERSION_MINOR 10
+#define LIBLEPTRIS_VERSION_PATCH 0
+#define LIBLEPTRIS_VERSION_STRING "1.10.0"
 
 /**
  * Get libleptris version string
