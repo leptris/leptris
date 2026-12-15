@@ -185,9 +185,14 @@ TEST(SwarLanes, ConvertedWordLowestLaneIsTheFirstHitInMemoryOrder) {
                     for (int d = 0; d < na; d++) {
                         unsigned char s[4] = {alpha[a], alpha[b], alpha[c],
                                               alpha[d]};
-                        uint32_t raw[4];
-                        load_words(s, be, raw);
-                        uint32_t v = be ? LEPTRIS_BSWAP32(raw[0]) : raw[0];
+                        uint32_t raw =
+                            be ? ((uint32_t)s[0] << 24) |
+                                     ((uint32_t)s[1] << 16) |
+                                     ((uint32_t)s[2] << 8) | (uint32_t)s[3]
+                               : (uint32_t)s[0] | ((uint32_t)s[1] << 8) |
+                                     ((uint32_t)s[2] << 16) |
+                                     ((uint32_t)s[3] << 24);
+                        uint32_t v = be ? LEPTRIS_BSWAP32(raw) : raw;
                         uint32_t m = dp_swar_hits(v, '<');
                         int lane = m ? (int)(LEPTRIS_CTZ(m) >> 3) : -1;
                         int want = -1;
