@@ -112,13 +112,14 @@ std::string shape_str(const char* xml, bool lane) {
 
 } // namespace
 
-/* #2352 phase 2: page-loop parity helpers (interleaved always OFF). */
+/* #2352 phase 2: page-loop parity helpers (interleaved always OFF).
+ * The loop is the 1.10.0 default, so the classic side pins =0. */
 static std::string parse_page_loop_str(const char* xml, bool page_loop,
                                        std::string* err_out = nullptr) {
     unset_env("LEPTRIS_INTERLEAVED");
     unset_env("LEPTRIS_IL_MIN");
     if (page_loop) set_env("LEPTRIS_PAGE_LOOP", "1");
-    else unset_env("LEPTRIS_PAGE_LOOP");
+    else set_env("LEPTRIS_PAGE_LOOP", "0");
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument d = leptris_parse_string(xml, strlen(xml), &st);
     std::string out = d ? "" : "(null)";
@@ -163,7 +164,7 @@ static std::string shape_pos_page_loop(const char* xml, bool page_loop) {
     unset_env("LEPTRIS_INTERLEAVED");
     unset_env("LEPTRIS_IL_MIN");
     if (page_loop) set_env("LEPTRIS_PAGE_LOOP", "1");
-    else unset_env("LEPTRIS_PAGE_LOOP");
+    else set_env("LEPTRIS_PAGE_LOOP", "0");
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument d = leptris_parse_string(xml, strlen(xml), &st);
     std::string out = d ? "" : "(null)";
