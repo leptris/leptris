@@ -2253,7 +2253,8 @@ static struct leptris_document* dp_fail_invalid_utf8(const char* s,
 static int dp_page_loop_enabled(void);
 
 /* ============================================================================
- * #2352 Phase 2 — Register-promoted page loop (behind LEPTRIS_PAGE_LOOP=1).
+ * #2352 Phase 2 — Register-promoted page loop (default ON since 1.10.0;
+ * LEPTRIS_PAGE_LOOP=0 selects the classic lane for bisection).
  *
  * Runs while depth > 0 inside an arena < 0x70000000 on strict non-RECOVER
  * owned-scratch parses. Keeps pos/end/buf/doc/cur_parent/cur_last/depth and
@@ -5224,10 +5225,12 @@ static void dp_env_memo_init(void) {
         else min_len = 0;   /* explicit 0 disables */
     }
     dp_env_memo.min_len = min_len;
-    /* #2352 phase 2 (LEPTRIS_PAGE_LOOP=1, default OFF — soak lane):
-     * register-promoted page loop over the phase-1 per-kind bump pages. */
+    /* #2352 phase 2/4 (LEPTRIS_PAGE_LOOP, default ON since 1.10.0):
+     * register-promoted page loop over the phase-1 per-kind bump
+     * pages. LEPTRIS_PAGE_LOOP=0 selects the classic lane for
+     * bisection. */
     const char* ploop = getenv("LEPTRIS_PAGE_LOOP");
-    dp_env_memo.page_loop = ploop && ploop[0] == '1';
+    dp_env_memo.page_loop = !(ploop && ploop[0] == '0');
 }
 
 /* Slow path: first parse after process start (or after a reset).
