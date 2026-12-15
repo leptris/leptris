@@ -2,15 +2,33 @@
 
 ## [1.10.0] - 2026-12-15
 
+The #2352 flat-page node-contract release: the register-promoted page loop becomes the default parse lane.
+
+### Changed
+
+- **Parser: the page loop is the default lane (#2352 phase 4).** The
+  register-promoted loop over the phase-1 per-kind bump pages — unified
+  +8/+12 tree edges, page-local allocation, in-loop multi-attr
+  delegation — now runs by default; `LEPTRIS_PAGE_LOOP=0` selects the
+  classic lane for bisection. Phase 3 soak: a divergence-free week of
+  nightly fuzz (page-loop lane) plus the forced-lane CI leg. Zero
+  public-header diff; handles stay stable for the document's lifetime;
+  the suite passes unmodified.
+
 ### Fixed
 
-- SWAR first-hit probes convert byte order at the load boundary (s390x hung on AB==<) (parser)
-
-### Performance
-
-- #2352 phase 4 — LEPTRIS_PAGE_LOOP default ON (1.10.0) (parser)
-
-
+- **Big-endian SWAR first-hit probes make the first marked lane the
+  first matching byte (#2298 law).** The haszero subtraction's borrow
+  chain can light a `0x01` lane on the side the borrow runs toward —
+  toward earlier memory bytes on a raw big-endian load — so a text run
+  ending `=` before `<` marked the `=` lane ahead of the true `<` hit
+  and the s390x page-loop scan stalled on itself (`<OMB>AB==</OMB>`).
+  `dp_find_lt16`, `dp_text_probe32`, `dp_pl_find_lt` and
+  `dp_pl_find_lt_guarded` now convert the loaded word to little-endian
+  lane order at the boundary; the classic probes also now return the
+  first of several `<` in one probe word on big-endian. Pinned by
+  `SwarLanes.ConvertedWordLowestLaneIsTheFirstHitInMemoryOrder` and new
+  `PageLoopParity` fixtures.
 
 ## [1.9.470] - 2026-12-14
 
