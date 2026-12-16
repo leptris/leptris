@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-16
+
+### Fixed
+
+- list builtins validate their items (xsd)
+- bind redefined-group self refs to the original; reject circular groups (xsd)
+- pattern ladder covers prefixed names, // and any-step predicates (xslt)
+
+
+
 ## [1.10.0] - 2026-12-15
 
 The #2352 flat-page node-contract release: the register-promoted page loop becomes the default parse lane.
