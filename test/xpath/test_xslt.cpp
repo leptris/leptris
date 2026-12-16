@@ -1430,6 +1430,85 @@ TEST(XsltPatterns, PositionPredicateOnTextNodes) {
         "<body>[ t2 ]</body>");
 }
 
+/* #719: the pattern step ladder covers prefixed name tests (through
+ * the template's ns set), '//' descendant separators and predicates
+ * on any step — the metanorma flatxml stylesheet's shapes match
+ * without the O(ancestors x subtree) ancestor ladder. */
+TEST(XsltPatterns, PrefixedNameTestsAndDescendantSteps) {
+    std::string r = run(
+        "<xsl:template match='b:sections//b:clause' xmlns:b='urn:bipm'>"
+        "<HIT><xsl:value-of select='@id'/></HIT></xsl:template>"
+        "<xsl:template match='/'>"
+        "<body xmlns:b='urn:bipm'>"
+        "<xsl:apply-templates select"
+        "='/b:root/b:clause | /b:root/b:sections/b:clause'/></body>"
+        "</xsl:template>",
+        "<root xmlns='urn:bipm' xmlns:b='urn:bipm'>"
+        "<b:sections><b:clause id='c1'>x</b:clause>"
+        "<b:clause id='c2'>y</b:clause></b:sections>"
+        "<b:clause id='top'>z</b:clause></root>");
+    EXPECT_NE(r.find(">c1</HIT>"), std::string::npos) << r;
+    EXPECT_NE(r.find(">c2</HIT>"), std::string::npos) << r;
+    /* a clause without the sections ancestor must not match: the
+     * built-in rules copy its text instead */
+    EXPECT_EQ(r.find(">top</HIT>"), std::string::npos) << r;
+    EXPECT_NE(r.find("z"), std::string::npos) << r;
+    /* the prefix resolves through the URI, not the spelling: an
+     * element in the same namespace matches ... */
+    std::string r2 = run(
+        "<xsl:template match='b:a' xmlns:b='urn:x'><HIT/></xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='b:r/b:a' xmlns:b='urn:x'/>"
+        "</body></xsl:template>",
+        "<r xmlns='urn:x'><a/></r>");
+    EXPECT_NE(r2.find("<HIT"), std::string::npos) << r2;
+    /* ... and a same-local-name element in another namespace does not */
+    std::string r3 = run(
+        "<xsl:template match='b:a' xmlns:b='urn:x'><HIT/></xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='b:r/b:a' xmlns:b='urn:y'/>"
+        "</body></xsl:template>",
+        "<r xmlns='urn:y'><a/></r>");
+    EXPECT_EQ(r3.find("<HIT"), std::string::npos) << r3;
+}
+
+/* XPath 1.0 §2.3: an unprefixed name test matches only no-namespace
+ * elements — the multi-step ladder used to compare local names
+ * alone (x/a matched {urn:x}x). */
+TEST(XsltPatterns, UnprefixedNameTestOnlyMatchesNoNamespace) {
+    std::string nsdoc = run(
+        "<xsl:template match='x/a'><HIT/></xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='//*'/></body></xsl:template>",
+        "<x xmlns='urn:x'><a>1</a></x>");
+    EXPECT_EQ(nsdoc.find("<HIT/>"), std::string::npos) << nsdoc;
+    std::string plain = run(
+        "<xsl:template match='x/a'><HIT/></xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='//*'/></body></xsl:template>",
+        "<x><a>1</a></x>");
+    EXPECT_NE(plain.find("<HIT/>"), std::string::npos) << plain;
+}
+
+/* #719: predicates are modelled on ANY step, multiple predicates per
+ * step, and a numeric predicate is positional over the step's
+ * sibling node-set (/*[local-name()='doc-container']/*[1]). */
+TEST(XsltPatterns, AnyStepPredicatesAndNumericPosition) {
+    std::string r = run(
+        "<xsl:template match=\"*[local-name()='sections']/*[local-name()='clause'][@type='scope']\">"
+        "<SCOPE/></xsl:template>"
+        "<xsl:template match=\"/*[local-name()='doc-container']/*[1]\">"
+        "<FIRST/></xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='/doc-container/metanorma | "
+        "/doc-container/metanorma/sections/clause'/></body>"
+        "</xsl:template>",
+        "<doc-container><metanorma><sections>"
+        "<clause type='scope'>s</clause><clause type='other'>o</clause>"
+        "</sections></metanorma></doc-container>");
+    EXPECT_EQ(body(r), "<body><FIRST/><SCOPE/>o</body>");
+}
+
 /* §7.1.1: xsl:element's name is an ATTRIBUTE VALUE TEMPLATE
  * (libxslt bug-117/179/35-: {local-name()}, {concat('a','b')},
  * prefix:{...}, {$var}). */

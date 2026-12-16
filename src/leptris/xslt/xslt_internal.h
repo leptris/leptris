@@ -293,13 +293,14 @@ typedef struct xslt_pattern {
     char pred_val[96];
     int pred_literal;
     /* Compiled step ladder (pattern-compiler fast path): the
-     * alternative is a child-axis name/kind ladder with an
-     * optional predicate on the LAST step. Matching then costs
-     * one predicate eval plus a parent-chain walk — never the
-     * ancestor-rung downward scans of the general ladder. Any
-     * other shape (prefixed tests, //, ::, function patterns,
-     * non-final predicates) leaves steps_valid = 0 and keeps the
-     * general matcher. */
+     * alternative is a name/kind ladder over '/' and '//'
+     * separators — prefixed name tests resolve through the
+     * template's ns set, any step may carry a predicate (boolean
+     * or positional numeric). Matching costs one predicate eval per
+     * step plus an ancestor walk — never the ancestor-rung downward
+     * scans of the general matcher. Any other shape (:: axes,
+     * function patterns, brackets the parser does not model) leaves
+     * steps_valid = 0 and keeps the general matcher. */
     struct xslt_pat_step* steps;
     int n_steps;
     int steps_valid;
@@ -309,13 +310,20 @@ typedef struct xslt_pattern {
 } XsltPattern;
 
 /* One step of the compiled pattern ladder. kind: 0 = name test
- * (name NULL = *), 1 = node(), 2 = text(), 3 = comment(),
- * 4 = processing-instruction(). */
+ * (name NULL = *, name "*" with a prefix = prefix:*), 1 = node(),
+ * 2 = text(), 3 = comment(), 4 = processing-instruction(). */
 typedef struct xslt_pat_step {
     char* name;
+    char* prefix;                 /* qualified name-test prefix (NULL
+                                     = unprefixed) */
     int is_attr;
     int kind;
-    LeptrisXPathCompiled pred;   /* optional [pred] on this step */
+    int desc_sep;                 /* 1: the separator BEFORE this
+                                     step is '//' (descendant-or-
+                                     self), 0 = '/' (child) */
+    LeptrisXPathCompiled* preds;  /* optional [pred]... predicates
+                                     on this step, in order */
+    int n_preds;
 } XsltPatStep;
 
 typedef struct xslt_template {
