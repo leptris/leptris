@@ -6924,6 +6924,64 @@ static int xsd_check_assert_functions(struct leptris_xsd_schema* s) {
     return 0;
 }
 
+/* #716 (Structures §3.8.6): a model group definition is circular when
+ * its content model reaches itself through xs:group refs — the schema
+ * is invalid. Rejecting the cycle at compile time also keeps the
+ * model-graph walks downstream terminating (the substituted-members
+ * scan, the NFA build and the validation traversals). */
+static int xsd_group_model_reaches(struct leptris_xsd_schema* s,
+                                   const XsdCm* m,
+                                   const XsdGroupDef* target,
+                                   const XsdGroupDef** seen,
+                                   int* nseen) {
+    for (const XsdCm* c = m; c; c = c->next) {
+        if (c->kind == XSD_CM_GROUP_REF && c->name) {
+            XsdGroupDef* g = xsd_find_group(s, c->name);
+            if (g) {
+                if (g == target) return 1;
+                int dup = 0;
+                for (int i = 0; i < *nseen; i++)
+                    if (seen[i] == g) {
+                        dup = 1;
+                        break;
+                    }
+                if (!dup && *nseen < 64) {
+                    seen[(*nseen)++] = g;
+                    if (g->model &&
+                        xsd_group_model_reaches(s, g->model, target,
+                                                seen, nseen))
+                        return 1;
+                }
+            }
+        }
+        if (c->first_child &&
+            xsd_group_model_reaches(s, c->first_child, target, seen,
+                                    nseen))
+            return 1;
+    }
+    return 0;
+}
+
+static int xsd_check_circular_groups(struct leptris_xsd_schema* s) {
+    for (XsdGroupDef* g = s->groups; g; g = g->next) {
+        if (!g->name || !g->model) continue;
+        const XsdGroupDef* seen[64];
+        int nseen = 0;
+        seen[nseen++] = g;
+        if (xsd_group_model_reaches(s, g->model, g, seen, &nseen)) {
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "mgd-props-correct: the model group '%s' is "
+                     "circular — its content model reaches itself "
+                     "through group references",
+                     g->name);
+            xsd_set_error(s, msg);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static LeptrisXsdSchema xsd_compile_impl(const char* xsd_text,
                                          size_t len,
                                          const char* base_dir,
@@ -7294,6 +7352,14 @@ static LeptrisXsdSchema xsd_compile_impl(const char* xsd_text,
     /* #2184: union circularity — a union's transitive membership
      * never reaches the union itself (s3_16_2si01-05, simple017-020). */
     if (xsd_check_union_circularity(s) != 0) {
+        if (status) *status = LEPTRIS_ERROR_PARSE;
+        leptris_document_free(doc);
+        return (LeptrisXsdSchema)s;
+    }
+
+    /* #716: circular model-group definitions are schema errors —
+     * refused before the model-graph walks (which must terminate). */
+    if (xsd_check_circular_groups(s) != 0) {
         if (status) *status = LEPTRIS_ERROR_PARSE;
         leptris_document_free(doc);
         return (LeptrisXsdSchema)s;
@@ -8641,6 +8707,33 @@ static int xsd_vc_prepare(struct leptris_xsd_schema* s,
     return 0;
 }
 
+/* #716: does the model tree `m` name a group reference `name`? */
+static int xsd_cm_refs_group(const XsdCm* m, const char* name) {
+    for (const XsdCm* c = m; c; c = c->next) {
+        if (c->kind == XSD_CM_GROUP_REF && c->name &&
+            strcmp(c->name, name) == 0)
+            return 1;
+        if (c->first_child && xsd_cm_refs_group(c->first_child, name))
+            return 1;
+    }
+    return 0;
+}
+
+/* #716: repoint every `from` group reference of the model tree to
+ * `to` (the hidden alias of the original definition). */
+static void xsd_cm_rebind_group_refs(XsdCm* m, const char* from,
+                                     const char* to) {
+    for (XsdCm* c = m; c; c = c->next) {
+        if (c->kind == XSD_CM_GROUP_REF && c->name &&
+            strcmp(c->name, from) == 0) {
+            free(c->name);
+            c->name = xsd_strdup(to);
+        }
+        if (c->first_child)
+            xsd_cm_rebind_group_refs(c->first_child, from, to);
+    }
+}
+
 static void xsd_capture_root(struct leptris_xsd_schema* s,
                              LeptrisElement root) {
     /* #2184 §4.2.2: prune the vc:-gated components (and validate
@@ -9218,6 +9311,41 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                                 other->name = alias;
                                 free(t->base);
                                 t->base = xsd_strdup(alias);
+                            }
+                            /* #716: the same self-reference repair for
+                             * a redefined MODEL GROUP — a body group
+                             * referencing its own name refers to the
+                             * ORIGINAL definition (Structures §4.2.2),
+                             * not to itself. The base (captured first,
+                             * further down the head-first list) gets a
+                             * hidden alias and the body's self refs are
+                             * repointed at it; leaving the head-first
+                             * name resolution on the replacement would
+                             * make the model cyclic (infinite walks). */
+                            for (XsdGroupDef* g = s->groups; g;
+                                 g = g->next) {
+                                if (!g->name || !g->model) continue;
+                                if (!xsd_cm_refs_group(g->model, g->name))
+                                    continue;
+                                XsdGroupDef* orig = NULL;
+                                for (XsdGroupDef* o = g->next; o;
+                                     o = o->next) {
+                                    if (o->name &&
+                                        strcmp(o->name, g->name) == 0) {
+                                        orig = o;
+                                        break;
+                                    }
+                                }
+                                if (!orig) continue;
+                                size_t alen = strlen(orig->name) + 24;
+                                char* alias = (char*)malloc(alen);
+                                if (!alias) continue;
+                                snprintf(alias, alen, "%s#rg%p",
+                                         orig->name, (void*)orig);
+                                free(orig->name);
+                                orig->name = alias;
+                                xsd_cm_rebind_group_refs(g->model,
+                                                         g->name, alias);
                             }
                             }
                         }

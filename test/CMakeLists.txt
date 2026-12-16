@@ -208,6 +208,12 @@ leptris_add_test(test_xsd_2333_decl_cap xsd/test_xsd_2333_decl_cap.cpp)
 # #2344: the unit registry grows past 16 units (20 imports) without
 # writing past its allocation, and every member resolves.
 leptris_add_test(test_xsd_2344_unit_growth xsd/test_xsd_2344_unit_growth.cpp)
+# leptris-ruby#716: cyclic model-group references — a redefine body's
+# self-reference binds to the original group; a circular group def is
+# a schema error, never a hang.
+leptris_add_test(test_rs716_group_cycle xsd/test_rs716_group_cycle.cpp)
+target_compile_definitions(test_rs716_group_cycle PRIVATE
+    LEPTRIS_RS716_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/rs716")
 # #2148: the XSD 1.1 baseline lane — oracle is the pinned w3c/xsdtests
 # suite metadata (see xsd/xsd11-cases/MANIFEST.tsv header).
 leptris_add_test(test_xsd11_conformance xsd/test_xsd11_conformance.cpp)

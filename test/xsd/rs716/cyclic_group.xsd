@@ -1,0 +1,12 @@
+<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <xsd:group name="g">
+    <xsd:all>
+      <xsd:group ref="g"/>
+      <xsd:element name="c14" type="xsd:string"/>
+    </xsd:all>
+  </xsd:group>
+  <xsd:complexType name="a-ct">
+    <xsd:group ref="g"/>
+  </xsd:complexType>
+  <xsd:element name="e1" type="a-ct"/>
+</xsd:schema>
