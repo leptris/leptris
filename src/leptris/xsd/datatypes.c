@@ -613,6 +613,41 @@ int xsd_builtin_valid(const char* type, const char* v) {
         if ((n - eq) % 4 == 1) return 0;
         return 1;
     }
+    if (strcmp(type, "xs:NMTOKENS") == 0 ||
+        strcmp(type, "xs:IDREFS") == 0 ||
+        strcmp(type, "xs:ENTITIES") == 0) {
+        /* The list builtins: a non-empty whitespace-separated
+         * sequence of the item type (Part 2 3.2.20/3.2.6/3.2.10).
+         * Falling through to -1 ("unknown") both let plain
+         * list-typed elements accept any lexical and broke the union
+         * assertion pass (leptris-ruby#713). */
+        const char* item = strcmp(type, "xs:NMTOKENS") == 0
+                               ? "xs:NMTOKEN"
+                               : (strcmp(type, "xs:IDREFS") == 0
+                                      ? "xs:IDREF"
+                                      : "xs:ENTITY");
+        const char* p = v;
+        int items = 0;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+                p++;
+            if (!*p) break;
+            const char* st = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' &&
+                   *p != '\r')
+                p++;
+            size_t n = (size_t)(p - st);
+            char* tok = (char*)malloc(n + 1);
+            if (!tok) return 0;
+            memcpy(tok, st, n);
+            tok[n] = 0;
+            int ok = xsd_builtin_valid(item, tok);
+            free(tok);
+            if (ok != 1) return 0;
+            items++;
+        }
+        return items > 0 ? 1 : 0;
+    }
     return -1; /* not in the tier-1 table */
 }
 
