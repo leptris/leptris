@@ -2,11 +2,43 @@
 
 ## [1.10.1] - 2026-12-16
 
+The XSLT pattern-matching / XSD 1.1 conformance patch.
+
 ### Fixed
 
-- list builtins validate their items (xsd)
-- bind redefined-group self refs to the original; reject circular groups (xsd)
-- pattern ladder covers prefixed names, // and any-step predicates (xslt)
+- **XSLT: the compiled pattern-step ladder covers prefixed name tests,
+  `//` separators and any-step predicates (#719).** A stylesheet whose
+  templates use `b:sections//b:clause`, multiple predicates per step or
+  positional numeric predicates (`/*[local-name()='doc-container']/*[1]`)
+  fell back to the general ancestor ladder — a full XPath selection
+  from every ancestor per candidate — and effectively never returned
+  on a multi-megabyte document (the metanorma flatxml 17-template
+  stylesheet on a 3.3 MB doc-container). Prefixed name tests now
+  resolve through the template's ns set (XPath 1.0 §2.3), unprefixed
+  name tests match only no-namespace elements, `//` steps accept any
+  strict ancestor, up to 8 predicates per step are modelled, and a
+  numeric predicate is positional over the step's matching-sibling
+  node-set (§2.4). The repro completes in ~0.56 s CPU, byte-identical
+  to xsltproc.
+- **XSD: the list builtins validate their items (#713).**
+  `xsd_builtin_valid` had no branch for `xs:NMTOKENS`, `xs:IDREFS`
+  and `xs:ENTITIES`, so `xsd_builtin_known()` called them unknown
+  types: the union assertion pass rejected a `xs:NMTOKENS` member
+  (the W3C stE069 phantom `assertion facet failed` on a schema with no
+  assertion) and a plain list-typed element accepted any lexical
+  (`a bad!`). They now validate per Part 2 §3.2.20/§3.2.6/§3.2.10: a
+  non-empty whitespace-separated sequence of NMTOKEN / IDREF / ENTITY.
+- **XSD: redefined model-group self references bind to the original
+  definition, and circular groups are schema errors (#716).** An
+  `xs:redefine` group body referencing its own name resolved
+  head-first to itself, making the model graph cyclic and spinning
+  `xsd_check_substitution_groups` forever (the W3C XSD 1.1 `schL3`
+  shape hung standalone and inside the Schema_w3c batch). The body's
+  self references now bind to the original group through a hidden
+  alias (Structures §4.2.2) — `schL3` expands to
+  `all(c11,c12,c13,c14)` and validates — and a model group reaching
+  itself through `xs:group` refs is rejected at compile time
+  (Structures §3.8.6).
 
 
 
