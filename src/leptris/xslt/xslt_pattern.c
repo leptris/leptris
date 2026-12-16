@@ -30,7 +30,14 @@
 static void pat_step_free(XsltPatStep* s) {
     if (!s) return;
     if (s->name) free(s->name);
-    if (s->pred) leptris_xpath_compiled_free(s->pred);
+    if (s->prefix) free(s->prefix);
+    if (s->preds) {
+        for (int i = 0; i < s->n_preds; i++)
+            leptris_xpath_compiled_free(s->preds[i]);
+        free(s->preds);
+        s->preds = NULL;
+        s->n_preds = 0;
+    }
 }
 
 void xslt_pattern_steps_free(XsltPattern* p) {
@@ -78,16 +85,37 @@ static int parse_pat_step(const char** pp, const char* end,
     } else if (p < end && ncname_char(*p) && *p != '-') {
         const char* st = p;
         while (p < end && ncname_char(*p)) p++;
-        /* Prefixed name tests resolve through the template's ns set
-         * — leave those to the general ladder. */
-        for (const char* q = st; q < p; q++)
-            if (*q == ':') return 0;
-        if (p < end && *p == ':') return 0;
         size_t n = (size_t)(p - st);
-        s->name = (char*)malloc(n + 1);
-        if (!s->name) return 0;
-        memcpy(s->name, st, n);
-        s->name[n] = 0;
+        if (p < end && *p == ':') {
+            /* Qualified name test prefix:local or prefix:*. Prefixed
+             * ATTRIBUTE tests stay on the general ladder. */
+            const char* ls;
+            size_t ln;
+            if (s->is_attr) return 0;
+            p++;                      /* past ':' */
+            ls = p;
+            if (p < end && *p == '*') {
+                p++;
+            } else if (p < end && ncname_char(*p) && *p != '-') {
+                while (p < end && ncname_char(*p)) p++;
+            } else {
+                return 0;
+            }
+            ln = (size_t)(p - ls);
+            s->prefix = (char*)malloc(n + 1);
+            if (!s->prefix) return 0;
+            memcpy(s->prefix, st, n);
+            s->prefix[n] = 0;
+            s->name = (char*)malloc(ln + 1);
+            if (!s->name) { free(s->prefix); s->prefix = NULL; return 0; }
+            memcpy(s->name, ls, ln);
+            s->name[ln] = 0;
+        } else {
+            s->name = (char*)malloc(n + 1);
+            if (!s->name) return 0;
+            memcpy(s->name, st, n);
+            s->name[n] = 0;
+        }
     } else {
         return 0;
     }
@@ -96,22 +124,26 @@ static int parse_pat_step(const char** pp, const char* end,
         if (p >= end || *p != ')') { pat_step_free(s); return 0; }
         p++;
     }
-    /* Optional [pred] — balanced to the matching close. */
-    if (p < end && *p == '[') {
+    /* Optional [pred]... — one or more, each balanced to its close. */
+    while (p < end && *p == '[') {
         int depth = 0;
         const char* st = p;
+        const char* body;
+        size_t blen;
+        char* dup;
+        LeptrisXPathCompiled c;
         while (p < end) {
             if (*p == '[') depth++;
             else if (*p == ']') { depth--; if (!depth) break; }
             p++;
         }
         if (p >= end || depth) { pat_step_free(s); return 0; }
-        /* A predicate on any step but the LAST changes ancestor
-         * verification (the filter belongs to the downward step);
-         * the fast path models last-step predicates only. The
-         * caller re-checks position. */
-        const char* body = st + 1;
-        size_t blen = (size_t)(p - body);
+        if (s->n_preds >= 8) { pat_step_free(s); return 0; }
+        /* A predicate is evaluated at the step's own matched node
+         * (any step: earlier-step predicates are checked at the
+         * ancestor that step resolves to). */
+        body = st + 1;
+        blen = (size_t)(p - body);
         while (blen && (body[0] == ' ')) { body++; blen--; }
         while (blen && body[blen-1] == ' ') blen--;
         /* Pattern predicates are positional over the node-list being
@@ -125,14 +157,27 @@ static int parse_pat_step(const char** pp, const char* end,
                 return 0;
             }
         }
-        char* dup = (char*)malloc(blen + 1);
+        dup = (char*)malloc(blen + 1);
         if (!dup) { pat_step_free(s); return 0; }
         memcpy(dup, body, blen);
         dup[blen] = 0;
-        s->pred = leptris_xpath_compile(dup);
+        c = leptris_xpath_compile(dup);
         free(dup);
-        if (!s->pred) { pat_step_free(s); return 0; }
+        if (!c) { pat_step_free(s); return 0; }
+        {
+            LeptrisXPathCompiled* np = (LeptrisXPathCompiled*)
+                realloc(s->preds,
+                        (size_t)(s->n_preds + 1) * sizeof(*np));
+            if (!np) {
+                leptris_xpath_compiled_free(c);
+                pat_step_free(s);
+                return 0;
+            }
+            s->preds = np;
+            s->preds[s->n_preds++] = c;
+        }
         p++;   /* past ']' */
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
     }
     while (p < end && (*p == ' ' || *p == '\t')) p++;
     *pp = p;
@@ -151,23 +196,36 @@ void xslt_pattern_compile_steps(XsltPattern* p, const char* src) {
 
     XsltPatStep steps_buf[32];
     int n = 0;
+    int next_desc = 0;
     const char* end = src + strlen(src);
     while (q < end) {
         if (n >= 32) goto fail;
-        int last = (n > 0);
-        (void)last;
         if (!parse_pat_step(&q, end, &steps_buf[n])) goto fail;
+        steps_buf[n].desc_sep = next_desc;
         n++;
         if (q >= end) break;
         if (*q != '/') goto fail;   /* trailing junk */
         q++;
         if (q >= end) goto fail;    /* trailing '/' */
+        next_desc = 0;
+        if (*q == '/') {            /* '//' — descendant-or-self step */
+            next_desc = 1;
+            q++;
+            if (q >= end) goto fail;
+        }
     }
     if (n == 0) return;
-    /* Predicates are only modeled on the LAST step (see
-     * parse_pat_step) — earlier ones disqualify. */
-    for (int i = 0; i < n - 1; i++) {
-        if (steps_buf[i].pred) goto fail;
+    /* A '//' step can match any ancestor including the DOCUMENT
+     * node (node() does), which the ladder's parent-chain walk never
+     * visits — leave that shape to the general ladder. */
+    {
+        int has_desc = 0;
+        for (int i = 1; i < n; i++)
+            if (steps_buf[i].desc_sep) has_desc = 1;
+        if (has_desc) {
+            for (int i = 0; i < n; i++)
+                if (steps_buf[i].kind == 1) goto fail;
+        }
     }
     p->steps = (XsltPatStep*)calloc((size_t)n, sizeof(XsltPatStep));
     if (!p->steps) goto fail;
@@ -180,7 +238,12 @@ fail:
     p->steps_valid = 0;
 }
 
-static int step_node_matches(const XsltPatStep* s, LeptrisNodeRef n) {
+/* Node-test match of one ladder step against a node: 1 match, 0 no
+ * match, -1 undetermined (the general ladder decides). Prefixed
+ * tests resolve through the template's ns set (XPath 1.0 §2.3); an
+ * unprefixed name test matches ONLY no-namespace elements. */
+static int step_nodetest_at(const XsltPatStep* s, LeptrisNodeRef n,
+                            LeptrisXPathNsSet ns) {
     if (!n) return 0;
     int ty = leptris_node_get_type(n);
     if (s->is_attr) {
@@ -190,13 +253,30 @@ static int step_node_matches(const XsltPatStep* s, LeptrisNodeRef n) {
         return a->name && strcmp(a->name, s->name) == 0;
     }
     switch (s->kind) {
-        case 0:   /* name test (name NULL = *) — elements only */
+        case 0: {   /* name test (name NULL = *) — elements only */
+            LeptrisElement e;
+            const char* nn;
+            const char* uri;
             if (ty != LEPTRIS_NODE_TYPE_ELEMENT) return 0;
             if (!s->name) return 1;
-            {
-                const char* nn = leptris_element_get_name((LeptrisElement)n);
+            e = (LeptrisElement)n;
+            nn = leptris_element_get_name(e);
+            if (s->prefix) {
+                const char* want = ns
+                    ? leptris_xpath_ns_lookup(
+                          (const struct leptris_xpath_ns_map*)ns,
+                          s->prefix, strlen(s->prefix))
+                    : NULL;
+                if (!want) return -1;   /* unbound: general ladder */
+                uri = leptris_element_get_namespace_uri(e);
+                if (!uri || strcmp(uri, want) != 0) return 0;
+                if (s->name[0] == '*' && s->name[1] == 0) return 1;
                 return nn && strcmp(nn, s->name) == 0;
             }
+            if (!nn || strcmp(nn, s->name) != 0) return 0;
+            uri = leptris_element_get_namespace_uri(e);
+            return (!uri || !uri[0]) ? 1 : 0;
+        }
         case 1: return 1;   /* node() */
         case 2: return ty == LEPTRIS_NODE_TYPE_TEXT ||
                        ty == LEPTRIS_NODE_TYPE_CDATA;
@@ -206,57 +286,138 @@ static int step_node_matches(const XsltPatStep* s, LeptrisNodeRef n) {
     }
 }
 
-/* Fast-path answer for one alternative: 1 match, 0 no match,
- * -1 undetermined (fall back to the general ladder). */
-static int steps_fast_match(const XsltPattern* p, LeptrisElement node,
-                            LeptrisDocument doc, LeptrisXPathNsSet ns) {
-    if (!p->steps_valid || p->n_steps == 0) return -1;
-    LeptrisNodeRef n = (LeptrisNodeRef)node;
-    const XsltPatStep* last = &p->steps[p->n_steps - 1];
-    if (!step_node_matches(last, n)) return 0;
-    if (last->pred) {
+/* Position of n among its siblings matching the step's node test
+ * (XPath §2.4: a numeric predicate compares against the context
+ * position). Walks BACK from n, so the common [1] stops at the
+ * first matching sibling. */
+static unsigned long step_sibling_position(const XsltPatStep* s,
+                                           LeptrisNodeRef n,
+                                           LeptrisXPathNsSet ns) {
+    unsigned long pos = 1;
+    for (LeptrisNodeRef c = (LeptrisNodeRef)leptris_node_previous_sibling(n);
+         c; c = (LeptrisNodeRef)leptris_node_previous_sibling(c)) {
+        if (step_nodetest_at(s, c, ns) == 1) pos++;
+    }
+    return pos;
+}
+
+/* One ladder step against one node: node test + predicate. 1 match,
+ * 0 no match, -1 undetermined (the general ladder decides). */
+static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
+                           LeptrisDocument doc, LeptrisXPathNsSet ns) {
+    int nt = step_nodetest_at(s, n, ns);
+    if (nt != 1) return nt;
+    for (int pi = 0; pi < s->n_preds; pi++) {
+        LeptrisXPathCompiled pred = s->preds[pi];
         struct leptris_xpath_result* r =
-            ns ? leptris_xpath_compiled_eval_ns(last->pred, doc, node, ns)
-               : leptris_xpath_compiled_eval(last->pred, doc, node);
+            ns ? leptris_xpath_compiled_eval_ns(pred, doc,
+                                                (LeptrisElement)n, ns)
+               : leptris_xpath_compiled_eval(pred, doc,
+                                             (LeptrisElement)n);
+        int m;
         if (!r) return 0;
-        /* Numeric predicates are positional (§2.4) — the fast path
-         * does not model them; defer to the ladder. */
-        int undet = (r->type == XPATH_RESULT_NUMBER);
-        int truth = 0;
-        if (!undet) {
-            truth = xpath_to_boolean(r);
+        if (r->type == XPATH_RESULT_NUMBER) {
+            double num;
+            unsigned long pos;
+            if (s->is_attr || pi != 0) {
+                /* attribute order — or a position over the node-set
+                 * a preceding predicate filters: general ladder */
+                leptris_xpath_result_free(r);
+                return -1;
+            }
+            /* A numeric predicate is true iff the context position
+             * equals the number (§2.4). */
+            num = leptris_xpath_result_number(r);
+            pos = step_sibling_position(s, n, ns);
+            leptris_xpath_result_free(r);
+            if ((double)pos != num) return 0;
+            continue;
         }
+        m = xpath_to_boolean(r) ? 1 : 0;
         leptris_xpath_result_free(r);
-        if (undet) return -1;
-        if (!truth) return 0;
+        if (!m) return 0;
     }
-    for (int i = p->n_steps - 2; i >= 0; i--) {
-        LeptrisNodeRef up = (LeptrisNodeRef)leptris_node_parent(n);
-        if (!up && leptris_node_get_type(n) == LEPTRIS_NODE_TYPE_ATTRIBUTE)
-            up = (LeptrisNodeRef)((LeptrisAttributeNode*)n)->owner;
-        if (!up) return -1;   /* detached/doc-level: ladder decides */
-        if (leptris_node_get_type(up) == LEPTRIS_NODE_TYPE_DOCUMENT) {
-            /* The document rung (doc-children patterns) belongs to
-             * the general matcher. */
-            return -1;
+    return 1;
+}
+
+/* Ancestor step of the ladder: n matched step i, verifies the
+ * earlier steps. '/' requires the parent to match step i-1; '//'
+ * accepts ANY ancestor. Returns 1 match, 0 no match, -1
+ * undetermined. */
+static int pat_ladder_up(const XsltPattern* p, int i, LeptrisNodeRef n,
+                         LeptrisDocument doc, LeptrisXPathNsSet ns,
+                         int* budget) {
+    if (*budget <= 0) return -1;   /* pathological '//' chain: ladder */
+    (*budget)--;
+    if (i == 0) {
+        if (!p->steps_absolute) return 1;
+        {
+            LeptrisNodeRef up = (LeptrisNodeRef)leptris_node_parent(n);
+            if (!up &&
+                leptris_node_get_type(n) == LEPTRIS_NODE_TYPE_ATTRIBUTE)
+                up = (LeptrisNodeRef)((LeptrisAttributeNode*)n)->owner;
+            if (!up) {
+                /* The tree root's parent is the document node —
+                 * resolved lazily like the general ladder's final
+                 * rung. */
+                up = (LeptrisNodeRef)leptris_document_get_node(
+                    (struct leptris_document*)doc);
+            }
+            if (!up ||
+                leptris_node_get_type(up) != LEPTRIS_NODE_TYPE_DOCUMENT)
+                return 0;
         }
-        if (!step_node_matches(&p->steps[i], up)) return 0;
-        n = up;
+        return 1;
     }
-    if (p->steps_absolute) {
+    {
+        const XsltPatStep* prev = &p->steps[i - 1];
+        int desc = p->steps[i].desc_sep;
         LeptrisNodeRef up = (LeptrisNodeRef)leptris_node_parent(n);
         if (!up && leptris_node_get_type(n) == LEPTRIS_NODE_TYPE_ATTRIBUTE)
             up = (LeptrisNodeRef)((LeptrisAttributeNode*)n)->owner;
         if (!up) {
-            /* The tree root's parent is the document node — resolved
-             * lazily like the general ladder's final rung. */
-            up = (LeptrisNodeRef)leptris_document_get_node(
-                (struct leptris_document*)doc);
+            if (desc) return 0;      /* no ancestor left to match */
+            return -1;   /* detached/doc-level: the general ladder */
         }
-        if (!up || leptris_node_get_type(up) != LEPTRIS_NODE_TYPE_DOCUMENT)
-            return 0;
+        if (!desc) {
+            int m;
+            if (leptris_node_get_type(up) == LEPTRIS_NODE_TYPE_DOCUMENT)
+                /* The document rung (doc-children patterns) belongs
+                 * to the general matcher. */
+                return -1;
+            m = step_matches_at(prev, up, doc, ns);
+            if (m != 1) return m;
+            return pat_ladder_up(p, i - 1, up, doc, ns, budget);
+        }
+        /* '//': any strict ancestor may serve as the step. */
+        for (LeptrisNodeRef a = up; a;
+             a = (LeptrisNodeRef)leptris_node_parent(a)) {
+            int m;
+            if (leptris_node_get_type(a) == LEPTRIS_NODE_TYPE_DOCUMENT)
+                break;
+            m = step_matches_at(prev, a, doc, ns);
+            if (m == -1) return -1;
+            if (m == 1) {
+                int r = pat_ladder_up(p, i - 1, a, doc, ns, budget);
+                if (r != 0) return r;   /* 1, or -1 undetermined */
+            }
+        }
+        return 0;
     }
-    return 1;
+}
+
+/* Fast-path answer for one alternative: 1 match, 0 no match,
+ * -1 undetermined (fall back to the general ladder). */
+static int steps_fast_match(const XsltPattern* p, LeptrisElement node,
+                            LeptrisDocument doc, LeptrisXPathNsSet ns) {
+    int m;
+    int budget = 4096;
+    if (!p->steps_valid || p->n_steps == 0) return -1;
+    m = step_matches_at(&p->steps[p->n_steps - 1], (LeptrisNodeRef)node,
+                        doc, ns);
+    if (m != 1) return m;
+    return pat_ladder_up(p, p->n_steps - 1, (LeptrisNodeRef)node, doc, ns,
+                         &budget);
 }
 
 
