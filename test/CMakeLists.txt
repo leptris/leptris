@@ -214,6 +214,9 @@ leptris_add_test(test_xsd_2344_unit_growth xsd/test_xsd_2344_unit_growth.cpp)
 leptris_add_test(test_rs716_group_cycle xsd/test_rs716_group_cycle.cpp)
 target_compile_definitions(test_rs716_group_cycle PRIVATE
     LEPTRIS_RS716_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/rs716")
+# leptris-ruby#713: the list builtins (NMTOKENS/IDREFS/ENTITIES)
+# validate their items instead of reporting -1 (unknown).
+leptris_add_test(test_xsd_713_list_builtins xsd/test_xsd_713_list_builtins.cpp)
 # #2148: the XSD 1.1 baseline lane — oracle is the pinned w3c/xsdtests
 # suite metadata (see xsd/xsd11-cases/MANIFEST.tsv header).
 leptris_add_test(test_xsd11_conformance xsd/test_xsd11_conformance.cpp)
