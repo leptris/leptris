@@ -2,9 +2,24 @@
 
 ## [1.10.2] - 2026-12-17
 
+The nightly-fuzz crash fix.
+
 ### Fixed
 
-- doc-aware compact offsets when the arena spills (parse)
+- **Parser: doc-aware compact offsets when the parse arena spills.**
+  The arena is sized from the input census; a recover-parsed document
+  whose DTD entity expansion exhausts it makes the arena-backed pool
+  serve an extension block far outside the int32 compact range.
+  `direct_parse` stored `first_attribute_off` (and tree edges) with a
+  raw `(int32_t)` pointer-difference cast — the >1 TB delta truncated
+  to a wild pointer and `//@*` read `attr->name_view` out of bounds
+  (ASan heap-buffer-overflow in `vm_apply_axis_attribute`, nightly
+  `fuzz_xpath`). Those stores now use the document-tagged compact
+  encoders: out-of-range deltas land in the overflow table (INT32_MIN
+  sentinel, keyed by field address, freed with the document) while
+  in-range deltas keep the plain inline subtraction. Pinned by
+  `XPathAttributeAxis.SpilledArenaAttributeOffsetDecodes` (the
+  minimized 625-byte crash input).
 
 
 
