@@ -198,7 +198,10 @@ TEST(SynthGraveyard, Xslt30IterateAccumulationUnderRssBound) {
     long end = rss_bytes();
     long growth = end - base;
     long bound = kRssBoundPerOp * kMeasuredOps;
-    EXPECT_GE(growth, 0L) << "RSS reader flipped sign — platform bug";
+    /* Only an UPPER bound is asserted: the kernel/allocator may
+     * legitimately return pages (ASan quarantine release, glibc
+     * madvise) — a negative growth is not a failure (same posture as
+     * PredicateDroppedAttributeNodesAreReleased below). */
     EXPECT_LT(growth, bound)
         << "RSS grew " << (growth / 1024) << "KB over "
         << kMeasuredOps << " xslt30 applies (" << (growth / 1024 / kMeasuredOps)
