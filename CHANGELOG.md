@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-17
+
+### Fixed
+
+- doc-aware compact offsets when the arena spills (parse)
+
+
+
 ## [1.10.1] - 2026-12-16
 
 The XSLT pattern-matching / XSD 1.1 conformance patch.
