@@ -635,17 +635,19 @@ static LEPTRIS_ALWAYS_INLINE void dp_pos_close_at(
  * reads neither prev_last->type nor an offset table. */
 static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(
     LeptrisNode** last_slot, LeptrisElement LEPTRIS_RESTRICT parent,
-    LeptrisNode* LEPTRIS_RESTRICT child, int is_elem) {
+    LeptrisNode* LEPTRIS_RESTRICT child, int is_elem,
+    struct leptris_document* doc) {
     int32_t* par_field = &((LeptrisTreeNodeHdr*)child)->parent_off;
-    *par_field = leptris_compact_int32_encode_inline(child, parent, par_field);
+    *par_field = leptris_compact_int32_encode_doc_inline(child, parent,
+                                                          par_field, doc);
     LeptrisNode* LEPTRIS_RESTRICT prev_last = *last_slot;
     if (prev_last) {
         int32_t* sib_field = &((LeptrisTreeNodeHdr*)prev_last)->next_sibling_off;
-        *sib_field = leptris_compact_int32_encode_inline(
-            prev_last, child, sib_field);
+        *sib_field = leptris_compact_int32_encode_doc_inline(
+            prev_last, child, sib_field, doc);
     } else {
-        parent->first_child_off = leptris_compact_int32_encode_inline(
-            parent, child, &parent->first_child_off);
+        parent->first_child_off = leptris_compact_int32_encode_doc_inline(
+            parent, child, &parent->first_child_off, doc);
     }
     *last_slot = child;
     if (is_elem) parent->base.aux++;
@@ -655,24 +657,25 @@ static inline void dp_wire_child(DParser* p, LeptrisElement parent,
                                   LeptrisNode* child) {
     if (!leptris_node_has_edges((unsigned)child->type)) return;
     dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child,
-                  child->type == LEPTRIS_NODE_TYPE_ELEMENT);
+                  child->type == LEPTRIS_NODE_TYPE_ELEMENT, p->doc);
 }
 static LEPTRIS_ALWAYS_INLINE void dp_wire_elem(DParser* p,
                                                LeptrisElement parent,
                                                LeptrisElement child) {
     dp_wire_typed(&p->last_child_stack[p->depth - 1], parent,
-                  (LeptrisNode*)child, 1);
+                  (LeptrisNode*)child, 1, p->doc);
 }
 static LEPTRIS_ALWAYS_INLINE void dp_wire_text(DParser* p,
                                                LeptrisElement parent,
                                                LeptrisTextNode* child) {
     dp_wire_typed(&p->last_child_stack[p->depth - 1], parent,
-                  (LeptrisNode*)child, 0);
+                  (LeptrisNode*)child, 0, p->doc);
 }
 static LEPTRIS_ALWAYS_INLINE void dp_wire_cpi(DParser* p,
                                               LeptrisElement parent,
                                               LeptrisNode* child) {
-    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child, 0);
+    dp_wire_typed(&p->last_child_stack[p->depth - 1], parent, child, 0,
+                  p->doc);
 }
 
 /* Append a node to the document-child chain (issue #580). The first
@@ -1104,9 +1107,14 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
         }
     } else {
         /* First attr of this element: the only place the elem->attr
-         * offset is ever needed. */
+         * offset is ever needed. Doc-aware encoder: an arena spill can
+         * place the attr page in an extension block far outside the
+         * int32 range (fuzz: a 1.2 TB delta truncated to a wild
+         * pointer) — the overflow table holds the far target, keyed by
+         * the field address and cleaned with the document. */
         elem->first_attribute_off =
-            (int32_t)((char*)attr - (char*)elem);
+            leptris_compact_int32_encode_doc_inline(
+                elem, attr, &elem->first_attribute_off, p->doc);
     }
     p->current_elem_last_attr = attr;
     p->cur_attr_count++;
@@ -1643,7 +1651,8 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
             dp_wire_attr_next(f_tail, attr);
         } else {
             elem->first_attribute_off =
-                (int32_t)((char*)attr - (char*)elem);
+                leptris_compact_int32_encode_doc_inline(
+                    elem, attr, &elem->first_attribute_off, p->doc);
         }
         f_tail = attr;
         f_count++;
