@@ -2,9 +2,24 @@
 
 ## [1.10.3] - 2026-12-18
 
+The XPath `[not(@attr)]` predicate-fusion patch: the config-validation
+pipeline shape's one slow assert closed.
+
 ### Performance
 
-- fuse [not(@attr)] predicates into the VM (xpath)
+- **XPath: `[not(@attr)]` predicates fuse into the VM.** The
+  config-validation pipeline shape (`count(//service[not(@port)])`
+  plus four sibling asserts) trailed pugixml 1.512x on ubuntu-latest
+  CI — 25 µs of the 65 µs shape was that one assert, because
+  `[not(@attr)]` missed the fused predicate classifier and fell back
+  to per-candidate AST evaluation. A new
+  `XPATH_BC_PRED_ATTR_NOT_EXISTS` opcode (same hash pre-filtered
+  attribute walk as `ATTR_EXISTS`) is emitted for `not(@attr)` in the
+  specialized-axis, relative `//` and absolute `//` predicate chains.
+  CI: config-validation leptris/pugixml 1.512 → 0.760 (19 µs vs
+  25 µs) — the shape is now ahead of pugixml, and the other three
+  shapes stay ahead or parity. Pinned by
+  `XPathSubtreeIndex.NotAttrPredicate`.
 
 
 
