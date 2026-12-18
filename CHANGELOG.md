@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.3] - 2026-12-18
+
+### Performance
+
+- fuse [not(@attr)] predicates into the VM (xpath)
+
+
+
 ## [1.10.2] - 2026-12-17
 
 The nightly-fuzz crash fix.
