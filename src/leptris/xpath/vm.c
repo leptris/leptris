@@ -2752,6 +2752,51 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 break;
             }
 
+            case XPATH_BC_PRED_ATTR_NOT_EXISTS: {
+                /* [not(@attr)] — keep elements with NO attribute named
+                 * attr (same hash pre-filter as ATTR_EXISTS). */
+                uint16_t idx = read_u16(&pc);
+                const char* attr_name = (idx < bc->const_count &&
+                                          bc->constants[idx].type == XPATH_CONST_STRING)
+                                         ? bc->constants[idx].v.string : NULL;
+                XPathNodeSet* input = vm_detach_input_nodeset(&vm);
+                if (!input) { vm.error = 1; break; }
+
+                size_t name_len = attr_name ? strlen(attr_name) : 0;
+                uint16_t name_hash = attr_name ? attr_hash15(attr_name, name_len) : 0;
+
+                size_t write = 0;
+                for (size_t read = 0; read < input->count; read++) {
+                    void* node = input->nodes[read];
+                    if (!node_is_element(node)) continue;
+                    LeptrisElement elem = (LeptrisElement)node;
+                    struct leptris_attribute* a =
+                        leptris_element_get_first_attribute(elem);
+                    int found = 0;
+                    while (a) {
+                        if (attr_name && attr_name_hash(a) == name_hash &&
+                            a->name_view.length == name_len &&
+                            a->name_view.data &&
+                            memcmp(attr_name, a->name_view.data, name_len) == 0) {
+                            found = 1;
+                            break;
+                        }
+                        a = leptris_attr_next(a);
+                    }
+                    if (!found) {
+                        if (write != read) input->nodes[write] = node;
+                        write++;
+                    }
+                }
+                input->count = write;
+
+                struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+                if (!r) { xpath_nodeset_free(input); vm.error = 1; break; }
+                r->value.nodeset_value = input;
+                vm_push(&vm, r);
+                break;
+            }
+
             case XPATH_BC_PRED_ATTR_EQ_STRING: {
                 /* Two u16 operands: attr name idx, value idx. */
                 uint16_t name_idx = read_u16(&pc);
