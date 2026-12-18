@@ -8,24 +8,33 @@ is genuinely still open, with pointers.
 
 ## Library
 
-- **Document node** — the engine has no document node. `//node()`
-  selects the root element via the folded absolute walk, but the
-  generic expansion (`/descendant-or-self::node()/child::node()`
-  written explicitly) cannot; a real document-node model is the
-  eventual fix. Also the boundary for `count()`-style expressions
-  written out longhand.
+- **SOTA candidates (filed 2026-12-18, deep audit)** — the remaining
+  Gate B rows: #2375 (config-validation pipeline shape vs pugixml
+  1.512x), #2376 (stale pugixml rows to re-measure), #2377 (parity
+  rows to flip). Measured numbers: `docs/MISSION-PLAN.md`; board:
+  `TODO.SOTA.md`.
+- **Document node** — RESOLVED (2026-12-18 audit):
+  `LEPTRIS_NODE_TYPE_DOCUMENT` exists (src/leptris/dom/document_node.h)
+  and the generic expansion works —
+  `count(/descendant-or-self::node()/child::node())` returns 4 on
+  `<r><a x="1">t</a><b/></r>`.
 
 ## Bindings
 
 - **Rust: serde interop** — deferred until a consumer asks for it
   (TODO.remaining/05 closure note, git history).
-- **Rust: crates.io publishing** — publish workflow shipped
-  (.github/workflows/rust-release.yml, TODO.engine/03); the crate
-  version rides engine lockstep. One-time secret remains: set
-  CARGO_REGISTRY_TOKEN (crates.io token, publish-new scope) and
-  dispatch — without it the workflow packs and warns.
+- **Rust: crates.io publishing** — DONE: publish workflow shipped
+  (.github/workflows/rust-release.yml) with crates.io trusted
+  publishing; the `leptris` crate (1.10.0) and `leptris-descriptor`
+  are published.
 - **leptris (py)** — own repo, own pin, wheels shipping since 1.3.x
   (trusted publishing is set up; releases dispatch from leptris-py).
+  Binding-face SOTA candidate: leptris-py#424 (Traversal vs
+  ElementTree 0.34x).
+- **leptris-ruby** — release bump computes major/minor/patch from the
+  current version (fixed in their release.yml). Binding-face SOTA
+  candidates: leptris-ruby#722 (expanded-name NS-heavy reads 0.69x vs
+  moxml; native-loop traversal 0.5x vs ox).
 
 ## Adjacent repos
 
