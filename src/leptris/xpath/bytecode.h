@@ -171,11 +171,13 @@ typedef enum {
      * the filtered result. The compiler emits these for the common
      * predicate shapes:
      *   - [@attr]              → BC_PRED_ATTR_EXISTS
+     *   - [not(@attr)]         → BC_PRED_ATTR_NOT_EXISTS
      *   - [@attr = 'literal']  → BC_PRED_ATTR_EQ_STRING
      *   - [N]                  → BC_PRED_POSITION
      *   - [child::n OP num]    → BC_PRED_CHILD_NUM_CMP (TODO 159)
      * Anything else stays on the existing apply_predicates path. */
     XPATH_BC_PRED_ATTR_EXISTS,       /* u16 operand: const-pool attr name */
+    XPATH_BC_PRED_ATTR_NOT_EXISTS,   /* u16 operand: const-pool attr name */
     XPATH_BC_PRED_ATTR_EQ_STRING,    /* u16 operand: const-pool (name, value) pair encoded as two consecutive const-pool indices */
     XPATH_BC_PRED_POSITION,          /* u8 operand: position (1-based) */
     /* Fused child-axis numeric comparison (TODO 159 Phase D).

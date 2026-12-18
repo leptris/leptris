@@ -1138,6 +1138,58 @@ TEST(XPathSubtreeIndex, AttrExistsRelativeFromContext) {
     leptris_document_free(doc);
 }
 
+/* [not(@attr)] fuses into one predicate opcode. Without the fusion
+ * the predicate fell back to per-candidate AST eval — the config
+ * pipeline shape's count(//service[not(@port)]) was the one slow
+ * assert (25 us of the 65 us config-validation shape). */
+TEST(XPathSubtreeIndex, NotAttrPredicate) {
+    const char xml[] =
+        "<r><item id='1'/><item/><item id='3'/><item port='9'/>"
+        "<item id='5' port='8'/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+
+    /* Cold and warm agree: the bare item and the port-only item. */
+    LeptrisXPathResult r =
+        leptris_xpath_eval(doc, nullptr, "count(//item[not(@id)])");
+    ASSERT_NE(r, nullptr);
+    EXPECT_DOUBLE_EQ(leptris_xpath_result_number(r), 2.0);
+    leptris_xpath_result_free(r);
+
+    /* Chained predicates: has id and no port (2); no id and has port
+     * (1). */
+    LeptrisXPathResult r2 = leptris_xpath_eval(
+        doc, nullptr, "count(//item[@id][not(@port)])");
+    ASSERT_NE(r2, nullptr);
+    EXPECT_DOUBLE_EQ(leptris_xpath_result_number(r2), 2.0);
+    leptris_xpath_result_free(r2);
+
+    LeptrisXPathResult r3 = leptris_xpath_eval(
+        doc, nullptr, "count(//item[not(@id)][@port])");
+    ASSERT_NE(r3, nullptr);
+    EXPECT_DOUBLE_EQ(leptris_xpath_result_number(r3), 1.0);
+    leptris_xpath_result_free(r3);
+
+    /* Wildcard step: every element without @id (r + bare item +
+     * port-only item). */
+    LeptrisXPathResult r4 =
+        leptris_xpath_eval(doc, nullptr, "count(//*[not(@id)])");
+    ASSERT_NE(r4, nullptr);
+    EXPECT_DOUBLE_EQ(leptris_xpath_result_number(r4), 3.0);
+    leptris_xpath_result_free(r4);
+
+    /* An absent attribute: all five items match. */
+    LeptrisXPathResult r5 = leptris_xpath_eval(
+        doc, nullptr, "count(//item[not(@zzz)])");
+    ASSERT_NE(r5, nullptr);
+    EXPECT_DOUBLE_EQ(leptris_xpath_result_number(r5), 5.0);
+    leptris_xpath_result_free(r5);
+
+    leptris_document_free(doc);
+}
+
 // Regression (CodeQL critical, alert #32): freeing the same result
 // twice used to treat the thread-local free-list next-pointer as a
 // live nodeset — heap corruption reachable from public-API misuse.

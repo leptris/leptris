@@ -419,6 +419,8 @@ static int try_compile_specialized_axis(CompilerState* st, XPathASTNode* step);
  *   - [@attr]            → PRED_KIND_ATTR_EXISTS
  *       The predicate is a bare attribute-axis STEP or a PATH_EXPR
  *       wrapping one, with a single name test.
+ *   - [not(@attr)]       → PRED_KIND_ATTR_NOT_EXISTS
+ *       not() of a bare attribute-axis STEP.
  *   - [@attr = 'lit']    → PRED_KIND_ATTR_EQ_STRING
  *       Operator EQUAL with @attr on the left and a string literal
  *       on the right.
@@ -431,6 +433,7 @@ static int try_compile_specialized_axis(CompilerState* st, XPathASTNode* step);
 typedef enum {
     PRED_KIND_NONE,
     PRED_KIND_ATTR_EXISTS,
+    PRED_KIND_ATTR_NOT_EXISTS,
     PRED_KIND_ATTR_EQ_STRING,
     PRED_KIND_ATTR_EQ_VAR,
     PRED_KIND_POSITION,
@@ -509,6 +512,16 @@ static PredKind classify_predicate(XPathASTNode* pred,
         if (attr) {
             *out_attr_name = attr;
             return PRED_KIND_ATTR_EXISTS;
+        }
+    }
+
+    /* [not(@attr)] — negated bare attribute step. */
+    if (pred->type == XPATH_AST_FUNCTION_CALL && pred->value &&
+        strcmp(pred->value, "not") == 0 && pred->child_count == 1) {
+        const char* attr = pred_attr_name(pred->children[0]);
+        if (attr) {
+            *out_attr_name = attr;
+            return PRED_KIND_ATTR_NOT_EXISTS;
         }
     }
 
@@ -740,6 +753,10 @@ static int try_compile_specialized_axis(CompilerState* st, XPathASTNode* step) {
                 emit_op_u16(st, XPATH_BC_PRED_ATTR_EXISTS,
                             add_const_string(st, a));
                 break;
+            case PRED_KIND_ATTR_NOT_EXISTS:
+                emit_op_u16(st, XPATH_BC_PRED_ATTR_NOT_EXISTS,
+                            add_const_string(st, a));
+                break;
             case PRED_KIND_ATTR_EQ_STRING: {
                 uint16_t name_idx = add_const_string(st, a);
                 uint16_t value_idx = add_const_string(st, v);
@@ -856,6 +873,7 @@ static void compile_step_sequence(CompilerState* st, XPathASTNode** children,
                         PredKind pk = classify_predicate(
                             next->children[1 + pi], &a, &v, &p, NULL);
                         if (pk != PRED_KIND_ATTR_EXISTS &&
+                            pk != PRED_KIND_ATTR_NOT_EXISTS &&
                             pk != PRED_KIND_ATTR_EQ_STRING &&
                             pk != PRED_KIND_CHILD_NUM_CMP) {
                             preds_ok = 0;
@@ -907,6 +925,9 @@ static void compile_step_sequence(CompilerState* st, XPathASTNode** children,
                             PredKind k = classify_predicate(pred_ast, &a, &v, &p, NULL);
                             if (k == PRED_KIND_ATTR_EXISTS) {
                                 emit_op_u16(st, XPATH_BC_PRED_ATTR_EXISTS,
+                                            add_const_string(st, a));
+                            } else if (k == PRED_KIND_ATTR_NOT_EXISTS) {
+                                emit_op_u16(st, XPATH_BC_PRED_ATTR_NOT_EXISTS,
                                             add_const_string(st, a));
                             } else if (k == PRED_KIND_ATTR_EQ_STRING) {
                                 uint16_t n = add_const_string(st, a);
@@ -1142,6 +1163,7 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
                         PredKind pk = classify_predicate(
                             second_step->children[1 + i], &a, &v, &p, NULL);
                         if (pk != PRED_KIND_ATTR_EXISTS &&
+                            pk != PRED_KIND_ATTR_NOT_EXISTS &&
                             pk != PRED_KIND_ATTR_EQ_STRING &&
                             pk != PRED_KIND_CHILD_NUM_CMP) {
                             /* ATTR_EQ_VAR is accepted below ONLY in
@@ -1237,6 +1259,9 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
                             PredKind k = classify_predicate(pred_ast, &a, &v, &p, NULL);
                             if (k == PRED_KIND_ATTR_EXISTS) {
                                 emit_op_u16(st, XPATH_BC_PRED_ATTR_EXISTS,
+                                            add_const_string(st, a));
+                            } else if (k == PRED_KIND_ATTR_NOT_EXISTS) {
+                                emit_op_u16(st, XPATH_BC_PRED_ATTR_NOT_EXISTS,
                                             add_const_string(st, a));
                             } else if (k == PRED_KIND_ATTR_EQ_STRING) {
                                 uint16_t n = add_const_string(st, a);
