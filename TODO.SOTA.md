@@ -71,17 +71,20 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
       forced-copy on both rows (parse 2.66x, walk+read 2.39x).
 - [x] **pipeline shapes vs libxml2** — 3.4–7.7x ahead (leptris/libxml2
       0.130–0.289); vs pugixml three shapes ahead/parity.
-- [ ] **config-validation pipeline shape vs pugixml — 1.512x loss**
-      (#2375; latest ubuntu-latest CI).
+- [x] **config-validation pipeline shape vs pugixml** (#2375) — fixed
+      in v1.10.3 (#2380, fused `not(@attr)` VM predicate): CI
+      config-validation 1.512 → 0.760 (19 µs vs pugixml 25 µs).
 - [ ] **stale pugixml rows re-measure** (#2376): macOS mutation cycle
       0.88x (1.9.447), ubuntu-arm64 attr-dense 0.84x (1.9.418),
       shape-fair 0.69x (1.9.418) — all measured on old engines.
 - [ ] **parity rows → wins** (#2377): tree traversal 0.87,
       attr-heavy parse 1.01, append 10,000 children 0.98,
       set 2,000 attributes 0.93, WHATWG entity-laden parse 1.06.
-- [ ] **binding-face rows**: leptris-py#424 (Traversal 0.34x vs
-      ElementTree); leptris-ruby#722 (expanded-name NS-heavy reads
-      0.69x vs moxml; native-loop traversal 0.5x vs ox).
+- [x] **leptris-py#424** (Traversal 0.34x vs ElementTree) — fixed
+      (leptris-py#426/#427): CI traversal 3.02 µs vs ET 4.52 µs =
+      1.50x; site campaign refreshed (leptris.github.io#230).
+- [ ] **leptris-ruby#722** (expanded-name NS-heavy reads 0.69x vs
+      moxml; native-loop traversal 0.5x vs ox).
 
 ## Gate C — Safety: trust is auditable
 
@@ -95,8 +98,8 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
       leaks), ThreadSanitizer; ILP32 x86 -m32 and s390x big-endian
       qemu legs all green.
 - [x] **C3 reproducible builds** — `build-manifest.json` attached per
-      release (platform hashes + live binding pins; v1.10.2:
-      rubygems 1.10.2.0, pypi 1.10.2.0, npm 0.1.110, crates_io 1.10.0).
+      release (platform hashes + live binding pins; v1.10.3:
+      rubygems 1.10.3.0, pypi 1.10.3.0, npm 0.1.111, crates_io 1.10.0).
 - [x] **C4 SECURITY.md** — advisory channel, CVE-response process,
       hardening inventory (shipped 2026-10-21, PR #1804).
 - [x] **C5 memory model documented** — docs/guide/memory-model.md.
@@ -106,7 +109,7 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
 - [x] **D1 differential CI** — ruby == python == wasm == rust
       byte-identical (30-doc corpus); `differential` green on main
       8ab179a3 (2026-12-17).
-- [x] **D2 rides** — v1.10.2: gem 1.10.2.0, PyPI 1.10.2.0, npm 0.1.110
+- [x] **D2 rides** — v1.10.3: gem 1.10.3.0, PyPI 1.10.3.0, npm 0.1.111
       (registry-verified by installing the published artifacts);
       crates_io 1.10.0.
 - [x] **D3 descriptor crate** — `leptris-descriptor` live on crates.io.
@@ -119,13 +122,14 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
 ## Gate E — the seal
 
 - [x] **v1.0.0** shipped through the release workflow; current line
-      **v1.10.2** — patch trains only (standing rule: never a new
+      **v1.10.3** — patch trains only (standing rule: never a new
       minor/major).
 - [x] **export-surface gates** — SymbolExportCheck, export_surface_drift,
       ffi_mirror_drift green on every push; platform matrix green
       (ILP32, s390x BE, arm64, macOS Intel/arm, Windows).
-- [ ] **Gate B zero reds** — the three 2026-12-18 candidates (#2375,
-      #2376, #2377) plus the two binding rows (py#424, ruby#722).
+- [ ] **Gate B zero reds** — the remaining candidates: the
+      re-measure/parity tail (#2376, #2377) and leptris-ruby#722
+      (#2375 and leptris-py#424 are closed).
 
 ---
 
@@ -144,5 +148,6 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
 
 Every checkbox above carries a dated measurement command and its
 recorded result; docs/MISSION-PLAN.md's scoreboard shows Gate A and
-Gate B at zero reds. Gate A is met; Gate B has one open engine row
-(#2375) and the parity/re-measure tail (#2376, #2377).
+Gate B at zero reds. Gate A is met; Gate B: #2375 and leptris-py#424
+are closed — the parity/re-measure tail (#2376, #2377) and
+leptris-ruby#722 remain.
