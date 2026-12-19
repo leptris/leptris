@@ -12,7 +12,7 @@
 
 #ifdef _WIN32
 #include <direct.h>
-#else
+#elif !defined(__wasm32__)
 #include <unistd.h>
 #endif
 
@@ -248,6 +248,12 @@ void leptris_uri_normalize_path(const char* in, char* out,
 #ifdef _WIN32
 static int current_dir(char* buf, size_t size) {
     return _getcwd(buf, (int)size) != NULL;
+}
+#elif defined(__wasm32__)
+static int current_dir(char* buf, size_t size) {
+    (void)buf;
+    (void)size;
+    return 0;
 }
 #else
 static int current_dir(char* buf, size_t size) {
