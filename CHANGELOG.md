@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.4] - 2026-12-19
+
+### Fixed
+
+- page-loop tree edges use doc-aware compact encoders (#2384) (parse)
+
+
+
 ## [1.10.3] - 2026-12-18
 
 The XPath `[not(@attr)]` predicate-fusion patch: the config-validation
