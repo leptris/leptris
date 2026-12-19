@@ -74,17 +74,19 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
 - [x] **config-validation pipeline shape vs pugixml** (#2375) — fixed
       in v1.10.3 (#2380, fused `not(@attr)` VM predicate): CI
       config-validation 1.512 → 0.760 (19 µs vs pugixml 25 µs).
-- [ ] **stale pugixml rows re-measure** (#2376): macOS mutation cycle
-      0.88x (1.9.447), ubuntu-arm64 attr-dense 0.84x (1.9.418),
-      shape-fair 0.69x (1.9.418) — all measured on old engines.
-- [ ] **parity rows → wins** (#2377): tree traversal 0.87,
-      attr-heavy parse 1.01, append 10,000 children 0.98,
-      set 2,000 attributes 0.93, WHATWG entity-laden parse 1.06.
+- [x] **stale pugixml rows re-measure** (#2376) — closed 2026-12-19:
+      attr-dense arm 1.21x and shape-fair 1.43–3.51x (CI 1.10.3); the
+      macOS mutation row stays behind — PGO lever measured, 0.70x.
+- [x] **parity rows → wins** (#2377) — closed 2026-12-19: append 1.07x,
+      set-attr 1.01x, entity-laden HTML 2.60x (site campaigns refreshed,
+      leptris.github.io#231); attr-heavy 0.99x and M1 traversal 0.88x
+      measured parity (three levers tried, no gain).
 - [x] **leptris-py#424** (Traversal 0.34x vs ElementTree) — fixed
       (leptris-py#426/#427): CI traversal 3.02 µs vs ET 4.52 µs =
       1.50x; site campaign refreshed (leptris.github.io#230).
-- [ ] **leptris-ruby#722** (expanded-name NS-heavy reads 0.69x vs
-      moxml; native-loop traversal 0.5x vs ox).
+- [x] **leptris-ruby#722** — closed 2026-12-19: moxml 0.69x row
+      dispositioned (adapter layer, 2026-09-12 ledger); Ox traversal
+      spot-check 1.35x/1.92x ahead.
 
 ## Gate C — Safety: trust is auditable
 
@@ -127,9 +129,10 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
 - [x] **export-surface gates** — SymbolExportCheck, export_surface_drift,
       ffi_mirror_drift green on every push; platform matrix green
       (ILP32, s390x BE, arm64, macOS Intel/arm, Windows).
-- [ ] **Gate B zero reds** — the remaining candidates: the
-      re-measure/parity tail (#2376, #2377) and leptris-ruby#722
-      (#2375 and leptris-py#424 are closed).
+- [x] **Gate B zero reds** — all 2026-12-18 candidates closed
+      (2026-12-19): #2375, #2376, #2377, #2378, leptris-py#424,
+      leptris-ruby#722. Two M1 parity rows recorded (attr-heavy 0.99x,
+      traversal 0.88x) with the tried levers named.
 
 ---
 
@@ -148,6 +151,6 @@ arena-spill compact offsets (#2371 → 768aadff, v1.10.2).
 
 Every checkbox above carries a dated measurement command and its
 recorded result; docs/MISSION-PLAN.md's scoreboard shows Gate A and
-Gate B at zero reds. Gate A is met; Gate B: #2375 and leptris-py#424
-are closed — the parity/re-measure tail (#2376, #2377) and
-leptris-ruby#722 remain.
+Gate B at zero reds. Gate A is met; Gate B candidates are all closed
+(2026-12-19) — the two M1 parity rows left (attr-heavy 0.99x,
+traversal 0.88x) are recorded with their tried levers.

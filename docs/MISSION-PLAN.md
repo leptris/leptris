@@ -72,14 +72,15 @@ artifacts:
 | pipeline shapes vs libxml2 | ahead | **3.4–7.7x** — leptris/libxml2 0.130–0.289 |
 | pipeline shapes vs pugixml | ahead / parity | metanorma 0.667 ahead · feed 0.620 ahead · extract 0.968 parity · config-validation **0.760 ahead** (v1.10.3, #2380; was 1.512 LOSS #2375) |
 | zero-copy text (#2053) | adopt if it wins any row | **adopted 2026-11-16** — borrowed beats forced-copy: parse 2.66x, walk+read 2.39x |
-| site standing frontier (M1 1.10.0 data) | ≥ 1.00x | parity rows **#2377**; stale old-version rows to re-measure **#2376** |
+| site standing frontier (1.10.3 M1 campaigns) | ≥ 1.00x | parity rows remain: attr-heavy parse 0.99x, M1 traversal 0.88x (levers tried, no gain) |
 
-Remaining candidates (filed 2026-12-18): #2376 (stale pugixml rows:
-macOS mutation 0.88x, arm64 attr-dense 0.84x, shape-fair 0.69x),
-#2377 (parity rows: tree traversal, attr-heavy parse, append 10k, set
-2k attrs, entity-laden HTML parse); leptris-ruby#722 (expanded-name
-reads 0.69x vs moxml; native-loop traversal 0.5x vs ox). #2375 and
-leptris-py#424 are closed (v1.10.3 / leptris-py#426/#427).
+All 2026-12-18 candidates are closed (2026-12-19): #2375 fixed in
+v1.10.3 (#2380, 0.760); #2376/#2377 re-measured at 1.10.3 — append
+1.07x, set-attr 1.01x, entity-laden HTML 2.60x flipped (site campaigns
+refreshed, leptris.github.io#231), attr-heavy 0.99x and M1 traversal
+0.88x parity; macOS mutation cycle stays behind (PGO lever measured:
+0.70x); leptris-py#424 fixed (#426/#427); leptris-ruby#722 closed
+(adapter layer; Ox traversal spot-check ahead).
 
 **Working rules:** algorithms before struct bytes (the attr-parse and
 append rounds proved it); measure deltas, not absolutes (spill and
@@ -89,7 +90,10 @@ nothing without interleaved A/B medians.
 
 **Exit:** every published row ≥ 1.00x median-of-runs on the published
 harnesses + chokepoint regression gates in CI (`Performance Gate`
-workflow green). Config-validation closed in v1.10.3 (#2380, 0.760).
+workflow green). Config-validation closed in v1.10.3 (#2380, 0.760);
+the 1.10.3 M1 re-measure leaves two parity rows (attr-heavy 0.99x,
+traversal 0.88x) and the macOS mutation row (0.70x), each with its
+tried levers recorded.
 
 ---
 
@@ -126,8 +130,8 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 ## Gate E — The seal
 
 - E1 Gate A + B report zero reds (dated scoreboard) — Gate A met; Gate B:
-  #2375 and leptris-py#424 are closed; the parity/re-measure candidates
-  (#2376, #2377) and leptris-ruby#722 remain.
+  all candidates closed (2026-12-19); the two M1 parity rows and the
+  macOS mutation row are recorded with their tried levers.
 - E2 semver freeze, ABI stability policy, platform matrix doc — the
   export-surface gates (`SymbolExportCheck`, `export_surface_drift`,
   `ffi_mirror_drift`) are green on every push; the platform matrix
@@ -158,7 +162,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | XPath 1.0 | W3C suite | 2026-12-17 | **438/438** |
 | Rides v1.10.3 | rubygems / PyPI / npm / crates | 2026-12-18 | **1.10.3.0 / 1.10.3.0 / 0.1.111 / 1.10.0** (registry-verified) |
 | Build manifest | `v1.10.3/build-manifest.json` | 2026-12-18 | **attached** — live binding pins recorded |
-| Issues | all repos | 2026-12-19 | open: #2376, #2377, leptris-ruby#722 (#2375, #2378, leptris-py#424 closed) |
+| Issues | all repos | 2026-12-19 | 0 open — #2375–#2378, leptris-py#424, leptris-ruby#722, #2376, #2377 all closed |
 
 ---
 

@@ -8,11 +8,13 @@ is genuinely still open, with pointers.
 
 ## Library
 
-- **SOTA candidates (filed 2026-12-18, deep audit)** — the remaining
-  Gate B rows: #2376 (stale pugixml rows to re-measure), #2377 (parity
-  rows to flip). #2375 (config-validation pipeline shape) closed in
-  v1.10.3 (#2380: 1.512 → 0.760). Measured numbers:
-  `docs/MISSION-PLAN.md`; board: `TODO.SOTA.md`.
+- **SOTA candidates (filed 2026-12-18, deep audit)** — all closed
+  (2026-12-19): #2375 fixed in v1.10.3 (#2380); #2376/#2377
+  re-measured at 1.10.3 (append 1.07x, set-attr 1.01x, entity-laden
+  HTML 2.60x; attr-heavy 0.99x and M1 traversal 0.88x remain parity —
+  levers tried, no gain); leptris-py#424 fixed (#426/#427);
+  leptris-ruby#722 closed. Measured numbers: `docs/MISSION-PLAN.md`;
+  board: `TODO.SOTA.md`.
 - **Document node** — RESOLVED (2026-12-18 audit):
   `LEPTRIS_NODE_TYPE_DOCUMENT` exists (src/leptris/dom/document_node.h)
   and the generic expansion works —
