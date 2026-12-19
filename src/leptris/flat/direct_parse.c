@@ -2378,28 +2378,33 @@ static LEPTRIS_ALWAYS_INLINE void dp_pl_init_text(
     tn->base.eflags = 0;
     tn->base.aux = 0;
     tn->base.line = line_off;
-    tn->parent_off = (int32_t)((char*)parent - (char*)tn);
+    tn->parent_off = leptris_compact_int32_encode_doc_inline(
+        tn, parent, &tn->parent_off, doc);
     tn->next_sibling_off = 0;
-    tn->content_off = (int32_t)(content - (char*)tn);
+    leptris_textnode_set_content_ptr_doc(tn, content, clen, doc);
     tn->content_len = (uint32_t)clen;
-    tn->owner_doc_off = (int32_t)((char*)doc - (char*)tn);
+    tn->owner_doc_off = leptris_compact_int32_encode_doc_inline(
+        tn, doc, &tn->owner_doc_off, doc);
 }
 
 static LEPTRIS_ALWAYS_INLINE void dp_pl_init_elem(
     struct leptris_element* LEPTRIS_RESTRICT elem,
     LeptrisElement LEPTRIS_RESTRICT parent,
-    const char* name_start, size_t name_len, uint32_t line_off) {
+    const char* name_start, size_t name_len, uint32_t line_off,
+    struct leptris_document* doc) {
     elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
     elem->base.frozen = 1;
     elem->base.raw = 0;
     elem->base.eflags = 0;
     elem->base.aux = 0;
     elem->base.line = line_off;
-    elem->parent_off = (int32_t)((char*)parent - (char*)elem);
+    elem->parent_off = leptris_compact_int32_encode_doc_inline(
+        elem, parent, &elem->parent_off, doc);
     elem->next_sibling_off = 0;
     elem->first_child_off = 0;
     elem->first_attribute_off = 0;
-    elem->name_off = (int32_t)(name_start - (char*)elem);
+    elem->name_off = leptris_compact_int32_encode_doc_inline(
+        elem, (void*)name_start, &elem->name_off, doc);
     elem->ns_cache_off = 0;
     elem->name_hash = 0;
     elem->attr_count = 0;
@@ -2477,11 +2482,15 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 dp_pl_init_text(tn, cur_parent, text_start, tlen,
                                 (uint32_t)(text_start - buf) + 1u, doc);
                 if (cur_last) {
-                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
-                        (int32_t)((char*)tn - (char*)cur_last);
+                    int32_t* sib_f =
+                        &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
+                    *sib_f = leptris_compact_int32_encode_doc_inline(
+                        cur_last, tn, sib_f, doc);
                 } else {
                     cur_parent->first_child_off =
-                        (int32_t)((char*)tn - (char*)cur_parent);
+                        leptris_compact_int32_encode_doc_inline(
+                            cur_parent, tn, &cur_parent->first_child_off,
+                            doc);
                 }
                 cur_last = (LeptrisNode*)tn;
             }
@@ -2561,13 +2570,17 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 *name_end = '\0';
 
                 dp_pl_init_elem(elem, cur_parent, name_start, name_len,
-                                (uint32_t)(tag_lt - buf) + 1u);
+                                (uint32_t)(tag_lt - buf) + 1u, doc);
                 if (cur_last) {
-                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
-                        (int32_t)((char*)elem - (char*)cur_last);
+                    int32_t* sib_f =
+                        &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
+                    *sib_f = leptris_compact_int32_encode_doc_inline(
+                        cur_last, elem, sib_f, doc);
                 } else {
                     cur_parent->first_child_off =
-                        (int32_t)((char*)elem - (char*)cur_parent);
+                        leptris_compact_int32_encode_doc_inline(
+                            cur_parent, elem, &cur_parent->first_child_off,
+                            doc);
                 }
                 cur_last = (LeptrisNode*)elem;
                 cur_parent->base.aux++;
@@ -2600,7 +2613,8 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                                         (size_t)(lt - after_gt),
                                         (uint32_t)(after_gt - buf) + 1u, doc);
                         elem->first_child_off =
-                            (int32_t)((char*)tn - (char*)elem);
+                            leptris_compact_int32_encode_doc_inline(
+                                elem, tn, &elem->first_child_off, doc);
 
                         if (DP_LIKELY(lt < end && lt[1] == '/' &&
                                       (size_t)(end - lt) >= name_len + 3 &&
@@ -2666,13 +2680,17 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 *tag_lt = '\0';
                 *name_end = '\0';
                 dp_pl_init_elem(elem, cur_parent, name_start, name_len,
-                                (uint32_t)(tag_lt - buf) + 1u);
+                                (uint32_t)(tag_lt - buf) + 1u, doc);
                 if (cur_last) {
-                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
-                        (int32_t)((char*)elem - (char*)cur_last);
+                    int32_t* sib_f =
+                        &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
+                    *sib_f = leptris_compact_int32_encode_doc_inline(
+                        cur_last, elem, sib_f, doc);
                 } else {
                     cur_parent->first_child_off =
-                        (int32_t)((char*)elem - (char*)cur_parent);
+                        leptris_compact_int32_encode_doc_inline(
+                            cur_parent, elem, &cur_parent->first_child_off,
+                            doc);
                 }
                 cur_last = (LeptrisNode*)elem;
                 cur_parent->base.aux++;
@@ -2793,17 +2811,25 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 nc->raw_attrs = ra;
 
                 dp_pl_init_elem(elem, cur_parent, name_start, name_len,
-                                (uint32_t)(tag_lt - buf) + 1u);
-                elem->first_attribute_off = (int32_t)((char*)attr - (char*)elem);
-                elem->ns_cache_off = (int32_t)((char*)nc - (char*)elem);
+                                (uint32_t)(tag_lt - buf) + 1u, doc);
+                elem->first_attribute_off =
+                    leptris_compact_int32_encode_doc_inline(
+                        elem, attr, &elem->first_attribute_off, doc);
+                elem->ns_cache_off =
+                    leptris_compact_int32_encode_doc_inline(
+                        elem, nc, &elem->ns_cache_off, doc);
                 elem->attr_count = 1;
 
                 if (cur_last) {
-                    ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
-                        (int32_t)((char*)elem - (char*)cur_last);
+                    int32_t* sib_f =
+                        &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
+                    *sib_f = leptris_compact_int32_encode_doc_inline(
+                        cur_last, elem, sib_f, doc);
                 } else {
                     cur_parent->first_child_off =
-                        (int32_t)((char*)elem - (char*)cur_parent);
+                        leptris_compact_int32_encode_doc_inline(
+                            cur_parent, elem, &cur_parent->first_child_off,
+                            doc);
                 }
                 cur_last = (LeptrisNode*)elem;
                 cur_parent->base.aux++;
@@ -2844,7 +2870,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                     elem_count++;
                     *tag_lt = '\0';
                     dp_pl_init_elem(elem, cur_parent, name_start, name_len,
-                                    (uint32_t)(tag_lt - buf) + 1u);
+                                    (uint32_t)(tag_lt - buf) + 1u, doc);
                     p->attr_cursor = attr_cur;
                     p->attr_end = attr_end;
                     p->nsc_cursor = nsc_cur;
@@ -2864,11 +2890,16 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                     if (DP_UNLIKELY(sc < 0)) { rc = -1; goto sync_exit; }
                     *name_end = '\0';
                     if (cur_last) {
-                        ((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off =
-                            (int32_t)((char*)elem - (char*)cur_last);
+                        int32_t* sib_f =
+                            &((LeptrisTreeNodeHdr*)cur_last)
+                                 ->next_sibling_off;
+                        *sib_f = leptris_compact_int32_encode_doc_inline(
+                            cur_last, elem, sib_f, doc);
                     } else {
                         cur_parent->first_child_off =
-                            (int32_t)((char*)elem - (char*)cur_parent);
+                            leptris_compact_int32_encode_doc_inline(
+                                cur_parent, elem,
+                                &cur_parent->first_child_off, doc);
                     }
                     cur_last = (LeptrisNode*)elem;
                     cur_parent->base.aux++;
