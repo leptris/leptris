@@ -10,7 +10,8 @@ falsifiable gates. Each gate has a measurement command whose output is
 the verdict. Every number below is **last-known (date)** — this file is
 the single source of truth for measured numbers (issue #2049) and was
 re-baselined **2026-12-18 at v1.10.2** (deep audit; supersedes the
-2026-10-21 baseline).
+2026-10-21 baseline); v1.10.3 refresh 2026-12-19 (#2375 and
+leptris-py#424 closed).
 
 ---
 
@@ -69,15 +70,16 @@ artifacts:
 | attr-dense parse vs pugixml (ubuntu CI) | ahead | **1.27x** — 1496.2 vs 1904.9 ns/doc |
 | shape-fair parse (`bench_parse_ab`) vs pugixml | ahead | **ahead on all six** — attr 713.6/662.7/448.9 vs 388.3/330.6/326.3 MB/s; text 2429.1/2347.3/1488.1 vs 1603.3/1584.1/592.8 MB/s |
 | pipeline shapes vs libxml2 | ahead | **3.4–7.7x** — leptris/libxml2 0.130–0.289 |
-| pipeline shapes vs pugixml | ahead / parity / **loss** | metanorma 0.667 ahead · feed 0.620 ahead · extract 0.968 parity · **config-validation 1.512 LOSS (#2375)** |
+| pipeline shapes vs pugixml | ahead / parity | metanorma 0.667 ahead · feed 0.620 ahead · extract 0.968 parity · config-validation **0.760 ahead** (v1.10.3, #2380; was 1.512 LOSS #2375) |
 | zero-copy text (#2053) | adopt if it wins any row | **adopted 2026-11-16** — borrowed beats forced-copy: parse 2.66x, walk+read 2.39x |
 | site standing frontier (M1 1.10.0 data) | ≥ 1.00x | parity rows **#2377**; stale old-version rows to re-measure **#2376** |
 
-Remaining candidates (filed 2026-12-18): #2375 (config-validation
-pipeline shape), #2376 (stale pugixml rows: macOS mutation 0.88x,
-arm64 attr-dense 0.84x, shape-fair 0.69x), #2377 (parity rows: tree
-traversal, attr-heavy parse, append 10k, set 2k attrs, entity-laden
-HTML parse).
+Remaining candidates (filed 2026-12-18): #2376 (stale pugixml rows:
+macOS mutation 0.88x, arm64 attr-dense 0.84x, shape-fair 0.69x),
+#2377 (parity rows: tree traversal, attr-heavy parse, append 10k, set
+2k attrs, entity-laden HTML parse); leptris-ruby#722 (expanded-name
+reads 0.69x vs moxml; native-loop traversal 0.5x vs ox). #2375 and
+leptris-py#424 are closed (v1.10.3 / leptris-py#426/#427).
 
 **Working rules:** algorithms before struct bytes (the attr-parse and
 append rounds proved it); measure deltas, not absolutes (spill and
@@ -87,7 +89,7 @@ nothing without interleaved A/B medians.
 
 **Exit:** every published row ≥ 1.00x median-of-runs on the published
 harnesses + chokepoint regression gates in CI (`Performance Gate`
-workflow green). One row (config-validation) is open (#2375).
+workflow green). Config-validation closed in v1.10.3 (#2380, 0.760).
 
 ---
 
@@ -97,7 +99,7 @@ workflow green). One row (config-validation) is open (#2375).
 |---|---|---|
 | C1 | structure-aware fuzzing | **shipped** — libFuzzer harnesses `fuzz_parse`, `fuzz_mutate`, `fuzz_xpath`, `fuzz_xslt`, `fuzz_html` + grammar-seed generators under `test/fuzz/generators`; `fuzz` and `Nightly Fuzzing` are green on main (8ab179a3, 2026-12-18). The Dec-16 nightly `fuzz_xpath` crash (arena-spill `first_attribute_off` truncation) is fixed in v1.10.2 (#2371) with the minimized input pinned as a regression spec |
 | C2 | sanitizer lanes | **green** — ASAN + Leak Check (Linux ASAN, macOS leaks), ThreadSanitizer; ILP32 x86 -m32, s390x big-endian qemu legs green |
-| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.2: rubygems 1.10.2.0, pypi 1.10.2.0, npm 0.1.110, crates_io 1.10.0) |
+| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.3: rubygems 1.10.3.0, pypi 1.10.3.0, npm 0.1.111, crates_io 1.10.0) |
 | C4 | security posture | **shipped 2026-10-21** — SECURITY.md (advisory channel, CVE process, hardening inventory) |
 | C5 | the memory story documented | **shipped** — docs/guide/memory-model.md (arena/pool model, leak gates, borrowed-slice lifetime contract) |
 
@@ -107,35 +109,37 @@ workflow green). One row (config-validation) is open (#2375).
 
 | # | Surface | Last known (2026-12-18) |
 |---|---|---|
-| D1 | leptris-ruby / -py / -ts rides | **green** — lockstep; v1.10.2 rides: gem 1.10.2.0, PyPI 1.10.2.0, npm 0.1.110 (registry-verified by installing the published artifacts) |
+| D1 | leptris-ruby / -py / -ts rides | **green** — lockstep; v1.10.3 rides: gem 1.10.3.0, PyPI 1.10.3.0, npm 0.1.111 (registry-verified by installing the published artifacts) |
 | D2 | leptris-rs descriptor crate | **published** — `leptris-descriptor` live on crates.io; crate 1.10.0 |
 | D3 | cross-runtime differential CI (= A6, wired) | **green** — `differential` workflow on main 8ab179a3: ruby == python == wasm == rust byte-identical (30-doc corpus) |
 | D4 | migration surface documented | **shipped** — docs/guide/migrating-from-libxml2.md + nokogiri-compat surface |
 | D5 | Cargo publish lane | **shipped** — OIDC-free trusted publishing (`crates-io-auth-action@v1`) in `.github/workflows/rust-release.yml`; publishes verified |
 | D6 | system packaging | **in-repo, unsubmitted** (owner): homebrew/conan/debian formulas under `packaging/`; vcpkg consumable at the repo root |
 
-Binding-face candidates (filed 2026-12-18): leptris-py#424 (Traversal
-vs ElementTree 0.34x), leptris-ruby#722 (expanded-name reads 0.69x vs
-moxml; native-loop traversal 0.5x vs ox).
+Binding-face candidates: leptris-py#424 **closed** (leptris-py#426/#427
+— CI traversal 3.02 µs vs ElementTree 4.52 µs = 1.50x; site
+leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
+0.69x vs moxml; native-loop traversal 0.5x vs ox).
 
 ---
 
 ## Gate E — The seal
 
-- E1 Gate A + B report zero reds (dated scoreboard) — Gate A met; Gate B
-  one open row (#2375) plus the parity/re-measure candidates.
+- E1 Gate A + B report zero reds (dated scoreboard) — Gate A met; Gate B:
+  #2375 and leptris-py#424 are closed; the parity/re-measure candidates
+  (#2376, #2377) and leptris-ruby#722 remain.
 - E2 semver freeze, ABI stability policy, platform matrix doc — the
   export-surface gates (`SymbolExportCheck`, `export_surface_drift`,
   `ffi_mirror_drift`) are green on every push; the platform matrix
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.2** (patch trains only: standing rule — never a new
+  line is **v1.10.3** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
 
-## The scoreboard of record (2026-12-18, v1.10.2)
+## The scoreboard of record (2026-12-18, v1.10.2; refreshed 2026-12-19, v1.10.3)
 
 | Gate | Command | Last run | Verdict |
 |------|---------|----------|---------|
@@ -152,9 +156,9 @@ moxml; native-loop traversal 0.5x vs ox).
 | libxslt | `LibxsltSuite` | 2026-12-17 | **204 pass + 1 macOS skip (205 total)** |
 | QT3 | `test_qt3` | 2026-12-17 | **1723 pins dispositioned, green** |
 | XPath 1.0 | W3C suite | 2026-12-17 | **438/438** |
-| Rides v1.10.2 | rubygems / PyPI / npm / crates | 2026-12-17 | **1.10.2.0 / 1.10.2.0 / 0.1.110 / 1.10.0** (registry-verified) |
-| Build manifest | `v1.10.2/build-manifest.json` | 2026-12-17 | **attached** — live binding pins recorded |
-| Issues | all repos | 2026-12-18 | 0 open before the deep-audit filings: #2375–#2378, leptris-py#424, leptris-ruby#722 |
+| Rides v1.10.3 | rubygems / PyPI / npm / crates | 2026-12-18 | **1.10.3.0 / 1.10.3.0 / 0.1.111 / 1.10.0** (registry-verified) |
+| Build manifest | `v1.10.3/build-manifest.json` | 2026-12-18 | **attached** — live binding pins recorded |
+| Issues | all repos | 2026-12-19 | open: #2376, #2377, leptris-ruby#722 (#2375, #2378, leptris-py#424 closed) |
 
 ---
 
