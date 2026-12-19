@@ -118,6 +118,12 @@ endif()
 target_compile_definitions(test_sch_corpus PRIVATE
     LEPTRIS_SCH_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/sch/conformance-cases")
 leptris_add_test(test_parser     parser/test_parser.cpp)
+# leptris#2384: a byte-tight arena parse bails to the classic path and
+# resumes the page loop over far arena-extension blocks — the page-loop
+# tree edges must be doc-aware compact offsets, not raw int32 casts.
+leptris_add_test(test_page_loop_spill parser/test_page_loop_spill.cpp)
+target_compile_definitions(test_page_loop_spill PRIVATE
+    LEPTRIS_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 # #2279 wave 7: the amp-free content-run probe's two 16-byte windows —
 # the boundary lengths, the CR refusal, and the markup cut.
 leptris_add_test(test_text_run_window parser/test_text_run_window.cpp)
