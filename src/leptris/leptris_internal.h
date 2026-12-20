@@ -544,6 +544,10 @@ extern LEPTRIS_API int leptris_get_strict_mode(void);
  * gate read by the parser. */
 extern LEPTRIS_THREAD_LOCAL int g_leptris_strict_mode;
 extern LEPTRIS_THREAD_LOCAL int g_leptris_max_depth;
+/* #2386: per-call entity-expansion budget (LeptrisParseOptions.
+ * max_entity_expansion), scoped by leptris_parse_string_ex. 0 =
+ * engine default. */
+extern LEPTRIS_THREAD_LOCAL size_t g_leptris_max_entity_expansion;
 
 /* Quasi-internal document constructor used by the HTML tree
  * builder (content-derived arena span sizing, #1218). */

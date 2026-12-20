@@ -151,6 +151,7 @@ LEPTRIS_API LeptrisStatus leptris_document_set_allocators(
  * Documents inherit these at creation; callers can override per-document. */
 LEPTRIS_THREAD_LOCAL int g_leptris_strict_mode = 0;
 LEPTRIS_THREAD_LOCAL int g_leptris_max_depth   = 0;
+LEPTRIS_THREAD_LOCAL size_t g_leptris_max_entity_expansion = 0;
 
 /* Internal accessor — called from parser_new.c to read the thread-default. */
 int leptris_get_max_depth_default(void) {

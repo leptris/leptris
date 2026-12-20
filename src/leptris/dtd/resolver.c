@@ -43,12 +43,14 @@ static const PredefinedEntity predefined_entities[] = {
 
 void leptris_dtd_entity_limits_configure(LeptrisDTD* dtd,
                                          size_t input_len,
-                                         int allow_huge) {
+                                         int allow_huge,
+                                         size_t max_entity_expansion) {
     if (!dtd) return;
     LeptrisEntityLimits* l = &dtd->limits;
 
     l->consumed = input_len;
     l->huge = allow_huge ? 1 : 0;
+    l->caller_budget = 0;
     l->max_depth = allow_huge ? LEPTRIS_ENTITY_MAX_DEPTH_HUGE
                               : LEPTRIS_ENTITY_MAX_DEPTH;
     if (allow_huge) {
@@ -56,6 +58,12 @@ void leptris_dtd_entity_limits_configure(LeptrisDTD* dtd,
          * cap stays, as XML_PARSE_HUGE does in libxml2. */
         l->max_text_length = SIZE_MAX;
         l->allowed_expansion = SIZE_MAX;
+    } else if (max_entity_expansion > 0) {
+        /* #2386: the caller's total expanded-bytes cap replaces the
+         * default max(1 MB, 5 x input) budget. */
+        l->max_text_length = LEPTRIS_ENTITY_MAX_TEXT_LENGTH;
+        l->allowed_expansion = max_entity_expansion;
+        l->caller_budget = 1;
     } else {
         l->max_text_length = LEPTRIS_ENTITY_MAX_TEXT_LENGTH;
         /* max(ALLOWED_EXPANSION, amplification x consumed), saturating. */
@@ -253,11 +261,14 @@ static int ex_put(EntityExpansionState* st, const char* src, size_t n) {
             limits_breach(l, LEPTRIS_ENTITY_LIMIT_AMPLIFICATION,
                           "entity expansion limit exceeded: amplification of "
                           "%zu bytes from a %zu-byte input exceeds the "
-                          "%zu-byte budget (5x the input, at least 1000000; "
+                          "%zu-byte budget (%s; "
                           "LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION lifts it)",
                           sat_add(l->expanded_bytes, need) +
                               l->expansions * LEPTRIS_ENTITY_FIXED_COST,
-                          l->consumed, l->allowed_expansion);
+                          l->consumed, l->allowed_expansion,
+                          l->caller_budget
+                              ? "configured by max_entity_expansion"
+                              : "5x the input, at least 1000000");
             return 0;
         }
     }
@@ -289,11 +300,14 @@ static int ex_charge_reference(EntityExpansionState* st) {
         limits_breach(l, LEPTRIS_ENTITY_LIMIT_AMPLIFICATION,
                       "entity expansion limit exceeded: amplification of "
                       "%zu bytes from a %zu-byte input exceeds the "
-                      "%zu-byte budget (5x the input, at least 1000000; "
+                      "%zu-byte budget (%s; "
                       "LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION lifts it)",
                       sat_add(l->expanded_bytes, st->out_len) +
                           l->expansions * LEPTRIS_ENTITY_FIXED_COST,
-                      l->consumed, l->allowed_expansion);
+                      l->consumed, l->allowed_expansion,
+                      l->caller_budget
+                          ? "configured by max_entity_expansion"
+                          : "5x the input, at least 1000000");
         return 0;
     }
     return 1;

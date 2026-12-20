@@ -670,8 +670,10 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_ex(const char* xml,
     }
     int saved_strict = g_leptris_strict_mode;
     int saved_depth = g_leptris_max_depth;
+    size_t saved_entity_budget = g_leptris_max_entity_expansion;
     if (options->strict_mode >= 0) g_leptris_strict_mode = options->strict_mode;
     if (options->max_depth > 0) g_leptris_max_depth = options->max_depth;
+    g_leptris_max_entity_expansion = options->max_entity_expansion;
 
     /* #1660: recover maps to the RECOVER parse flag — structural
      * errors keep the best-effort tree with per-recovery parse
@@ -684,6 +686,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_ex(const char* xml,
                                                      flags, status);
     g_leptris_strict_mode = saved_strict;
     g_leptris_max_depth = saved_depth;
+    g_leptris_max_entity_expansion = saved_entity_budget;
     if (!doc && options->recover) {
         /* #547: recovery mode returns an empty document. The
          * failure is already recorded in leptris_last_error via

@@ -159,7 +159,7 @@ LeptrisDTD* leptris_dtd_create(LeptrisMemoryPool* pool) {
      * — a DTD nobody configures (consumed = 0) still expands under the
      * 1 MB always-allowed budget. The document parser re-arms with the
      * real input size once the internal subset is parsed. */
-    leptris_dtd_entity_limits_configure(dtd, 0, 0);
+    leptris_dtd_entity_limits_configure(dtd, 0, 0, 0);
 
     return dtd;
 }
