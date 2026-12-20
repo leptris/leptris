@@ -2383,3 +2383,27 @@ TEST(HtmlParse, ForeignCdataStillText) {
     leptris_xpath_result_free(r);
     leptris_document_free(d);
 }
+
+TEST(HtmlParse, WhitespaceAfterHeadStartStaysInHead) {
+    /* WHATWG 13.2.6.4.4 "in head": whitespace after the <head> start
+     * tag is head content - it must not eject the following head
+     * elements into the body. */
+    const char* in =
+        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n"
+        "  <meta charset=\"UTF-8\" />\n  <title>T</title>\n</head>\n"
+        "<body><p>x</p></body></html>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d = leptris_parse_html_string(in, strlen(in), &st);
+    ASSERT_NE(d, nullptr);
+    auto count = [&](const char* xp) {
+        LeptrisXPathResult r = leptris_xpath_eval(d, NULL, xp);
+        double v = r ? leptris_xpath_result_number(r) : -1;
+        if (r) leptris_xpath_result_free(r);
+        return v;
+    };
+    EXPECT_EQ(count("count(/html/head/title)"), 1.0);
+    EXPECT_EQ(count("count(/html/head/meta)"), 1.0);
+    EXPECT_EQ(count("count(/html/body/title)"), 0.0);
+    EXPECT_EQ(count("count(/html/body/meta)"), 0.0);
+    leptris_document_free(d);
+}

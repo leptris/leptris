@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Fixed
+
+- **WHATWG in-head whitespace puts the head content into the body (#729).**
+  In `mode: :whatwg`, whitespace after the `<head>` start tag (e.g. the
+  newline in `<!DOCTYPE html>\n<html lang="zh">\n<head>\n  <meta ...>\n
+  <title>T</title>\n</head>`) ended the head-run walk of
+  `h_split_head_body` at the text node, so the following head elements
+  (`meta`, `title`, `link`, `style`) were wrapped into `<body>` and the
+  `<head>` was left empty. The walk now treats a leading whitespace run
+  after the `<head>` tag as the start of the head run (WHATWG
+  13.2.6.4.4 "in head"), as it already did for whitespace after a head
+  element. Pinned by `test_html` `WhitespaceAfterHeadStartStaysInHead`.
+
 ## [1.10.6] - 2026-12-20
 
 The 256-attribute overflow patch: the compact element's one-byte

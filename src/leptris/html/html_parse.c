@@ -5275,6 +5275,28 @@ head_end =
                         continue;
                     }
                 }
+                /* WHATWG 13.2.6.4.4 "in head" whitespace: a leading
+                 * whitespace run after the <head> start tag and
+                 * before the first head element is head content —
+                 * it starts the head run instead of ending it
+                 * (the run used to break here, sending the whole
+                 * head content into the body). */
+                if (b->whatwg_head_set && !head_start && !past_head_end &&
+                    b->head_tag_seen) {
+                    const char* tx =
+                        leptris_text_node_get_content(head_end);
+                    int ws = 1;
+                    if (tx)
+                        for (const char* w = tx; *w; w++)
+                            if (!h_is_ws(*w)) { ws = 0; break; }
+                    if (ws) {
+                        head_start = head_end;
+                        walk_prev = head_end;
+head_end =
+                            leptris_node_get_next_sibling(head_end);
+                        continue;
+                    }
+                }
                 break;
             }
             if (hty != LEPTRIS_NODE_TYPE_ELEMENT)
