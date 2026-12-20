@@ -197,6 +197,25 @@ LEPTRIS_API const char* leptris_document_comment_content(LeptrisDocument doc,
     return NULL;
 }
 
+/* #2388: a programmatic document (document_create + set_root) has no
+ * document-children chain until a document-level writer runs, so the
+ * epilog writers had a NULL tail and placed nodes before the root.
+ * Seed the chain anchored at the root (its top-level run, siblings
+ * included) when the first writer runs. Result-fragment docs (root
+ * siblings without a chain) keep the NULL chain until a writer is
+ * actually called. */
+static void node_public_seed_chain(LeptrisDocument doc) {
+    if (!doc || doc->doc_children_head) return;
+    LeptrisNode* rootn = (LeptrisNode*)doc->new_dom_root;
+    if (!rootn) rootn = (LeptrisNode*)doc->root;
+    if (!rootn) return;
+    LeptrisNode* t = rootn;
+    while (leptris_node_get_next_sibling(t))
+        t = leptris_node_get_next_sibling(t);
+    doc->doc_children_head = rootn;
+    doc->doc_children_tail = t;
+}
+
 LEPTRIS_API LeptrisNodeRef leptris_document_add_pi(LeptrisDocument doc,
                                                    const char* target,
                                                    const char* data) {
@@ -224,6 +243,16 @@ LEPTRIS_API LeptrisNodeRef leptris_document_add_pi(LeptrisDocument doc,
     if (prev) leptris_node_set_next_sibling(prev, (LeptrisNode*)n);
     else doc->doc_children_head = n;
     leptris_node_set_next_sibling((LeptrisNode*)n, rootn);
+    if (!doc->doc_children_tail) {
+        /* #2388: a chain-less document (root siblings without a
+         * chain) gets its tail from the inserted node's run, so a
+         * following writer (add_comment / append_pi) appends after
+         * the root instead of clobbering the head. */
+        LeptrisNode* t = (LeptrisNode*)n;
+        while (leptris_node_get_next_sibling(t))
+            t = leptris_node_get_next_sibling(t);
+        doc->doc_children_tail = t;
+    }
     return n;
 }
 
@@ -236,6 +265,7 @@ LEPTRIS_API LeptrisNodeRef leptris_document_append_pi(LeptrisDocument doc,
     if (!doc || !target || !*target) return NULL;
     LeptrisNodeRef n = leptris_pi_node_create(doc, target, data);
     if (!n) return NULL;
+    node_public_seed_chain(doc);
     LeptrisNode* tail = (LeptrisNode*)doc->doc_children_tail;
     if (tail) {
         leptris_node_set_next_sibling(tail, (LeptrisNode*)n);
@@ -281,10 +311,48 @@ LEPTRIS_API LeptrisNodeRef leptris_document_add_comment(
     if (!doc) return NULL;
     LeptrisNodeRef n = leptris_comment_node_create(doc, content);
     if (!n) return NULL;
+    node_public_seed_chain(doc);
     LeptrisNode* tail = (LeptrisNode*)doc->doc_children_tail;
     if (tail) leptris_node_set_next_sibling(tail, (LeptrisNode*)n);
     else doc->doc_children_head = n;
     doc->doc_children_tail = n;
+    return n;
+}
+
+/* #2387: the add_pi twin for a PROLOG comment — a document-level
+ * comment before the root element. `leptris_document_add_comment`
+ * appends at the epilog (after the root); this inserts at the end of
+ * the prolog exactly as leptris_document_add_pi does. On a rootless
+ * document the chain is empty; append. */
+LEPTRIS_API LeptrisNodeRef leptris_document_add_comment_before_root(
+    LeptrisDocument doc, const char* content) {
+    if (!doc) return NULL;
+    LeptrisNodeRef n = leptris_comment_node_create(doc, content);
+    if (!n) return NULL;
+    LeptrisNode* rootn = (LeptrisNode*)doc->new_dom_root;
+    if (!rootn) rootn = (LeptrisNode*)doc->root;
+    if (!rootn) {
+        LeptrisNode* tail = (LeptrisNode*)doc->doc_children_tail;
+        if (tail) leptris_node_set_next_sibling(tail, (LeptrisNode*)n);
+        else doc->doc_children_head = n;
+        doc->doc_children_tail = n;
+        return n;
+    }
+    LeptrisNode* prev = NULL;
+    LeptrisNode* c = (LeptrisNode*)doc->doc_children_head;
+    while (c && c != rootn) {
+        prev = c;
+        c = leptris_node_get_next_sibling(c);
+    }
+    if (prev) leptris_node_set_next_sibling(prev, (LeptrisNode*)n);
+    else doc->doc_children_head = n;
+    leptris_node_set_next_sibling((LeptrisNode*)n, rootn);
+    if (!doc->doc_children_tail) {
+        LeptrisNode* t = (LeptrisNode*)n;
+        while (leptris_node_get_next_sibling(t))
+            t = leptris_node_get_next_sibling(t);
+        doc->doc_children_tail = t;
+    }
     return n;
 }
 

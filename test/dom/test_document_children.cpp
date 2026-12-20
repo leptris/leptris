@@ -522,6 +522,104 @@ bool AttrsArePoolOwned(LeptrisElement elem, LeptrisMemoryPool* pool,
     return true;
 }
 
+/* #2388: document_create + set_root seeds the document-children
+ * chain with the root, so the document-level writers land around
+ * the root (previously the chain stayed empty and add_comment
+ * placed the comment before the root). */
+TEST(DocumentChildren, SetRootSeedsChainAndCommentLandsEpilog) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+
+    LeptrisNodeRef first = leptris_node_first_child(
+        leptris_document_node(doc));
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first, (LeptrisNodeRef)root);
+
+    LeptrisNodeRef n = leptris_document_add_comment(doc, "tail");
+    ASSERT_NE(n, nullptr);
+    EXPECT_EQ(leptris_node_next_sibling(first), n);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<r/><!--tail-->") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(DocumentChildren, SetRootSeededChainKeepsPrologThenEpilogOrder) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+
+    ASSERT_NE(leptris_document_add_pi(doc, "pre", "x"), nullptr);
+    ASSERT_NE(leptris_document_add_comment(doc, "tail"), nullptr);
+    ASSERT_NE(leptris_document_append_pi(doc, "post", "y"), nullptr);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<?pre x?><r/><!--tail--><?post y?>") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+/* #2387: the prolog comment writer — the add_pi twin. */
+TEST(DocumentChildren, AddCommentBeforeRootIsProlog) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<root/>";
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+
+    LeptrisNodeRef n = leptris_document_add_comment_before_root(doc,
+                                                                 " pre ");
+    ASSERT_NE(n, nullptr);
+    EXPECT_EQ(leptris_node_get_type(n), LEPTRIS_NODE_TYPE_COMMENT);
+    EXPECT_EQ(leptris_document_comment_count(doc), 1u);
+    EXPECT_STREQ(leptris_document_comment_content(doc, 0), " pre ");
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<!-- pre --><root/>") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(DocumentChildren, AddCommentBeforeRootJoinsExistingProlog) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<root/>";
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(leptris_document_add_pi(doc, "pi", "v"), nullptr);
+    ASSERT_NE(leptris_document_add_comment(doc, " epi "), nullptr);
+
+    ASSERT_NE(leptris_document_add_comment_before_root(doc, " pro "),
+              nullptr);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<?pi v?><!-- pro --><root/><!-- epi -->") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(DocumentChildren, AddCommentBeforeRootOnRootlessDocument) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(leptris_document_add_comment_before_root(doc, "note"),
+              nullptr);
+    EXPECT_EQ(leptris_document_comment_count(doc), 1u);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<!--note-->") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
 }  // namespace
 
 /* leptris#1866: the standoc SVG-rewrite loop replaces inline <svg>
