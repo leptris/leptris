@@ -738,3 +738,17 @@ TEST(DocumentChildren, SetRootSpliceKeepsEpilogTail) {
     leptris_free_string(out);
     leptris_document_free(doc);
 }
+
+TEST(DocumentChildren, AddCommentBeforeRootOnRootlessDocument) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(leptris_document_add_comment_before_root(doc, "note"),
+              nullptr);
+    EXPECT_EQ(leptris_document_comment_count(doc), 1u);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<!--note-->") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}

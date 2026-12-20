@@ -200,16 +200,20 @@ LEPTRIS_API const char* leptris_document_comment_content(LeptrisDocument doc,
 /* #2388: a programmatic document (document_create + set_root) has no
  * document-children chain yet. Seed it with the root on the first
  * document-level write, so the [prolog..., root, epilog...] invariant
- * holds for the writers and serialization. Result-fragment documents
- * (XSLT) never call these writers and keep their chain-less
- * root-sibling shape. */
+ * holds for the writers and serialization. A chain-less document may
+ * already carry a top-level sibling run after the root (result
+ * fragments) — the seed spans that run to its last sibling so an
+ * epilog writer appends after it instead of clobbering it. */
 static void doc_chain_seed_root(LeptrisDocument doc) {
     if (doc->doc_children_head) return;
     LeptrisNode* rootn = (LeptrisNode*)doc->new_dom_root;
     if (!rootn) rootn = (LeptrisNode*)doc->root;
     if (!rootn) return;
+    LeptrisNode* t = rootn;
+    while (leptris_node_get_next_sibling(t))
+        t = leptris_node_get_next_sibling(t);
     doc->doc_children_head = rootn;
-    doc->doc_children_tail = rootn;
+    doc->doc_children_tail = t;
 }
 
 /* Insert a document-level node at the end of the PROLOG (immediately
