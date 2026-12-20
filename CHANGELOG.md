@@ -2,17 +2,42 @@
 
 ## [1.10.5] - 2026-12-20
 
+The moxml-rs policy and document-level writer patch: per-parse
+entity-expansion budget + reject-DOCTYPE flag, the prolog comment
+writer, and the programmatic document-children chain fix.
+
 ### Added
 
-- configurable max_entity_expansion + LEPTRIS_PARSE_REJECT_DOCTYPE (#2386) (parse)
+- **Per-parse policy knobs (#2386).** `LeptrisParseOptions` gains
+  `max_entity_expansion` — a caller total-expanded-bytes cap (0 = the
+  engine default `max(1,000,000, 5 × input)`), charged by
+  `dtd/resolver.c` exactly like the default budget with the same named
+  limit error; `LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION` still lifts it.
+  `LEPTRIS_PARSE_REJECT_DOCTYPE = 256u` is an append-only parse flag
+  that fails the parse on any `<!DOCTYPE` before the internal subset
+  is processed. Both default to today's behaviour. Pinned by
+  `EntityLimits.CallerBudgetCapsExpansion` and
+  `ParsePolicy.RejectDoctypeFlagFailsBeforeSubset`.
+- **Prolog comment writer (#2387).**
+  `leptris_document_add_comment_before_root(doc, content)` inserts a
+  document-level comment at the end of the prolog exactly as
+  `leptris_document_add_pi` does.
 
 ### Fixed
 
-- seed the chain across a root's top-level sibling run; rootless prolog-comment test (dom)
-- seed the doc children chain in writers; add prolog comment writer (#2387, #2388) (dom)
-- guard <unistd.h>/getcwd for the wasm32 freestanding build (#2390) (wasm)
-
-
+- **Document children chain on programmatic documents (#2388).**
+  `document_create` + `set_root` left `doc_children_head` NULL, so
+  `leptris_document_add_comment` placed its node before the root (and
+  dropped the root from the chain), and `leptris_document_add_pi` left
+  `doc_children_tail` NULL so a following epilog writer clobbered the
+  head. The document-level writers now seed the chain from the root
+  (spanning its top-level sibling run) before splicing; `set_root`'s
+  #612 splice only moves `doc_children_tail` to the new root when the
+  old root was the tail, so epilog nodes after a replaced root are
+  kept. Result-fragment docs stay chain-less. Pinned in
+  `test_document_children`.
+- **wasm32 freestanding build (#2390).** `<unistd.h>`/`getcwd` guarded
+  for the wasm32 target.
 
 ## [1.10.4] - 2026-12-19
 
