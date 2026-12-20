@@ -2383,3 +2383,98 @@ TEST(HtmlParse, ForeignCdataStillText) {
     leptris_xpath_result_free(r);
     leptris_document_free(d);
 }
+
+/* leptris-ruby#729: whitespace between <html> and <head> — the WHATWG
+ * "before head" insertion mode ignores whitespace character tokens
+ * (13.2.6.4.1) — must not stop the head adoption: the <head>'s
+ * meta/title stay HEAD children, not body content. */
+TEST(HtmlParse, BeforeHeadWhitespaceStillAdoptsExplicitHead) {
+    const char* html =
+        "<!DOCTYPE html>\n"
+        "<html lang=\"zh\">\n"
+        "<head>\n"
+        "  <meta charset=\"UTF-8\" />\n"
+        "  <title>T</title>\n"
+        "</head>\n"
+        "<body></body></html>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d = leptris_parse_html_string(html, strlen(html), &st);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    LeptrisElement head = nullptr, body = nullptr;
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)root); c;
+         c = leptris_node_next_sibling((LeptrisNodeRef)c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        const char* nm = leptris_element_name((LeptrisElement)c);
+        if (h389_ieq(nm, "head")) head = (LeptrisElement)c;
+        else if (h389_ieq(nm, "body")) body = (LeptrisElement)c;
+    }
+    ASSERT_NE(head, nullptr);
+    ASSERT_NE(body, nullptr);
+    int head_meta = 0, head_title = 0, body_meta = 0, body_title = 0;
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)head); c;
+         c = leptris_node_next_sibling((LeptrisNodeRef)c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        const char* nm = leptris_element_name((LeptrisElement)c);
+        if (h389_ieq(nm, "meta")) head_meta++;
+        if (h389_ieq(nm, "title")) head_title++;
+    }
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)body); c;
+         c = leptris_node_next_sibling((LeptrisNodeRef)c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        const char* nm = leptris_element_name((LeptrisElement)c);
+        if (h389_ieq(nm, "meta")) body_meta++;
+        if (h389_ieq(nm, "title")) body_title++;
+    }
+    EXPECT_EQ(head_meta, 1);
+    EXPECT_EQ(head_title, 1);
+    EXPECT_EQ(body_meta, 0);
+    EXPECT_EQ(body_title, 0);
+    leptris_document_free(d);
+}
+
+/* #729: the same leading-whitespace failure hit the implicit-html
+ * shape (no <html> token): the common "<head>\n  <meta>" document. */
+TEST(HtmlParse, PrettyPrintedHeadStaysInHead) {
+    const char* html =
+        "<head>\n"
+        "  <meta charset=\"UTF-8\" />\n"
+        "  <title>T</title>\n"
+        "</head><body></body>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d = leptris_parse_html_string(html, strlen(html), &st);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    LeptrisElement head = nullptr, body = nullptr;
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)root); c;
+         c = leptris_node_next_sibling((LeptrisNodeRef)c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        const char* nm = leptris_element_name((LeptrisElement)c);
+        if (h389_ieq(nm, "head")) head = (LeptrisElement)c;
+        else if (h389_ieq(nm, "body")) body = (LeptrisElement)c;
+    }
+    ASSERT_NE(head, nullptr);
+    ASSERT_NE(body, nullptr);
+    int head_meta = 0, head_title = 0, body_meta = 0, body_title = 0;
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)head); c;
+         c = leptris_node_next_sibling((LeptrisNodeRef)c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        const char* nm = leptris_element_name((LeptrisElement)c);
+        if (h389_ieq(nm, "meta")) head_meta++;
+        if (h389_ieq(nm, "title")) head_title++;
+    }
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)body); c;
+         c = leptris_node_next_sibling((LeptrisNodeRef)c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        const char* nm = leptris_element_name((LeptrisElement)c);
+        if (h389_ieq(nm, "meta")) body_meta++;
+        if (h389_ieq(nm, "title")) body_title++;
+    }
+    EXPECT_EQ(head_meta, 1);
+    EXPECT_EQ(head_title, 1);
+    EXPECT_EQ(body_meta, 0);
+    EXPECT_EQ(body_title, 0);
+    leptris_document_free(d);
+}
