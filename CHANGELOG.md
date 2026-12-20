@@ -2,11 +2,30 @@
 
 ## [1.10.4] - 2026-12-19
 
+The #2384 patch: a byte-tight arena parse no longer corrupts tree edges
+when the page loop resumes across far arena-extension blocks.
+
 ### Fixed
 
-- page-loop tree edges use doc-aware compact encoders (#2384) (parse)
-
-
+- **Page-loop tree edges use doc-aware compact encoders (#2384).** The
+  page loop (the default parse lane since 1.10.0) still wrote parent /
+  next-sibling / first-child / first-attribute / ns-cache edges and
+  text content / owner-doc offsets with raw `(int32_t)` pointer-
+  difference casts. When a document's arena is sized to the byte (the
+  #2384 reproducer uses 4433792 of 4433798 bytes), the page loop bails
+  to the classic path on the first short allocation; classic's pool
+  allocations then land in an arena-extension malloc block far from
+  the arena (macOS arm64: > 2 GB), and the resumed page loop raw-casts
+  the heap-to-arena delta — truncating to a wild sibling pointer.
+  Serializing the tree crashed in `serialize_element_compact` (Bus
+  Error in `fast_element_xml`, via the lutaml complement scanner's
+  `child.to_xml`, issue #2384). Every page-loop write now goes through
+  `leptris_compact_int32_encode_doc_inline` (overflow entries tagged
+  with the document); in-range deltas keep the plain inline
+  subtraction. This is the page-loop twin of #2371's classic-path
+  cast fix. Repro: parse + serialize the 1.2 MB lutaml/ea MDG
+  "Document Templates.xml" fixture (macOS arm64, 1.10.3.0); pinned by
+  `test_page_loop_spill`.
 
 ## [1.10.3] - 2026-12-18
 
