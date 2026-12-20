@@ -1374,7 +1374,14 @@ LEPTRIS_API const char* leptris_element_attribute_value_at(LeptrisElement elem, 
 
 LEPTRIS_API size_t leptris_element_attribute_count(LeptrisElement elem) {
     if (!elem) return 0;
-    return elem->attr_count;
+    /* #2394: the byte field saturates at 255 ("255 or more") — the
+     * linked list carries the exact length past that. */
+    if (elem->attr_count < 255) return (size_t)elem->attr_count;
+    size_t n = 0;
+    for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
+         a; a = leptris_attr_next(a))
+        n++;
+    return n;
 }
 
 /* ---- #1689: element-attribute batch face --------------------------
@@ -1430,7 +1437,6 @@ LEPTRIS_API size_t leptris_element_attributes_snapshot(
     if (want_u && uneed > uris_cap)
         return (size_t)-1;
 
-    size_t count = elem->attr_count;
     size_t no = 0, vo = 0, po = 0, uo = 0, i = 0;
     for (a = leptris_element_get_first_attribute(elem); a;
          a = leptris_attr_next(a), i++) {
@@ -1469,11 +1475,13 @@ LEPTRIS_API size_t leptris_element_attributes_snapshot(
             }
         }
     }
-    name_offsets[count] = no;
-    value_offsets[count] = vo;
-    if (want_p) prefix_offsets[count] = po;
-    if (want_u) uri_offsets[count] = uo;
-    (void)i;
+    /* #2394: i is the number of attributes actually written — the
+     * trailing offset slots sit exactly at the list length, never at
+     * the wrapped byte field. */
+    name_offsets[i] = no;
+    value_offsets[i] = vo;
+    if (want_p) prefix_offsets[i] = po;
+    if (want_u) uri_offsets[i] = uo;
     return 0;
 }
 

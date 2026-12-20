@@ -532,9 +532,20 @@ struct leptris_element {
     int32_t ns_cache_off;
 
     uint16_t name_hash;               /* 2 bytes — FNV-1a of local name */
-    uint8_t attr_count;                /* 1 byte */
+    uint8_t attr_count;                /* 1 byte — SATURATES at 255 (#2394) */
     uint8_t name_len;                  /* 1 byte; 0xFF = >=255, fall back to strlen */
 };
+
+/* #2394: attr_count is one byte and saturates at 255 — the value 255
+ * means "255 or more"; the linked list carries the exact length (the
+ * count accessor and snapshot walk it when saturated). Increments stop
+ * at 255; a removal at saturation recounts after the unlink. */
+static inline void elem_attr_count_inc(struct leptris_element* e) {
+    if (e->attr_count < 255) e->attr_count++;
+}
+static inline void elem_attr_count_set(struct leptris_element* e, size_t n) {
+    e->attr_count = n >= 255 ? 255 : (uint8_t)n;
+}
 
 /* Element-name accessors (#1285): the name string is reached via a
  * self-relative int32 offset (0 = none; overflow-table fallback for
@@ -1260,7 +1271,7 @@ void leptris_element_set_first_attribute(LeptrisElement elem, struct leptris_att
 LEPTRIS_API size_t leptris_element_attribute_count(LeptrisElement elem);
 
 /* Get attribute by index */
-struct leptris_attribute* leptris_element_get_attribute_by_index(LeptrisElement elem, uint8_t index);
+struct leptris_attribute* leptris_element_get_attribute_by_index(LeptrisElement elem, size_t index);
 
 /* Get attribute by name */
 struct leptris_attribute* leptris_element_get_attribute_by_name(LeptrisElement elem, const char* name);

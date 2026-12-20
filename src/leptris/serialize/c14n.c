@@ -235,7 +235,7 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     const char* prefix = leptris_element_get_prefix(elem);
 
     /* Get attribute count using accessor */
-    uint8_t attr_count = leptris_element_attribute_count(elem);
+    size_t attr_count = leptris_element_attribute_count(elem);
 
     /* Allocate temporary array for sorting attributes */
     struct leptris_attribute** sorted_attrs = NULL;
@@ -244,7 +244,7 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
         if (sorted_attrs) {
             /* Copy attributes — direct walk (TODO 185: indexed access
              * re-walks the list per index, O(K²)). */
-            uint8_t si = 0;
+            size_t si = 0;
             for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
                  a && si < attr_count; a = leptris_attr_next(a)) {
                 sorted_attrs[si++] = a;
@@ -771,7 +771,7 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
             }
         }
     }
-    uint8_t attr_count = leptris_element_attribute_count(elem);
+    size_t attr_count = leptris_element_attribute_count(elem);
     char needed_attr_prefix[16][64];
     int attr_prefix_count = 0;
     for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
@@ -871,7 +871,7 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
         sorted_attrs = (struct leptris_attribute**)malloc(
             attr_count * sizeof(*sorted_attrs));
         if (sorted_attrs) {
-            uint8_t si = 0;
+            size_t si = 0;
             for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
                  a && si < attr_count; a = leptris_attr_next(a)) {
                 sorted_attrs[si++] = a;

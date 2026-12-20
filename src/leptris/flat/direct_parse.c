@@ -1722,7 +1722,7 @@ fast_exit:
         if (!(ch & (CT_NAME_START | CT_UTF8))) {
             if (ch & CT_ATTR_GT) {
                 p->pos++;
-                elem->attr_count = (uint8_t)p->cur_attr_count;
+                elem_attr_count_set(elem, p->cur_attr_count);
                 /* Issue #542: prefixed attrs got their owner-stamped
                  * side-cache inline in dp_add_attr_inline. */
                 return 0;
@@ -1730,7 +1730,7 @@ fast_exit:
             if (ch & CT_ATTR_SLASH) {
                 if (p->pos[1] != '>') return -1; /* '/' not followed by '>' */
                 p->pos += 2;
-                elem->attr_count = (uint8_t)p->cur_attr_count;
+                elem_attr_count_set(elem, p->cur_attr_count);
                 return 1;
             }
             return -1;
@@ -5088,7 +5088,7 @@ static struct leptris_document* dp_il_build(
                         goto oom_pool;
                     }
                 }
-                e->attr_count = (uint8_t)wired;
+                elem_attr_count_set(e, wired);
             }
 
             smap[i] = (LeptrisNode*)e;

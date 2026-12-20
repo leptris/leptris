@@ -2116,6 +2116,11 @@ LEPTRIS_API const char* leptris_element_attribute_string(LeptrisElement elem, co
 /**
  * Get number of attributes on an element
  *
+ * The exact linked-list length — elements with 255 or more attributes
+ * (the compact internal count saturates at 255, #2394) are counted by
+ * walking the list. Size the attributes_snapshot offset arrays at
+ * attribute_count + 1.
+ *
  * @param elem Element
  * @return Attribute count or 0 if elem is NULL
  */

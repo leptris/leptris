@@ -847,7 +847,7 @@ static int de_attrs_equal(LeptrisElement a, LeptrisElement b) {
     if (ca != leptris_element_attribute_count(b)) return 0;
     for (size_t i = 0; i < ca; i++) {
         struct leptris_attribute* aa =
-            leptris_element_get_attribute_by_index(a, (uint8_t)i);
+            leptris_element_get_attribute_by_index(a, i);
         if (!aa) return 0;
         LeptrisStringView nv = leptris_attribute_name_view(aa);
         char nbuf[256];
