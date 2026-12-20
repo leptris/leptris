@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.7] - 2026-12-20
+
+### Fixed
+
+- leading whitespace keeps the WHATWG head run (#729, leptris-ruby#729) (html)
+
+
+
 ## [1.10.6] - 2026-12-20
 
 The 256-attribute overflow patch: the compact element's one-byte
