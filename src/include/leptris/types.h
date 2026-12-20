@@ -274,7 +274,13 @@ typedef enum {
      * Predefined entities (&amp; &lt; ...) never count. The limits are
      * per parse: every text node and attribute value of the document
      * shares one budget. */
-    LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION = 128u
+    LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION = 128u,
+    /* leptris#2386: reject DOCTYPE outright — the parse FAILS (status
+     * LEPTRIS_ERROR_PARSE, leptris_last_error naming DOCTYPE) on any
+     * <!DOCTYPE before the internal subset is processed, so no entity
+     * expansion can even start. OFF by default (DOCTYPE parses as
+     * before). Append-only flag bit. */
+    LEPTRIS_PARSE_REJECT_DOCTYPE = 256u
 } LeptrisParseFlags;
 
 /* ============================================================================
@@ -353,6 +359,12 @@ typedef struct {
      * the recovery semantics moxml + the libxml2 adapter emulate;
      * partial-tree recovery lands with a future parser rework. */
     int recover;
+    /* Issue #2386: total expanded-bytes budget for entity expansion.
+     * 0 = engine default (max(1,000,000 bytes, 5 x the input size));
+     * >0 = the caller's cap, charged by dtd/resolver.c exactly like
+     * the default budget (same named limit error on breach).
+     * LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION still lifts it. */
+    size_t max_entity_expansion;
 } LeptrisParseOptions;
 
 /* ============================================================================

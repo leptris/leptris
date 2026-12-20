@@ -54,6 +54,7 @@
  * externs break GCC LTO (leptris#1681). */
 extern LEPTRIS_THREAD_LOCAL int g_leptris_max_depth;
 extern LEPTRIS_THREAD_LOCAL int g_leptris_strict_mode;
+extern LEPTRIS_THREAD_LOCAL size_t g_leptris_max_entity_expansion;
 extern void leptris_compact_set_current_document(struct leptris_document* doc);
 int leptris_element_add_namespace(struct leptris_element* elem,
                                   struct leptris_namespace* ns);
@@ -195,6 +196,9 @@ typedef struct {
     /* LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION (leptris#2281): lift the
      * entity-expansion limits armed on the parsed DTD. */
     int allow_huge_expansion;
+    /* LEPTRIS_PARSE_REJECT_DOCTYPE (#2386): fail on any <!DOCTYPE
+     * before the internal subset is processed. */
+    int reject_doctype;
     /* TODO 159 Phase G: parser-local last-attr cache for the element
      * currently being parsed. Eliminates the O(N) walk-to-find-tail
      * in dp_add_attr_inline — O(1) wiring per attr instead of O(N),
@@ -2955,6 +2959,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                                                      int keep_entity_refs,
                                                      int recover,
                                                      int allow_huge_expansion,
+                                                     int reject_doctype,
                                                      size_t lt_count_in,
                                                      size_t dq_count_in,
                                                      size_t sq_count_in,
@@ -3251,6 +3256,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.keep_entity_refs = keep_entity_refs;
     p.recover = recover;
     p.allow_huge_expansion = allow_huge_expansion;
+    p.reject_doctype = reject_doctype;
     p.strict_fail_msg[0] = '\0';
     p.dtd = NULL;
     /* Only ever set to 1 in the loop; without the zero here the
@@ -4117,6 +4123,15 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 }
                 p.pos += 3;
             } else {
+                /* LEPTRIS_PARSE_REJECT_DOCTYPE (#2386): refuse the
+                 * construct before the internal subset is processed. */
+                if (p.reject_doctype && p.end - p.pos >= 9 &&
+                    memcmp(p.pos + 2, "DOCTYPE", 7) == 0) {
+                    snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
+                             "DOCTYPE is forbidden "
+                             "(LEPTRIS_PARSE_REJECT_DOCTYPE)");
+                    goto fail;
+                }
                 /* DOCTYPE: extract name + internal subset. Cold path
                  * extracted to dp_parse_doctype (TODO 166 Phase A). */
                 {
@@ -4133,11 +4148,14 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 /* leptris#2281: arm the entity-expansion budget for
                  * this parse — measured against the whole input, which
                  * is the "consumed" figure libxml2 ratios against once
-                 * the prolog is read; HUGE lifts it. */
+                 * the prolog is read; HUGE lifts it. #2386: the
+                 * caller's max_entity_expansion replaces the default
+                 * budget when non-zero. */
                 if (p.dtd) {
                     leptris_dtd_entity_limits_configure(
                         p.dtd, (size_t)(p.end - p.buf),
-                        p.allow_huge_expansion);
+                        p.allow_huge_expansion,
+                        g_leptris_max_entity_expansion);
                 }
             }
                 continue;
@@ -5549,7 +5567,7 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
         size_t lt_est, dq_est;
         dp_bounded_lane_bounds(len, &lt_est, &dq_est);
         return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0, 0,
-                                     lt_est, dq_est, 0, 1, 1, 1);
+                                     0, lt_est, dq_est, 0, 1, 1, 1);
     }
     size_t lt_count, dq_count, sq_count;
     int saw_high = 0;
@@ -5568,7 +5586,7 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
         struct leptris_document* d = dp_il_try(xml, len, 0, 0, 0);
         if (d) return d;
     }
-    return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0, 0,
+    return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0, 0, 0,
                                  lt_count, dq_count, sq_count,
                                  amp_count, valws_count, 0);
 }
@@ -5600,6 +5618,8 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                          ? 1 : 0,
                                      (parse_flags &
                                       LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION)
+                                         ? 1 : 0,
+                                     (parse_flags & LEPTRIS_PARSE_REJECT_DOCTYPE)
                                          ? 1 : 0,
                                      lt_est, dq_est, 0, 1, 1, 1);
     }
@@ -5641,6 +5661,8 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                  (parse_flags &
                                   LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION)
                                      ? 1 : 0,
+                                 (parse_flags & LEPTRIS_PARSE_REJECT_DOCTYPE)
+                                     ? 1 : 0,
                                  lt_count, dq_count, sq_count,
                                  amp_count, valws_count, 0);
 }
@@ -5665,7 +5687,7 @@ struct leptris_document* direct_parse_inplace(char* buf, size_t len) {
     /* No bounded lane here: the inplace entry has no scratch copy to
      * fuse the census into — the standalone pre-scan IS its single
      * whole-buffer pass. */
-    return direct_parse_internal(buf, len, 0, 0, 0, 0, 0, 0, 0,
+    return direct_parse_internal(buf, len, 0, 0, 0, 0, 0, 0, 0, 0,
                                  lt_count, dq_count, sq_count,
                                  amp_count, valws_count, 0);
 }

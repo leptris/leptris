@@ -401,4 +401,129 @@ TEST(EntityLimits, AttributeValueExpansionIsBoundedToo) {
     EXPECT_EQ(r.witness_hash, fnv1a(repeat("ha", 1u << 17)));
 }
 
+/* ---- #2386: caller-configured expansion budget (LeptrisParseOptions) -- */
+
+/* opts.max_entity_expansion caps the parse's total expanded bytes
+ * (0 = engine default). doubling(8) expands to 512 bytes via ~255
+ * references (charge ~5612): inside the default budget, over a 100-byte
+ * caller cap. A larger caller cap admits it, HUGE still lifts it, and
+ * the budget is scoped to the call (a following default parse is
+ * unaffected). */
+TEST(EntityLimits, CallerBudgetCapsExpansion) {
+    const std::string xml = doubling(8);
+    const std::string expected = repeat("ha", 1u << 8);
+
+    LeptrisParseOptions o;
+    memset(&o, 0, sizeof(o));
+    o.strict_mode = -1;
+    o.max_entity_expansion = 100;
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string_ex(xml.data(), xml.size(), &o, &st);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    ASSERT_NE(leptris_last_error(), nullptr);
+    EXPECT_NE(std::strstr(leptris_last_error(), "amplification"), nullptr)
+        << leptris_last_error();
+
+    /* The budget is scoped to the call: a plain parse right after the
+     * capped failure uses the default budget again. */
+    st = LEPTRIS_OK;
+    doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    leptris_document_free(doc);
+
+    /* A caller cap above the charge admits the same document. */
+    o.max_entity_expansion = 100000;
+    st = LEPTRIS_OK;
+    doc = leptris_parse_string_ex(xml.data(), xml.size(), &o, &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    EXPECT_EQ(st, LEPTRIS_OK);
+    LeptrisNodeRef t = leptris_node_first_child(
+        leptris_element_as_node(leptris_document_root(doc)));
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(std::string(leptris_text_node_get_content(t)), expected);
+    leptris_document_free(doc);
+
+    /* 0 = engine default: the same document parses. */
+    o.max_entity_expansion = 0;
+    doc = leptris_parse_string_ex(xml.data(), xml.size(), &o, &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    leptris_document_free(doc);
+
+    /* HUGE is still the lift for a capped parse. */
+    o.max_entity_expansion = 100;
+    o.flags = LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION;
+    doc = leptris_parse_string_ex(xml.data(), xml.size(), &o, &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    leptris_document_free(doc);
+
+    /* 0 = default again after the HUGE lift. */
+    o.flags = LEPTRIS_PARSE_DEFAULT;
+    o.max_entity_expansion = 0;
+    st = LEPTRIS_OK;
+    doc = leptris_parse_string_ex(xml.data(), xml.size(), &o, &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    leptris_document_free(doc);
+}
+
+/* ---- #2386: LEPTRIS_PARSE_REJECT_DOCTYPE ---------------------------- */
+
+TEST(ParsePolicy, RejectDoctypeFlagFailsBeforeSubset) {
+    const std::string xml =
+        "<!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>";
+    LeptrisParseOptions o;
+    memset(&o, 0, sizeof(o));
+    o.strict_mode = -1;
+    o.flags = LEPTRIS_PARSE_REJECT_DOCTYPE;
+    LeptrisStatus st = LEPTRIS_OK;
+
+    /* Through the options entry. */
+    LeptrisDocument doc =
+        leptris_parse_string_ex(xml.data(), xml.size(), &o, &st);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    ASSERT_NE(leptris_last_error(), nullptr);
+    EXPECT_NE(std::strstr(leptris_last_error(), "DOCTYPE"), nullptr)
+        << leptris_last_error();
+
+    /* Through the flags entry. */
+    st = LEPTRIS_OK;
+    doc = leptris_parse_string_flags(xml.data(), xml.size(),
+                                     LEPTRIS_PARSE_REJECT_DOCTYPE, &st);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+
+    /* Without the flag the document parses. */
+    st = LEPTRIS_OK;
+    doc = leptris_parse_string_flags(xml.data(), xml.size(),
+                                     LEPTRIS_PARSE_DEFAULT, &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    EXPECT_EQ(st, LEPTRIS_OK);
+    leptris_document_free(doc);
+
+    /* Comments, CDATA, PIs and the XML declaration are not DOCTYPE. */
+    const char ok[] =
+        "<?xml version=\"1.0\"?><?pi x?><!--c--><r><![CDATA[x]]></r>";
+    st = LEPTRIS_OK;
+    doc = leptris_parse_string_flags(ok, std::strlen(ok),
+                                     LEPTRIS_PARSE_REJECT_DOCTYPE, &st);
+    ASSERT_NE(doc, nullptr) << leptris_last_error();
+    EXPECT_EQ(st, LEPTRIS_OK);
+    leptris_document_free(doc);
+}
+
+/* A DOCTYPE with no internal subset is rejected too — the bit refuses
+ * the construct before the subset is processed. */
+TEST(ParsePolicy, RejectDoctypeRefusesSubsetlessDoctype) {
+    const char xml[] = "<!DOCTYPE html><html/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml, std::strlen(xml), LEPTRIS_PARSE_REJECT_DOCTYPE, &st);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    EXPECT_NE(std::strstr(leptris_last_error(), "DOCTYPE"), nullptr)
+        << leptris_last_error();
+}
+
 }  // namespace

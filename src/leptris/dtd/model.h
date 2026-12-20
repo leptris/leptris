@@ -107,6 +107,7 @@ typedef struct LeptrisEntityLimits {
     size_t max_text_length;   /* per text node / attribute value cap (SIZE_MAX = off) */
     size_t allowed_expansion; /* budget: max(ALLOWED_EXPANSION, MAX_AMPLIFICATION x consumed), in bytes + FIXED_COST per reference (SIZE_MAX = off) */
     int    huge;              /* 1 = LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION */
+    int    caller_budget;     /* 1 = allowed_expansion came from #2386 max_entity_expansion */
     /* Running totals of this parse. */
     size_t expanded_bytes;    /* bytes written by expansion so far */
     size_t expansions;        /* general-entity references expanded so far */
@@ -421,11 +422,15 @@ char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
  * measured against (libxml2's "consumed" bytes); `allow_huge` is the
  * LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION flag — it lifts the size and
  * count limits and raises the depth cap to
- * LEPTRIS_ENTITY_MAX_DEPTH_HUGE. Re-arming resets the running totals.
+ * LEPTRIS_ENTITY_MAX_DEPTH_HUGE. `max_entity_expansion` is the #2386
+ * caller budget: >0 replaces the default max(1,000,000, 5 x input)
+ * amplification budget with the caller's total expanded-bytes cap
+ * (allow_huge still lifts it). Re-arming resets the running totals.
  */
 void leptris_dtd_entity_limits_configure(LeptrisDTD* dtd,
                                          size_t input_len,
-                                         int allow_huge);
+                                         int allow_huge,
+                                         size_t max_entity_expansion);
 
 /* 1 once an expansion against this DTD breached a limit (sticky for
  * the parse), 0 otherwise. */

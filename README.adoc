@@ -788,6 +788,21 @@ LeptrisDocument doc = leptris_parse_string_flags(
     xml, len, LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION, &st);
 ----
 
+A caller can set its own total-expansion budget through
+`LeptrisParseOptions.max_entity_expansion` (bytes; 0 = the default
+above, > 0 charges that cap instead — `ALLOW_HUGE_EXPANSION` still
+lifts it), and `LEPTRIS_PARSE_REJECT_DOCTYPE` fails the parse on any
+`<!DOCTYPE` before the internal subset is processed:
+
+[source,c]
+----
+LeptrisParseOptions opts = {0};
+opts.strict_mode = -1;
+opts.max_entity_expansion = 1024 * 1024;
+opts.flags = LEPTRIS_PARSE_REJECT_DOCTYPE;
+LeptrisDocument doc = leptris_parse_string_ex(xml, len, &opts, &st);
+----
+
 The bits: `LEPTRIS_CAP_PARSE`, `LEPTRIS_CAP_DOM`, `LEPTRIS_CAP_XPATH`,
 `LEPTRIS_CAP_XQUERY`, `LEPTRIS_CAP_DTD`, `LEPTRIS_CAP_SAX`,
 `LEPTRIS_CAP_HTML`, `LEPTRIS_CAP_XINCLUDE`, `LEPTRIS_CAP_DIFF`,
