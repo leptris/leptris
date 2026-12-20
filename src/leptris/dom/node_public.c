@@ -197,6 +197,48 @@ LEPTRIS_API const char* leptris_document_comment_content(LeptrisDocument doc,
     return NULL;
 }
 
+/* #2388: a programmatic document (document_create + set_root) has no
+ * document-children chain yet. Seed it with the root on the first
+ * document-level write, so the [prolog..., root, epilog...] invariant
+ * holds for the writers and serialization. Result-fragment documents
+ * (XSLT) never call these writers and keep their chain-less
+ * root-sibling shape. */
+static void doc_chain_seed_root(LeptrisDocument doc) {
+    if (doc->doc_children_head) return;
+    LeptrisNode* rootn = (LeptrisNode*)doc->new_dom_root;
+    if (!rootn) rootn = (LeptrisNode*)doc->root;
+    if (!rootn) return;
+    doc->doc_children_head = rootn;
+    doc->doc_children_tail = rootn;
+}
+
+/* Insert a document-level node at the end of the PROLOG (immediately
+ * before the root element) — the add_pi / add_comment_before_root
+ * contract. A rootless document appends at the chain tail instead. */
+static void doc_insert_before_root(LeptrisDocument doc, LeptrisNode* n) {
+    LeptrisNode* rootn = (LeptrisNode*)doc->new_dom_root;
+    if (!rootn) rootn = (LeptrisNode*)doc->root;
+    if (!rootn) {
+        LeptrisNode* tail = (LeptrisNode*)doc->doc_children_tail;
+        if (tail) leptris_node_set_next_sibling(tail, n);
+        else doc->doc_children_head = n;
+        doc->doc_children_tail = n;
+        return;
+    }
+    doc_chain_seed_root(doc);
+    LeptrisNode* prev = NULL;
+    LeptrisNode* c = (LeptrisNode*)doc->doc_children_head;
+    while (c && c != rootn) {
+        prev = c;
+        c = leptris_node_get_next_sibling(c);
+    }
+    if (prev) leptris_node_set_next_sibling(prev, n);
+    else doc->doc_children_head = n;
+    leptris_node_set_next_sibling(n, rootn);
+    /* Defensive: root was not in an existing chain; it now ends it. */
+    if (!c) doc->doc_children_tail = rootn;
+}
+
 LEPTRIS_API LeptrisNodeRef leptris_document_add_pi(LeptrisDocument doc,
                                                    const char* target,
                                                    const char* data) {
@@ -204,26 +246,8 @@ LEPTRIS_API LeptrisNodeRef leptris_document_add_pi(LeptrisDocument doc,
     LeptrisNodeRef n = leptris_pi_node_create(doc, target, data);
     if (!n) return NULL;
     /* Insert at the end of the PROLOG (before the root element) —
-     * the #526 contract: added PIs serialize before the root. On a
-     * rootless document the chain is empty; append. */
-    LeptrisNode* rootn = (LeptrisNode*)doc->new_dom_root;
-    if (!rootn) rootn = (LeptrisNode*)doc->root;
-    if (!rootn) {
-        LeptrisNode* tail = (LeptrisNode*)doc->doc_children_tail;
-        if (tail) leptris_node_set_next_sibling(tail, (LeptrisNode*)n);
-        else doc->doc_children_head = n;
-        doc->doc_children_tail = n;
-        return n;
-    }
-    LeptrisNode* prev = NULL;
-    LeptrisNode* c = (LeptrisNode*)doc->doc_children_head;
-    while (c && c != rootn) {
-        prev = c;
-        c = leptris_node_get_next_sibling(c);
-    }
-    if (prev) leptris_node_set_next_sibling(prev, (LeptrisNode*)n);
-    else doc->doc_children_head = n;
-    leptris_node_set_next_sibling((LeptrisNode*)n, rootn);
+     * the #526 contract: added PIs serialize before the root. */
+    doc_insert_before_root(doc, (LeptrisNode*)n);
     return n;
 }
 
@@ -236,6 +260,7 @@ LEPTRIS_API LeptrisNodeRef leptris_document_append_pi(LeptrisDocument doc,
     if (!doc || !target || !*target) return NULL;
     LeptrisNodeRef n = leptris_pi_node_create(doc, target, data);
     if (!n) return NULL;
+    doc_chain_seed_root(doc);
     LeptrisNode* tail = (LeptrisNode*)doc->doc_children_tail;
     if (tail) {
         leptris_node_set_next_sibling(tail, (LeptrisNode*)n);
@@ -281,10 +306,23 @@ LEPTRIS_API LeptrisNodeRef leptris_document_add_comment(
     if (!doc) return NULL;
     LeptrisNodeRef n = leptris_comment_node_create(doc, content);
     if (!n) return NULL;
+    doc_chain_seed_root(doc);
     LeptrisNode* tail = (LeptrisNode*)doc->doc_children_tail;
     if (tail) leptris_node_set_next_sibling(tail, (LeptrisNode*)n);
     else doc->doc_children_head = n;
     doc->doc_children_tail = n;
+    return n;
+}
+
+/* #2387: the prolog twin of leptris_document_add_comment — inserts
+ * at the end of the PROLOG (before the root element), exactly as
+ * leptris_document_add_pi does. */
+LEPTRIS_API LeptrisNodeRef leptris_document_add_comment_before_root(
+    LeptrisDocument doc, const char* content) {
+    if (!doc) return NULL;
+    LeptrisNodeRef n = leptris_comment_node_create(doc, content);
+    if (!n) return NULL;
+    doc_insert_before_root(doc, (LeptrisNode*)n);
     return n;
 }
 

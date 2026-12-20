@@ -371,14 +371,17 @@ LEPTRIS_API LeptrisStatus leptris_document_set_root_ex(
                 else doc->doc_children_head = newn;
                 leptris_node_set_next_sibling(
                     newn, leptris_node_get_next_sibling(c));
+                /* Epilog nodes after the old root stay the tail. */
+                if (doc->doc_children_tail == c)
+                    doc->doc_children_tail = newn;
             } else {
                 /* Rootless chain: append the root at the tail. */
                 LeptrisNode* t = (LeptrisNode*)doc->doc_children_head;
                 while (leptris_node_get_next_sibling(t))
                     t = leptris_node_get_next_sibling(t);
                 leptris_node_set_next_sibling(t, newn);
+                doc->doc_children_tail = newn;
             }
-            doc->doc_children_tail = newn;
         }
     }
     return LEPTRIS_OK;
