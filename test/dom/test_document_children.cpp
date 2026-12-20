@@ -616,3 +616,125 @@ TEST(DocumentChildren, AdoptedAttrsStayPoolOwnedAtEveryArenaBoundary) {
      * nothing about cross-region deltas. */
     EXPECT_GT(crossed, 0u);
 }
+
+/* #2388: a programmatic document (document_create + set_root) has no
+ * document-children chain yet. The document-level writers must seed
+ * it with the root before splicing, so an epilog comment lands AFTER
+ * the root instead of clobbering the head. */
+TEST(DocumentChildren, CreateSetRootAddCommentLandsInEpilog) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+
+    LeptrisNodeRef c = leptris_document_add_comment(doc, "tail");
+    ASSERT_NE(c, nullptr);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<r/><!--tail-->") << out;
+    leptris_free_string(out);
+
+    /* Chain lists the root first, then the epilog comment. */
+    LeptrisNodeRef first = leptris_document_first_child(doc);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first, leptris_element_as_node(root));
+    EXPECT_EQ(leptris_node_next_sibling(first), c);
+    EXPECT_EQ(leptris_node_next_sibling(c), nullptr);
+    leptris_document_free(doc);
+}
+
+TEST(DocumentChildren, CreateSetRootAddPiLandsInProlog) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+
+    LeptrisNodeRef p = leptris_document_add_pi(doc, "pre", "x");
+    ASSERT_NE(p, nullptr);
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<?pre x?><r/>") << out;
+    leptris_free_string(out);
+
+    LeptrisNodeRef first = leptris_document_first_child(doc);
+    EXPECT_EQ(first, p);
+    EXPECT_EQ(leptris_node_next_sibling(p), leptris_element_as_node(root));
+    /* A following epilog writer still lands after the root. */
+    ASSERT_NE(leptris_document_append_pi(doc, "ep", "y"), nullptr);
+    out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<?pre x?><r/><?ep y?>") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+/* #2387: the prolog comment writer — inserts at the end of the PROLOG,
+ * exactly like leptris_document_add_pi. */
+TEST(DocumentChildren, AddCommentBeforeRootInsertsAtEndOfProlog) {
+    const char xml[] = "<!--first--><root/><!--tail-->";
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), nullptr);
+    ASSERT_NE(doc, nullptr);
+
+    LeptrisNodeRef c = leptris_document_add_comment_before_root(doc, "pre");
+    ASSERT_NE(c, nullptr);
+    EXPECT_EQ(leptris_node_get_type(c), LEPTRIS_NODE_TYPE_COMMENT);
+    EXPECT_EQ(leptris_document_comment_count(doc), 3u);
+    EXPECT_STREQ(leptris_document_comment_content(doc, 0), "first");
+    EXPECT_STREQ(leptris_document_comment_content(doc, 1), "pre");
+    EXPECT_STREQ(leptris_document_comment_content(doc, 2), "tail");
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<!--first--><!--pre--><root/><!--tail-->") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(DocumentChildren, CreateSetRootPrologAndEpilogWritersOrder) {
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+
+    ASSERT_NE(leptris_document_add_comment_before_root(doc, " pre "),
+              nullptr);
+    ASSERT_NE(leptris_document_add_pi(doc, "pp", "d"), nullptr);
+    ASSERT_NE(leptris_document_add_comment(doc, " tail "), nullptr);
+    ASSERT_NE(leptris_document_append_pi(doc, "ep", "e"), nullptr);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<!-- pre --><?pp d?><r/><!-- tail --><?ep e?>")
+        << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+/* #2388: set_root's splice must leave doc_children_tail at the real
+ * tail when epilog nodes follow the replaced root — a following
+ * epilog writer then appends after them instead of clobbering them. */
+TEST(DocumentChildren, SetRootSpliceKeepsEpilogTail) {
+    const char xml[] = "<!--pre--><old/><!--epi-->";
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), nullptr);
+    ASSERT_NE(doc, nullptr);
+
+    LeptrisElement fresh = leptris_element_create(doc, "fresh");
+    ASSERT_NE(fresh, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, fresh), LEPTRIS_OK);
+
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<!--pre--><fresh/><!--epi-->") << out;
+    leptris_free_string(out);
+
+    ASSERT_NE(leptris_document_add_comment(doc, "tail"), nullptr);
+    out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<!--pre--><fresh/><!--epi--><!--tail-->") << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}

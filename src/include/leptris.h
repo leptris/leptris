@@ -1646,6 +1646,20 @@ LEPTRIS_API LeptrisNodeRef leptris_document_add_comment(
     LeptrisDocument doc, const char* content);
 
 /**
+ * Insert a document-level comment at the END of the PROLOG (before
+ * the root element) — the prolog twin of leptris_document_add_pi
+ * and leptris_document_add_comment (#2387). On a rootless document
+ * this appends to the chain, the same as add_pi.
+ *
+ * @param doc Document
+ * @param content Comment content (no `<!--` `-->`; NULL = empty)
+ * @return the new comment node, or NULL on invalid args / allocation
+ *         failure
+ */
+LEPTRIS_API LeptrisNodeRef leptris_document_add_comment_before_root(
+    LeptrisDocument doc, const char* content);
+
+/**
  * Get the DOCTYPE's root element name (the name following
  * `<!DOCTYPE`).
  *
