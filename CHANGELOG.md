@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.6] - 2026-12-20
+
+### Fixed
+
+- attr_count saturates at 255 and the accessor reports the exact length (#2394) (dom)
+
+
+
 ## [1.10.5] - 2026-12-20
 
 The moxml-rs policy and document-level writer patch: per-parse
