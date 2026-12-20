@@ -2874,6 +2874,23 @@ static int h_body_still_empty(HBuilder* b) {
  * id globals; definitions follow with the classifier cluster. */
 static uint8_t h_id_noscript, h_id_html;
 
+/* #729: the chain the head/body split walks is the top-level chain
+ * when no explicit <html> is open; with an explicit <html> element
+ * open (depth >= 1, html at the stack bottom) it is that element's
+ * child list. The before/after markers the split compares against
+ * (head_tag_tail / head_end_tail / lift_boundary) must name the same
+ * chain's last node before the token — storing top_tail there named
+ * the html element itself (or NULL), so every marker comparison
+ * missed on explicit-html documents and a leading whitespace text
+ * collapsed the whole head run. */
+static LeptrisNodeRef h_split_chain_tail(HBuilder* b) {
+    if (b->depth >= 1 && b->open[0] &&
+        b->open_id[0] == h_id_html)
+        return (LeptrisNodeRef)leptris_node_last_child_internal(
+            (LeptrisNode*)b->open[0]);
+    return b->top_tail;
+}
+
 static int h_in_head_noscript(HBuilder* b) {
     if (!b->whatwg || b->body_tag_seen || b->depth < 1 ||
         !h_body_still_empty(b))
@@ -5206,6 +5223,48 @@ head_end = leptris_node_get_next_sibling(head_end);
                 break;
             }
             if (hty == LEPTRIS_NODE_TYPE_TEXT) {
+                /* #729: a whitespace text before the head run has
+                 * started. "before head" (13.2.6.4.1) ignores a
+                 * whitespace character token — cut it and keep
+                 * walking so an explicit <head> below still opens
+                 * the head phase. "in head" (13.2.6.4.4) inserts
+                 * whitespace into the head — a leading ws text
+                 * after the <head> tag starts the head run (the
+                 * common pretty-printed "<head>\n  <meta>"
+                 * shape). Non-whitespace text still switches to
+                 * the body and ends the run. */
+                if (b->whatwg_head_set && !head_start && !past_head_end &&
+                    !b->frameset &&
+                    (b->head_tag_seen || b->head_end_seen ||
+                     (!b->body_tag_seen && !b->body_seen && !b->after_body &&
+                      !b->after_html))) {
+                    const char* tx = leptris_text_node_get_content(head_end);
+                    int ws = 1;
+                    if (tx)
+                        for (const char* w = tx; *w; w++)
+                            if (!h_is_ws(*w)) { ws = 0; break; }
+                    if (ws) {
+                        if (!past_head_tag) {
+                            LeptrisNodeRef nn =
+                                leptris_node_get_next_sibling(head_end);
+                            if (walk_prev)
+                                leptris_node_set_next_sibling(walk_prev, nn);
+                            else
+                                orig_head = nn;
+                            if (head_end == b->head_tag_tail)
+                                past_head_tag = 1;
+                            head_end = nn;
+                            continue;
+                        }
+                        head_start = head_end;
+                        if (head_end == b->head_end_tail)
+                            past_head_end = 1;
+                        walk_prev = head_end;
+head_end =
+                            leptris_node_get_next_sibling(head_end);
+                        continue;
+                    }
+                }
                 /* "in head" whitespace stays head content (13.2.6.4.4
                  * inserts whitespace into the current node; tests1:51);
                  * non-whitespace text switches to body. AFTER </head>
@@ -5220,6 +5279,8 @@ head_end = leptris_node_get_next_sibling(head_end);
                         for (const char* w = tx; *w; w++)
                             if (!h_is_ws(*w)) { ws = 0; break; }
                     if (ws) {
+                        if (head_end == b->head_end_tail)
+                            past_head_end = 1;
                         walk_prev = head_end;
 head_end =
                             leptris_node_get_next_sibling(head_end);
@@ -6880,8 +6941,13 @@ static LeptrisDocument html_parse_shared(
                         b.after_html = 1;
                         b.after_body = 1;
                         b.after_body_done = 0;
+                        /* #729: do not clobber the </head> marker — a
+                         * document with an explicit </head> keeps its
+                         * head-end tail so after-head whitespace is
+                         * routed at the html level. */
+                        if (!b.head_end_seen)
+                            b.head_end_tail = h_split_chain_tail(&b);
                         b.head_end_seen = 1;
-                        b.head_end_tail = b.top_tail;
                         p = q;
                         text = p;
                         continue;
@@ -6913,7 +6979,7 @@ static LeptrisDocument html_parse_shared(
                              * lift window closes here (tests15:4). */
                             if (!b.lift_closed) {
                                 b.lift_closed = 1;
-                                b.lift_boundary = b.top_tail;
+                                b.lift_boundary = h_split_chain_tail(&b);
                             }
                             p = q;
                             text = p;
@@ -6933,7 +6999,7 @@ static LeptrisDocument html_parse_shared(
                         for (size_t d2 = b.depth; d2 > 0; d2--)
                             if (b.open_id[d2 - 1] == h_id_head) {
                                 b.head_end_seen = 1;
-                                b.head_end_tail = b.top_tail;
+                                b.head_end_tail = h_split_chain_tail(&b);
                                 head_found2 = 1;
                                 break;
                             }
@@ -6953,7 +7019,21 @@ static LeptrisDocument html_parse_shared(
                             }
                             b.head_tag_seen = 1;
                             b.head_end_seen = 1;
-                            b.head_end_tail = b.top_tail;
+                            b.head_end_tail = h_split_chain_tail(&b);
+                            p = q;
+                            text = p;
+                            continue;
+                        }
+                        /* #729: the structural <head> tag was dropped
+                         * (no head element on the stack) — this
+                         * </head> still ends the head phase. The
+                         * generic end-tag flush above already
+                         * appended the pending in-head text, so the
+                         * marker names the head's last node. */
+                        if (!head_found2 && b.head_tag_seen &&
+                            !b.head_end_seen) {
+                            b.head_end_seen = 1;
+                            b.head_end_tail = h_split_chain_tail(&b);
                             p = q;
                             text = p;
                             continue;
@@ -7290,13 +7370,13 @@ static LeptrisDocument html_parse_shared(
                 if (h_lower(ns[0]) == 'h' && h_lower(ns[1]) == 'e' &&
                     h_lower(ns[2]) == 'a' && h_lower(ns[3]) == 'd') {
                     b.head_end_seen = 1;
-                    b.head_end_tail = b.top_tail;
+                    b.head_end_tail = h_split_chain_tail(&b);
                 } else if (h_lower(ns[0]) == 'h' &&
                            h_lower(ns[1]) == 't' &&
                            h_lower(ns[2]) == 'm' &&
                            h_lower(ns[3]) == 'l') {
                     b.head_end_seen = 1;
-                    b.head_end_tail = b.top_tail;
+                    b.head_end_tail = h_split_chain_tail(&b);
                     b.after_html = 1;
                 } else if (h_lower(ns[0]) == 'b' &&
                            h_lower(ns[1]) == 'o' &&
@@ -7592,7 +7672,7 @@ static LeptrisDocument html_parse_shared(
                  * content, never head - tests7:2/5, tests15:4/6). */
                 if (b.whatwg && !b.lift_closed) {
                     b.lift_closed = 1;
-                    b.lift_boundary = b.top_tail;
+                    b.lift_boundary = h_split_chain_tail(&b);
                 }
             }
         }
@@ -7634,7 +7714,7 @@ static LeptrisDocument html_parse_shared(
                  * <body><body> keeps base/link/meta in body). */
                 if (!b.lift_closed) {
                     b.lift_closed = 1;
-                    b.lift_boundary = b.top_tail;
+                    b.lift_boundary = h_split_chain_tail(&b);
                 }
             } else {
                 /* InBody/AfterHead startTagHead: any <head> after
@@ -7683,7 +7763,7 @@ static LeptrisDocument html_parse_shared(
                 /* Before-head ends here: later comments are head
                  * content; earlier ones stay html-prefix children. */
                 b.head_tag_seen = 1;
-                b.head_tag_tail = b.top_tail;
+                b.head_tag_tail = h_split_chain_tail(&b);
             }
             if (b.whatwg)
                 h_stash_attrs(&b, q, end,
