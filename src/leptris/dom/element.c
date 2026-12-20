@@ -173,20 +173,21 @@ void leptris_element_set_first_attribute(LeptrisElement elem, struct leptris_att
     leptris_elem_set_first_attribute(elem, attr);
 }
 
-/* Get attribute by index */
-struct leptris_attribute* leptris_element_get_attribute_by_index(LeptrisElement elem, uint8_t index) {
-    if (!elem || index >= elem->attr_count) return NULL;
+/* Get attribute by index (#2394: size_t — the walk ends at the real
+ * list length, not the saturating byte field) */
+struct leptris_attribute* leptris_element_get_attribute_by_index(LeptrisElement elem, size_t index) {
+    if (!elem) return NULL;
 
     /* Walk the linked list to find the attribute at index */
     struct leptris_attribute* attr = leptris_element_get_first_attribute(elem);
-    for (uint8_t i = 0; i < index && attr; i++) {
+    for (size_t i = 0; i < index && attr; i++) {
         /* Validate attr pointer before accessing next */
         if ((uintptr_t)attr < 0x1000) return NULL;  /* Invalid pointer */
         attr = leptris_attr_next(attr);
     }
 
     /* Final validation before returning */
-    if ((uintptr_t)attr < 0x1000) return NULL;
+    if (!attr || (uintptr_t)attr < 0x1000) return NULL;
 
     return attr;
 }
@@ -377,7 +378,7 @@ int leptris_element_add_attribute(LeptrisElement elem,
     leptris_elem_set_last_attribute(elem, attr);
 
     /* Increment attribute count */
-    elem->attr_count++;
+    elem_attr_count_inc(elem);
 
     return 0;
 }
@@ -439,7 +440,7 @@ int leptris_element_add_attribute_zero_copy(LeptrisElement elem,
     }
     leptris_elem_set_last_attribute(elem, attr);
 
-    elem->attr_count++;
+    elem_attr_count_inc(elem);
     return 0;
 }
 
@@ -1192,7 +1193,7 @@ void leptris_element_count_subtree(LeptrisElement elem, LeptrisSubtreeStats* sta
     stats->element_count = 1;
 
     /* Count attributes on this element */
-    stats->attribute_count = elem->attr_count;
+    stats->attribute_count = leptris_element_attribute_count(elem);
 
     /* Recursively traverse all children */
     LeptrisNode* child = leptris_elem_first_child(elem);

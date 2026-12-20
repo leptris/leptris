@@ -135,7 +135,7 @@ static uint64_t digest_element(LeptrisElement e, LeptrisDigestFlags flags) {
 
     /* Attributes: resolved (URI, local, value) triples, sorted,
      * deduplicated first-wins (document order). */
-    uint8_t acount = leptris_element_attribute_count(e);
+    size_t acount = leptris_element_attribute_count(e);
     if (acount > 0) {
         DigestAttr stack_attrs[32];
         DigestAttr* attrs = stack_attrs;

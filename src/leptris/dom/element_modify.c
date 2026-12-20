@@ -1988,8 +1988,9 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
     if (set_doc &&
         ((elem->base.eflags & LEPTRIS_ATTR_INDEXED_FLAG) != 0 ||
          elem->attr_count > ATTR_INDEX_WALK_MAX)) {
-        /* Lane 18: the flag latches — attr_count wraps at 255 and
-         * must never flip a high-attr element back to the walk. */
+        /* Lane 18: the flag latches — attr_count saturates at 255
+         * (#2394) and must never flip a high-attr element back to the
+         * walk. */
         elem->base.eflags |= LEPTRIS_ATTR_INDEXED_FLAG;
         /* #2274: the element's own table — NULL when it cannot be
          * built (allocation failure), and the chain walk answers. */
@@ -2174,7 +2175,7 @@ LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* nam
             set_doc->mut_attr_tail = attr;
         }
 
-        elem->attr_count++;
+        elem_attr_count_inc(elem);
 
         if (set_tbl && set_slot != (size_t)-1) {
             attr_tbl_put(set_doc, set_tbl, set_key, attr, set_slot);
@@ -2252,7 +2253,17 @@ LeptrisStatus leptris_element_remove_attribute(LeptrisElement elem, const char* 
                 }
             }
 
-            elem->attr_count--;
+            if (elem->attr_count < 255) {
+                elem->attr_count--;
+            } else {
+                /* #2394: saturated — recount the list after the unlink. */
+                size_t n = 0;
+                for (struct leptris_attribute* a =
+                         leptris_element_get_first_attribute(elem);
+                     a; a = leptris_attr_next(a))
+                    n++;
+                elem_attr_count_set(elem, n);
+            }
                     return LEPTRIS_OK;
         }
 
@@ -2412,8 +2423,8 @@ LeptrisElement leptris_element_append_copy(LeptrisElement parent, LeptrisElement
     copy_element_namespaces(copy, source, parent);
 
     /* Copy attributes - optimized: direct StringView copy when same document */
-    uint8_t attr_count = leptris_element_attribute_count(source);
-    for (uint8_t i = 0; i < attr_count; i++) {
+    size_t attr_count = leptris_element_attribute_count(source);
+    for (size_t i = 0; i < attr_count; i++) {
         struct leptris_attribute* attr = leptris_element_get_attribute_by_index(source, i);
         if (attr && !leptris_sv_is_empty(&attr->name_view)) {
             LeptrisStringView attr_name_view = attr->name_view;
@@ -2605,8 +2616,8 @@ LeptrisElement leptris_element_prepend_copy(LeptrisElement parent, LeptrisElemen
     leptris_root_doc_register(copy, leptris_element_get_document(parent));
 
     /* Copy attributes - optimized: direct StringView copy when same document */
-    uint8_t attr_count = leptris_element_attribute_count(source);
-    for (uint8_t i = 0; i < attr_count; i++) {
+    size_t attr_count = leptris_element_attribute_count(source);
+    for (size_t i = 0; i < attr_count; i++) {
         struct leptris_attribute* attr = leptris_element_get_attribute_by_index(source, i);
         if (attr && !leptris_sv_is_empty(&attr->name_view)) {
             LeptrisStringView attr_name_view = attr->name_view;
@@ -2721,8 +2732,8 @@ LeptrisElement leptris_element_insert_copy_after(LeptrisElement sibling, Leptris
     leptris_root_doc_register(copy, leptris_element_get_document(parent));
 
     /* Copy attributes - optimized: direct StringView copy when same document */
-    uint8_t attr_count = leptris_element_attribute_count(source);
-    for (uint8_t i = 0; i < attr_count; i++) {
+    size_t attr_count = leptris_element_attribute_count(source);
+    for (size_t i = 0; i < attr_count; i++) {
         struct leptris_attribute* attr = leptris_element_get_attribute_by_index(source, i);
         if (attr && !leptris_sv_is_empty(&attr->name_view)) {
             LeptrisStringView attr_name_view = attr->name_view;
@@ -2837,8 +2848,8 @@ LeptrisElement leptris_element_insert_copy_before(LeptrisElement sibling, Leptri
     leptris_root_doc_register(copy, leptris_element_get_document(parent));
 
     /* Copy attributes - optimized: direct StringView copy when same document */
-    uint8_t attr_count = leptris_element_attribute_count(source);
-    for (uint8_t i = 0; i < attr_count; i++) {
+    size_t attr_count = leptris_element_attribute_count(source);
+    for (size_t i = 0; i < attr_count; i++) {
         struct leptris_attribute* attr = leptris_element_get_attribute_by_index(source, i);
         if (attr && !leptris_sv_is_empty(&attr->name_view)) {
             LeptrisStringView attr_name_view = attr->name_view;
@@ -3267,9 +3278,9 @@ static LeptrisElement copy_subtree_detached(LeptrisElement source,
          * wired since. */
         leptris_elem_set_last_attribute(copy, attr);
         /* add_attribute's increment — attr_count is what the count
-         * accessor and the O(1) index fast path read (uint8 wrap
-         * at 255 latches the walk, same convention). */
-        copy->attr_count++;
+         * accessor and the O(1) index fast path read (#2394: the byte
+         * field saturates at 255 — "255 or more"). */
+        elem_attr_count_inc(copy);
     }
 
     LeptrisNodeRef first = NULL;
@@ -3610,9 +3621,9 @@ static int mv_attr_chain(LeptrisElement dst_e, LeptrisElement src_e,
             leptris_attr_set_next(prev_dst, da);
         }
         prev_dst = da;
-        /* add_attribute's increment convention (uint8 wrap latches
-         * at 255 — the source count wrapped identically). */
-        dst_e->attr_count++;
+        /* add_attribute's increment convention (#2394: saturates at
+         * 255 — "255 or more"). */
+        elem_attr_count_inc(dst_e);
     }
     return 1;
 }
