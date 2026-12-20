@@ -2143,6 +2143,24 @@ TEST(HtmlParse, NestedTableIsCellContent) {
               "<table> </table></td></tr></tbody></table>");
 }
 
+/* html4/libxml2 parity: libxml2's htmlStartClose has no
+ * table-structure pair for newTag=table, so a <table> start keeps
+ * the cell, row and section it sits in — the WHATWG in-cell fence
+ * above has its libxml2 counterpart here (leptris-ruby#729
+ * Related: a nested table used to be moved out of the td). */
+TEST(HtmlParse, Html4NestedTableStaysInCell) {
+    EXPECT_EQ(Html4("<table><tr><td><table><tr><td>x</td></tr></table>"
+                    "</td></tr></table>"),
+              "<table><tr><td><table><tr><td>x</td></tr></table>"
+              "</td></tr></table>");
+    EXPECT_EQ(Html4("<table><tr><td>a<table>b</table>c</td></tr></table>"),
+              "<table><tr><td>a<table>b</table>c</td></tr></table>");
+    EXPECT_EQ(Html4("<table><tbody><table>x</table></tbody></table>"),
+              "<table><tbody><table>x</table></tbody></table>");
+    EXPECT_EQ(Html4("<table><tr><table>x</table></tr></table>"),
+              "<table><tr><table>x</table></tr></table>");
+}
+
 /* 13.2.5.5 PLAINTEXT: raw to EOF - a literal </plaintext> is
  * CONTENT (tests18:23); character tokens still reconstruct the
  * active formatting list, so the text lands inside the clone

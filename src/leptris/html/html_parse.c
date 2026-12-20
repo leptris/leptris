@@ -8413,6 +8413,16 @@ static LeptrisDocument html_parse_shared(
                         tid == h_id_table &&
                         (oid == h_id_td || oid == h_id_th))
                         break;
+                    /* html4/libxml2 parity: libxml2's htmlStartClose
+                     * has no table-structure pair for newTag=table —
+                     * a nested <table> start keeps the cell, row and
+                     * section it sits in (the inner table nests in
+                     * the td; leptris-ruby#729 Related). */
+                    if (!b.whatwg && tid == h_id_table &&
+                        (oid == h_id_td || oid == h_id_th ||
+                         oid == h_id_tr || oid == h_id_tbody ||
+                         oid == h_id_thead || oid == h_id_tfoot))
+                        break;
                     /* #659 "in template" start-tag fence (13.2.4.2):
                      * an open template is a scope boundary — a start
                      * tag never pops it; table-context starts become
