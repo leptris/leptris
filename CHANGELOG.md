@@ -2,11 +2,29 @@
 
 ## [1.10.6] - 2026-12-20
 
+The 256-attribute overflow patch: the compact element's one-byte
+`attr_count` saturates at 255 instead of wrapping, and the count
+accessor reports the exact linked-list length.
+
 ### Fixed
 
-- attr_count saturates at 255 and the accessor reports the exact length (#2394) (dom)
-
-
+- **Attribute count past 255 (#2394).** `struct leptris_element`'s
+  `attr_count` is one byte and wrapped mod 256: an element with 40,000
+  attributes reported `64`, so `leptris_element_attribute_count`
+  disagreed with the real linked list and
+  `leptris_element_attributes_snapshot` wrote one offset per actual
+  attribute while placing the trailing offset at the wrapped index —
+  a caller sizing its arrays at `attribute_count + 1` saw writes past
+  the end. The wrapped count also truncated c14n's sorted attribute
+  set and overran digest's count-sized array. `attr_count` now
+  saturates at 255 ("255 or more"): increments stop at 255, parse
+  stamps clamp, removal at saturation recounts; the count accessor
+  walks the linked list when saturated; the snapshot's trailing
+  offsets sit at the loop count; `leptris_element_get_attribute_by_index`
+  takes `size_t`; and the copy loops, c14n, digest and XPath no longer
+  store the count in `uint8_t`. Pinned by `test_attr_count`
+  (255/256/300/40,000 attributes, snapshot count+1 lanes, XPath `@*`,
+  c14n, digest, removal recount).
 
 ## [1.10.5] - 2026-12-20
 
