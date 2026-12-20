@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+## [1.10.5] - 2026-12-20
+
+### Added
+
+- configurable max_entity_expansion + LEPTRIS_PARSE_REJECT_DOCTYPE (#2386) (parse)
+
+### Fixed
+
+- seed the chain across a root's top-level sibling run; rootless prolog-comment test (dom)
+- seed the doc children chain in writers; add prolog comment writer (#2387, #2388) (dom)
+- guard <unistd.h>/getcwd for the wasm32 freestanding build (#2390) (wasm)
+
+
+
 ## [1.10.4] - 2026-12-19
 
 The #2384 patch: a byte-tight arena parse no longer corrupts tree edges
