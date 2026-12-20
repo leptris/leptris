@@ -2,11 +2,25 @@
 
 ## [1.10.7] - 2026-12-20
 
+The WHATWG pretty-printed `<head>` patch: leading whitespace before the
+first head-eligible element no longer sends the whole head content to
+`<body>`.
+
 ### Fixed
 
-- leading whitespace keeps the WHATWG head run (#729, leptris-ruby#729) (html)
-
-
+- **Leading whitespace keeps the WHATWG head run (#729, leptris-ruby#729).**
+  A whitespace text node before the first head-eligible element ended
+  the head/body split walk, so a pretty-printed document
+  (`<html>\n<head>\n  <meta>...`) serialized with an empty `<head>` and
+  its metadata in `<body>`, and an implicit-html document
+  (`<head>\n  <meta>`) hit the same path. "Before head" whitespace is
+  ignored and "in head" whitespace starts the head run per WHATWG
+  13.2.6.4.1 / 13.2.6.4.4, the split markers now record the explicit
+  `<html>` element's child chain instead of the html element itself, and
+  `</head>` / `</html>` set the marker without clobbering it. Pinned by
+  `HtmlParse.BeforeHeadWhitespaceStillAdoptsExplicitHead` and
+  `HtmlParse.PrettyPrintedHeadStaysInHead`; html5lib corpus stays
+  1555 pass / 0 fail.
 
 ## [1.10.6] - 2026-12-20
 
