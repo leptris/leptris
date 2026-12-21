@@ -11,7 +11,7 @@ Before building, expose it at the root of an unpacked release tarball
 (never commit a root-level `debian/` from this checkout):
 
 ```bash
-VER=1.9.379
+VER=1.10.8
 curl -L "https://github.com/leptris/leptris/archive/refs/tags/v${VER}.tar.gz" \
     -o "leptris_${VER}.orig.tar.gz"
 tar xf "leptris_${VER}.orig.tar.gz"
@@ -31,7 +31,7 @@ cd "leptris-${VER}"
 
 2. Confirm `control`'s shared-library package name still matches the
    soname: CMake sets `SOVERSION ${PROJECT_VERSION_MAJOR}` and the output
-   name to `libleptris.so.<MAJOR>` — so 1.9.x packages are `libleptris1`.
+   name to `libleptris.so.<MAJOR>` — so 1.x packages are `libleptris1`.
    If the major version changes, rename the binary package and the
    `libleptris1.install` file accordingly.
 
