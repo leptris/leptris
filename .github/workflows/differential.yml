@@ -28,9 +28,9 @@ permissions:
 # train's last known-good set.
 env:
   FALLBACK_ENGINE_TAG: v1.10.8
-  FALLBACK_GEM: 1.10.8.0
+  FALLBACK_GEM: 1.10.8.1
   FALLBACK_PYPI: 1.10.8.0
-  FALLBACK_NPM: 0.1.116
+  FALLBACK_NPM: 0.1.117
   FALLBACK_RS: 1.10.0
 
 jobs:
