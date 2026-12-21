@@ -11,7 +11,9 @@ the verdict. Every number below is **last-known (date)** — this file is
 the single source of truth for measured numbers (issue #2049) and was
 re-baselined **2026-12-18 at v1.10.2** (deep audit; supersedes the
 2026-10-21 baseline); v1.10.3 refresh 2026-12-19 (#2375 and
-leptris-py#424 closed).
+leptris-py#424 closed). The line has since advanced to **v1.10.8**
+(2026-12-21) — the measurements below are the 2026-12-18/19 records;
+the v1.10.8 rides and manifest are recorded in the scoreboard.
 
 ---
 
@@ -138,7 +140,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.3** (patch trains only: standing rule — never a new
+  line is **v1.10.8** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
@@ -162,6 +164,8 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | XPath 1.0 | W3C suite | 2026-12-17 | **438/438** |
 | Rides v1.10.3 | rubygems / PyPI / npm / crates | 2026-12-18 | **1.10.3.0 / 1.10.3.0 / 0.1.111 / 1.10.0** (registry-verified) |
 | Build manifest | `v1.10.3/build-manifest.json` | 2026-12-18 | **attached** — live binding pins recorded |
+| Rides v1.10.8 | rubygems / PyPI / npm / crates | 2026-12-21 | **1.10.8.1 / 1.10.8.0 / 0.1.117 / 1.10.8** (registry-verified) |
+| Build manifest | `v1.10.8/build-manifest.json` | 2026-12-21 | **attached** — live binding pins recorded |
 | Issues | all repos | 2026-12-19 | 0 open — #2375–#2378, leptris-py#424, leptris-ruby#722, #2376, #2377 all closed |
 
 ---
