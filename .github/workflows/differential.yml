@@ -27,10 +27,10 @@ permissions:
 # for releases that predate build-manifest/2; they are the diffpins
 # train's last known-good set.
 env:
-  FALLBACK_ENGINE_TAG: v1.10.6
-  FALLBACK_GEM: 1.10.6.0
-  FALLBACK_PYPI: 1.10.6.0
-  FALLBACK_NPM: 0.1.114
+  FALLBACK_ENGINE_TAG: v1.10.8
+  FALLBACK_GEM: 1.10.8.0
+  FALLBACK_PYPI: 1.10.8.0
+  FALLBACK_NPM: 0.1.116
   FALLBACK_RS: 1.10.0
 
 jobs:
