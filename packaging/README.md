@@ -73,7 +73,7 @@ conan create packaging/conan -o 'leptris/*:shared=True' --build=missing
 ```
 
 Publishing today: `conan create` produces a local cache package; an org
-Artifactory/Cloudsmith remote makes `conan install --requires=leptris/1.9.379`
+Artifactory/Cloudsmith remote makes `conan install --requires=leptris/1.10.8`
 work for consumers.
 
 Upstream (conan-center-index) acceptance, summarized: recipe goes into the
