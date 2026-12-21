@@ -2,11 +2,22 @@
 
 ## [1.10.8] - 2026-12-21
 
+The html4 nested-table parity patch: a `<table>` nested inside a `<td>`
+stays in its cell instead of being moved out of it.
+
 ### Fixed
 
-- html4 nested table stays in its cell (libxml2 htmlStartClose parity) (html)
-
-
+- **html4 nested table stays in its cell (#729, "Related").** In the
+  default (html4/libxml2) mode the generic implied-end walk closed an
+  open td/th/tr/tbody/thead/tfoot when a `<table>` start tag arrived, so
+  a table nested in a `<td>` was moved out of the cell and appended
+  after the outer table's row. libxml2's `htmlStartClose` has no
+  table-structure pair for `newTag=table` — a nested table keeps the
+  cell, row and section it sits in. The walk now breaks on those ids
+  for a `<table>` start in html4 mode (the `<p>` pair still closes as
+  libxml2 does). Pinned by `HtmlParse.Html4NestedTableStaysInCell`;
+  nokogiri-parity 791 → 792; html5lib corpus unchanged at 1555 pass /
+  0 fail.
 
 ## [1.10.7] - 2026-12-20
 
