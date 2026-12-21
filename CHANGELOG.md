@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.8] - 2026-12-21
+
+### Fixed
+
+- html4 nested table stays in its cell (libxml2 htmlStartClose parity) (html)
+
+
+
 ## [1.10.7] - 2026-12-20
 
 The WHATWG pretty-printed `<head>` patch: leading whitespace before the
