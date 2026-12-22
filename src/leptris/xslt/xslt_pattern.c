@@ -286,19 +286,27 @@ static int step_nodetest_at(const XsltPatStep* s, LeptrisNodeRef n,
     }
 }
 
-/* Position of n among its siblings matching the step's node test
- * (XPath §2.4: a numeric predicate compares against the context
- * position). Walks BACK from n, so the common [1] stops at the
- * first matching sibling. */
-static unsigned long step_sibling_position(const XsltPatStep* s,
-                                           LeptrisNodeRef n,
-                                           LeptrisXPathNsSet ns) {
-    unsigned long pos = 1;
+/* Whether n is at position `num` among its siblings matching the
+ * step's node test (XPath §2.4: a numeric predicate compares against
+ * the context position). Walks BACK from n and stops as soon as the
+ * count passes the requested position — the common [1] stops at the
+ * first matching sibling, so a wide sibling run stays O(1) instead
+ * of being rescanned per candidate (leptris#2414). */
+static int step_position_matches(const XsltPatStep* s, LeptrisNodeRef n,
+                                 LeptrisXPathNsSet ns, double num) {
+    unsigned long limit, pos = 1;
+    if (!(num >= 1.0) || num > 4294967295.0 ||
+        num != (double)(unsigned long)num)
+        return 0;
+    limit = (unsigned long)num;
     for (LeptrisNodeRef c = (LeptrisNodeRef)leptris_node_previous_sibling(n);
          c; c = (LeptrisNodeRef)leptris_node_previous_sibling(c)) {
-        if (step_nodetest_at(s, c, ns) == 1) pos++;
+        if (step_nodetest_at(s, c, ns) == 1) {
+            pos++;
+            if (pos > limit) return 0;
+        }
     }
-    return pos;
+    return pos == limit;
 }
 
 /* One ladder step against one node: node test + predicate. 1 match,
@@ -318,7 +326,6 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
         if (!r) return 0;
         if (r->type == XPATH_RESULT_NUMBER) {
             double num;
-            unsigned long pos;
             if (s->is_attr || pi != 0) {
                 /* attribute order — or a position over the node-set
                  * a preceding predicate filters: general ladder */
@@ -328,9 +335,8 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
             /* A numeric predicate is true iff the context position
              * equals the number (§2.4). */
             num = leptris_xpath_result_number(r);
-            pos = step_sibling_position(s, n, ns);
             leptris_xpath_result_free(r);
-            if ((double)pos != num) return 0;
+            if (!step_position_matches(s, n, ns, num)) return 0;
             continue;
         }
         m = xpath_to_boolean(r) ? 1 : 0;

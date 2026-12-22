@@ -1509,6 +1509,48 @@ TEST(XsltPatterns, AnyStepPredicatesAndNumericPosition) {
     EXPECT_EQ(body(r), "<body><FIRST/><SCOPE/>o</body>");
 }
 
+/* #2414: a numeric positional predicate selects by position among
+ * the siblings matching the step's node test (non-matching siblings
+ * between them do not count), positions past the sibling run match
+ * nothing, and the same positional rule holds on wide documents. */
+TEST(XsltPatterns, NumericPositionalPredicateBoundaries) {
+    std::string r = run(
+        "<xsl:template match='item[1]'>[1:<xsl:value-of select='@id'/>]"
+        "</xsl:template>"
+        "<xsl:template match='item[2]'>[2:<xsl:value-of select='@id'/>]"
+        "</xsl:template>"
+        "<xsl:template match='item[3]'>[3:<xsl:value-of select='@id'/>]"
+        "</xsl:template>"
+        "<xsl:template match='item[4]'>[4:<xsl:value-of select='@id'/>]"
+        "</xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='/root/item'/></body>"
+        "</xsl:template>",
+        "<root>t<item id='a'/>t<item id='b'/>t<item id='c'/>t</root>");
+    EXPECT_EQ(body(r), "<body>[1:a][2:b][3:c]</body>");
+
+    std::string r2 = run(
+        "<xsl:template match='item[2]'><HIT/></xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='/root/item'/></body>"
+        "</xsl:template>",
+        "<root><item id='only'/></root>");
+    EXPECT_EQ(r2.find("HIT"), std::string::npos) << r2;
+
+    std::string wide = "<root>";
+    for (int i = 0; i < 50; i++)
+        wide += "<item id='" + std::to_string(i) + "'/>";
+    wide += "</root>";
+    std::string r3 = run(
+        "<xsl:template match='item[1]'>[<xsl:value-of select='@id'/>]"
+        "</xsl:template>"
+        "<xsl:template match='/'>"
+        "<body><xsl:apply-templates select='/root/item'/></body>"
+        "</xsl:template>",
+        wide.c_str());
+    EXPECT_EQ(body(r3), "<body>[0]</body>");
+}
+
 /* §7.1.1: xsl:element's name is an ATTRIBUTE VALUE TEMPLATE
  * (libxslt bug-117/179/35-: {local-name()}, {concat('a','b')},
  * prefix:{...}, {$var}). */
