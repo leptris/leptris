@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Fixed
+
+- **XSLT positional predicate patterns are linear in sibling width (#2414).**
+  `step_position_matches` rewrote the position walk (7c9b6f74) to stop at
+  the requested position, but every candidate still called the public
+  `leptris_node_previous_sibling()` — which re-walks the parent's child
+  chain from the first child (O(siblings) per call) — so the transform
+  stayed quadratic in the sibling count (the repro's 4,000-sibling shape
+  measured 0.10s CPU; ~16× per 4× width). The walk now goes FORWARD from
+  the parent's first child over the O(1) next-sibling edges
+  (`leptris_tree_node_next_sibling` / `leptris_node_parent_inline` from
+  `dom/edges.h`) and stops the moment the count reaches the requested
+  position — a `[1]` pattern tests the first child, never the parent's
+  width; passing the candidate below the requested position is a miss.
+  The 4,000-sibling repro runs in 0.012s CPU (≈ linear, the same as a
+  no-predicate name test). Pinned by
+  `XsltPatterns.NumericPredicateStopsAtTheWantedPosition` and the
+  process-CPU ratio guard
+  `XsltPatterns.NumericPredicateWideSiblingsSubQuadratic`.
+
 ## [1.10.8] - 2026-12-21
 
 The html4 nested-table parity patch: a `<table>` nested inside a `<td>`
