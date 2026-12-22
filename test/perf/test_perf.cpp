@@ -395,4 +395,63 @@ TEST(PerfRegression, TemplateDispatchScalesLinearly) {
 #endif
 }
 
+/* #2414: a pattern step ending in a numeric positional predicate
+ * ([1]) must not walk the candidate's whole sibling run per node.
+ * The pattern ladder's position check scanned every preceding
+ * sibling, so /*[local-name()='doc-container']/*[1] on a clause
+ * with n <p> children cost O(n^2) (1.4 s at n=1600, libxslt ~1 ms).
+ * Same fixed-shape sheet, N and 4N paragraphs: linear work ⇒ ratio
+ * ≈ 4; the sibling-scan pathology measures ≈ 16. */
+static double PositionalPatternSheetMs(int paras) {
+    std::string xml =
+        "<doc-container xmlns='https://www.metanorma.org/ns/bipm'>"
+        "<bipm-standard><sections><clause><title>T</title>";
+    for (int i = 0; i < paras; i++) xml += "<p>text</p>";
+    xml += "</clause></sections></bipm-standard></doc-container>";
+    static const char XSL[] =
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " version='1.0'>"
+        "<xsl:output method='xml' indent='no'/>"
+        "<xsl:template match='@*|node()' mode='m'>"
+        "<xsl:copy><xsl:apply-templates select='@*|node()' mode='m'/>"
+        "</xsl:copy></xsl:template>"
+        "<xsl:template match=\"/*[local-name()='doc-container']/*[1]\""
+        " mode='m' priority='2'>"
+        "<xsl:copy><xsl:apply-templates select='@*|node()' mode='m'/>"
+        "</xsl:copy></xsl:template>"
+        "<xsl:template match='/'>"
+        "<out><xsl:apply-templates select='/*' mode='m'/></out>"
+        "</xsl:template>"
+        "</xsl:stylesheet>";
+    LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+    LeptrisXslt x = leptris_xslt_parse(XSL, sizeof(XSL) - 1);
+    if (!d || !x) { if (d) leptris_document_free(d);
+                    if (x) leptris_xslt_free(x); return -1.0; }
+    auto start = clock_type::now();
+    char* out = leptris_xslt_apply_string(x, d);
+    double ms = ElapsedUs(start) / 1000.0;
+    leptris_free_string(out);
+    leptris_xslt_free(x);
+    leptris_document_free(d);
+    return ms;
+}
+
+TEST(PerfRegression, PositionalPatternScalesLinearly) {
+    double small = 1e18, large = 1e18;
+    for (int rep = 0; rep < 3; rep++) {
+        double s = PositionalPatternSheetMs(400);
+        double l = PositionalPatternSheetMs(1600);
+        if (s < small) small = s;
+        if (l < large) large = l;
+    }
+    ASSERT_GT(small, 0.0);
+    EXPECT_LT(large, 12.0 * small)
+        << "Positional pattern complexity regression: 1600-paragraph "
+        << large << " ms vs 400-paragraph " << small << " ms";
+#if defined(NDEBUG) && !LEPTRIS_TEST_ASAN
+    EXPECT_LT(large, 500.0)
+        << "Positional pattern absolute regression: " << large << " ms";
+#endif
+}
+
 }  // namespace
