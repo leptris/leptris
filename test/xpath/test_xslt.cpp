@@ -1,6 +1,7 @@
 /* TODO.transform — XSLT 1.0 core engine specs. Each case: compile
  * the stylesheet once, apply, compare the serialized result. */
 #include <gtest/gtest.h>
+#include <ctime>
 #include <regex>
 #include <string>
 #include <vector>
@@ -1549,6 +1550,132 @@ TEST(XsltPatterns, NumericPositionalPredicateBoundaries) {
         "</xsl:template>",
         wide.c_str());
     EXPECT_EQ(body(r3), "<body>[0]</body>");
+}
+
+/* #2414: the positional predicate's sibling walk stops once the
+ * position exceeds the predicate's number — a [1] pattern pays the
+ * FIRST previous matching sibling, never the parent's width. The
+ * pre-fix walk was O(width) per candidate, O(width^2) per parent
+ * (Metanorma's bilingual flatxml_step1 sheet: 8x per doubling,
+ * libxslt flat). */
+TEST(XsltPatterns, NumericPredicateStopsAtTheWantedPosition) {
+    const char* xml =
+        "<doc-container>"
+        "<alpha>a</alpha><beta>b</beta><gamma>c</gamma><delta>d</delta><eps>e</eps>"
+        "</doc-container>";
+    const char* mode_m =
+        "<xsl:template match=\"@*|node()\" mode='m'>"
+        "<xsl:copy><xsl:apply-templates select=\"@*|node()\" mode='m'/></xsl:copy>"
+        "</xsl:template>";
+    const char* root = "<xsl:template match='/'>"
+                       "<out><xsl:apply-templates select='/*' mode='m'/></out>"
+                       "</xsl:template>";
+    auto hits = [](const std::string& r) {
+        size_t n = 0;
+        for (size_t at = 0; (at = r.find("<HIT/>", at)) != std::string::npos; at += 6) n++;
+        return n;
+    };
+    /* [1]: exactly the first child, its siblings untouched */
+    std::string r = run(
+        (std::string(mode_m) +
+         "<xsl:template match=\"/*[local-name()='doc-container']/*[1]\" mode='m' priority='2'>"
+         "<HIT/></xsl:template>" + root)
+            .c_str(),
+        xml);
+    EXPECT_EQ(hits(r), 1) << r;
+    EXPECT_NE(r.find("<doc-container><HIT/><beta>"), std::string::npos) << r;
+    /* [2], [3]: the wanted position, one walk back from the candidate */
+    r = run(
+        (std::string(mode_m) +
+         "<xsl:template match=\"/*[local-name()='doc-container']/*[2]\" mode='m' priority='2'>"
+         "<HIT/></xsl:template>" + root)
+            .c_str(),
+        xml);
+    EXPECT_EQ(hits(r), 1) << r;
+    EXPECT_NE(r.find("<alpha>a</alpha><HIT/>"), std::string::npos) << r;
+    r = run(
+        (std::string(mode_m) +
+         "<xsl:template match=\"/*[local-name()='doc-container']/*[3]\" mode='m' priority='2'>"
+         "<HIT/></xsl:template>" + root)
+            .c_str(),
+        xml);
+    EXPECT_EQ(hits(r), 1) << r;
+    EXPECT_NE(r.find("<beta>b</beta><HIT/>"), std::string::npos) << r;
+    /* [4] past the last child's tail, [5] on the last child */
+    r = run(
+        (std::string(mode_m) +
+         "<xsl:template match=\"/*[local-name()='doc-container']/*[5]\" mode='m' priority='2'>"
+         "<HIT/></xsl:template>" + root)
+            .c_str(),
+        xml);
+    EXPECT_EQ(hits(r), 1) << r;
+    EXPECT_NE(r.find("<delta>d</delta><HIT/>"), std::string::npos) << r;
+    r = run(
+        (std::string(mode_m) +
+         "<xsl:template match=\"/*[local-name()='doc-container']/*[6]\" mode='m' priority='2'>"
+         "<HIT/></xsl:template>" + root)
+            .c_str(),
+        xml);
+    EXPECT_EQ(hits(r), 0) << r;
+}
+
+/* #2414's asymptotic guard: the bilingual-collection shape (a [1]
+ * pattern on a wide subtree). The ratio of the 4n run to the n run is
+ * the algorithm's shape, not the machine's: the pre-fix walk measured
+ * 16x-64x per 4x width (quadratic-cubic), the early-exit walk ~4.5x
+ * (linear). PROCESS CPU time (std::clock), min-of-3 reps, compile +
+ * parse outside the clock: a shared runner's wall-clock is useless
+ * under load, CPU time is not. The 8 threshold sits between. */
+TEST(XsltPatterns, NumericPredicateWideSiblingsSubQuadratic) {
+    const char* sheet =
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='1.0'>"
+        "<xsl:template match=\"@*|node()\" mode='m'>"
+        "<xsl:copy><xsl:apply-templates select=\"@*|node()\" mode='m'/></xsl:copy>"
+        "</xsl:template>"
+        "<xsl:template match=\"/*[local-name()='doc-container']/*[1]\" mode='m' priority='2'>"
+        "<xsl:copy><xsl:apply-templates select=\"@*|node()\" mode='m'/></xsl:copy>"
+        "</xsl:template>"
+        "<xsl:template match='/'>"
+        "<out><xsl:apply-templates select='/*' mode='m'/></out>"
+        "</xsl:template>"
+        "</xsl:stylesheet>";
+    auto one_run = [&sheet](int n) {
+        std::string ps;
+        for (int i = 0; i < n; i++) ps += "<p>text</p>";
+        std::string xml =
+            "<doc-container><bipm-standard><sections><clause><title>T</title>" + ps +
+            "</clause></sections></bipm-standard></doc-container>";
+        double best = 1e18;
+        for (int rep = 0; rep < 3; rep++) {
+            LeptrisXslt x = leptris_xslt_parse(sheet, strlen(sheet));
+            if (!x) {
+                ADD_FAILURE() << "stylesheet compile failed";
+                return best;
+            }
+            LeptrisDocument d = leptris_parse_string(xml.c_str(), xml.size(), nullptr);
+            if (!d) {
+                ADD_FAILURE() << "document parse failed";
+                leptris_xslt_free(x);
+                return best;
+            }
+            std::clock_t start = std::clock();
+            char* out = leptris_xslt_apply_string(x, d);
+            std::clock_t end = std::clock();
+            std::string r = out ? out : "(null)";
+            leptris_free_string(out);
+            leptris_document_free(d);
+            leptris_xslt_free(x);
+            EXPECT_NE(r.find("<out>"), std::string::npos) << "the transform ran";
+            double ms = 1000.0 * (double)(end - start) / CLOCKS_PER_SEC;
+            if (ms < best) best = ms;
+        }
+        return best;
+    };
+    double small = one_run(1000);
+    double large = one_run(4000);
+    EXPECT_LT(large / small, 8.0)
+        << "quadratic in the sibling width (#2414) small=" << small << "ms large=" << large
+        << "ms";
 }
 
 /* §7.1.1: xsl:element's name is an ATTRIBUTE VALUE TEMPLATE
