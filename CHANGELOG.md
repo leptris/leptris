@@ -1,10 +1,16 @@
 ## [Unreleased]
 
+## [1.10.9] - 2026-12-22
+
+The XSLT positional-predicate patch: pattern steps ending in a numeric
+predicate (`*[1]`) are linear in sibling width — Metanorma's bilingual
+`flatxml_step1` sheet no longer hangs on wide documents.
+
 ### Fixed
 
 - **XSLT positional predicate patterns are linear in sibling width (#2414).**
-  `step_position_matches` rewrote the position walk (7c9b6f74) to stop at
-  the requested position, but every candidate still called the public
+  `step_position_matches` (7c9b6f74) stopped the position walk at the
+  requested position, but every candidate still called the public
   `leptris_node_previous_sibling()` — which re-walks the parent's child
   chain from the first child (O(siblings) per call) — so the transform
   stayed quadratic in the sibling count (the repro's 4,000-sibling shape
@@ -16,9 +22,12 @@
   width; passing the candidate below the requested position is a miss.
   The 4,000-sibling repro runs in 0.012s CPU (≈ linear, the same as a
   no-predicate name test). Pinned by
-  `XsltPatterns.NumericPredicateStopsAtTheWantedPosition` and the
+  `XsltPatterns.NumericPredicateStopsAtTheWantedPosition`,
+  `XsltPatterns.NumericPositionalPredicateBoundaries` and the
   process-CPU ratio guard
-  `XsltPatterns.NumericPredicateWideSiblingsSubQuadratic`.
+  `XsltPatterns.NumericPredicateWideSiblingsSubQuadratic` /
+  `PerfRegression.PositionalPatternScalesLinearly`.
+
 
 ## [1.10.8] - 2026-12-21
 
