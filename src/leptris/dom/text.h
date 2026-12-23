@@ -165,7 +165,7 @@ static inline void leptris_textnode_set_content_ptr_doc(
      * walked past the 1-byte EMPTY global). */
     if (len == 0) { t->content_off = LEPTRIS_COMPACT_INT32_EMPTY; return; }
     ptrdiff_t d = (char*)p - (char*)t;
-    if (d < INT32_MIN || d >= INT32_MAX)
+    if (d <= INT32_MIN || d >= INT32_MAX)
         t->content_off = leptris_compact_int32_encode_doc(
             t, (void*)p, &t->content_off, doc);
     else

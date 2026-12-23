@@ -568,7 +568,7 @@ static inline void elem_set_name_doc(struct leptris_element* e, char* p,
                                      struct leptris_document* doc) {
     if (!p) { e->name_off = 0; return; }
     ptrdiff_t d = (char*)p - (char*)e;
-    if (d < INT32_MIN || d >= INT32_MAX)
+    if (d <= INT32_MIN || d >= INT32_MAX)
         e->name_off = leptris_compact_int32_encode_doc(
             e, p, &e->name_off, doc);
     else

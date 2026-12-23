@@ -193,51 +193,72 @@ void* leptris_compact_overflow_get(LeptrisCompactOverflowTable* table,
 }
 
 /* ============================================================================
- * Global Overflow Table (Thread-local for thread safety)
+ * Process-wide Overflow Table
+ *
+ * The table maps a compact field's address to the pointer its
+ * sentinel value stands for. It used to be thread-local — but a
+ * document is not thread-bound, for the same reason the root-doc map
+ * is process-global (#321): binding finalizers free documents on
+ * arbitrary threads, and Ruby Ractors / worker pools parse on one
+ * thread and serialize on another. A sentinel written on the creating
+ * thread was looked up in the reading thread's empty table, the
+ * decode returned NULL, and the serializer dereferenced it
+ * (leptris#2422). One table guarded by one mutex serves every
+ * thread.
  * ============================================================================ */
 
-static LEPTRIS_THREAD_LOCAL LeptrisCompactOverflowTable* g_overflow_table = NULL;
-static LEPTRIS_THREAD_LOCAL size_t g_overflow_table_refcount = 0;
+static LeptrisCompactOverflowTable* g_overflow_table = NULL;
+static leptris_mutex_t g_overflow_lock = LEPTRIS_MUTEX_INIT;
 
-/* Lane-18 round 12: sentinel-path lookup, deliberately NOINLINE.
- * Under LTO the shared decoders inline into the attribute/child walk
- * and get_overflow_table() inlines with them — the compiler then
- * hoists its two thread-local loads (g_overflow_table,
- * g_overflow_table_refcount — a tlv_get_addr pair) onto the HOT walk
- * path as speculative loads, ~6 ns per query for a table that is
- * never populated on single-arena documents. A call in the cold
- * branch cannot be speculated: the TLS reads stay cold, the hot
- * decode stays inline, and parse (which never takes this branch)
- * is untouched. */
-static LeptrisCompactOverflowTable* get_overflow_table(void);
-
+/* Lane-18 round 12: sentinel-path lookup, deliberately NOINLINE —
+ * the cold branch cannot be speculated, so the hot inline decode
+ * (a compare and a subtract) pays nothing for the lock below. */
 static LEPTRIS_NOINLINE void* overflow_lookup(const void* field_addr, size_t size) {
-    LeptrisCompactOverflowTable* table = get_overflow_table();
-    if (!table) return NULL;
-    return leptris_compact_overflow_get(table, field_addr);
+    void* rv = NULL;
+    (void)size;
+    LEPTRIS_MUTEX_LOCK(&g_overflow_lock);
+    if (g_overflow_table)
+        rv = leptris_compact_overflow_get(g_overflow_table, field_addr);
+    LEPTRIS_MUTEX_UNLOCK(&g_overflow_lock);
+    return rv;
 }
 
-static LeptrisCompactOverflowTable* get_overflow_table(void) {
-    if (!g_overflow_table) {
+/* Register a spilled pointer under its field address (locked).
+ * 0 = stored, -1 = the table could not allocate. */
+static LEPTRIS_NOINLINE int overflow_register(const void* field_addr,
+                                              void* target,
+                                              struct leptris_document* doc) {
+    int rc = -1;
+    LEPTRIS_MUTEX_LOCK(&g_overflow_lock);
+    if (!g_overflow_table)
         g_overflow_table = leptris_compact_overflow_table_create(256);
-        g_overflow_table_refcount = 0;
-    }
-    return g_overflow_table;
+    if (g_overflow_table)
+        rc = leptris_compact_overflow_set(g_overflow_table, field_addr,
+                                          target, doc);
+    LEPTRIS_MUTEX_UNLOCK(&g_overflow_lock);
+    return rc;
 }
 
 void leptris_compact_cleanup(void) {
+    LEPTRIS_MUTEX_LOCK(&g_overflow_lock);
     if (g_overflow_table) {
         leptris_compact_overflow_table_destroy(g_overflow_table);
         g_overflow_table = NULL;
     }
-    g_overflow_table_refcount = 0;
+    LEPTRIS_MUTEX_UNLOCK(&g_overflow_lock);
     /* Drop this thread's parked mutation blocks too (mut_recycle);
      * leptris_explicit_cleanup is the LSan-clean escape hatch. */
     leptris_mut_recycle_drain();
 }
 
 void leptris_compact_cleanup_document(struct leptris_document* doc) {
-    if (!doc || !g_overflow_table) return;
+    if (!doc) return;
+
+    LEPTRIS_MUTEX_LOCK(&g_overflow_lock);
+    if (!g_overflow_table) {
+        LEPTRIS_MUTEX_UNLOCK(&g_overflow_lock);
+        return;
+    }
 
     /* #682: walk THIS document's entry chain (linked at set time)
      * instead of scanning every bucket of the global table — the
@@ -281,6 +302,7 @@ void leptris_compact_cleanup_document(struct leptris_document* doc) {
         leptris_compact_overflow_table_destroy(g_overflow_table);
         g_overflow_table = NULL;
     }
+    LEPTRIS_MUTEX_UNLOCK(&g_overflow_lock);
 }
 
 static LEPTRIS_THREAD_LOCAL struct leptris_document* g_current_document = NULL;
@@ -304,21 +326,12 @@ static struct leptris_document* get_current_document(void) {
 
 #define LEPTRIS_INT32_OVERFLOW_SENTINEL INT32_MIN
 
-/* Round-12 pattern, ENCODE side (#2132): the TLS reads sat in the
- * encoders' cold branches and LTO hoisted their address
- * computations (a tlv_get_addr triple on Mach-O — g_overflow_table,
- * g_overflow_table_refcount, g_current_document — plus
- * __tls_get_addr traffic on ELF GD-model) into every inlined
- * caller's prologue: the attrparse profile pinned three descriptor
- * calls at dp_parse_attrs entry. A call in the cold branch cannot
- * be speculated, so the reads stay cold and the hot encode path
- * (a compare and a subtract) is untouched. */
+/* Round-12 pattern, ENCODE side (#2132): the overflow branch stays
+ * out of line so the hot encode path (a compare and a subtract) pays
+ * nothing for the registration below. */
 static LEPTRIS_NOINLINE int32_t int32_encode_overflow(
     const int32_t* field_addr, void* target) {
-    LeptrisCompactOverflowTable* table = get_overflow_table();
-    struct leptris_document* doc = get_current_document();
-    if (table && leptris_compact_overflow_set(table, field_addr,
-                                              target, doc) == 0) {
+    if (overflow_register(field_addr, target, get_current_document()) == 0) {
         return LEPTRIS_INT32_OVERFLOW_SENTINEL;
     }
     return 0;
@@ -326,11 +339,8 @@ static LEPTRIS_NOINLINE int32_t int32_encode_overflow(
 
 static LEPTRIS_NOINLINE int8_t ptr8_encode_overflow(
     const int8_t* field_addr, const void* target) {
-    LeptrisCompactOverflowTable* table = get_overflow_table();
-    struct leptris_document* doc = get_current_document();
-    if (table && leptris_compact_overflow_set(table, field_addr,
-                                              (void*)target,
-                                              doc) == 0) {
+    if (overflow_register(field_addr, (void*)target,
+                          get_current_document()) == 0) {
         return LEPTRIS_COMPACT_PTR8_OVERFLOW;
     }
     return 0;
@@ -338,11 +348,8 @@ static LEPTRIS_NOINLINE int8_t ptr8_encode_overflow(
 
 static LEPTRIS_NOINLINE int16_t ptr16_encode_overflow(
     const int16_t* field_addr, const void* target) {
-    LeptrisCompactOverflowTable* table = get_overflow_table();
-    struct leptris_document* doc = get_current_document();
-    if (table && leptris_compact_overflow_set(table, field_addr,
-                                              (void*)target,
-                                              doc) == 0) {
+    if (overflow_register(field_addr, (void*)target,
+                          get_current_document()) == 0) {
         return LEPTRIS_COMPACT_PTR16_OVERFLOW;
     }
     return 0;
@@ -351,9 +358,7 @@ static LEPTRIS_NOINLINE int16_t ptr16_encode_overflow(
 static LEPTRIS_NOINLINE int32_t int32_encode_doc_overflow(
     const int32_t* field_addr, void* target,
     struct leptris_document* doc) {
-    LeptrisCompactOverflowTable* table = get_overflow_table();
-    if (table && leptris_compact_overflow_set(table, field_addr,
-                                              target, doc) == 0) {
+    if (overflow_register(field_addr, target, doc) == 0) {
         return LEPTRIS_INT32_OVERFLOW_SENTINEL;
     }
     return 0;
@@ -364,8 +369,10 @@ int32_t leptris_compact_int32_encode(void* base, void* target,
     if (!target) return 0;
     ptrdiff_t d = (char*)target - (char*)base;
     /* INT32_MAX is the EMPTY sentinel (compact.h) — spill exact
-     * deltas there too so raw offsets never collide with it. */
-    if (d < INT32_MIN || d >= INT32_MAX) {
+     * deltas there too so raw offsets never collide with it. The
+     * low bound is inclusive: the raw delta INT32_MIN is the
+     * overflow sentinel itself and must go through the table. */
+    if (d <= INT32_MIN || d >= INT32_MAX) {
         return int32_encode_overflow(field_addr, target);
     }
     return (int32_t)d;
@@ -376,7 +383,7 @@ int32_t leptris_compact_int32_encode_doc(void* base, void* target,
                                          struct leptris_document* doc) {
     if (!target) return 0;
     ptrdiff_t d = (char*)target - (char*)base;
-    if (d < INT32_MIN || d > INT32_MAX) {
+    if (d <= INT32_MIN || d > INT32_MAX) {
         return int32_encode_doc_overflow(field_addr, target, doc);
     }
     return (int32_t)d;
