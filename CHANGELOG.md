@@ -2,11 +2,32 @@
 
 ## [1.10.10] - 2026-12-23
 
+The thread-local overflow-table crash patch: a document parsed or
+mutated on one thread and decoded on another no longer dereferences a
+NULL name.
+
 ### Fixed
 
-- the compact overflow table is process-wide (#2422) (dom)
-
-
+- **The compact overflow table is process-wide (#2422).** The
+  INT32_MIN-sentinel table behind every int32 self-relative field
+  (`name_off`, parent/sibling/child edges, text content) was
+  thread-local. A document is not thread-bound — Ruby Ractors and
+  worker pools parse on one thread and serialize or free on another,
+  and binding finalizers run on arbitrary threads — so a sentinel
+  written on the creating thread missed the reading thread's empty
+  table, the decode returned NULL, and `serialize_element_compact`
+  dereferenced the NULL name (the intermittent `fast_element_xml`
+  segfault in a non-main Ractor). The table is now process-global,
+  guarded by one mutex — the root-doc map precedent
+  (leptris-ruby#321); `leptris_compact_cleanup_document` walks the
+  per-document chain under the same lock. Also fixes the INT32_MIN
+  delta boundary: a delta of exactly INT32_MIN is the sentinel value
+  itself and was stored raw with no table entry (the decode then
+  returned NULL). Pinned by
+  `test/concurrency/test_compact_overflow_cross_thread.cpp`: a
+  sentinel written on one thread decodes on another, and the exact
+  INT32_MIN delta spills and decodes through the out-of-line, inline
+  and doc-tagged encoders.
 
 ## [1.10.9] - 2026-12-22
 
