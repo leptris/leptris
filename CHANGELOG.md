@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.10] - 2026-12-23
+
+### Fixed
+
+- the compact overflow table is process-wide (#2422) (dom)
+
+
+
 ## [1.10.9] - 2026-12-22
 
 The XSLT positional-predicate patch: pattern steps ending in a numeric
