@@ -151,8 +151,9 @@ static inline int32_t leptris_compact_int32_encode_inline(
     ptrdiff_t d = (char*)target - (char*)base;
     /* INT32_MAX is the EMPTY sentinel — a real delta of exactly
      * that size spills to the overflow table (correct, just not
-     * inline). */
-    if (d < INT32_MIN || d >= INT32_MAX)
+     * inline). INT32_MIN is the overflowing sentinel, so that exact
+     * delta must spill too (raw would decode as a table miss). */
+    if (d <= INT32_MIN || d >= INT32_MAX)
         return leptris_compact_int32_encode(base, target, field_addr);
     return (int32_t)d;
 }
@@ -170,7 +171,7 @@ static inline int32_t leptris_compact_int32_encode_doc_inline(
     struct leptris_document* doc) {
     if (!target) return 0;
     ptrdiff_t d = (char*)target - (char*)base;
-    if (d < INT32_MIN || d > INT32_MAX)
+    if (d <= INT32_MIN || d > INT32_MAX)
         return leptris_compact_int32_encode_doc(base, target, field_addr,
                                                 doc);
     return (int32_t)d;

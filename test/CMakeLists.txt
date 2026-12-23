@@ -483,6 +483,9 @@ target_link_libraries(test_concurrency PRIVATE Threads::Threads)
 # leptris-ruby#321: cross-thread document death vs the root-doc map.
 leptris_add_test(test_root_doc_cross_thread concurrency/test_root_doc_cross_thread.cpp)
 target_link_libraries(test_root_doc_cross_thread PRIVATE Threads::Threads)
+# leptris#2422: the compact overflow table is process-wide (was thread-local).
+leptris_add_test(test_compact_overflow_cross_thread concurrency/test_compact_overflow_cross_thread.cpp)
+target_link_libraries(test_compact_overflow_cross_thread PRIVATE Threads::Threads)
 
 
 # FlatDoc + lazy-promote tests removed — direct_parse is the sole
