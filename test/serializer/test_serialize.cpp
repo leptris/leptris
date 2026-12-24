@@ -25,11 +25,14 @@ TEST(SerializeRoundTrip, PreservesCdataVerbatim) {
 
 TEST(SerializeRoundTrip, EscapesBareAmpersandInText) {
     // A bare '&' that isn't part of an entity reference must be escaped
-    // to &amp; on output.
-    const char xml[] = "<r>a & b</r>";
-    LeptrisStatus st = LEPTRIS_OK;
-    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    // to &amp; on output. (#2428: a strict parse rejects the bare '&'
+    // like libxml2, so the node is built through the DOM API.)
+    LeptrisDocument doc = leptris_document_create();
     ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    ASSERT_EQ(leptris_document_set_root(doc, root), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_set_text(root, "a & b"), LEPTRIS_OK);
 
     char* serialized = leptris_document_serialize(doc, nullptr);
     ASSERT_NE(serialized, nullptr);

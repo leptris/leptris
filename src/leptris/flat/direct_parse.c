@@ -2333,6 +2333,51 @@ static char* dp_recover_text_decode(LeptrisMemoryPool* pool,
     return out;
 }
 
+/* #2428: strict-mode syntax check for '&' in a text run — a bare
+ * '&', an unterminated '&name', or a broken '&#...' is an entity
+ * reference error (libxml2: "xmlParseEntityRef: no name" /
+ * "EntityRef: expecting ';'"). Unknown but well-formed references
+ * stay literal (leptris's documented lenient decode). Returns 1 when
+ * the run carries a malformed reference. */
+static int dp_text_amp_malformed(const char* s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] != '&') { i++; continue; }
+        if (i + 1 < len && s[i + 1] == '#') {
+            size_t j = i + 2;
+            int hex = j < len && (s[j] == 'x' || s[j] == 'X');
+            if (hex) j++;
+            size_t digits = 0;
+            unsigned long cp = 0;
+            while (j < len) {
+                char c = s[j];
+                unsigned v;
+                if (c >= '0' && c <= '9') v = (unsigned)(c - '0');
+                else if (hex && c >= 'a' && c <= 'f')
+                    v = (unsigned)(c - 'a' + 10);
+                else if (hex && c >= 'A' && c <= 'F')
+                    v = (unsigned)(c - 'A' + 10);
+                else break;
+                cp = cp <= 0x10FFFFul ? cp * (hex ? 16ul : 10ul) + v
+                                      : 0x110000ul;
+                digits++;
+                j++;
+            }
+            if (digits == 0 || j >= len || s[j] != ';' ||
+                cp == 0 || cp > 0x10FFFFul)
+                return 1;
+            i = j + 1;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < len && IS_NAME_CHAR(s[j])) j++;
+        if (j == i + 1) return 1;                /* bare '&' */
+        if (j >= len || s[j] != ';') return 1;   /* unterminated */
+        i = j + 1;
+    }
+    return 0;
+}
+
 /* Internal: parse from a writable, NUL-terminated buffer.
  * owns_buffer: 1 = document frees buf on leptris_document_free,
  *              0 = caller owns buf (in-place mode). */
@@ -3718,6 +3763,15 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             if (has_amp) {
                 const char* amp_src = collapsed ? collapsed : text_start;
                 char* expanded;
+                if (!p.recover &&
+                    dp_text_amp_malformed(amp_src, clen)) {
+                    /* #2428: strict mode rejects a malformed entity
+                     * reference (a bare '&' etc.) like libxml2. */
+                    snprintf(p.strict_fail_msg,
+                             sizeof(p.strict_fail_msg),
+                             "xmlParseEntityRef: malformed entity reference");
+                    goto fail;
+                }
                 if (p.recover && !p.dtd) {
                     /* #2428: recover-mode text drops a malformed
                      * entity reference (a bare '&' etc.) like

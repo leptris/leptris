@@ -57,15 +57,36 @@ TEST(ParseRecover, WellFormedReferencesStillDecode) {
     EXPECT_EQ(recover_text("<r>a &#x41; b</r>"), "a A b");
 }
 
-TEST(ParseRecover, WithoutFlagTheLenientLiteralStands) {
-    LeptrisStatus st = LEPTRIS_OK;
-    const char xml[] = "<r>a & b</r>";
-    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
-    ASSERT_NE(doc, nullptr);
-    LeptrisElement root = leptris_document_root(doc);
-    ASSERT_NE(root, nullptr);
-    const char* text = leptris_element_text(root);
-    ASSERT_NE(text, nullptr);
-    EXPECT_STREQ(text, "a & b");
-    leptris_document_free(doc);
+TEST(ParseStrict, RejectsMalformedEntityReferenceInText) {
+    // libxml2 strict: "xmlParseEntityRef: no name" / "EntityRef:
+    // expecting ';'" — and character-reference errors.
+    const char* bad[] = {
+        "<r>a & b</r>",
+        "<r>a &foo b</r>",
+        "<r>a &amp b</r>",
+        "<r>a &# b</r>",
+        "<r>a &#xZZ; b</r>",
+        "<r>a &; b</r>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(
+            xml, std::strlen(xml), &st);
+        EXPECT_EQ(doc, nullptr) << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+}
+
+TEST(ParseStrict, AcceptsWellFormedAndUnknownReferences) {
+    // Unknown but syntactically well-formed references stay literal
+    // (leptris's documented lenient decode — PreservesEntitiesAsIs).
+    const char* ok[] = {"<r>a &amp; b</r>", "<r>a &#65; b</r>",
+                        "<r>a &foo; b</r>"};
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(
+            xml, std::strlen(xml), &st);
+        ASSERT_NE(doc, nullptr) << xml;
+        leptris_document_free(doc);
+    }
 }
