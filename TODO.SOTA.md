@@ -60,7 +60,8 @@ writers (#2386–#2388, v1.10.5); 256-attribute saturation (#2394,
 v1.10.6); WHATWG head-run whitespace (#729, v1.10.7); html4
 nested-table parity (#2408, v1.10.8); XSLT positional-predicate
 forward walk (#2414, v1.10.9); process-wide compact overflow table
-(#2422, v1.10.10).
+(#2422, v1.10.10); recover-mode libxml2 parity + element-index
+invalidation on rename (#2428, v1.10.11).
 
 ## Gate B — Performance: every published row ≥1.00x
 
@@ -106,9 +107,9 @@ forward walk (#2414, v1.10.9); process-wide compact overflow table
       leaks), ThreadSanitizer; ILP32 x86 -m32 and s390x big-endian
       qemu legs all green.
 - [x] **C3 reproducible builds** — `build-manifest.json` attached per
-      release (platform hashes + live binding pins; v1.10.10:
-      rubygems 1.10.10.0, pypi 1.10.10.0, npm 0.1.119, crates_io
-      1.10.10).
+      release (platform hashes + live binding pins; v1.10.11:
+      rubygems 1.10.11.0, pypi 1.10.11.0, npm 0.1.120, crates_io
+      1.10.11).
 - [x] **C4 SECURITY.md** — advisory channel, CVE-response process,
       hardening inventory (shipped 2026-10-21, PR #1804).
 - [x] **C5 memory model documented** — docs/guide/memory-model.md.
@@ -118,21 +119,21 @@ forward walk (#2414, v1.10.9); process-wide compact overflow table
 - [x] **D1 differential CI** — ruby == python == wasm == rust
       byte-identical (30-doc corpus); `differential` green on main
       8ab179a3 (2026-12-17).
-- [x] **D2 rides** — v1.10.10: gem 1.10.10.0, PyPI 1.10.10.0, npm
-      0.1.119 (registry-verified by installing the published artifacts);
-      crates_io 1.10.10.
+- [x] **D2 rides** — v1.10.11: gem 1.10.11.0, PyPI 1.10.11.0, npm
+      0.1.120 (registry-verified by installing the published artifacts);
+      crates_io 1.10.11.
 - [x] **D3 descriptor crate** — `leptris-descriptor` live on crates.io.
 - [x] **D4 migration guide** — docs/guide/migrating-from-libxml2.md.
 - [x] **D5 Cargo publish lane** — OIDC-free trusted publishing wired.
 - [ ] **D6 system packaging** — homebrew / conan / debian formulas
-      in-repo (packaging/, recipes bumped to v1.10.10, 2026-12-24);
+      in-repo (packaging/, recipes bumped to v1.10.11, 2026-12-24);
       channel submission is an owner decision; vcpkg consumable at the
       repo root.
 
 ## Gate E — the seal
 
 - [x] **v1.0.0** shipped through the release workflow; current line
-      **v1.10.10** — patch trains only (standing rule: never a new
+      **v1.10.11** — patch trains only (standing rule: never a new
       minor/major).
 - [x] **export-surface gates** — SymbolExportCheck, export_surface_drift,
       ffi_mirror_drift green on every push; platform matrix green
