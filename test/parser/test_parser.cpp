@@ -1123,6 +1123,39 @@ TEST(ParseRecover, MismatchClosesInnermostAndKeepsFollowingSiblings) {
     leptris_document_free(d3);
 }
 
+/* #2428: libxml2 records "Extra content at the end of the document"
+ * for an element, text or a close tag that follows the closed root
+ * — the content is ignored, the record is not (Nokogiri surfaces it
+ * on doc.errors). Trailing whitespace, comments and PIs are not
+ * extra content. */
+TEST(ParseRecover, ExtraContentAfterRootIsRecordedLikeLibxml2) {
+    const char* cases[] = {"<r/><s/>", "<r/>tail", "<r/></x>"};
+    for (const char* xml : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string_flags(
+            xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(doc, nullptr) << xml;
+        ASSERT_NE(leptris_document_root(doc), nullptr) << xml;
+        ASSERT_EQ(leptris_document_parse_diag_count(doc), 1u) << xml;
+        LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+        char msg[128] = {0};
+        ASSERT_EQ(leptris_document_parse_diag(doc, 0, &kind, msg,
+                                              sizeof(msg)), 1);
+        EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER) << xml;
+        EXPECT_STREQ(msg, "Extra content at the end of the document");
+        leptris_document_free(doc);
+    }
+    const char* quiet[] = {"<r/>   ", "<r/><!-- c -->", "<r/><?pi x?>"};
+    for (const char* xml : quiet) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string_flags(
+            xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(doc, nullptr) << xml;
+        EXPECT_EQ(leptris_document_parse_diag_count(doc), 0u) << xml;
+        leptris_document_free(doc);
+    }
+}
+
 TEST(ParseRecover, UnclosedAtEofClosesEverything) {
     LeptrisStatus st = LEPTRIS_OK;
     const char xml[] = "<root><a>x";

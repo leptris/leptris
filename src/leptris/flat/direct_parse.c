@@ -286,6 +286,16 @@ static void dp_note_entity_limit(DParser* p) {
              msg ? msg : "entity expansion limit exceeded");
 }
 
+/* #2428: libxml2 records "Extra content at the end of the document"
+ * for an element, text or a close tag that follows the closed root
+ * under XML_PARSE_RECOVER — the content is ignored, the record is
+ * not. Trailing whitespace, comments and PIs never reach here. */
+static void dp_note_extra_content(DParser* p) {
+    leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
+                      &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
+                      "Extra content at the end of the document");
+}
+
 /* ---- #1125: immutable-buffer logs --------------------------------
  *
  * The zero-copy parse NUL-terminates names/values in place. To keep
@@ -3677,7 +3687,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     /* libxml2 XML_PARSE_RECOVER: content after the
                      * closed root is ignored, the root commits
                      * (leptris#2428). */
-                    if (p.recover && p.root) break;
+                    if (p.recover && p.root) {
+                        dp_note_extra_content(&p);
+                        break;
+                    }
                     goto fail;
                 }
                 continue;
@@ -4000,7 +4013,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     /* libxml2 XML_PARSE_RECOVER: content after the
                      * closed root is ignored, the root commits
                      * (leptris#2428). */
-                    if (p.recover) break;
+                    if (p.recover) {
+                        dp_note_extra_content(&p);
+                        break;
+                    }
                     goto fail; /* multiple top-level elements */
                 }
                 p.root = elem;
@@ -4043,7 +4059,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 /* libxml2 XML_PARSE_RECOVER: a stray close after the
                  * closed root is ignored, the root commits
                  * (leptris#2428). */
-                if (p.recover && p.root) break;
+                if (p.recover && p.root) {
+                    dp_note_extra_content(&p);
+                    break;
+                }
                 goto fail;
             }
             /* Verify the close tag matches the open element. XML 1.0
