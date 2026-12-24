@@ -3500,8 +3500,16 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * ho_drop_ws_text fast path before text_start.) */
             if (p.depth == 0) {
                 /* Whitespace-only between root and PIs. */
+                int extra_text = 0;
                 for (char* c = text_start; c < p.pos; c++) {
-                    if (!IS_WS(*c)) goto fail;
+                    if (!IS_WS(*c)) { extra_text = 1; break; }
+                }
+                if (extra_text) {
+                    /* libxml2 XML_PARSE_RECOVER: content after the
+                     * closed root is ignored, the root commits
+                     * (leptris#2428). */
+                    if (p.recover && p.root) break;
+                    goto fail;
                 }
                 continue;
             }
@@ -3786,7 +3794,13 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             if (p.depth > 0) {
                 dp_wire_elem(&p, p.open_stack[p.depth - 1], elem);
             } else {
-                if (p.root) goto fail; /* multiple top-level elements */
+                if (p.root) {
+                    /* libxml2 XML_PARSE_RECOVER: content after the
+                     * closed root is ignored, the root commits
+                     * (leptris#2428). */
+                    if (p.recover) break;
+                    goto fail; /* multiple top-level elements */
+                }
                 p.root = elem;
             }
 
@@ -3823,7 +3837,13 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             }
             if (!(close_delim & CT_ATTR_GT)) goto fail;
             p.pos++;
-            if (p.depth == 0) goto fail;
+            if (p.depth == 0) {
+                /* libxml2 XML_PARSE_RECOVER: a stray close after the
+                 * closed root is ignored, the root commits
+                 * (leptris#2428). */
+                if (p.recover && p.root) break;
+                goto fail;
+            }
             /* Verify the close tag matches the open element. XML 1.0
              * §3.1: the Name in the EndTag must match the Name in the
              * STag — the QName, prefix included (#2282: comparing the
@@ -3939,10 +3959,12 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             if (0) {
             close_mismatch:
                 /* leptris#1660: RECOVER keeps the best-effort tree.
-                 * A close tag naming an open ANCESTOR closes the
-                 * intermediates implicitly (libxml2 semantics); a
-                 * close matching nothing open is dropped. Either way
-                 * the recovery records a diagnostic.
+                 * libxml2 XML_PARSE_RECOVER semantics (leptris#2428):
+                 * on a mismatched end tag, close ONLY the innermost
+                 * open element and drop the end tag — even when the
+                 * close tag names an open ancestor. The ancestor
+                 * stays open. Either way the recovery records a
+                 * diagnostic.
                  * leptris#1700: the STRICT path fails with the same
                  * mismatch named — tag names + line:column ride the
                  * error message, not a bare byte offset. Both sides
@@ -3959,10 +3981,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     goto fail;
                 }
                 {
-                    int anc = -1;
                     if (!open_has_cache) {
-                        /* The fast path skipped the split; recovery
-                         * names ancestors by QName parts (#2282). */
+                        /* The fast path skipped the split; the
+                         * recovery diagnostic names the close tag by
+                         * its local part (#2282). */
                         if (dp_qname_split(close_start, close_len,
                                            &close_prefix_len,
                                            ho_probe_slack)) {
@@ -3972,64 +3994,28 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                                 close_len - close_prefix_len - 1;
                         }
                     }
-                    /* The ancestor is named by its QName (#2282): a
-                     * close tag with another prefix names nothing
-                     * open and takes the stray-drop path below. */
-                    for (int d = (int)p.depth - 1; d >= 0; d--) {
-                        LeptrisElement ae = p.open_stack[d];
-                        const char* an = elem_name(ae);
-                        size_t al = (ae->name_len != 0xFF)
-                            ? (size_t)ae->name_len : strlen(an);
-                        const char* ap = leptris_elem_prefix_doc(ae, p.doc);
-                        if (al != close_local_len ||
-                            (ap != NULL) != (close_prefix_len != 0))
-                            continue;
-                        if (ap && (strlen(ap) != close_prefix_len ||
-                                   memcmp(ap, close_start,
-                                          close_prefix_len) != 0))
-                            continue;
-                        if (memcmp(an, close_local,
-                                   close_local_len) == 0) {
-                            anc = d;
-                            break;
-                        }
-                    }
-                    if (anc >= 0) {
-                        while ((int)p.depth - 1 > anc) {
-                            LeptrisElement ce =
-                                p.open_stack[p.depth - 1];
-                            /* #1749 severity: the implicit close
-                             * is the MISMATCH recovery (libxml2
-                             * reports a tag mismatch; recoverable
-                             * class) — UNCLOSED_ELEMENT stays
-                             * reserved for the still-open-at-EOF
-                             * fatal class. */
-                            leptris_diag_emit(
-                                &p.doc->parse_diags,
-                                &p.doc->parse_diag_count,
-                                &p.doc->parse_diag_cap,
-                                LEPTRIS_DIAG_MISMATCHED_TAG, NULL,
-                                "Element %s closed implicitly by </%.*s>",
-                                elem_name(ce),
-                                (int)close_local_len, close_local);
-                            if (ho_line_offsets_ok) {
-                                dp_pos_close_at(
-                                    p.doc,
-                                    p.pos_slot_stack[p.depth - 1],
-                                    (uint32_t)(p.pos - p.buf));
-                            }
-                            p.depth--;
-                            p.last_child_stack[p.depth] = NULL;
-                        }
-                        goto close_matched;
-                    }
+                    LeptrisElement ce = p.open_stack[p.depth - 1];
+                    /* #1749 severity: the implicit close is the
+                     * MISMATCH recovery (libxml2 reports a tag
+                     * mismatch; recoverable class) —
+                     * UNCLOSED_ELEMENT stays reserved for the
+                     * still-open-at-EOF fatal class. */
                     leptris_diag_emit(
                         &p.doc->parse_diags,
                         &p.doc->parse_diag_count,
                         &p.doc->parse_diag_cap,
                         LEPTRIS_DIAG_MISMATCHED_TAG, NULL,
-                        "Stray close tag </%.*s> dropped",
+                        "Element %s closed implicitly by </%.*s>",
+                        elem_name(ce),
                         (int)close_local_len, close_local);
+                    if (ho_line_offsets_ok) {
+                        dp_pos_close_at(
+                            p.doc,
+                            p.pos_slot_stack[p.depth - 1],
+                            (uint32_t)(p.pos - p.buf));
+                    }
+                    p.depth--;
+                    p.last_child_stack[p.depth] = NULL;
                     continue;  /* p.pos is already past the '>' */
                 }
             }
