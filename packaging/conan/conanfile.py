@@ -27,7 +27,7 @@ required_conan_version = ">=2.0"
 class LeptrisConan(ConanFile):
     name = "leptris"
     # Bump together with the engine tag vX.Y.Z (see module docstring).
-    version = "1.10.10"
+    version = "1.10.11"
     description = "Fast XML parser and XPath evaluator in pure C"
     license = "MIT"
     homepage = "https://github.com/leptris/leptris"

@@ -11,7 +11,7 @@ Before building, expose it at the root of an unpacked release tarball
 (never commit a root-level `debian/` from this checkout):
 
 ```bash
-VER=1.10.10
+VER=1.10.11
 curl -L "https://github.com/leptris/leptris/archive/refs/tags/v${VER}.tar.gz" \
     -o "leptris_${VER}.orig.tar.gz"
 tar xf "leptris_${VER}.orig.tar.gz"
