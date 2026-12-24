@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.12] - 2026-12-24
+
+### Fixed
+
+- fragments recover like libxml2; recover drops a stray < (#2435) (parse)
+
+
+
 ## [1.10.11] - 2026-12-24
 
 The recover-mode libxml2 parity patch: best-effort parses of malformed
