@@ -1123,6 +1123,39 @@ TEST(ParseRecover, MismatchClosesInnermostAndKeepsFollowingSiblings) {
     leptris_document_free(d3);
 }
 
+/* #2428: libxml2 records "Extra content at the end of the document"
+ * for an element, text or a close tag that follows the closed root
+ * — the content is ignored, the record is not (Nokogiri surfaces it
+ * on doc.errors). Trailing whitespace, comments and PIs are not
+ * extra content. */
+TEST(ParseRecover, ExtraContentAfterRootIsRecordedLikeLibxml2) {
+    const char* cases[] = {"<r/><s/>", "<r/>tail", "<r/></x>"};
+    for (const char* xml : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string_flags(
+            xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(doc, nullptr) << xml;
+        ASSERT_NE(leptris_document_root(doc), nullptr) << xml;
+        ASSERT_EQ(leptris_document_parse_diag_count(doc), 1u) << xml;
+        LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+        char msg[128] = {0};
+        ASSERT_EQ(leptris_document_parse_diag(doc, 0, &kind, msg,
+                                              sizeof(msg)), 1);
+        EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER) << xml;
+        EXPECT_STREQ(msg, "Extra content at the end of the document");
+        leptris_document_free(doc);
+    }
+    const char* quiet[] = {"<r/>   ", "<r/><!-- c -->", "<r/><?pi x?>"};
+    for (const char* xml : quiet) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string_flags(
+            xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(doc, nullptr) << xml;
+        EXPECT_EQ(leptris_document_parse_diag_count(doc), 0u) << xml;
+        leptris_document_free(doc);
+    }
+}
+
 TEST(ParseRecover, UnclosedAtEofClosesEverything) {
     LeptrisStatus st = LEPTRIS_OK;
     const char xml[] = "<root><a>x";
@@ -1141,11 +1174,13 @@ TEST(ParseRecover, UnclosedAtEofClosesEverything) {
 }
 
 /* leptris#1748: a bare '<' followed by a non-markup character
- * ('< b') is unescaped text. RECOVER folds the byte into the text
- * run (libxml2 XML_PARSE_RECOVER semantics) and records a
+ * ('< b') is unescaped text. RECOVER keeps the tree and records a
  * diagnostic; the script-with-comparison shape previously aborted
  * to the empty-document fallback SILENTLY — no tree, no diagnostic
- * — which blinded every consumer keyed on the record. */
+ * — which blinded every consumer keyed on the record. The byte
+ * itself is dropped (libxml2 2.13 XML_PARSE_RECOVER:
+ * "StartTag: invalid element name" — `if (a < b)` recovers to
+ * `if (a  b)`; #2428 parity wave). */
 TEST(ParseRecover, BareLtInTextKeepsTreeAndRecords) {
     LeptrisStatus st = LEPTRIS_OK;
     const char xml[] =
@@ -1159,11 +1194,13 @@ TEST(ParseRecover, BareLtInTextKeepsTreeAndRecords) {
     LeptrisElement script = leptris_element_first_child_any(root);
     ASSERT_NE(script, nullptr);
     EXPECT_STREQ(leptris_element_name(script), "script");
-    /* The unescaped byte rides the text verbatim (libxml2 keeps the
-     * run as one node; ours may split — content is the contract). */
+    /* Dropped like libxml2, as ONE text node (content is the
+     * contract; the node count matches libxml2 here too). */
     const char* text = leptris_element_text(script);
     ASSERT_NE(text, nullptr);
-    EXPECT_STREQ(text, "if (a < b) { c(); }");
+    EXPECT_STREQ(text, "if (a  b) { c(); }");
+    EXPECT_EQ(leptris_node_children(leptris_element_as_node(script),
+                                    nullptr, 0), 1u);
     EXPECT_EQ(leptris_document_parse_diag_count(doc), 1u);
     LeptrisDiagKind kind = (LeptrisDiagKind)-1;
     char msg[128] = {0};

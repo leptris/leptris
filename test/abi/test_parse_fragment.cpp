@@ -103,12 +103,93 @@ TEST(ParseFragment, NestedSubtreePreserved) {
     leptris_document_free(dest);
 }
 
-TEST(ParseFragment, InvalidXmlReturnsNull) {
-    LeptrisStatus st = LEPTRIS_OK;
+// libxml2 xmlParseInNodeContext — the face behind Nokogiri's
+// Document#fragment / Node#add_child(String) — ALWAYS recovers: a
+// malformed fragment yields a best-effort tree plus errors, never a
+// failure. The verdicts below were read off libxml2 2.13.9.
+TEST(ParseFragment, UnclosedTagRecoversLikeLibxml2) {
+    LeptrisStatus st = LEPTRIS_ERROR_PARSE;
     LeptrisDocument dest = Parse("<r/>");
-    // Unclosed tag.
     LeptrisElement frag = leptris_parse_fragment("<a>", 3, dest, &st);
-    EXPECT_EQ(frag, nullptr);
-    EXPECT_NE(st, LEPTRIS_OK);
+    ASSERT_NE(frag, nullptr);
+    EXPECT_EQ(st, LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(frag), 1u);
+    EXPECT_NE(leptris_element_first_child(frag, "a"), nullptr);
+    leptris_document_free(dest);
+}
+
+TEST(ParseFragment, BareAmpersandDroppedLikeLibxml2) {
+    LeptrisStatus st = LEPTRIS_ERROR_PARSE;
+    LeptrisDocument dest = Parse("<r/>");
+    const char* src = "a & b";
+    LeptrisElement frag = leptris_parse_fragment(src, std::strlen(src), dest, &st);
+    ASSERT_NE(frag, nullptr);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    // One TEXT node (leptris_element_child_count counts elements
+    // only — size the mixed list with leptris_node_children).
+    ASSERT_EQ(leptris_node_children(leptris_element_as_node(frag),
+                                    nullptr, 0), 1u);
+    LeptrisNodeRef text =
+        leptris_node_first_child(leptris_element_as_node(frag));
+    ASSERT_NE(text, nullptr);
+    EXPECT_STREQ(leptris_text_node_get_content(text), "a  b");
+
+    // The 1.10.11 strict bare-& rejection made this shape fail
+    // outright (leptris-ruby adoption_spec: add_child(String)).
+    const char* src2 = "<a>text & more</a>";
+    LeptrisElement frag2 = leptris_parse_fragment(src2, std::strlen(src2), dest, &st);
+    ASSERT_NE(frag2, nullptr);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    LeptrisElement a = leptris_element_first_child(frag2, "a");
+    ASSERT_NE(a, nullptr);
+    EXPECT_STREQ(leptris_element_text(a), "text  more");
+    leptris_document_free(dest);
+}
+
+TEST(ParseFragment, UnescapedLtDroppedLikeLibxml2) {
+    LeptrisStatus st = LEPTRIS_ERROR_PARSE;
+    LeptrisDocument dest = Parse("<r/>");
+    const char* src = "text < b";
+    LeptrisElement frag = leptris_parse_fragment(src, std::strlen(src), dest, &st);
+    ASSERT_NE(frag, nullptr);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    LeptrisNodeRef text = leptris_node_first_child(leptris_element_as_node(frag));
+    ASSERT_NE(text, nullptr);
+    EXPECT_STREQ(leptris_text_node_get_content(text), "text  b");
+    leptris_document_free(dest);
+}
+
+TEST(ParseFragment, MismatchedCloseClosesInnermostOnly) {
+    LeptrisStatus st = LEPTRIS_ERROR_PARSE;
+    LeptrisDocument dest = Parse("<r/>");
+    // </a> closes <b> and is dropped; EOF closes <a>.
+    const char* src = "<a><b></a>";
+    LeptrisElement frag = leptris_parse_fragment(src, std::strlen(src), dest, &st);
+    ASSERT_NE(frag, nullptr);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_child_count(frag), 1u);
+    LeptrisElement a = leptris_element_first_child(frag, "a");
+    ASSERT_NE(a, nullptr);
+    EXPECT_EQ(leptris_element_child_count(a), 1u);
+    EXPECT_NE(leptris_element_first_child(a, "b"), nullptr);
+    leptris_document_free(dest);
+}
+
+TEST(ParseFragment, StrayCloseEndsTheFragmentLikeLibxml2) {
+    LeptrisStatus st = LEPTRIS_ERROR_PARSE;
+    LeptrisDocument dest = Parse("<r/>");
+    // "chunk is not well balanced": everything after the stray close
+    // is dropped.
+    const char* src = "<a/></x><b/>";
+    LeptrisElement frag = leptris_parse_fragment(src, std::strlen(src), dest, &st);
+    ASSERT_NE(frag, nullptr);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_child_count(frag), 1u);
+    EXPECT_NE(leptris_element_first_child(frag, "a"), nullptr);
+
+    LeptrisElement empty = leptris_parse_fragment("</x>", 4, dest, &st);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(st, LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(empty), 0u);
     leptris_document_free(dest);
 }

@@ -753,8 +753,17 @@ LEPTRIS_API LeptrisElement leptris_parse_fragment(const char* xml,
     memcpy(wrapped + open_len + length, frag_close, close_len);
     wrapped[total] = '\0';
 
+    /* libxml2's xmlParseInNodeContext — the face behind Nokogiri's
+     * Document#fragment and Node#add_child(String) — always recovers:
+     * a malformed fragment yields a best-effort tree (bare `&` and a
+     * stray `<` dropped, an unclosed tag closed at EOF, content after
+     * a stray close dropped), never a failure. A strict parse here
+     * made every such fragment an error — and 1.10.11's bare-`&`
+     * strict rejection turned `add_child("<a>text & more</a>")` into
+     * a ParseError (leptris-ruby adoption_spec). */
     LeptrisStatus parse_st = LEPTRIS_OK;
-    LeptrisDocument tmp_doc = leptris_parse_string(wrapped, total, &parse_st);
+    LeptrisDocument tmp_doc = leptris_parse_string_flags(
+        wrapped, total, LEPTRIS_PARSE_RECOVER, &parse_st);
     free(wrapped);
     if (!tmp_doc) {
         if (status) *status = parse_st;

@@ -90,3 +90,33 @@ TEST(ParseStrict, AcceptsWellFormedAndUnknownReferences) {
         leptris_document_free(doc);
     }
 }
+
+// #2428 parity wave: a '<' that opens no markup is DROPPED from the
+// recover-mode text run — libxml2 2.13 XML_PARSE_RECOVER
+// ("StartTag: invalid element name"): `a < b` -> `a  b`, as ONE
+// text node. The #1748 fold used to keep the byte literal.
+TEST(ParseRecover, UnescapedLtDroppedLikeLibxml2) {
+    EXPECT_EQ(recover_text("<r>text < b</r>"), "text  b");
+    EXPECT_EQ(recover_text("<r>a <</r>"), "a ");
+    EXPECT_EQ(recover_text("<r>a < b < c</r>"), "a  b  c");
+    // The §2.11 CR collapse rides the same copy.
+    EXPECT_EQ(recover_text("<r>line1\r\nx < y\r\nline3</r>"),
+              "line1\nx  y\nline3");
+}
+
+TEST(ParseRecover, UnescapedLtDropKeepsTheEntityRefsLaneClean) {
+    // KEEP_ENTITY_REFS splits the run at every reference; the
+    // planted drop byte must never leak into a zero-copy segment.
+    const char xml[] = "<r>a &amp; b < c</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml, std::strlen(xml),
+        (LeptrisParseFlags)(LEPTRIS_PARSE_RECOVER |
+                            LEPTRIS_PARSE_KEEP_ENTITY_REFS), &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    char* out = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<r>a &amp; b  c</r>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}

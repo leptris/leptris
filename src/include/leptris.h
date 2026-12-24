@@ -1135,7 +1135,14 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_inplace(char* xml, size_t lengt
  *
  * The synthetic container's children are the parsed top-level
  * nodes. Fragment parsing differs from full-document parsing in
- * that multiple top-level elements are allowed (e.g. `"<a/><b/>"`).
+ * that multiple top-level elements are allowed (e.g. `"<a/><b/>"`),
+ * and it ALWAYS recovers (libxml2 xmlParseInNodeContext semantics):
+ * a malformed fragment yields a best-effort tree — a bare `&` or
+ * stray `<` in text is dropped, an unclosed tag is closed at EOF, a
+ * mismatched close closes the innermost open element, content after
+ * a stray close is dropped — never a NULL. NULL is reserved for
+ * NULL arguments, out-of-memory and a fragment with no recoverable
+ * shape (e.g. an encoding failure).
  *
  * Backs `Document#fragment` and `Node#fragment` in the Ruby
  * binding. Caller moves children via `leptris_element_append_child`
