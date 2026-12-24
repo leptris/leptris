@@ -3919,3 +3919,44 @@ TEST(DomNsSnapshot, NoDeclarationsNeedZeroRows) {
     EXPECT_EQ(need_blob, 0u);
     leptris_document_free(doc);
 }
+
+// #2428: the per-document element index is keyed by name — a rename
+// must invalidate it. Before the fix, a later //new-name returned 0
+// and //old-name still returned every renamed node.
+TEST(ElementIndex, RenameInvalidatesCachedIndex) {
+    const char xml[] = "<r><a>1</a><a>2</a></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+
+    // Build the element index (built on the 8th axis query).
+    for (int i = 0; i < 16; i++) {
+        LeptrisXPathResult q = leptris_xpath_eval(doc, nullptr, "//a");
+        ASSERT_NE(q, nullptr);
+        ASSERT_EQ(leptris_xpath_result_count(q), 2u);
+        leptris_xpath_result_free(q);
+    }
+
+    LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, "//a");
+    ASSERT_NE(r, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(r), 2u);
+
+    for (size_t i = 0; i < 2; i++) {
+        LeptrisElement e = leptris_xpath_result_get(r, i);
+        ASSERT_NE(e, nullptr);
+        EXPECT_EQ(leptris_element_set_name(e, "b"), LEPTRIS_OK);
+    }
+    leptris_xpath_result_free(r);
+
+    LeptrisXPathResult rb = leptris_xpath_eval(doc, nullptr, "//b");
+    ASSERT_NE(rb, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(rb), 2u);
+    leptris_xpath_result_free(rb);
+
+    LeptrisXPathResult ra = leptris_xpath_eval(doc, nullptr, "//a");
+    ASSERT_NE(ra, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(ra), 0u);
+    leptris_xpath_result_free(ra);
+
+    leptris_document_free(doc);
+}

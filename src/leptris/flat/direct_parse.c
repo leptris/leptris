@@ -2244,6 +2244,140 @@ static inline LeptrisTextNode* dp_text_create_norm(DParser* p,
     return leptris_text_create(conv, wl, p->pool, p->doc);
 }
 
+/* #2428: recover-mode text decoding — libxml2's XML_PARSE_RECOVER
+ * drops a malformed entity reference instead of keeping it literal:
+ * a bare '&', an unterminated or unknown '&name', a broken '&#'.
+ * Well-formed predefined and numeric references decode as
+ * leptris_decode_entities_view does; the attempted reference's
+ * consumed characters drop at the point libxml2's parser errors
+ * ('&#xZZ;' keeps 'ZZ;', '&#65x' keeps 'x', '&;' keeps ';'). */
+static char* dp_recover_text_decode(LeptrisMemoryPool* pool,
+                                    const char* s, size_t len) {
+    char* out = (char*)leptris_pool_alloc(pool, len + 1);
+    if (!out) return NULL;
+    size_t i = 0, o = 0;
+    while (i < len) {
+        char ch = s[i];
+        if (ch != '&') { out[o++] = ch; i++; continue; }
+        if (i + 1 < len && s[i + 1] == '#') {
+            size_t j = i + 2;
+            int hex = j < len && (s[j] == 'x' || s[j] == 'X');
+            if (hex) j++;
+            unsigned long cp = 0;
+            size_t digits = 0;
+            while (j < len) {
+                char c = s[j];
+                unsigned v;
+                if (c >= '0' && c <= '9') v = (unsigned)(c - '0');
+                else if (hex && c >= 'a' && c <= 'f')
+                    v = (unsigned)(c - 'a' + 10);
+                else if (hex && c >= 'A' && c <= 'F')
+                    v = (unsigned)(c - 'A' + 10);
+                else break;
+                cp = cp <= 0x10FFFFul ? cp * (hex ? 16ul : 10ul) + v
+                                      : 0x110000ul;
+                digits++;
+                j++;
+            }
+            if (digits > 0 && j < len && s[j] == ';') {
+                if (cp > 0 && cp <= 0x10FFFFul) {
+                    if (cp <= 0x7F) {
+                        out[o++] = (char)cp;
+                    } else if (cp <= 0x7FF) {
+                        out[o++] = (char)(0xC0 | (cp >> 6));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    } else if (cp <= 0xFFFF) {
+                        out[o++] = (char)(0xE0 | (cp >> 12));
+                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    } else {
+                        out[o++] = (char)(0xF0 | (cp >> 18));
+                        out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            if (digits > 0) { i = j; continue; }
+            /* No digits: '&#;' drops the ';' too; '&#xZZ;' keeps
+             * 'ZZ;' — the bytes after the consumed reference prefix. */
+            i = j;
+            if (i < len && s[i] == ';') i++;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < len && IS_NAME_CHAR(s[j])) j++;
+        size_t nlen = j - (i + 1);
+        if (nlen == 0) { i++; continue; }
+        if (j < len && s[j] == ';') {
+            const char* nm = s + i + 1;
+            char dec = 0;
+            if (nlen == 2 && nm[0] == 'l' && nm[1] == 't') dec = '<';
+            else if (nlen == 2 && nm[0] == 'g' && nm[1] == 't') dec = '>';
+            else if (nlen == 3 && nm[0] == 'a' && nm[1] == 'm' &&
+                     nm[2] == 'p') dec = '&';
+            else if (nlen == 4 && nm[0] == 'a' && nm[1] == 'p' &&
+                     nm[2] == 'o' && nm[3] == 's') dec = '\'';
+            else if (nlen == 4 && nm[0] == 'q' && nm[1] == 'u' &&
+                     nm[2] == 'o' && nm[3] == 't') dec = '"';
+            if (dec) out[o++] = dec;
+            i = j + 1;
+            continue;
+        }
+        /* Unterminated '&name' — dropped up to the error point. */
+        i = j;
+    }
+    out[o] = '\0';
+    return out;
+}
+
+/* #2428: strict-mode syntax check for '&' in a text run — a bare
+ * '&', an unterminated '&name', or a broken '&#...' is an entity
+ * reference error (libxml2: "xmlParseEntityRef: no name" /
+ * "EntityRef: expecting ';'"). Unknown but well-formed references
+ * stay literal (leptris's documented lenient decode). Returns 1 when
+ * the run carries a malformed reference. */
+static int dp_text_amp_malformed(const char* s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] != '&') { i++; continue; }
+        if (i + 1 < len && s[i + 1] == '#') {
+            size_t j = i + 2;
+            int hex = j < len && (s[j] == 'x' || s[j] == 'X');
+            if (hex) j++;
+            size_t digits = 0;
+            unsigned long cp = 0;
+            while (j < len) {
+                char c = s[j];
+                unsigned v;
+                if (c >= '0' && c <= '9') v = (unsigned)(c - '0');
+                else if (hex && c >= 'a' && c <= 'f')
+                    v = (unsigned)(c - 'a' + 10);
+                else if (hex && c >= 'A' && c <= 'F')
+                    v = (unsigned)(c - 'A' + 10);
+                else break;
+                cp = cp <= 0x10FFFFul ? cp * (hex ? 16ul : 10ul) + v
+                                      : 0x110000ul;
+                digits++;
+                j++;
+            }
+            if (digits == 0 || j >= len || s[j] != ';' ||
+                cp == 0 || cp > 0x10FFFFul)
+                return 1;
+            i = j + 1;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < len && IS_NAME_CHAR(s[j])) j++;
+        if (j == i + 1) return 1;                /* bare '&' */
+        if (j >= len || s[j] != ';') return 1;   /* unterminated */
+        i = j + 1;
+    }
+    return 0;
+}
+
 /* Internal: parse from a writable, NUL-terminated buffer.
  * owns_buffer: 1 = document frees buf on leptris_document_free,
  *              0 = caller owns buf (in-place mode). */
@@ -3500,8 +3634,16 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * ho_drop_ws_text fast path before text_start.) */
             if (p.depth == 0) {
                 /* Whitespace-only between root and PIs. */
+                int extra_text = 0;
                 for (char* c = text_start; c < p.pos; c++) {
-                    if (!IS_WS(*c)) goto fail;
+                    if (!IS_WS(*c)) { extra_text = 1; break; }
+                }
+                if (extra_text) {
+                    /* libxml2 XML_PARSE_RECOVER: content after the
+                     * closed root is ignored, the root commits
+                     * (leptris#2428). */
+                    if (p.recover && p.root) break;
+                    goto fail;
                 }
                 continue;
             }
@@ -3619,12 +3761,31 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 if (!collapsed) goto fail;
             }
             if (has_amp) {
-                LeptrisStringView sv = leptris_sv_from_ptr(
-                    collapsed ? collapsed : text_start, clen);
-                char* expanded = p.dtd
-                    ? leptris_decode_entities_view_with_dtd(
-                          &sv, p.dtd, pool)
-                    : leptris_decode_entities_view(&sv, pool);
+                const char* amp_src = collapsed ? collapsed : text_start;
+                char* expanded;
+                if (!p.recover &&
+                    dp_text_amp_malformed(amp_src, clen)) {
+                    /* #2428: strict mode rejects a malformed entity
+                     * reference (a bare '&' etc.) like libxml2. */
+                    snprintf(p.strict_fail_msg,
+                             sizeof(p.strict_fail_msg),
+                             "xmlParseEntityRef: malformed entity reference");
+                    goto fail;
+                }
+                if (p.recover && !p.dtd) {
+                    /* #2428: recover-mode text drops a malformed
+                     * entity reference (a bare '&' etc.) like
+                     * libxml2 XML_PARSE_RECOVER instead of keeping
+                     * it literal. */
+                    expanded = dp_recover_text_decode(pool, amp_src, clen);
+                } else {
+                    LeptrisStringView sv =
+                        leptris_sv_from_ptr(amp_src, clen);
+                    expanded = p.dtd
+                        ? leptris_decode_entities_view_with_dtd(
+                              &sv, p.dtd, pool)
+                        : leptris_decode_entities_view(&sv, pool);
+                }
                 /* leptris#2281: a breached expansion limit fails the
                  * parse here — never the raw-text fallback (that
                  * would hand out silently unexpanded content). */
@@ -3786,7 +3947,13 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             if (p.depth > 0) {
                 dp_wire_elem(&p, p.open_stack[p.depth - 1], elem);
             } else {
-                if (p.root) goto fail; /* multiple top-level elements */
+                if (p.root) {
+                    /* libxml2 XML_PARSE_RECOVER: content after the
+                     * closed root is ignored, the root commits
+                     * (leptris#2428). */
+                    if (p.recover) break;
+                    goto fail; /* multiple top-level elements */
+                }
                 p.root = elem;
             }
 
@@ -3823,7 +3990,13 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             }
             if (!(close_delim & CT_ATTR_GT)) goto fail;
             p.pos++;
-            if (p.depth == 0) goto fail;
+            if (p.depth == 0) {
+                /* libxml2 XML_PARSE_RECOVER: a stray close after the
+                 * closed root is ignored, the root commits
+                 * (leptris#2428). */
+                if (p.recover && p.root) break;
+                goto fail;
+            }
             /* Verify the close tag matches the open element. XML 1.0
              * §3.1: the Name in the EndTag must match the Name in the
              * STag — the QName, prefix included (#2282: comparing the
@@ -3939,10 +4112,12 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             if (0) {
             close_mismatch:
                 /* leptris#1660: RECOVER keeps the best-effort tree.
-                 * A close tag naming an open ANCESTOR closes the
-                 * intermediates implicitly (libxml2 semantics); a
-                 * close matching nothing open is dropped. Either way
-                 * the recovery records a diagnostic.
+                 * libxml2 XML_PARSE_RECOVER semantics (leptris#2428):
+                 * on a mismatched end tag, close ONLY the innermost
+                 * open element and drop the end tag — even when the
+                 * close tag names an open ancestor. The ancestor
+                 * stays open. Either way the recovery records a
+                 * diagnostic.
                  * leptris#1700: the STRICT path fails with the same
                  * mismatch named — tag names + line:column ride the
                  * error message, not a bare byte offset. Both sides
@@ -3959,10 +4134,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     goto fail;
                 }
                 {
-                    int anc = -1;
                     if (!open_has_cache) {
-                        /* The fast path skipped the split; recovery
-                         * names ancestors by QName parts (#2282). */
+                        /* The fast path skipped the split; the
+                         * recovery diagnostic names the close tag by
+                         * its local part (#2282). */
                         if (dp_qname_split(close_start, close_len,
                                            &close_prefix_len,
                                            ho_probe_slack)) {
@@ -3972,64 +4147,28 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                                 close_len - close_prefix_len - 1;
                         }
                     }
-                    /* The ancestor is named by its QName (#2282): a
-                     * close tag with another prefix names nothing
-                     * open and takes the stray-drop path below. */
-                    for (int d = (int)p.depth - 1; d >= 0; d--) {
-                        LeptrisElement ae = p.open_stack[d];
-                        const char* an = elem_name(ae);
-                        size_t al = (ae->name_len != 0xFF)
-                            ? (size_t)ae->name_len : strlen(an);
-                        const char* ap = leptris_elem_prefix_doc(ae, p.doc);
-                        if (al != close_local_len ||
-                            (ap != NULL) != (close_prefix_len != 0))
-                            continue;
-                        if (ap && (strlen(ap) != close_prefix_len ||
-                                   memcmp(ap, close_start,
-                                          close_prefix_len) != 0))
-                            continue;
-                        if (memcmp(an, close_local,
-                                   close_local_len) == 0) {
-                            anc = d;
-                            break;
-                        }
-                    }
-                    if (anc >= 0) {
-                        while ((int)p.depth - 1 > anc) {
-                            LeptrisElement ce =
-                                p.open_stack[p.depth - 1];
-                            /* #1749 severity: the implicit close
-                             * is the MISMATCH recovery (libxml2
-                             * reports a tag mismatch; recoverable
-                             * class) — UNCLOSED_ELEMENT stays
-                             * reserved for the still-open-at-EOF
-                             * fatal class. */
-                            leptris_diag_emit(
-                                &p.doc->parse_diags,
-                                &p.doc->parse_diag_count,
-                                &p.doc->parse_diag_cap,
-                                LEPTRIS_DIAG_MISMATCHED_TAG, NULL,
-                                "Element %s closed implicitly by </%.*s>",
-                                elem_name(ce),
-                                (int)close_local_len, close_local);
-                            if (ho_line_offsets_ok) {
-                                dp_pos_close_at(
-                                    p.doc,
-                                    p.pos_slot_stack[p.depth - 1],
-                                    (uint32_t)(p.pos - p.buf));
-                            }
-                            p.depth--;
-                            p.last_child_stack[p.depth] = NULL;
-                        }
-                        goto close_matched;
-                    }
+                    LeptrisElement ce = p.open_stack[p.depth - 1];
+                    /* #1749 severity: the implicit close is the
+                     * MISMATCH recovery (libxml2 reports a tag
+                     * mismatch; recoverable class) —
+                     * UNCLOSED_ELEMENT stays reserved for the
+                     * still-open-at-EOF fatal class. */
                     leptris_diag_emit(
                         &p.doc->parse_diags,
                         &p.doc->parse_diag_count,
                         &p.doc->parse_diag_cap,
                         LEPTRIS_DIAG_MISMATCHED_TAG, NULL,
-                        "Stray close tag </%.*s> dropped",
+                        "Element %s closed implicitly by </%.*s>",
+                        elem_name(ce),
                         (int)close_local_len, close_local);
+                    if (ho_line_offsets_ok) {
+                        dp_pos_close_at(
+                            p.doc,
+                            p.pos_slot_stack[p.depth - 1],
+                            (uint32_t)(p.pos - p.buf));
+                    }
+                    p.depth--;
+                    p.last_child_stack[p.depth] = NULL;
                     continue;  /* p.pos is already past the '>' */
                 }
             }

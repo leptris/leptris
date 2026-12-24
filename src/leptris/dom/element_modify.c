@@ -1384,6 +1384,12 @@ LeptrisStatus leptris_element_set_name(LeptrisElement elem, const char* name) {
                                        ? 0xFF : strlen(local));
     }
 
+    /* #2428: the element index buckets are keyed by name — a rename
+     * leaves the old bucket holding this element. Invalidate like the
+     * structural mutation paths do. */
+    if (sn_doc && sn_doc->element_index)
+        leptris_element_index_invalidate(sn_doc);
+
     return LEPTRIS_OK;
 }
 
