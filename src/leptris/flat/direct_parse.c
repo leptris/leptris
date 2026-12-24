@@ -2244,6 +2244,95 @@ static inline LeptrisTextNode* dp_text_create_norm(DParser* p,
     return leptris_text_create(conv, wl, p->pool, p->doc);
 }
 
+/* #2428: recover-mode text decoding — libxml2's XML_PARSE_RECOVER
+ * drops a malformed entity reference instead of keeping it literal:
+ * a bare '&', an unterminated or unknown '&name', a broken '&#'.
+ * Well-formed predefined and numeric references decode as
+ * leptris_decode_entities_view does; the attempted reference's
+ * consumed characters drop at the point libxml2's parser errors
+ * ('&#xZZ;' keeps 'ZZ;', '&#65x' keeps 'x', '&;' keeps ';'). */
+static char* dp_recover_text_decode(LeptrisMemoryPool* pool,
+                                    const char* s, size_t len) {
+    char* out = (char*)leptris_pool_alloc(pool, len + 1);
+    if (!out) return NULL;
+    size_t i = 0, o = 0;
+    while (i < len) {
+        char ch = s[i];
+        if (ch != '&') { out[o++] = ch; i++; continue; }
+        if (i + 1 < len && s[i + 1] == '#') {
+            size_t j = i + 2;
+            int hex = j < len && (s[j] == 'x' || s[j] == 'X');
+            if (hex) j++;
+            unsigned long cp = 0;
+            size_t digits = 0;
+            while (j < len) {
+                char c = s[j];
+                unsigned v;
+                if (c >= '0' && c <= '9') v = (unsigned)(c - '0');
+                else if (hex && c >= 'a' && c <= 'f')
+                    v = (unsigned)(c - 'a' + 10);
+                else if (hex && c >= 'A' && c <= 'F')
+                    v = (unsigned)(c - 'A' + 10);
+                else break;
+                cp = cp <= 0x10FFFFul ? cp * (hex ? 16ul : 10ul) + v
+                                      : 0x110000ul;
+                digits++;
+                j++;
+            }
+            if (digits > 0 && j < len && s[j] == ';') {
+                if (cp > 0 && cp <= 0x10FFFFul) {
+                    if (cp <= 0x7F) {
+                        out[o++] = (char)cp;
+                    } else if (cp <= 0x7FF) {
+                        out[o++] = (char)(0xC0 | (cp >> 6));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    } else if (cp <= 0xFFFF) {
+                        out[o++] = (char)(0xE0 | (cp >> 12));
+                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    } else {
+                        out[o++] = (char)(0xF0 | (cp >> 18));
+                        out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            if (digits > 0) { i = j; continue; }
+            /* No digits: '&#;' drops the ';' too; '&#xZZ;' keeps
+             * 'ZZ;' — the bytes after the consumed reference prefix. */
+            i = j;
+            if (i < len && s[i] == ';') i++;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < len && IS_NAME_CHAR(s[j])) j++;
+        size_t nlen = j - (i + 1);
+        if (nlen == 0) { i++; continue; }
+        if (j < len && s[j] == ';') {
+            const char* nm = s + i + 1;
+            char dec = 0;
+            if (nlen == 2 && nm[0] == 'l' && nm[1] == 't') dec = '<';
+            else if (nlen == 2 && nm[0] == 'g' && nm[1] == 't') dec = '>';
+            else if (nlen == 3 && nm[0] == 'a' && nm[1] == 'm' &&
+                     nm[2] == 'p') dec = '&';
+            else if (nlen == 4 && nm[0] == 'a' && nm[1] == 'p' &&
+                     nm[2] == 'o' && nm[3] == 's') dec = '\'';
+            else if (nlen == 4 && nm[0] == 'q' && nm[1] == 'u' &&
+                     nm[2] == 'o' && nm[3] == 't') dec = '"';
+            if (dec) out[o++] = dec;
+            i = j + 1;
+            continue;
+        }
+        /* Unterminated '&name' — dropped up to the error point. */
+        i = j;
+    }
+    out[o] = '\0';
+    return out;
+}
+
 /* Internal: parse from a writable, NUL-terminated buffer.
  * owns_buffer: 1 = document frees buf on leptris_document_free,
  *              0 = caller owns buf (in-place mode). */
@@ -3619,12 +3708,22 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 if (!collapsed) goto fail;
             }
             if (has_amp) {
-                LeptrisStringView sv = leptris_sv_from_ptr(
-                    collapsed ? collapsed : text_start, clen);
-                char* expanded = p.dtd
-                    ? leptris_decode_entities_view_with_dtd(
-                          &sv, p.dtd, pool)
-                    : leptris_decode_entities_view(&sv, pool);
+                const char* amp_src = collapsed ? collapsed : text_start;
+                char* expanded;
+                if (p.recover && !p.dtd) {
+                    /* #2428: recover-mode text drops a malformed
+                     * entity reference (a bare '&' etc.) like
+                     * libxml2 XML_PARSE_RECOVER instead of keeping
+                     * it literal. */
+                    expanded = dp_recover_text_decode(pool, amp_src, clen);
+                } else {
+                    LeptrisStringView sv =
+                        leptris_sv_from_ptr(amp_src, clen);
+                    expanded = p.dtd
+                        ? leptris_decode_entities_view_with_dtd(
+                              &sv, p.dtd, pool)
+                        : leptris_decode_entities_view(&sv, pool);
+                }
                 /* leptris#2281: a breached expansion limit fails the
                  * parse here — never the raw-text fallback (that
                  * would hand out silently unexpanded content). */
