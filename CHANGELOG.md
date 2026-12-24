@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+## [1.10.12] - 2026-12-24
+
+The fragment-recovery parity patch: `leptris_parse_fragment` recovers
+like libxml2's `xmlParseInNodeContext`, recover mode drops a stray `<`
+in text and records the content it ignores after the closed root.
+
+### Fixed
+
+- **Fragments recover like libxml2 (#2435).** `leptris_parse_fragment`
+  — the face behind leptris-ruby's `Document#fragment` and
+  `Node#add_child(String)` — parsed its wrapped source strictly, so
+  1.10.11's bare-`&` strict rejection turned
+  `add_child("<a>text & more</a>")` into a `ParseError`. libxml2's
+  `xmlParseInNodeContext` always recovers: the fragment now parses
+  with `LEPTRIS_PARSE_RECOVER` — an unclosed tag closes at EOF, a
+  mismatched close closes the innermost element, a stray close ends the
+  fragment, a bare `&` or a stray `<` in text is dropped. Pinned by the
+  libxml2-parity `ParseFragment` specs (`InvalidXmlReturnsNull` pinned
+  the strict failure and is gone).
+- **Recover mode drops a stray `<` like libxml2 (#2435).** The #1748
+  fold kept an unescaped `<` literal where libxml2 drops it
+  ("StartTag: invalid element name"): `<r>text < b</r>` recovers to
+  `text  b`, as one text node, on the generic and `KEEP_ENTITY_REFS`
+  lanes alike. Pinned by `ParseRecover.UnescapedLtDroppedLikeLibxml2`
+  and `ParseRecover.UnescapedLtDropKeepsTheEntityRefsLaneClean`.
+- **Recover mode records extra content after the root (#2435).** An
+  element, text or a close tag following the closed root is still
+  ignored (1.10.11, #2428) but no longer silently: a RECOVER-class
+  diagnostic carries libxml2's "Extra content at the end of the
+  document" (trailing whitespace, comments and PIs stay quiet). Pinned
+  by `ParseRecover.ExtraContentAfterRootIsRecordedLikeLibxml2`.
+
+
 ## [1.10.11] - 2026-12-24
 
 The recover-mode libxml2 parity patch: best-effort parses of malformed
