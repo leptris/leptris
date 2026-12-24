@@ -1019,11 +1019,12 @@ TEST(ParseDoctype, SecondDoctypeKeepsFirstModel) {
 }
 
 /* leptris#1660: XML_PARSE_RECOVER parity — structural errors keep
- * the best-effort tree instead of an empty document. Mismatched
- * close: an ancestor match closes the intermediates implicitly; a
- * true stray close is dropped. Unclosed at EOF: everything open
- * closes. Each recovery records a diagnostic; without the flag the
- * parse still fails. */
+ * the best-effort tree instead of an empty document. leptris#2428:
+ * libxml2 XML_PARSE_RECOVER semantics — on a mismatched end tag,
+ * close ONLY the innermost open element and drop the end tag, even
+ * when the close tag names an open ancestor. Unclosed at EOF:
+ * everything open closes. Each recovery records a diagnostic;
+ * without the flag the parse still fails. */
 TEST(ParseRecover, MismatchedCloseKeepsTreeAndDropsStray) {
     LeptrisStatus st = LEPTRIS_OK;
     const char xml[] = "<root><a>x</b></root>";
@@ -1038,23 +1039,20 @@ TEST(ParseRecover, MismatchedCloseKeepsTreeAndDropsStray) {
     EXPECT_STREQ(leptris_element_name(a), "a");
     ASSERT_NE(leptris_element_text(a), nullptr);
     EXPECT_STREQ(leptris_element_text(a), "x");
-    /* Two recoveries: the stray </b> drops, and <a> closes
-     * implicitly when </root> names the ancestor (libxml2 reports
-     * both as well). Both are MISMATCHED_TAG — the #1749 severity
-     * contract keeps UNCLOSED_ELEMENT for the EOF class only. */
-    EXPECT_EQ(leptris_document_parse_diag_count(doc), 2u);
+    /* One recovery: </b> mismatches the innermost <a>, which closes
+     * implicitly while </b> drops; </root> then matches. The #1749
+     * severity contract keeps UNCLOSED_ELEMENT for the EOF class
+     * only. */
+    EXPECT_EQ(leptris_document_parse_diag_count(doc), 1u);
     LeptrisDiagKind kind = (LeptrisDiagKind)-1;
     char msg[128] = {0};
     ASSERT_EQ(leptris_document_parse_diag(doc, 0, &kind, msg,
                                           sizeof(msg)), 1);
     EXPECT_EQ(kind, LEPTRIS_DIAG_MISMATCHED_TAG);
-    ASSERT_EQ(leptris_document_parse_diag(doc, 1, &kind, msg,
-                                          sizeof(msg)), 1);
-    EXPECT_EQ(kind, LEPTRIS_DIAG_MISMATCHED_TAG);
     leptris_document_free(doc);
 }
 
-TEST(ParseRecover, MismatchedCloseForAncestorClosesIntermediates) {
+TEST(ParseRecover, MismatchedCloseForAncestorClosesOnlyInnermost) {
     LeptrisStatus st = LEPTRIS_OK;
     const char xml[] = "<root><a>x</root>";
     LeptrisDocument doc = leptris_parse_string_flags(
@@ -1068,7 +1066,61 @@ TEST(ParseRecover, MismatchedCloseForAncestorClosesIntermediates) {
     EXPECT_STREQ(leptris_element_name(a), "a");
     ASSERT_NE(leptris_element_text(a), nullptr);
     EXPECT_STREQ(leptris_element_text(a), "x");
+    /* libxml2 closes only the innermost <a> at </root> and drops the
+     * end tag; the root stays open until EOF. */
+    EXPECT_EQ(leptris_document_parse_diag_count(doc), 2u);
+    LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+    char msg[128] = {0};
+    ASSERT_EQ(leptris_document_parse_diag(doc, 0, &kind, msg,
+                                          sizeof(msg)), 1);
+    EXPECT_EQ(kind, LEPTRIS_DIAG_MISMATCHED_TAG);
+    ASSERT_EQ(leptris_document_parse_diag(doc, 1, &kind, msg,
+                                          sizeof(msg)), 1);
+    EXPECT_EQ(kind, LEPTRIS_DIAG_UNCLOSED_ELEMENT);
     leptris_document_free(doc);
+}
+
+/* leptris#2428: the libxml2 recover shapes from the metanorma port
+ * (classification tag mismatch, nested ancestor mismatch). */
+TEST(ParseRecover, MismatchClosesInnermostAndKeepsFollowingSiblings) {
+    const char xml[] =
+        "<r><classification><tag>target</target><value>ABC</value>"
+        "</classification></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    char* out = leptris_document_serialize(doc, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(std::strstr(out, "<tag>target</tag><value>ABC</value>"),
+              nullptr) << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+
+    const char nested[] = "<r><a><b>x</r>";
+    LeptrisDocument d2 = leptris_parse_string_flags(
+        nested, strlen(nested), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(d2, nullptr) << "status " << (int)st;
+    char* out2 = leptris_document_serialize(d2, NULL);
+    ASSERT_NE(out2, nullptr);
+    EXPECT_NE(std::strstr(out2, "<r><a><b>x</b></a></r>"), nullptr)
+        << out2;
+    leptris_free_string(out2);
+    leptris_document_free(d2);
+
+    /* libxml2 XML_PARSE_RECOVER: once a mismatched close has closed
+     * the root, the remaining content is ignored and the root
+     * commits (leptris#2428). */
+    const char extra[] = "<r><a>x</a></b><c>y</c></r>";
+    LeptrisDocument d3 = leptris_parse_string_flags(
+        extra, strlen(extra), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(d3, nullptr) << "status " << (int)st;
+    char* out3 = leptris_document_serialize(d3, NULL);
+    ASSERT_NE(out3, nullptr);
+    EXPECT_NE(std::strstr(out3, "<r><a>x</a></r>"), nullptr) << out3;
+    EXPECT_EQ(std::strstr(out3, "<c>"), nullptr) << out3;
+    leptris_free_string(out3);
+    leptris_document_free(d3);
 }
 
 TEST(ParseRecover, UnclosedAtEofClosesEverything) {
