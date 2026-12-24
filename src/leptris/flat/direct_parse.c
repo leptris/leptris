@@ -2229,17 +2229,46 @@ static char* dp_eol_collapse(LeptrisMemoryPool* pool, const char* s,
     return conv;
 }
 
+/* #2428 parity: the recover-mode text copy. Besides the §2.11 CR
+ * collapse it drops the NUL bytes the unescaped-'<' fold planted in
+ * the run (libxml2 "StartTag: invalid element name" drops the byte);
+ * #x0 is never an XML Char, so a NUL inside a run is only ever a
+ * planted drop. Same contract as dp_eol_collapse. */
+static char* dp_text_normalize_copy(LeptrisMemoryPool* pool, const char* s,
+                                    size_t len, size_t* out_len) {
+    char* conv = (char*)leptris_pool_alloc(pool, len + 1);
+    if (!conv) return NULL;
+    size_t wl = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '\0') continue;
+        if (ch == '\r') {
+            conv[wl++] = '\n';
+            if (i + 1 < len && s[i + 1] == '\n') i++;
+        } else {
+            conv[wl++] = ch;
+        }
+    }
+    conv[wl] = '\0';
+    *out_len = wl;
+    return conv;
+}
+
 /* §2.11 (#326) text mint for the keep-entity-refs segment paths:
  * zero-copy when the segment is CR-free, else a pool-owned
  * collapsed copy (leptris_text_create — ownership differs from the
  * borrowed carve; callers only stamp line/frozen + wire, both
- * ownership-agnostic). */
+ * ownership-agnostic). A segment carrying a planted drop NUL
+ * (recover mode only) takes the copy too. */
 static inline LeptrisTextNode* dp_text_create_norm(DParser* p,
                                                    const char* s,
                                                    size_t len) {
-    if (memchr(s, '\r', len) == NULL) return dp_text_create(p, s, len);
+    int dropped = p->recover && memchr(s, '\0', len) != NULL;
+    if (!dropped && memchr(s, '\r', len) == NULL)
+        return dp_text_create(p, s, len);
     size_t wl;
-    char* conv = dp_eol_collapse(p->pool, s, len, &wl);
+    char* conv = dropped ? dp_text_normalize_copy(p->pool, s, len, &wl)
+                         : dp_eol_collapse(p->pool, s, len, &wl);
     if (!conv) return NULL;
     return leptris_text_create(conv, wl, p->pool, p->doc);
 }
@@ -3603,10 +3632,14 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             /* leptris#1748: a '<' that opens no markup construct
              * ('!', '?', '/', name-start) is unescaped text. Strict
              * keeps failing at it; RECOVER records a diagnostic and
-             * folds the byte into the text run (libxml2
-             * XML_PARSE_RECOVER semantics) — previously this class
-             * aborted to the empty-document fallback with NO tree
-             * and NO diagnostic (the silent corruption canon hit). */
+             * keeps the run going — previously this class aborted to
+             * the empty-document fallback with NO tree and NO
+             * diagnostic (the silent corruption canon hit). The byte
+             * itself is DROPPED like libxml2 XML_PARSE_RECOVER
+             * ("StartTag: invalid element name" — `a < b` recovers
+             * to `a  b`); it is NUL'd here and the run is minted
+             * from a normalized copy below (#2428 parity wave). */
+            int lt_drops = 0;
             while (lt && lt + 1 < p.end && ho_recover) {
                 char nx = lt[1];
                 if (nx == '!' || nx == '?' || nx == '/' ||
@@ -3617,6 +3650,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     &p.doc->parse_diag_cap,
                     LEPTRIS_DIAG_UNESCAPED_LT, NULL,
                     "Unescaped < not allowed in a text node");
+                dp_nul(&p, lt);
+                lt_drops++;
                 const char* nq = lt + 1;
                 int saw_amp2 = 0, saw_cr2 = 0;
                 ptrdiff_t n_off = leptris_text_scan_run(
@@ -3659,9 +3694,19 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * named references become ENTITY_REF nodes. A '&' that
              * is not a well-formed reference stays literal text. */
             if (ho_keep_entity_refs && has_amp) {
-                const char* seg = text_start;
-                const char* tq = text_start;
-                const char* t_end = text_start + tlen;
+                /* #2428: a run with planted drop NULs is normalized
+                 * FIRST — the segment walk slices raw bytes and the
+                 * zero-copy carve must never see them. */
+                const char* run = text_start;
+                size_t run_len = tlen;
+                if (lt_drops) {
+                    run = dp_text_normalize_copy(pool, text_start, tlen,
+                                                 &run_len);
+                    if (!run) goto fail;
+                }
+                const char* seg = run;
+                const char* tq = run;
+                const char* t_end = run + run_len;
                 while (tq < t_end) {
                     if (*tq != '&') { tq++; continue; }
                     const char* nm = tq + 1;
@@ -3756,8 +3801,12 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * fallback stays borrowed). */
             char* collapsed = NULL;
             size_t clen = tlen;
-            if (has_cr) {
-                collapsed = dp_eol_collapse(pool, text_start, tlen, &clen);
+            if (lt_drops || has_cr) {
+                /* lt_drops: the planted NULs leave the run here (the
+                 * libxml2 drop); has_cr: the §2.11 collapse. */
+                collapsed = lt_drops
+                    ? dp_text_normalize_copy(pool, text_start, tlen, &clen)
+                    : dp_eol_collapse(pool, text_start, tlen, &clen);
                 if (!collapsed) goto fail;
             }
             if (has_amp) {

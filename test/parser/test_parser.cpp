@@ -1141,11 +1141,13 @@ TEST(ParseRecover, UnclosedAtEofClosesEverything) {
 }
 
 /* leptris#1748: a bare '<' followed by a non-markup character
- * ('< b') is unescaped text. RECOVER folds the byte into the text
- * run (libxml2 XML_PARSE_RECOVER semantics) and records a
+ * ('< b') is unescaped text. RECOVER keeps the tree and records a
  * diagnostic; the script-with-comparison shape previously aborted
  * to the empty-document fallback SILENTLY — no tree, no diagnostic
- * — which blinded every consumer keyed on the record. */
+ * — which blinded every consumer keyed on the record. The byte
+ * itself is dropped (libxml2 2.13 XML_PARSE_RECOVER:
+ * "StartTag: invalid element name" — `if (a < b)` recovers to
+ * `if (a  b)`; #2428 parity wave). */
 TEST(ParseRecover, BareLtInTextKeepsTreeAndRecords) {
     LeptrisStatus st = LEPTRIS_OK;
     const char xml[] =
@@ -1159,11 +1161,13 @@ TEST(ParseRecover, BareLtInTextKeepsTreeAndRecords) {
     LeptrisElement script = leptris_element_first_child_any(root);
     ASSERT_NE(script, nullptr);
     EXPECT_STREQ(leptris_element_name(script), "script");
-    /* The unescaped byte rides the text verbatim (libxml2 keeps the
-     * run as one node; ours may split — content is the contract). */
+    /* Dropped like libxml2, as ONE text node (content is the
+     * contract; the node count matches libxml2 here too). */
     const char* text = leptris_element_text(script);
     ASSERT_NE(text, nullptr);
-    EXPECT_STREQ(text, "if (a < b) { c(); }");
+    EXPECT_STREQ(text, "if (a  b) { c(); }");
+    EXPECT_EQ(leptris_node_children(leptris_element_as_node(script),
+                                    nullptr, 0), 1u);
     EXPECT_EQ(leptris_document_parse_diag_count(doc), 1u);
     LeptrisDiagKind kind = (LeptrisDiagKind)-1;
     char msg[128] = {0};
