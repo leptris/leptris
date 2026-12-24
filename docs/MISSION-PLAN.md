@@ -11,10 +11,10 @@ the verdict. Every number below is **last-known (date)** — this file is
 the single source of truth for measured numbers (issue #2049) and was
 re-baselined **2026-12-18 at v1.10.2** (deep audit; supersedes the
 2026-10-21 baseline); v1.10.3 refresh 2026-12-19 (#2375 and
-leptris-py#424 closed). The line has since advanced to **v1.10.11**
+leptris-py#424 closed). The line has since advanced to **v1.10.12**
 (2026-12-24) — the measurements below are the 2026-12-18/19 records;
-the v1.10.8, v1.10.10 and v1.10.11 rides and manifests are recorded
-in the scoreboard.
+the v1.10.8, v1.10.10, v1.10.11 and v1.10.12 rides and manifests are
+recorded in the scoreboard.
 
 ---
 
@@ -141,7 +141,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.11** (patch trains only: standing rule — never a new
+  line is **v1.10.12** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
@@ -171,7 +171,9 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | Build manifest | `v1.10.10/build-manifest.json` | 2026-12-23 | **attached** — live binding pins recorded |
 | Rides v1.10.11 | rubygems / PyPI / npm / crates | 2026-12-24 | **1.10.11.0 / 1.10.11.0 / 0.1.120 / 1.10.11** (registry-verified) |
 | Build manifest | `v1.10.11/build-manifest.json` | 2026-12-24 | **attached** — live binding pins recorded |
-| Issues | all repos | 2026-12-19 | 0 open — #2375–#2378, leptris-py#424, leptris-ruby#722, #2376, #2377 all closed |
+| Rides v1.10.12 | rubygems / PyPI / npm / crates | 2026-12-24 | **1.10.12.0 / 1.10.12.0 / 0.1.121 / 1.10.12** (registry-verified) |
+| Build manifest | `v1.10.12/build-manifest.json` | 2026-12-24 | **attached** — live binding pins recorded |
+| Issues | all repos | 2026-12-24 | every user-reported issue closed; the 1.10.12 wave filed two engine parity follow-ups of its own: #2439 (iconv-ON strict lane stamps an undeclared `encoding="UTF-8"`), #2440 (two still-rootless recover shapes) |
 
 ---
 
