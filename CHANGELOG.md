@@ -1,5 +1,40 @@
 ## [Unreleased]
 
+## [1.10.11] - 2026-12-24
+
+The recover-mode libxml2 parity patch: best-effort parses of malformed
+documents now match libxml2's XML_PARSE_RECOVER semantics, element
+renames invalidate the document index, and malformed entity references
+follow libxml2 in both recover and strict modes.
+
+### Fixed
+
+- **Recover-mode mismatched end tags follow libxml2 (#2428, #2430).**
+  On a mismatched end tag, XML_PARSE_RECOVER closes ONLY the innermost
+  open element and drops the end tag — even when the close tag names
+  an open ancestor; the ancestor stays open. Once a mismatch has
+  closed the root, remaining content is ignored and the root commits
+  (libxml2 "Extra content at the end of the document") instead of
+  aborting the parse to an empty document. Pinned by
+  `ParseRecover.MismatchClosesInnermostAndKeepsFollowingSiblings` and
+  the updated `MismatchedCloseKeepsTreeAndDropsStray` /
+  `MismatchedCloseForAncestorClosesOnlyInnermost` expectations.
+- **Element rename invalidates the per-document element index
+  (#2428, #2430).** `leptris_element_set_name` now invalidates the
+  name-keyed index (built on the 8th axis query) like the structural
+  mutation paths do; a rename previously left `//old-name` returning
+  the renamed nodes and `//new-name` returning none. Pinned by
+  `ElementIndex.RenameInvalidatesCachedIndex`.
+- **Malformed entity references in text follow libxml2 (#2428,
+  #2430).** Recover mode drops a bare `&`, an unterminated or unknown
+  `&name`, and a broken `&#...` at libxml2's error point
+  (`<r>a & b</r>` recovers to `a  b`; `&#xZZ;` keeps `ZZ;`; `&#65x`
+  keeps `x`; `&;` keeps `;`). Strict mode rejects the same malformed
+  syntax; unknown but well-formed references stay literal. Pinned by
+  `test/parser/test_recover_amp.cpp`.
+
+
+
 ## [1.10.10] - 2026-12-23
 
 The thread-local overflow-table crash patch: a document parsed or
