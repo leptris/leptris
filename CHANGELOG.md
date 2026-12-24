@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.11] - 2026-12-24
+
+### Fixed
+
+- recover-mode libxml2 parity (#2428) — all three items (#2430) (parse)
+
+
+
 ## [1.10.10] - 2026-12-23
 
 The thread-local overflow-table crash patch: a document parsed or
