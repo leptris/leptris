@@ -1750,9 +1750,75 @@ static double cur_pri_of(const XsltTemplate* t) {
 
 /* #866: a template reachable through several name keys must be
  * considered once per dispatch — stamp it with the select call's
- * generation instead of keeping a seen-list. */
-static LEPTRIS_THREAD_LOCAL unsigned xslt_dispatch_gen;
-#define XSLT_DISPATCH_NEXT_GEN() (++xslt_dispatch_gen)
+ * generation instead of keeping a seen-list.
+ *
+ * The generation is PROCESS-WIDE and atomic. It was __thread, on the
+ * assumption that one OS thread runs a stylesheet's transforms in
+ * sequence. Ruby Ractors break that: a worker's calls land on pooled
+ * OS threads, a fresh thread's counter restarts at 1, and a template
+ * still stamped 1 by an earlier call was skipped as already seen —
+ * the root template silently never matched and the transform
+ * answered with built-in-rule text only (leptris-ruby#757 wave 2).
+ * A global counter never repeats, so a stamp can only equal the
+ * generation of the dispatch that wrote it; relaxed ordering
+ * suffices because the stamp is a filter, never a publication. */
+static unsigned long long g_xslt_dispatch_gen;
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#if defined(_M_X64) || defined(_M_ARM) || defined(_M_ARM64)
+static unsigned long long xslt_dispatch_next_gen(void) {
+    return (unsigned long long)_InterlockedIncrement64(
+        (__int64*)&g_xslt_dispatch_gen);
+}
+static void xslt_stamp_store(XsltTemplate* t, unsigned long long v) {
+    _InterlockedExchange64((__int64*)&t->dispatch_stamp, (__int64)v);
+}
+#else
+/* Win32: no _InterlockedIncrement64 intrinsic on x86 (LNK2001);
+ * cmpxchg8b covers the add and the store (the root_doc_map
+ * generation pattern). */
+static unsigned long long xslt_dispatch_next_gen(void) {
+    unsigned long long cur = (unsigned long long)
+        _InterlockedCompareExchange64((__int64*)&g_xslt_dispatch_gen, 0, 0);
+    for (;;) {
+        unsigned long long want = cur + 1;
+        unsigned long long prev = (unsigned long long)
+            _InterlockedCompareExchange64((__int64*)&g_xslt_dispatch_gen,
+                                          (__int64)want, (__int64)cur);
+        if (prev == cur) return want;
+        cur = prev;
+    }
+}
+static void xslt_stamp_store(XsltTemplate* t, unsigned long long v) {
+    unsigned long long cur = (unsigned long long)_InterlockedCompareExchange64(
+        (__int64*)&t->dispatch_stamp, 0, 0);
+    for (;;) {
+        unsigned long long prev = (unsigned long long)
+            _InterlockedCompareExchange64((__int64*)&t->dispatch_stamp,
+                                          (__int64)v, (__int64)cur);
+        if (prev == cur) return;
+        cur = prev;
+    }
+}
+#endif
+static unsigned long long xslt_stamp_load(XsltTemplate* t) {
+    return (unsigned long long)_InterlockedCompareExchange64(
+        (__int64*)&t->dispatch_stamp, 0, 0);
+}
+#else
+static unsigned long long xslt_dispatch_next_gen(void) {
+    return __atomic_add_fetch(&g_xslt_dispatch_gen, 1, __ATOMIC_RELAXED);
+}
+static unsigned long long xslt_stamp_load(XsltTemplate* t) {
+    return __atomic_load_n(&t->dispatch_stamp, __ATOMIC_RELAXED);
+}
+static void xslt_stamp_store(XsltTemplate* t, unsigned long long v) {
+    __atomic_store_n(&t->dispatch_stamp, v, __ATOMIC_RELAXED);
+}
+#endif
+
+#define XSLT_DISPATCH_NEXT_GEN() (xslt_dispatch_next_gen())
 
 static const XsltTemplate* xslt_select_next_match(
         const XsltExec* ex, LeptrisElement node, const char* mode) {
@@ -1774,7 +1840,7 @@ static const XsltTemplate* xslt_select_next_match(
     }
     size_t nattrs = node_is_elem
         ? leptris_element_attribute_count(node) : 0;
-    const unsigned gen = XSLT_DISPATCH_NEXT_GEN();
+    const unsigned long long gen = XSLT_DISPATCH_NEXT_GEN();
     for (int part = 0; part < 2 + (int)nattrs; part++) {
     XsltTemplate* const* cand = NULL;
     size_t ncand = 0;
@@ -1807,8 +1873,8 @@ static const XsltTemplate* xslt_select_next_match(
     }
     for (size_t bi = 0; bi < ncand; bi++) {
         XsltTemplate* t = cand[bi];
-        if (t->dispatch_stamp == gen) continue;
-        t->dispatch_stamp = gen;
+        if (xslt_stamp_load(t) == gen) continue;
+        xslt_stamp_store(t, gen);
         size_t order = t->order;
         if (t == cur) continue;
         /* ONE pass over the alternatives (see xslt_select_template). */
@@ -3210,7 +3276,7 @@ static const XsltTemplate* xslt_select_template(
     }
     size_t nattrs = node_is_elem
         ? leptris_element_attribute_count(node) : 0;
-    const unsigned gen = XSLT_DISPATCH_NEXT_GEN();
+    const unsigned long long gen = XSLT_DISPATCH_NEXT_GEN();
     for (int part = 0; part < 2 + (int)nattrs; part++) {
     XsltTemplate* const* cand = NULL;
     size_t ncand = 0;
@@ -3243,8 +3309,8 @@ static const XsltTemplate* xslt_select_template(
     }
     for (size_t bi = 0; bi < ncand; bi++) {
         XsltTemplate* t = cand[bi];
-        if (t->dispatch_stamp == gen) continue;
-        t->dispatch_stamp = gen;
+        if (xslt_stamp_load(t) == gen) continue;
+        xslt_stamp_store(t, gen);
         size_t order = t->order;
         if (t->import_rank < min_rank) continue;
         /* ONE pass over the alternatives: each is matched exactly

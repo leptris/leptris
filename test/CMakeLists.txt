@@ -493,6 +493,11 @@ target_link_libraries(test_compact_overflow_cross_thread PRIVATE Threads::Thread
 # Ractor workers (XSLT transforms + compiled evals, concurrent evictions).
 leptris_add_test(test_xpath_cache_threads concurrency/test_xpath_cache_threads.cpp)
 target_link_libraries(test_xpath_cache_threads PRIVATE Threads::Threads)
+# leptris-ruby#757 wave 2: the template-dispatch dedupe generation is
+# process-wide (a __thread counter skipped a still-valid template on a
+# fresh OS thread — Ractor workers land on pooled threads).
+leptris_add_test(test_xslt_dispatch_stamp concurrency/test_xslt_dispatch_stamp.cpp)
+target_link_libraries(test_xslt_dispatch_stamp PRIVATE Threads::Threads)
 
 
 # FlatDoc + lazy-promote tests removed — direct_parse is the sole
