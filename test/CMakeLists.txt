@@ -489,6 +489,10 @@ target_link_libraries(test_root_doc_cross_thread PRIVATE Threads::Threads)
 # leptris#2422: the compact overflow table is process-wide (was thread-local).
 leptris_add_test(test_compact_overflow_cross_thread concurrency/test_compact_overflow_cross_thread.cpp)
 target_link_libraries(test_compact_overflow_cross_thread PRIVATE Threads::Threads)
+# leptris-ruby#757: the XPath AST/bytecode cache under parallel
+# Ractor workers (XSLT transforms + compiled evals, concurrent evictions).
+leptris_add_test(test_xpath_cache_threads concurrency/test_xpath_cache_threads.cpp)
+target_link_libraries(test_xpath_cache_threads PRIVATE Threads::Threads)
 
 
 # FlatDoc + lazy-promote tests removed — direct_parse is the sole

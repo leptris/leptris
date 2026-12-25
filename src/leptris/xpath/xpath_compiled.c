@@ -76,6 +76,7 @@ static struct leptris_xpath_result* compiled_eval_bc_pinned(
     int hit = xpath_ast_cache_get(compiled->expr, compiled->expr_len,
                                   &ce);
     LeptrisXPathBytecode* bc = hit ? ce.bc : NULL;
+    int fresh_bc = 0;
     if (hit && !bc) {
         /* Finding 6, the last edge: compile from THE SLOT'S graph
          * (ce.ast), never from compiled->ast. Same expression text
@@ -90,21 +91,25 @@ static struct leptris_xpath_result* compiled_eval_bc_pinned(
          * freed that graph under them (the nightly's UAF at
          * evaluate_function_call_impl). */
         bc = leptris_xpath_compile_ast(ce.ast);
-        if (bc) {
-            xpath_ast_cache_store_bc(compiled->expr,
-                                     compiled->expr_len, bc);
-            /* #1079: a twin compile may have won the slot and store
-             * freed OUR bytecode as the loser — re-read the canonical
-             * cached bytecode for the run (the entry is pinned, so it
-             * cannot be evicted here). */
-            LeptrisXPathBytecode* canonical = xpath_ast_cache_get_bc(
-                compiled->expr, compiled->expr_len);
-            if (canonical) bc = canonical;
-        }
+        fresh_bc = (bc != NULL);
     }
     if (bc) {
+        /* leptris-ruby#757: run BEFORE storing (the string path's
+         * order). The old store → re-read canonical → run sequence
+         * ran a freed pointer when a concurrent insert evicted the
+         * pinned entry to the graveyard inside the compile window:
+         * store_bc did not look there, freed our bytecode as an
+         * orphan, and get_bc answered NULL. store_bc now also caches
+         * on graveyard entries (cache_store_bc_locked). */
         result = leptris_xpath_vm_run_bc(bc, xpath_ctx);
         if (!result) xpath_ctx->error_msg[0] = '\0';
+        if (fresh_bc) {
+            /* store_bc takes ownership: a twin's winner frees ours
+             * as the loser, an entry-less cache frees it as an
+             * orphan — both only after the run above. */
+            xpath_ast_cache_store_bc(compiled->expr,
+                                     compiled->expr_len, bc);
+        }
     }
     if (hit) xpath_ast_cache_release(ce.ast);
     return result;
