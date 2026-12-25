@@ -1,4 +1,4 @@
-leptris (1.10.12-1) UNRELEASED; urgency=medium
+leptris (1.10.13-1) UNRELEASED; urgency=medium
 
   * PLACEHOLDER ENTRY — regenerate from the release tag before building:
     `dch -v <X.Y.Z>-1 "New upstream release vX.Y.Z"` (or edit by hand).
