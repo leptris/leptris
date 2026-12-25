@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.14] - 2026-12-25
+
+### Fixed
+
+- the template-dispatch generation is process-wide (#2451) (xslt)
+
+
+
 ## [1.10.13] - 2026-12-25
 
 The Ractor-safety patch: the XPath AST/bytecode cache is correct under
