@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.13] - 2026-12-25
+
+### Fixed
+
+- the AST cache is mutex-guarded on every path; compiled evals run before storing (leptris-ruby#757) (#2442) (xpath)
+- an iconv build records only a declared encoding (#2439) (#2443) (parse)
+- recover commits a root for a truncated start tag and drops a valueless attribute (#2440) (#2444) (parse)
+
+
+
 ## [1.10.12] - 2026-12-24
 
 The fragment-recovery parity patch: `leptris_parse_fragment` recovers
