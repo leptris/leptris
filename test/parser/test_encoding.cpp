@@ -708,3 +708,59 @@ TEST(EncodingUtf8Strict, X86MultibyteBisection) {
     EXPECT_NE(dr, nullptr) << "parse mixed (default lane): " << leptris_status_string(st);
     if (dr) leptris_document_free(dr);
 }
+
+/* #2439: libxml2 records only a DECLARED encoding on the document
+ * (Nokogiri: `doc.encoding` is nil for a declaration without one, for
+ * a UTF-8 BOM, and for UTF-16 BOM input). The detector's guess is
+ * conversion input, not document metadata — yet the iconv build's
+ * strict lane stamped it (`encoding="UTF-8"` on plain UTF-8 input,
+ * "UTF-16LE" on a BOM), so the two public lanes disagreed and the
+ * serializer emitted an encoding attribute the document never had.
+ * Meaningful on iconv builds (the CI iconv leg); the iconv-less build
+ * never detected anything to stamp. */
+TEST(EncodingEdgeCases, DetectedEncodingIsNotTheDocumentEncoding) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char* undeclared[] = {
+        "<?xml version='1.0'?>\n<r/>",   /* declaration, no encoding */
+        "<r a='1'/>",                     /* no declaration */
+        "\xEF\xBB\xBF<r/>",               /* UTF-8 BOM */
+    };
+    for (const char* xml : undeclared) {
+        LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(doc, nullptr) << xml;
+        EXPECT_EQ(leptris_document_encoding(doc), nullptr) << xml;
+        char* out = leptris_document_serialize(doc, NULL);
+        ASSERT_NE(out, nullptr);
+        EXPECT_EQ(std::strstr(out, "encoding="), nullptr) << out;
+        leptris_free_string(out);
+        leptris_document_free(doc);
+    }
+    /* UTF-16 BOM input without a declaration: converted, still
+     * undeclared. */
+    LeptrisDocument doc = leptris_parse_string(
+        (const char*)kUtf16LeBomSimple.data(), kUtf16LeBomSimple.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(leptris_document_encoding(doc), nullptr);
+    leptris_document_free(doc);
+
+    /* The recover lane agrees, and a DECLARED encoding still reads
+     * back on both lanes. */
+    const char* declared[] = {
+        "<?xml version='1.0' encoding='UTF-8'?><r/>",
+        "<?xml version='1.0' encoding='ISO-8859-1'?><r/>",
+    };
+    for (const char* xml : declared) {
+        LeptrisDocument strict = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(strict, nullptr) << xml;
+        const char* declared_encoding = leptris_document_encoding(strict);
+        ASSERT_NE(declared_encoding, nullptr) << xml;
+        LeptrisDocument recovered = leptris_parse_string_flags(
+            xml, std::strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(recovered, nullptr) << xml;
+        ASSERT_NE(leptris_document_encoding(recovered), nullptr) << xml;
+        EXPECT_STREQ(leptris_document_encoding(recovered), declared_encoding)
+            << xml;
+        leptris_document_free(recovered);
+        leptris_document_free(strict);
+    }
+}
