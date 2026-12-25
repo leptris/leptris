@@ -2,12 +2,52 @@
 
 ## [1.10.13] - 2026-12-25
 
+The Ractor-safety patch: the XPath AST/bytecode cache is correct under
+parallel Ruby Ractor workers, an iconv build records only a declared
+encoding, and recover mode commits a root for the two libxml2 shapes
+that still went rootless.
+
 ### Fixed
 
-- the AST cache is mutex-guarded on every path; compiled evals run before storing (leptris-ruby#757) (#2442) (xpath)
-- an iconv build records only a declared encoding (#2439) (#2443) (parse)
-- recover commits a root for a truncated start tag and drops a valueless attribute (#2440) (#2444) (parse)
-
+- **The XPath AST cache under parallel Ractor workers (leptris-ruby#757,
+  #2442).** A worker Ractor segfaulted inside
+  `leptris_xpath_compiled_eval` during a metanorma GB corpus compile
+  (XSLT in every worker, relaton document order on compiled XPath).
+  ThreadSanitizer on three parallel transforms named the races, all in
+  the process-wide AST/bytecode cache: an XSLT transform claimed the
+  cache for its thread and skipped the mutex (sound with one transform
+  thread, a data race with parallel workers) — owner mode is gone and
+  every access locks; the compiled-eval path stored its fresh bytecode
+  before running it, and a concurrent eviction to the graveyard freed
+  it under the VM frame — it now runs before storing, and `store_bc`
+  caches on graveyard entries too. The XSLT dispatch-table fill
+  (`register_ops`) is mutex-guarded behind an acquire/release ready
+  gate, and `leptris_element_attribute`'s debug memo is thread-local.
+  Pinned by `test/concurrency/test_xpath_cache_threads.cpp` (TSan
+  reported the races before, nothing after).
+- **An iconv build records only a declared encoding (#2439, #2443).**
+  The strict lane stamped the DETECTED encoding on the document
+  (`UTF-8` for undeclared input, `UTF-16LE` for a BOM) while the flags
+  lane stamped nothing, so the two public lanes disagreed and the
+  serializer emitted an encoding attribute the document never had;
+  libxml2 records only a declared encoding. The iconv lane now restores
+  a declared name (auto_convert rewrites the converted declaration) and
+  stamps nothing else; the UTF-16 branches never stamp. Pinned by
+  `EncodingEdgeCases.DetectedEncodingIsNotTheDocumentEncoding`, carried
+  by a new iconv-ON leg in the test workflow.
+- **Recover commits a root for a truncated start tag and drops a
+  valueless attribute (#2440, #2444).** `<broken`, `<r><a`, `<br/` and
+  `<r a=` still create their element under XML_PARSE_RECOVER with
+  libxml2's "Couldn't find end of Start Tag %s" (fatal, recovered); an
+  attribute without a value (`<r a><b/></r>`) is dropped with
+  "Specification mandates value for attribute %s" while the element and
+  its content stay. Both used to fall to the #547 empty document with no
+  diagnostic; strict keeps failing on every one. Pinned by
+  `ParseRecover.TruncatedStartTagStillCommitsTheElement` and
+  `ParseRecover.AttributeWithoutValueIsDroppedLikeLibxml2`.
+- Test-only (#2445): the XSLT positional-predicate scaling gate gets
+  headroom (8 → 12 per 4x width) over shared runners that charge 8.0x–
+  8.2x with the algorithm unchanged.
 
 
 ## [1.10.12] - 2026-12-24
