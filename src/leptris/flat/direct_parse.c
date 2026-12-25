@@ -2310,15 +2310,28 @@ static inline LeptrisTextNode* dp_text_create_norm(DParser* p,
     return leptris_text_create(conv, wl, p->pool, p->doc);
 }
 
+/* #759: one MALFORMED_ENTITY_REF record per dropped reference.
+ * libxml2's XML_PARSE_RECOVER drops the same characters AND records
+ * its FATAL xmlParseEntityRef / CharRef / "Entity 'x' not defined"
+ * message; the drop was parity, the silence was not. */
+#define DP_NOTE_ENTITY_REF(p, ...) do {                                       \
+    leptris_diag_emit(&(p)->doc->parse_diags,                                 \
+                      &(p)->doc->parse_diag_count,                            \
+                      &(p)->doc->parse_diag_cap,                              \
+                      LEPTRIS_DIAG_MALFORMED_ENTITY_REF, NULL,                \
+                      __VA_ARGS__);                                           \
+} while (0)
+
 /* #2428: recover-mode text decoding — libxml2's XML_PARSE_RECOVER
  * drops a malformed entity reference instead of keeping it literal:
  * a bare '&', an unterminated or unknown '&name', a broken '&#'.
  * Well-formed predefined and numeric references decode as
  * leptris_decode_entities_view does; the attempted reference's
  * consumed characters drop at the point libxml2's parser errors
- * ('&#xZZ;' keeps 'ZZ;', '&#65x' keeps 'x', '&;' keeps ';'). */
-static char* dp_recover_text_decode(LeptrisMemoryPool* pool,
-                                    const char* s, size_t len) {
+ * ('&#xZZ;' keeps 'ZZ;', '&#65x' keeps 'x', '&;' keeps ';').
+ * #759: each dropped reference records libxml2's FATAL message. */
+static char* dp_recover_text_decode(DParser* p, const char* s, size_t len) {
+    LeptrisMemoryPool* pool = p->pool;
     char* out = (char*)leptris_pool_alloc(pool, len + 1);
     if (!out) return NULL;
     size_t i = 0, o = 0;
@@ -2362,11 +2375,37 @@ static char* dp_recover_text_decode(LeptrisMemoryPool* pool,
                         out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
                         out[o++] = (char)(0x80 | (cp & 0x3F));
                     }
+                } else if (cp > 0x10FFFFul) {
+                    /* libxml2 recovers an out-of-bounds char ref with
+                     * U+FFFD. */
+                    DP_NOTE_ENTITY_REF(
+                        p, "xmlParseCharRef: character reference out "
+                           "of bounds");
+                    out[o++] = (char)0xEF;
+                    out[o++] = (char)0xBF;
+                    out[o++] = (char)0xBD;
+                } else {
+                    DP_NOTE_ENTITY_REF(
+                        p, "xmlParseCharRef: invalid xmlChar value 0");
                 }
                 i = j + 1;
                 continue;
             }
-            if (digits > 0) { i = j; continue; }
+            if (digits > 0) {
+                DP_NOTE_ENTITY_REF(p, "CharRef: invalid %s value",
+                                   hex ? "hexadecimal" : "decimal");
+                i = j;
+                continue;
+            }
+            if (j < len && s[j] == ';') {
+                DP_NOTE_ENTITY_REF(p,
+                                   "xmlParseCharRef: invalid xmlChar "
+                                   "value 0");
+                i = j + 1;
+                continue;
+            }
+            DP_NOTE_ENTITY_REF(p, "CharRef: invalid %s value",
+                               hex ? "hexadecimal" : "decimal");
             /* No digits: '&#;' drops the ';' too; '&#xZZ;' keeps
              * 'ZZ;' — the bytes after the consumed reference prefix. */
             i = j;
@@ -2376,7 +2415,11 @@ static char* dp_recover_text_decode(LeptrisMemoryPool* pool,
         size_t j = i + 1;
         while (j < len && IS_NAME_CHAR(s[j])) j++;
         size_t nlen = j - (i + 1);
-        if (nlen == 0) { i++; continue; }
+        if (nlen == 0) {
+            DP_NOTE_ENTITY_REF(p, "xmlParseEntityRef: no name");
+            i++;
+            continue;
+        }
         if (j < len && s[j] == ';') {
             const char* nm = s + i + 1;
             char dec = 0;
@@ -2388,11 +2431,17 @@ static char* dp_recover_text_decode(LeptrisMemoryPool* pool,
                      nm[2] == 'o' && nm[3] == 's') dec = '\'';
             else if (nlen == 4 && nm[0] == 'q' && nm[1] == 'u' &&
                      nm[2] == 'o' && nm[3] == 't') dec = '"';
-            if (dec) out[o++] = dec;
+            if (dec) {
+                out[o++] = dec;
+            } else {
+                DP_NOTE_ENTITY_REF(p, "Entity '%.*s' not defined",
+                                   (int)nlen, nm);
+            }
             i = j + 1;
             continue;
         }
         /* Unterminated '&name' — dropped up to the error point. */
+        DP_NOTE_ENTITY_REF(p, "EntityRef: expecting ';'");
         i = j;
     }
     out[o] = '\0';
@@ -3865,8 +3914,9 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     /* #2428: recover-mode text drops a malformed
                      * entity reference (a bare '&' etc.) like
                      * libxml2 XML_PARSE_RECOVER instead of keeping
-                     * it literal. */
-                    expanded = dp_recover_text_decode(pool, amp_src, clen);
+                     * it literal; #759: and records libxml2's FATAL
+                     * diagnostic for each drop. */
+                    expanded = dp_recover_text_decode(&p, amp_src, clen);
                 } else {
                     LeptrisStringView sv =
                         leptris_sv_from_ptr(amp_src, clen);
