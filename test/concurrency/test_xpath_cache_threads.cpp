@@ -102,6 +102,11 @@ TEST(XPathCacheThreads, XsltTransformsAndCompiledEvalsShareTheCache) {
             for (LeptrisXPathCompiled c : exprs)
                 leptris_xpath_compiled_free(c);
             if (x) leptris_xslt_free(x);
+            /* The per-thread XPath free lists and the synthetic-node
+             * park ring have no portable TLS destructor: a worker
+             * releases them before exiting (the README threading
+             * contract; test_concurrency.cpp does the same). */
+            leptris_thread_cleanup();
         });
     }
     for (std::thread& th : pool) th.join();
@@ -139,6 +144,7 @@ TEST(XPathCacheThreads, CompiledEvalsSurviveConcurrentEvictions) {
             }
             for (LeptrisXPathCompiled c : exprs)
                 leptris_xpath_compiled_free(c);
+            leptris_thread_cleanup();   /* per-thread XPath caches */
         });
     }
     for (std::thread& th : pool) th.join();
