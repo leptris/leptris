@@ -11,10 +11,10 @@ the verdict. Every number below is **last-known (date)** — this file is
 the single source of truth for measured numbers (issue #2049) and was
 re-baselined **2026-12-18 at v1.10.2** (deep audit; supersedes the
 2026-10-21 baseline); v1.10.3 refresh 2026-12-19 (#2375 and
-leptris-py#424 closed). The line has since advanced to **v1.10.12**
-(2026-12-24) — the measurements below are the 2026-12-18/19 records;
-the v1.10.8, v1.10.10, v1.10.11 and v1.10.12 rides and manifests are
-recorded in the scoreboard.
+leptris-py#424 closed). The line has since advanced to **v1.10.13**
+(2026-12-25) — the measurements below are the 2026-12-18/19 records;
+the v1.10.8 through v1.10.13 rides and manifests are recorded in the
+scoreboard.
 
 ---
 
@@ -141,7 +141,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.12** (patch trains only: standing rule — never a new
+  line is **v1.10.13** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
@@ -173,7 +173,9 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | Build manifest | `v1.10.11/build-manifest.json` | 2026-12-24 | **attached** — live binding pins recorded |
 | Rides v1.10.12 | rubygems / PyPI / npm / crates | 2026-12-24 | **1.10.12.0 / 1.10.12.0 / 0.1.121 / 1.10.12** (registry-verified) |
 | Build manifest | `v1.10.12/build-manifest.json` | 2026-12-24 | **attached** — live binding pins recorded |
-| Issues | all repos | 2026-12-24 | every user-reported issue closed; the 1.10.12 wave filed two engine parity follow-ups of its own: #2439 (iconv-ON strict lane stamps an undeclared `encoding="UTF-8"`), #2440 (two still-rootless recover shapes) |
+| Rides v1.10.13 | rubygems / PyPI / npm / crates | 2026-12-25 | **1.10.13.0 / 1.10.13.0 / 0.1.122 / 1.10.13** (registry-verified) |
+| Build manifest | `v1.10.13/build-manifest.json` | 2026-12-25 | **attached** — live binding pins recorded |
+| Issues | all repos | 2026-12-25 | every user-reported issue closed — #2439 and #2440 (filed by the 1.10.12 wave) and leptris-ruby#757 (Ractor XPath-cache segfault) fixed in v1.10.13; leptris-ruby#761 (explicit `Document#free` inside a worker Ractor on x86_64) open |
 
 ---
 

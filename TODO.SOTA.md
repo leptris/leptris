@@ -62,7 +62,9 @@ nested-table parity (#2408, v1.10.8); XSLT positional-predicate
 forward walk (#2414, v1.10.9); process-wide compact overflow table
 (#2422, v1.10.10); recover-mode libxml2 parity + element-index
 invalidation on rename (#2428, v1.10.11); fragment recover parity,
-stray-`<` drop and extra-content record (#2435, v1.10.12).
+stray-`<` drop and extra-content record (#2435, v1.10.12); Ractor-safe
+XPath AST cache, declared-only iconv encoding, truncated-tag and
+valueless-attribute recover (#2442/#2443/#2444, v1.10.13).
 
 ## Gate B — Performance: every published row ≥1.00x
 
@@ -108,9 +110,9 @@ stray-`<` drop and extra-content record (#2435, v1.10.12).
       leaks), ThreadSanitizer; ILP32 x86 -m32 and s390x big-endian
       qemu legs all green.
 - [x] **C3 reproducible builds** — `build-manifest.json` attached per
-      release (platform hashes + live binding pins; v1.10.12:
-      rubygems 1.10.12.0, pypi 1.10.12.0, npm 0.1.121, crates_io
-      1.10.12).
+      release (platform hashes + live binding pins; v1.10.13:
+      rubygems 1.10.13.0, pypi 1.10.13.0, npm 0.1.122, crates_io
+      1.10.13).
 - [x] **C4 SECURITY.md** — advisory channel, CVE-response process,
       hardening inventory (shipped 2026-10-21, PR #1804).
 - [x] **C5 memory model documented** — docs/guide/memory-model.md.
@@ -120,21 +122,21 @@ stray-`<` drop and extra-content record (#2435, v1.10.12).
 - [x] **D1 differential CI** — ruby == python == wasm == rust
       byte-identical (30-doc corpus); `differential` green on main
       8ab179a3 (2026-12-17).
-- [x] **D2 rides** — v1.10.12: gem 1.10.12.0, PyPI 1.10.12.0, npm
-      0.1.121 (registry-verified by installing the published artifacts);
-      crates_io 1.10.12.
+- [x] **D2 rides** — v1.10.13: gem 1.10.13.0, PyPI 1.10.13.0, npm
+      0.1.122 (registry-verified by installing the published artifacts);
+      crates_io 1.10.13.
 - [x] **D3 descriptor crate** — `leptris-descriptor` live on crates.io.
 - [x] **D4 migration guide** — docs/guide/migrating-from-libxml2.md.
 - [x] **D5 Cargo publish lane** — OIDC-free trusted publishing wired.
 - [ ] **D6 system packaging** — homebrew / conan / debian formulas
-      in-repo (packaging/, recipes bumped to v1.10.12, 2026-12-24);
+      in-repo (packaging/, recipes bumped to v1.10.13, 2026-12-25);
       channel submission is an owner decision; vcpkg consumable at the
       repo root.
 
 ## Gate E — the seal
 
 - [x] **v1.0.0** shipped through the release workflow; current line
-      **v1.10.12** — patch trains only (standing rule: never a new
+      **v1.10.13** — patch trains only (standing rule: never a new
       minor/major).
 - [x] **export-surface gates** — SymbolExportCheck, export_surface_drift,
       ffi_mirror_drift green on every push; platform matrix green
