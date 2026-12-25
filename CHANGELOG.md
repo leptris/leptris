@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.15] - 2026-12-25
+
+### Fixed
+
+- recover lane records libxml2's diagnostics for dropped entity refs (#2453) (parse)
+
+
+
 ## [1.10.14] - 2026-12-25
 
 The parallel-transform patch: the XSLT template-dispatch dedupe
