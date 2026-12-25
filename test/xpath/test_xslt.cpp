@@ -1625,7 +1625,11 @@ TEST(XsltPatterns, NumericPredicateStopsAtTheWantedPosition) {
  * 16x-64x per 4x width (quadratic-cubic), the early-exit walk ~4.5x
  * (linear). PROCESS CPU time (std::clock), min-of-3 reps, compile +
  * parse outside the clock: a shared runner's wall-clock is useless
- * under load, CPU time is not. The 8 threshold sits between. */
+ * under load, CPU time is not. Shared hosted runners still charge
+ * 8.0x-8.2x on this shape with the algorithm byte-for-byte unchanged
+ * (2026-12-24: ubuntu 8.23, Windows 8.00 exactly — the 8.0 threshold
+ * failed both), so the gate sits at 12: half again the measured
+ * ceiling, a quarter under the quadratic floor (16x). */
 TEST(XsltPatterns, NumericPredicateWideSiblingsSubQuadratic) {
     const char* sheet =
         "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='1.0'>"
@@ -1673,7 +1677,7 @@ TEST(XsltPatterns, NumericPredicateWideSiblingsSubQuadratic) {
     };
     double small = one_run(1000);
     double large = one_run(4000);
-    EXPECT_LT(large / small, 8.0)
+    EXPECT_LT(large / small, 12.0)
         << "quadratic in the sibling width (#2414) small=" << small << "ms large=" << large
         << "ms";
 }
