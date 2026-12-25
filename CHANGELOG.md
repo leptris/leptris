@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+## [1.10.14] - 2026-12-25
+
+The parallel-transform patch: the XSLT template-dispatch dedupe
+generation is process-wide, so a Ruby Ractor worker whose calls land on
+a fresh pooled OS thread no longer skips the root template.
+
+### Fixed
+
+- **The template-dispatch generation is process-wide — Ractor workers
+  run on pooled OS threads (leptris-ruby#757 wave 2, #2451).**
+  `xslt_select_template` and `xslt_select_next_match` stamp every
+  candidate with the dispatch generation (#866 dedupe) so a template
+  reachable through several name keys is evaluated once. The generation
+  was a `__thread` counter, sound only while one OS thread runs a
+  stylesheet's transforms in sequence. Ruby Ractor workers land on
+  pooled OS threads: a fresh thread's counter restarts at 1, the
+  template is still stamped 1 by an earlier call, and the candidate is
+  skipped as already seen — the root template silently never matched
+  and the transform answered with built-in-rule text only (`a` instead
+  of `<out>1</out>`; about 1 run in 3 of the two-worker shape, present
+  in 1.10.9). The generation is a process-wide 64-bit atomic and the
+  stamp is read and written with relaxed atomics (GCC/Clang `__atomic`,
+  MSVC `_Interlocked` with the cmpxchg8b Win32 branch). Pinned by
+  `test/concurrency/test_xslt_dispatch_stamp.cpp`: one stylesheet
+  handle applied by a thread, then by a fresh thread — red on the
+  previous engine, green now. Test-only follow-up to #2442.
+
+
+
 ## [1.10.13] - 2026-12-25
 
 The Ractor-safety patch: the XPath AST/bytecode cache is correct under
