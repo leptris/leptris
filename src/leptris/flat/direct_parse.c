@@ -296,6 +296,19 @@ static void dp_note_extra_content(DParser* p) {
                       "Extra content at the end of the document");
 }
 
+/* #2440: libxml2 XML_PARSE_RECOVER still creates the element whose
+ * start tag was cut at EOF — "Couldn't find end of Start Tag %s line
+ * N", a fatal error recovered; the element commits empty. The name
+ * is the raw QName span (the element's own name is set after the
+ * attribute scan). */
+static void dp_note_truncated_start_tag(DParser* p, const char* name,
+                                        size_t name_len) {
+    leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
+                      &p->doc->parse_diag_cap, LEPTRIS_DIAG_UNCLOSED_ELEMENT,
+                      NULL, "Couldn't find end of Start Tag %.*s",
+                      (int)name_len, name);
+}
+
 /* ---- #1125: immutable-buffer logs --------------------------------
  *
  * The zero-copy parse NUL-terminates names/values in place. To keep
@@ -1848,7 +1861,21 @@ fast_exit:
                 p->pos++;
             delim = leptris_chartype_table[(unsigned char)*p->pos];
         }
-        if (!(delim & CT_ATTR_EQ)) return -1;
+        if (!(delim & CT_ATTR_EQ)) {
+            /* #2440: libxml2 XML_PARSE_RECOVER drops an attribute
+             * without a value ("Specification mandates value for
+             * attribute %s") and keeps the element and its content;
+             * strict fails here. p->pos sits on the delimiter the
+             * name scan stopped on — the loop head re-reads it (the
+             * tag end, the self-close, the next attribute). */
+            if (!p->recover) return -1;
+            leptris_diag_emit(
+                &p->doc->parse_diags, &p->doc->parse_diag_count,
+                &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
+                "Specification mandates value for attribute %.*s",
+                (int)name_len, name_start);
+            continue;
+        }
         p->pos++;
         /* '=' consumed — the delimiter byte at name_end is no longer
          * needed. Safe to NUL-terminate the name in-place now. */
@@ -3965,13 +3992,32 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     p.pos++;
                     self_closing = 0;
                 } else {
-                    if (p.pos[1] != '>') goto fail;
-                    p.pos += 2;
-                    self_closing = 1;
+                    if (p.pos[1] != '>') {
+                        /* "<br/" cut at EOF — #2440 recovery below. */
+                        if (!p.recover || p.end - p.pos > 1) goto fail;
+                        dp_note_truncated_start_tag(&p, name_start, name_len);
+                        self_closing = 1;
+                        p.pos = p.end;
+                    } else {
+                        p.pos += 2;
+                        self_closing = 1;
+                    }
                 }
             } else {
                 self_closing = dp_parse_attrs(&p, elem);
-                if (self_closing < 0) goto fail;
+                if (self_closing < 0) {
+                    /* #2440: a start tag cut at EOF still creates its
+                     * element under XML_PARSE_RECOVER — libxml2
+                     * "Couldn't find end of Start Tag %s line N"; the
+                     * element commits empty with the attributes that
+                     * did parse. Any other attribute failure keeps
+                     * failing. */
+                    if (!p.recover || p.end - p.pos > 1) goto fail;
+                    dp_note_truncated_start_tag(&p, name_start, name_len);
+                    elem_attr_count_set(elem, p.cur_attr_count);
+                    self_closing = 1;
+                    p.pos = p.end;
+                }
             }
             if (ho_pos_record) {
                 uint32_t ste = (uint32_t)(p.pos - p.buf);
