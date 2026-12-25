@@ -1156,6 +1156,122 @@ TEST(ParseRecover, ExtraContentAfterRootIsRecordedLikeLibxml2) {
     }
 }
 
+/* #2440: libxml2 XML_PARSE_RECOVER commits a root for two shapes
+ * that stayed on the #547 empty fallback (rootless, silent). A start
+ * tag truncated at EOF still creates its element ("Couldn't find end
+ * of Start Tag %s line N", fatal), and an attribute without a value
+ * is dropped while the element and its content stay ("Specification
+ * mandates value for attribute %s"). Verdicts read off libxml2 2.13.9. */
+TEST(ParseRecover, TruncatedStartTagStillCommitsTheElement) {
+    struct { const char* xml; const char* root; const char* child;
+             size_t diags; } cases[] = {
+        {"<broken", "broken", NULL, 1u},
+        /* <r> stays open at EOF: the truncated-tag record first, then
+         * the ordinary EOF close for r (libxml2 stops after the first
+         * error; the tree is the same). */
+        {"<r><a", "r", "a", 2u},
+        {"<br/", "br", NULL, 1u},
+        {"<r a=", "r", NULL, 1u},
+    };
+    for (const auto& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string_flags(
+            c.xml, strlen(c.xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(doc, nullptr) << c.xml << " status " << (int)st;
+        LeptrisElement root = leptris_document_root(doc);
+        ASSERT_NE(root, nullptr) << c.xml;
+        EXPECT_STREQ(leptris_element_name(root), c.root) << c.xml;
+        ASSERT_EQ(leptris_element_child_count(root), c.child ? 1u : 0u)
+            << c.xml;
+        if (c.child) {
+            EXPECT_STREQ(leptris_element_name(
+                             leptris_element_first_child_any(root)),
+                         c.child) << c.xml;
+        }
+        ASSERT_EQ(leptris_document_parse_diag_count(doc), c.diags) << c.xml;
+        LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+        char msg[128] = {0};
+        ASSERT_EQ(leptris_document_parse_diag(doc, 0, &kind, msg,
+                                              sizeof(msg)), 1);
+        EXPECT_EQ(kind, LEPTRIS_DIAG_UNCLOSED_ELEMENT) << c.xml;
+        /* libxml2: "Couldn't find end of Start Tag <name> line N" —
+         * the record names the element whose tag never closed. */
+        EXPECT_NE(strstr(msg, "Couldn't find end of Start Tag"), nullptr)
+            << c.xml << " " << msg;
+        EXPECT_NE(strstr(msg, c.child ? c.child : c.root), nullptr)
+            << c.xml << " " << msg;
+        leptris_document_free(doc);
+    }
+    /* A truncated tag that also carries a valueless attribute records
+     * both recoveries (libxml2: the attribute error first). */
+    const char both[] = "<r><a x";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        both, strlen(both), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    ASSERT_NE(leptris_document_root(doc), nullptr);
+    /* attribute x, the truncated tag, then r's ordinary EOF close. */
+    ASSERT_EQ(leptris_document_parse_diag_count(doc), 3u);
+    LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+    char msg[128] = {0};
+    ASSERT_EQ(leptris_document_parse_diag(doc, 0, &kind, msg, sizeof(msg)), 1);
+    EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER);
+    EXPECT_STREQ(msg, "Specification mandates value for attribute x");
+    kind = (LeptrisDiagKind)-1;
+    msg[0] = '\0';
+    ASSERT_EQ(leptris_document_parse_diag(doc, 1, &kind, msg, sizeof(msg)), 1);
+    EXPECT_EQ(kind, LEPTRIS_DIAG_UNCLOSED_ELEMENT);
+    EXPECT_NE(strstr(msg, "Couldn't find end of Start Tag"), nullptr) << msg;
+    leptris_document_free(doc);
+    /* Strict keeps failing on every one of them. */
+    const char* strict_cases[] = {"<broken", "<r><a", "<r a="};
+    for (const char* xml : strict_cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+}
+
+TEST(ParseRecover, AttributeWithoutValueIsDroppedLikeLibxml2) {
+    /* The valueless attribute goes; its neighbours and the content
+     * stay. */
+    const char xml[] = "<r a><b/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(root), 0u);
+    ASSERT_EQ(leptris_element_child_count(root), 1u);
+    EXPECT_STREQ(leptris_element_name(leptris_element_first_child_any(root)),
+                 "b");
+    ASSERT_EQ(leptris_document_parse_diag_count(doc), 1u);
+    LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+    char msg[128] = {0};
+    ASSERT_EQ(leptris_document_parse_diag(doc, 0, &kind, msg, sizeof(msg)), 1);
+    EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER);
+    EXPECT_STREQ(msg, "Specification mandates value for attribute a");
+    leptris_document_free(doc);
+
+    const char mixed[] = "<r a='1' b><c/></r>";
+    doc = leptris_parse_string_flags(mixed, strlen(mixed),
+                                     LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_attribute_count(root), 1u);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "1");
+    EXPECT_EQ(leptris_element_attribute(root, "b"), nullptr);
+    leptris_document_free(doc);
+
+    /* Strict keeps failing. */
+    st = LEPTRIS_OK;
+    EXPECT_EQ(leptris_parse_string(xml, strlen(xml), &st), nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+}
+
 TEST(ParseRecover, UnclosedAtEofClosesEverything) {
     LeptrisStatus st = LEPTRIS_OK;
     const char xml[] = "<root><a>x";
