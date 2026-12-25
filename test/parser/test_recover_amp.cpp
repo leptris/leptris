@@ -6,9 +6,11 @@
 #include <gtest/gtest.h>
 
 #include "leptris.h"
+#include <leptris/error.h>
 
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -20,6 +22,32 @@ std::string recover_text(const char* xml) {
     LeptrisElement root = leptris_document_root(doc);
     const char* text = root ? leptris_element_text(root) : nullptr;
     std::string out = text ? text : "<null-text>";
+    leptris_document_free(doc);
+    return out;
+}
+
+struct RecoverDiag {
+    LeptrisDiagKind kind;
+    std::string message;
+};
+
+std::vector<RecoverDiag> recover_diags(const char* xml) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml, std::strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+    std::vector<RecoverDiag> out;
+    if (!doc) return out;
+    size_t n = leptris_document_parse_diag_count(doc);
+    for (size_t i = 0; i < n; i++) {
+        LeptrisDiagKind kind = LEPTRIS_DIAG_INVALID;
+        char buf[256] = {0};
+        if (leptris_document_parse_diag(doc, i, &kind, buf, sizeof buf)) {
+            RecoverDiag d;
+            d.kind = kind;
+            d.message = buf;
+            out.push_back(d);
+        }
+    }
     leptris_document_free(doc);
     return out;
 }
@@ -55,6 +83,47 @@ TEST(ParseRecover, WellFormedReferencesStillDecode) {
     EXPECT_EQ(recover_text("<r>a &lt; b</r>"), "a < b");
     EXPECT_EQ(recover_text("<r>a &#65; b</r>"), "a A b");
     EXPECT_EQ(recover_text("<r>a &#x41; b</r>"), "a A b");
+}
+
+/* #759 (leptris-ruby#759): the recover-lane drop of a malformed entity
+ * reference records libxml2's FATAL diagnostic — the drop is parity,
+ * the silence was not. Messages are libxml2 2.13's. */
+TEST(ParseRecover, MalformedReferencesRecordLibxml2Diagnostics) {
+    auto one = [](const char* xml) {
+        std::vector<RecoverDiag> d = recover_diags(xml);
+        EXPECT_EQ(d.size(), 1u) << xml;
+        if (!d.empty())
+            EXPECT_EQ(d[0].kind, LEPTRIS_DIAG_MALFORMED_ENTITY_REF)
+                << xml;
+        return d.empty() ? std::string() : d[0].message;
+    };
+    EXPECT_EQ(one("<r>a & b</r>"), "xmlParseEntityRef: no name");
+    EXPECT_EQ(one("<r>a &; b</r>"), "xmlParseEntityRef: no name");
+    EXPECT_EQ(one("<r>a &foo b</r>"), "EntityRef: expecting ';'");
+    EXPECT_EQ(one("<r>a &foo; b</r>"), "Entity 'foo' not defined");
+    EXPECT_EQ(one("<r>a &#; b</r>"),
+              "xmlParseCharRef: invalid xmlChar value 0");
+    EXPECT_EQ(one("<r>a &#x; b</r>"),
+              "xmlParseCharRef: invalid xmlChar value 0");
+    EXPECT_EQ(one("<r>a &#xZZ; b</r>"), "CharRef: invalid hexadecimal value");
+    EXPECT_EQ(one("<r>a &#65x b</r>"), "CharRef: invalid decimal value");
+    EXPECT_EQ(one("<r>a &#0; b</r>"),
+              "xmlParseCharRef: invalid xmlChar value 0");
+    EXPECT_EQ(one("<r>a &#x110000; b</r>"),
+              "xmlParseCharRef: character reference out of bounds");
+    // One record per dropped reference.
+    std::vector<RecoverDiag> two = recover_diags("<r>a && b</r>");
+    ASSERT_EQ(two.size(), 2u);
+    EXPECT_EQ(two[0].message, "xmlParseEntityRef: no name");
+    EXPECT_EQ(two[1].message, "xmlParseEntityRef: no name");
+    // Clean text and well-formed references record nothing.
+    EXPECT_TRUE(recover_diags("<r>a &amp; b &#65; c</r>").empty());
+}
+
+TEST(ParseRecover, OutOfBoundsCharRefBecomesReplacementChar) {
+    // libxml2 recovers an out-of-bounds character reference with
+    // U+FFFD (EF BF BD).
+    EXPECT_EQ(recover_text("<r>a &#x110000; b</r>"), "a \xEF\xBF\xBD b");
 }
 
 TEST(ParseStrict, RejectsMalformedEntityReferenceInText) {

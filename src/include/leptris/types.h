@@ -329,6 +329,13 @@ typedef enum {
      * RECOVERABLE-lane record of a STRICT-FATAL class (the strict
      * path fails the parse; severity mapping: fatal). Append-only. */
     LEPTRIS_DIAG_UNESCAPED_LT,
+    /* leptris-ruby#759: a malformed entity reference dropped on the
+     * recover lane (bare '&', unterminated &name;, broken &#..;,
+     * undeclared entity) — RECOVERABLE-lane record of a STRICT-FATAL
+     * class (severity mapping: fatal; libxml2 records its FATAL
+     * xmlParseEntityRef/CharRef message and drops the same
+     * characters). Append-only. */
+    LEPTRIS_DIAG_MALFORMED_ENTITY_REF,
     LEPTRIS_DIAG_COUNT_
 } LeptrisDiagKind;
 
