@@ -531,12 +531,12 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
          * preserved inside the document. */
         free(utf8_buffer);
 
-        if (doc) {
-            if (doc->encoding) {
-                LEPTRIS_FREE(doc->encoding);
-            }
-            doc->encoding = leptris_strdup((encoding == UTF16_LE) ? "UTF-16LE" : "UTF-16BE");
-        }
+        /* #2439: the detected encoding is conversion input, not
+         * document metadata — libxml2 records only a DECLARED
+         * encoding (the parser reads it off the converted buffer's
+         * declaration). Stamping "UTF-16LE" here made this lane
+         * disagree with the flags lane and added an encoding
+         * attribute the document never had. */
 
         if (!doc && status) {
             *status = LEPTRIS_ERROR_PARSE;
@@ -565,12 +565,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
          * the buffer; ours is now redundant. */
         free(utf8_buffer);
 
-        if (doc) {
-            if (doc->encoding) {
-                LEPTRIS_FREE(doc->encoding);
-            }
-            doc->encoding = leptris_strdup((detected == UTF16_LE) ? "UTF-16LE" : "UTF-16BE");
-        }
+        /* #2439: no detected-encoding stamp — see the BOM branch above. */
 
         if (!doc && status) {
             *status = LEPTRIS_ERROR_PARSE;
@@ -619,12 +614,23 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
      * 125 -> 43 per parse). */
     struct leptris_document* doc = leptris_parse_inplace(utf8_xml, utf8_len);
 
-    /* Store detected encoding in document if parsed successfully */
+    /* #2439: libxml2 records only a DECLARED encoding. auto_convert
+     * rewrites the converted buffer's declaration to UTF-8, so a
+     * declared document needs its declared name restored; a merely
+     * DETECTED encoding (plain UTF-8, a BOM, the UTF-16 heuristics) is
+     * conversion input, not metadata — stamping it made this lane
+     * report "UTF-8" for undeclared input while the flags lane
+     * reported nothing, and put an encoding attribute the document
+     * never had into the serialization. */
     if (doc && detected_encoding) {
-        if (doc->encoding) {
-            LEPTRIS_FREE(doc->encoding);
+        char* declared = leptris_encoding_parse_declaration(xml, length);
+        if (declared) {
+            if (doc->encoding) {
+                LEPTRIS_FREE(doc->encoding);
+            }
+            doc->encoding = leptris_strdup(detected_encoding);
+            free(declared);
         }
-        doc->encoding = leptris_strdup(detected_encoding);
     }
 
     if (doc) {

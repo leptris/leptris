@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   test-library:
-    name: Test C Library on ${{ matrix.os }}
+    name: Test C Library on ${{ matrix.os }}${{ matrix.iconv == 'ON' && ' (iconv)' || '' }}
     runs-on: ${{ matrix.os }}
 
     strategy:
@@ -34,6 +34,12 @@ jobs:
         # there natively, so the engine suite should too.
         # macos-15-intel: x86_64 macOS coverage (#1174 platform matrix).
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+        include:
+          # #2439: the iconv build (CLI / Homebrew formula) has its own
+          # conversion lane — the detected-vs-declared encoding pins
+          # only bite here; every other leg compiles iconv out.
+          - os: ubuntu-latest
+            iconv: ON
 
     steps:
       - name: Checkout code
@@ -63,7 +69,7 @@ jobs:
             -DBUILD_TESTING=ON \
             -DLEPTRIS_BUILD_CLI=ON \
             -DCMAKE_BUILD_TYPE=Release \
-            -DLEPTRIS_ENABLE_ICONV=OFF
+            -DLEPTRIS_ENABLE_ICONV=${{ matrix.iconv || 'OFF' }}
 
       - name: Configure (Windows / MSVC)
         if: runner.os == 'Windows'
