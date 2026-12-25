@@ -47,6 +47,7 @@ static xpath_ast_cache_slot g_cache[XPATH_AST_CACHE_SLOTS];
  * free them underneath a running thread. */
 typedef struct cache_graveyard {
     char* expr_copy;
+    size_t expr_len;
     XPathASTNode* ast;
     LeptrisXPathBytecode* bc;
     int pins;
@@ -59,21 +60,16 @@ static cache_graveyard* g_graveyard;  /* guarded by g_cache_mutex */
  * thread-local — a per-thread cache would leak its ASTs on thread
  * exit (no portable TLS destructors in C99), and bindings evaluate
  * from pooled threads. Uncontended lock/unlock is ~20 ns; the
- * parse-once reuse win is preserved across threads. */
+ * parse-once reuse win is preserved across threads.
+ *
+ * leptris-ruby#757: there is NO per-thread owner fast path. An XSLT
+ * transform used to claim the cache for its thread and skip this
+ * mutex (xpath_ast_cache_owner_begin, #682 Phase 2); that is only
+ * sound with ONE transform thread. Parallel Ractor workers (metanorma:
+ * XSLT + relaton document order) all ran owner-mode and raced on the
+ * slots and the graveyard — the crash surfaced in
+ * leptris_xpath_compiled_eval. Every access locks. */
 static leptris_mutex_t g_cache_mutex = LEPTRIS_MUTEX_INIT;
-/* #682 Phase 2: xslt_exec is single-threaded within a transform;
- * when the calling thread claims ownership of the cache the mutex
- * is skipped entirely (hot path: every xpath_eval does get+release). */
-static LEPTRIS_THREAD_LOCAL int g_cache_owner_active;
-int xpath_ast_cache_owner_begin(void) {
-    int prev = g_cache_owner_active;
-    g_cache_owner_active = 1;
-    return prev;
-}
-void xpath_ast_cache_owner_end(int prev) {
-    g_cache_owner_active = prev;
-}
-#define XPATH_CACHE_OWNED (g_cache_owner_active)
 
 /* SOTA C1 finding 6: the FN-carrier adoption registry. A closure
  * body adopted by xpath_ast_cache_adopt is flagged `adopted` (its
@@ -181,6 +177,7 @@ static XPathASTNode* cache_insert_locked(const char* expr, size_t expr_len, XPat
                 (cache_graveyard*)malloc(sizeof(*g));
             if (g) {
                 g->expr_copy = slot->expr_copy;
+                g->expr_len = slot->expr_len;
                 g->ast = slot->ast;
                 g->bc = slot->bc;
                 g->pins = slot->pins;
@@ -258,14 +255,7 @@ static void cache_store_bc_locked(const char* expr, size_t expr_len,
     for (size_t probe = 0; probe < XPATH_AST_CACHE_SLOTS; probe++) {
         size_t i = (h + probe) % XPATH_AST_CACHE_SLOTS;
         xpath_ast_cache_slot* slot = &g_cache[i];
-        if (slot->hash == 0) {
-            /* Expression not in the cache. Free the orphan bytecode;
-             * the caller's path (leptris_xpath_eval) should always
-             * insert the AST before storing the bc, so this branch
-             * is defensive. */
-            leptris_xpath_bytecode_free(bc);
-            return;
-        }
+        if (slot->hash == 0) break;   /* empty: not in the live slots */
         if (slot->hash == h &&
             slot->expr_len == expr_len &&
             memcmp(slot->expr_copy, expr, expr_len) == 0) {
@@ -278,6 +268,18 @@ static void cache_store_bc_locked(const char* expr, size_t expr_len,
             return;
         }
     }
+    /* Not in the live slots: a pinned entry may have been evicted to
+     * the graveyard during the caller's compile window (leptris-ruby#757).
+     * Store the bytecode on that entry — it lives as long as the
+     * graveyard entry does and dies with it. */
+    for (cache_graveyard* g = g_graveyard; g; g = g->next) {
+        if (g->expr_len == expr_len &&
+            memcmp(g->expr_copy, expr, expr_len) == 0) {
+            if (g->bc) leptris_xpath_bytecode_free(bc);
+            else g->bc = bc;
+            return;
+        }
+    }
     /* Not found — defensive free. */
     leptris_xpath_bytecode_free(bc);
 }
@@ -285,7 +287,6 @@ static void cache_store_bc_locked(const char* expr, size_t expr_len,
 /* ---- Public entry points: mutex-guarded (TODO.concurrency/08) ---- */
 
 XPathASTNode* xpath_ast_cache_lookup(const char* expr, size_t expr_len) {
-    if (XPATH_CACHE_OWNED) return cache_lookup_locked(expr, expr_len);
     LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
     XPathASTNode* r = cache_lookup_locked(expr, expr_len);
     LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
@@ -294,7 +295,6 @@ XPathASTNode* xpath_ast_cache_lookup(const char* expr, size_t expr_len) {
 
 int xpath_ast_cache_get(const char* expr, size_t expr_len,
                          XPathCacheEntry* out) {
-    if (XPATH_CACHE_OWNED) return cache_get_locked(expr, expr_len, out);
     LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
     int r = cache_get_locked(expr, expr_len, out);
     LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
@@ -309,7 +309,6 @@ XPathASTNode* xpath_ast_cache_insert(const char* expr, size_t expr_len, XPathAST
 }
 
 void xpath_ast_cache_release(XPathASTNode* ast) {
-    if (XPATH_CACHE_OWNED) { cache_release_locked(ast); return; }
     LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
     cache_release_locked(ast);
     LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
@@ -323,8 +322,12 @@ void xpath_ast_cache_release(XPathASTNode* ast) {
  * no-op. The node is NOT moved; the carrier's hex address remains
  * the node's address. */
 void xpath_ast_cache_adopt(XPathASTNode* body) {
-    if (!body || body->adopted) return;
+    if (!body) return;
     LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
+    if (body->adopted) {
+        LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
+        return;
+    }
     for (adopted_body* a = g_adopted; a; a = a->next)
         if (a->body == body) {
             LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
@@ -340,7 +343,6 @@ void xpath_ast_cache_adopt(XPathASTNode* body) {
 }
 
 LeptrisXPathBytecode* xpath_ast_cache_get_bc(const char* expr, size_t expr_len) {
-    if (XPATH_CACHE_OWNED) return cache_get_bc_locked(expr, expr_len);
     LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
     LeptrisXPathBytecode* r = cache_get_bc_locked(expr, expr_len);
     LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);

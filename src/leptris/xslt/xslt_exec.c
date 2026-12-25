@@ -4852,10 +4852,38 @@ int xslt_exec_instrs(XsltExec* ex, const XsltInstr* list,
  * expose it through a WHEN handler that consults its siblings via
  * the walker order (see xslt_exec_choose below). */
 
+/* leptris-ruby#757: the dispatch table is filled once; parallel
+ * transform threads (Ractor workers) must not race on the fill or
+ * read a half-filled table. Ready gate per the dp_env pattern:
+ * __atomic on GCC/Clang, _Interlocked on MSVC (long for MSVC's
+ * _Interlocked family). The acquire load in the fast path pairs
+ * with the release store after the fill. */
+static long g_ops_ready;
+static leptris_mutex_t g_ops_mutex = LEPTRIS_MUTEX_INIT;
+#if defined(_MSC_VER)
+#include <intrin.h>
+static int xslt_ops_ready_load(void) {
+    return _InterlockedCompareExchange(&g_ops_ready, 0, 0);
+}
+static void xslt_ops_ready_store(int v) {
+    _InterlockedExchange(&g_ops_ready, v);
+}
+#else
+static int xslt_ops_ready_load(void) {
+    return __atomic_load_n(&g_ops_ready, __ATOMIC_ACQUIRE);
+}
+static void xslt_ops_ready_store(int v) {
+    __atomic_store_n(&g_ops_ready, v, __ATOMIC_RELEASE);
+}
+#endif
+
 static void register_ops(void) {
-    static int done = 0;
-    if (done) return;
-    done = 1;
+    if (xslt_ops_ready_load()) return;
+    LEPTRIS_MUTEX_LOCK(&g_ops_mutex);
+    if (xslt_ops_ready_load()) {
+        LEPTRIS_MUTEX_UNLOCK(&g_ops_mutex);
+        return;
+    }
     g_ops[XSLT_INSTR_RESULT_ELEM] = op_result_elem;
     g_ops[XSLT_INSTR_TEXT] = op_text;
     g_ops[XSLT_INSTR_VALUE_OF] = op_value_of;
@@ -4892,16 +4920,14 @@ static void register_ops(void) {
     g_ops[XSLT_INSTR_APPLY_IMPORTS] = op_apply_imports;
     g_ops[XSLT_INSTR_UNKNOWN_XSL] = op_unknown_xsl;
     g_ops[XSLT_INSTR_FUNC_RESULT] = op_func_result;
+    xslt_ops_ready_store(1);
+    LEPTRIS_MUTEX_UNLOCK(&g_ops_mutex);
 }
 
 /* ---- Public transform ---- */
 
 void xslt_exec_free(XsltExec* ex) {
     if (!ex) return;
-    if (ex->cache_owner_set) {
-        xpath_ast_cache_owner_end(ex->cache_owner_prev);
-        ex->cache_owner_set = 0;
-    }
     if (ex->sbuf) { buffer_free(ex->sbuf); ex->sbuf = NULL; }
     xslt_keys_free(ex);
     xslt_accs_free(ex);
@@ -4964,11 +4990,9 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
         ex->sbuf = buffer_create(0);
         if (ex->sbuf) ex->streaming = 1;
     }
-    /* #682 Phase 2: a single in-flight transform is single-threaded
-     * — claim the XPath AST cache so per-eval get/release skip the
-     * mutex (the heaviest hot-path pair in dispatch). */
-    ex->cache_owner_prev = xpath_ast_cache_owner_begin();
-    ex->cache_owner_set = 1;
+    /* leptris-ruby#757: no XPath AST-cache owner mode — the cache is
+     * process-global and every access locks (parallel Ractor workers
+     * run transforms concurrently). */
 
     /* Install the function-bridge state on the SOURCE document for
      * the transform's duration: every XPath eval on this doc (both

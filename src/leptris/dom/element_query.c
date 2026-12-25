@@ -156,6 +156,13 @@ LEPTRIS_API const char* leptris_element_child_value(LeptrisElement elem) {
     return NULL;  /* Comment, PI, or other node types have no text value */
 }
 
+/* #1242 diagnostic memo (leptris-ruby#757: thread-local — the old
+ * function-local statics raced when parallel Ractor workers looked
+ * up missing attributes). One getenv per thread; the dump counter is
+ * per thread too. */
+static LEPTRIS_THREAD_LOCAL int g_attr_dbg_miss = -1;
+static LEPTRIS_THREAD_LOCAL int g_attr_dbg_dumped = 0;
+
 /**
  * Get attribute value by name (Public API)
  * PERFORMANCE: Uses linked list traversal (O(n) where n = attribute count)
@@ -224,17 +231,15 @@ LEPTRIS_API const char* leptris_element_attribute(LeptrisElement elem, const cha
          * bytes) from hash-discipline drift (correct bytes,
          * mismatching hash15). Off by default; fprintf only on
          * miss. */
-        static int dumped = 0;
-        /* Memoized gate — getenv is a LOCKED LINEAR environ scan
-         * (direct_parse.c's LEPTRIS_DEBUG_PARSE hit the same trap):
-         * called on every miss, it was 84% of attribute-lookup time
-         * under the dom_benchmark_v2 access loop. Read once per
-         * process. */
-        static int dbg_miss = -1;
-        if (dbg_miss < 0)
-            dbg_miss = getenv("LEPTRIS_DEBUG_ATTR_MISS") != NULL;
-        if (dumped < 5 && dbg_miss) {
-            dumped++;
+        /* Memoized gate (thread-local, see the globals above) —
+         * getenv is a LOCKED LINEAR environ scan (direct_parse.c's
+         * LEPTRIS_DEBUG_PARSE hit the same trap): called on every
+         * miss, it was 84% of attribute-lookup time under the
+         * dom_benchmark_v2 access loop. Read once per thread. */
+        if (g_attr_dbg_miss < 0)
+            g_attr_dbg_miss = getenv("LEPTRIS_DEBUG_ATTR_MISS") != NULL;
+        if (g_attr_dbg_dumped < 5 && g_attr_dbg_miss) {
+            g_attr_dbg_dumped++;
             size_t chain = 0;
             for (struct leptris_attribute* a =
                      leptris_element_get_first_attribute(elem);

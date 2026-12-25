@@ -652,7 +652,6 @@ typedef struct xslt_exec {
      * hits a fragment-level <html> root and the output method is
      * dynamic — the driver restarts on the result-tree path. */
     int stream_bail_html;
-    int cache_owner_set; int cache_owner_prev;
 
     /* current(): the node being processed by the template rule or
      * for-each in flight (§12.4) — distinct from the predicate
