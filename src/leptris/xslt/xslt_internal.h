@@ -333,9 +333,11 @@ typedef struct xslt_template {
      * plain name + no-namespace check: no doc climb, no ladder. */
     const char* fast_name;          /* points into matches->expr_name */
     double fast_pri;
-    unsigned dispatch_stamp;        /* per-select dedupe (#866): a
-                                     * template reachable through
-                                     * several name keys */
+    /* per-select dedupe (#866): a template reachable through several
+     * name keys. 64-bit and atomic: the generation is process-wide
+     * (xslt_exec.c — a __thread counter let a Ruby Ractor worker's
+     * call on a fresh OS thread skip a still-valid template). */
+    unsigned long long dispatch_stamp;
     const char* name;               /* NULL for match-only */
     const char* mode;               /* NULL = default mode */
     XsltInstr* body;
