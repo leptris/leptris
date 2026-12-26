@@ -207,11 +207,9 @@ struct leptris_document* leptris_document_create_with_arena_size(
         leptris_pool_destroy(pool);
         return NULL;
     }
-    /* Lane-18 round 17c: the 256-byte error buffer is the struct's
-         * LAST field and is never bulk-zeroed — writers NUL-terminate,
-         * the reader gates on [0]; one byte buys back 255. */
-        memset(doc, 0, sizeof(*doc) - sizeof(doc->last_error_message));
-        doc->last_error_message[0] = '\0';
+    /* Construction zeroing (#2459: skips the lazy mutation-tail
+     * cache and the error buffer's body). */
+    leptris_doc_storage_zero(doc);
     doc->doc_pool_allocated = 1;
     doc->strict_mode = g_leptris_strict_mode;
     doc->pool = pool;
@@ -251,11 +249,9 @@ struct leptris_document* leptris_document_create_on_arena(
         leptris_pool_destroy(pool);
         return NULL;
     }
-    /* Lane-18 round 17c: the 256-byte error buffer is the struct's
-         * LAST field and is never bulk-zeroed — writers NUL-terminate,
-         * the reader gates on [0]; one byte buys back 255. */
-        memset(doc, 0, sizeof(*doc) - sizeof(doc->last_error_message));
-        doc->last_error_message[0] = '\0';
+    /* Construction zeroing (#2459: skips the lazy mutation-tail
+     * cache and the error buffer's body). */
+    leptris_doc_storage_zero(doc);
     doc->doc_pool_allocated = 1;
     doc->strict_mode = g_leptris_strict_mode;
     doc->pool = pool;
@@ -625,9 +621,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
     if (doc && detected_encoding) {
         char* declared = leptris_encoding_parse_declaration(xml, length);
         if (declared) {
-            if (doc->encoding) {
-                LEPTRIS_FREE(doc->encoding);
-            }
+            leptris_doc_release_encoding(doc);
             doc->encoding = leptris_strdup(detected_encoding);
             free(declared);
         }
@@ -1031,14 +1025,11 @@ LEPTRIS_API void leptris_document_free(struct leptris_document* doc) {
                           &doc->parse_diag_cap);
     }
 
-    /* Free document fields */
-    if (doc->encoding) {
-        LEPTRIS_FREE(doc->encoding);
-    }
-
-    if (doc->xml_version) {
-        LEPTRIS_FREE(doc->xml_version);
-    }
+    /* Free document fields. Declaration metadata releases through the
+     * ownership helpers (#2459: a parsed declaration's strings are
+     * pool-owned and die with the pool below). */
+    leptris_doc_release_encoding(doc);
+    leptris_doc_release_version(doc);
 
     /* #2278: the document URI (leptris_parse_file / set_uri). */
     LEPTRIS_FREE(doc->doc_uri);

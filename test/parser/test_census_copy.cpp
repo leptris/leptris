@@ -279,6 +279,35 @@ TEST_F(CensusCopyLane, TagDenseDocNearElementBound) {
     leptris_document_free(d);
 }
 
+TEST_F(CensusCopyLane, SubKBDocRefillsTheTinyFirstElementPage) {
+    /* #2459: the bounded lane sizes a sub-KB document's first element
+     * page at 32 slots instead of the len/3 worst case (~117 for 1 KB),
+     * so a dense tiny document refills at the steady cap mid-parse.
+     * Every element past the first page must carve and wire exactly —
+     * the densest shape that still fits the lane (250 x `<a/>`). */
+    std::string xml = "<r>";
+    for (int i = 0; i < 250; i++) xml += "<a/>";
+    xml += "</r>";
+    ASSERT_LT(xml.size(), 1024u);
+    LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement r = leptris_document_root(d);
+    ASSERT_NE(r, nullptr);
+    ASSERT_EQ(leptris_element_child_count(r), 250u);
+    size_t n = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(r); c;
+         c = leptris_element_next_sibling_any(c), n++) {
+        ASSERT_STREQ(leptris_element_name(c), "a") << "child " << n;
+        ASSERT_EQ(leptris_element_parent(c), r) << "child " << n;
+    }
+    EXPECT_EQ(n, 250u);
+    char* out = leptris_document_serialize(d, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::string(out), xml);
+    leptris_free_string(out);
+    leptris_document_free(d);
+}
+
 TEST_F(CensusCopyLane, AttrDenseDocAtQuoteBound) {
     /* `a=''` is 4 bytes per attribute carrying 2 quotes — the quote
      * density the attr-capacity bound keys on. */

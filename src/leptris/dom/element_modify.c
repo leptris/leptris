@@ -470,6 +470,7 @@ LeptrisElement leptris_element_create_child(LeptrisElement parent, const char* n
      * invalidate call) collapses to the splice + fixups, mirroring
      * leptris_element_append_child's child_fresh branch inline. */
     {
+        leptris_doc_mut_tail_init(doc);
         struct leptris_mut_tail* s =
             &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
         /* #1220: an empty child list must win over any cached tail —
@@ -770,6 +771,7 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
      * Every revalidation the wrapper/internal/hint chain performs is
      * already proven by the time this branch runs. */
     if (child_fresh) {
+        leptris_doc_mut_tail_init(doc);
         struct leptris_mut_tail* s =
             &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
         LeptrisNode* tail = NULL;

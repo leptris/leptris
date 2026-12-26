@@ -204,15 +204,46 @@ LEPTRIS_API int leptris_document_standalone(struct leptris_document* doc) {
     return doc ? doc->standalone : -1;
 }
 
-/* document_free releases xml_version/encoding with LEPTRIS_FREE,
- * so the setters malloc-copy (and release any prior set value). */
+/* #2459: declaration metadata ownership. A parsed declaration's
+ * encoding / xml_version are carved from the document's pool (bit 0 =
+ * encoding, bit 1 = xml_version in doc->meta_pool_owned); the setters
+ * and the encoding wrappers install heap copies. Every release goes
+ * through these two — a plain free would free pool storage. */
+void leptris_doc_release_encoding(struct leptris_document* doc) {
+    if (!doc) return;
+    if (doc->encoding) {
+        if (!(doc->meta_pool_owned & 1)) leptris_free(doc->encoding);
+        doc->encoding = NULL;
+    }
+    doc->meta_pool_owned &= ~1;
+}
+
+void leptris_doc_release_version(struct leptris_document* doc) {
+    if (!doc) return;
+    if (doc->xml_version) {
+        if (!(doc->meta_pool_owned & 2)) leptris_free(doc->xml_version);
+        doc->xml_version = NULL;
+    }
+    doc->meta_pool_owned &= ~2;
+}
+
+void leptris_doc_storage_zero(struct leptris_document* doc) {
+    /* Lane-18 round 17c: the 256-byte error buffer is the struct's
+     * LAST field and is never bulk-zeroed — writers NUL-terminate,
+     * the reader gates on [0]; one byte buys back 255. */
+    memset(doc, 0, offsetof(struct leptris_document, mut_tail));
+    char* after = (char*)doc->mut_tail + sizeof(doc->mut_tail);
+    memset(after, 0, (char*)doc->last_error_message - after);
+    doc->last_error_message[0] = '\0';
+}
+
 LEPTRIS_API LeptrisStatus leptris_document_set_version(
     struct leptris_document* doc, const char* version) {
     if (!doc) return LEPTRIS_ERROR_NULL_ARG;
     if (!version || !*version) return LEPTRIS_ERROR_INVALID_ARG;
     char* copy = leptris_strdup(version);
     if (!copy) return LEPTRIS_ERROR_MEMORY;
-    if (doc->xml_version) leptris_free(doc->xml_version);
+    leptris_doc_release_version(doc);
     doc->xml_version = copy;
     doc->had_declaration = 1;
     return LEPTRIS_OK;
@@ -224,7 +255,7 @@ LEPTRIS_API LeptrisStatus leptris_document_set_encoding(
     if (!encoding || !*encoding) return LEPTRIS_ERROR_INVALID_ARG;
     char* copy = leptris_strdup(encoding);
     if (!copy) return LEPTRIS_ERROR_MEMORY;
-    if (doc->encoding) leptris_free(doc->encoding);
+    leptris_doc_release_encoding(doc);
     doc->encoding = copy;
     doc->had_declaration = 1;
     doc->decl_encoding_verbatim = 1;
@@ -271,19 +302,14 @@ LEPTRIS_API LeptrisStatus leptris_document_set_uri(
 }
 
 /* #1229: the remove-half — back to as-if-the-input-had-none. The
- * setters' malloc'd strings are released here (document_free checks
- * for NULL), and the standalone marker returns to unset. */
+ * declaration strings are released through the ownership helpers
+ * (document_free checks for NULL), and the standalone marker returns
+ * to unset. */
 LEPTRIS_API LeptrisStatus leptris_document_clear_declaration(
     struct leptris_document* doc) {
     if (!doc) return LEPTRIS_ERROR_NULL_ARG;
-    if (doc->xml_version) {
-        leptris_free(doc->xml_version);
-        doc->xml_version = NULL;
-    }
-    if (doc->encoding) {
-        leptris_free(doc->encoding);
-        doc->encoding = NULL;
-    }
+    leptris_doc_release_version(doc);
+    leptris_doc_release_encoding(doc);
     doc->standalone = -1;
     doc->decl_encoding_verbatim = 0;
     doc->had_declaration = 0;
