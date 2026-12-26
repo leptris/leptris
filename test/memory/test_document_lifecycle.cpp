@@ -116,6 +116,28 @@ void release_batch(std::vector<LeptrisDocument>& docs) {
     for (int i = 0; i < kBatch; i++) leptris_document_free(docs[static_cast<size_t>(i)]);
 }
 
+// The bound itself. House ASAN handling (test_plan_leak.cpp pattern):
+// ASan's allocator retains every freed chunk in quarantine, so an RSS
+// reading says nothing there — the loops above still run as
+// memory-error exercises, the bound is proven on the normal build
+// (Linux CI's LSan re-proves the release side).
+void expect_bounded_rss(const char* what, long base, long bound) {
+#ifdef LIFECYCLE_TESTS_ASAN
+    (void)what;
+    (void)base;
+    (void)bound;
+    GTEST_SKIP() << "RSS bound skipped under ASan (allocator retention "
+                    "dominates; see the file comment)";
+#else
+    const long end = rss_bytes();
+    ASSERT_GT(base, 0);
+    ASSERT_GT(end, 0);
+    EXPECT_LT(end - base, bound)
+        << what << ": RSS grew " << ((end - base) / 1024) << "KB "
+        << "(bound " << (bound / 1024) << "KB)";
+#endif
+}
+
 } // namespace
 
 TEST(DocumentLifecycle, BatchDropKeepsRssBounded) {
@@ -130,18 +152,13 @@ TEST(DocumentLifecycle, BatchDropKeepsRssBounded) {
     }
 
     const long base = rss_bytes();
-    ASSERT_GT(base, 0);
     for (int r = 0; r < kRounds; r++) {
         parse_batch(doc, docs);
         release_batch(docs);
     }
-    const long end = rss_bytes();
-    ASSERT_GT(end, 0);
-    EXPECT_LT(end - base, kRssBound)
-        << "batch drop grew RSS " << ((end - base) / 1024) << "KB over "
-        << kRounds << " rounds of " << kBatch << " documents "
-        << "(pre-fix: ~2.5MB per round at this size — the spans were "
-        << "handed to libc instead of back to the OS)";
+    // Pre-fix: 12.4MB over 12 rounds at this batch size (measured
+    // darwin/arm64) — the spans went to libc instead of back to the OS.
+    expect_bounded_rss("batch drop", base, kRssBound);
 }
 
 TEST(DocumentLifecycle, EagerFreeKeepsRssBounded) {
@@ -156,17 +173,13 @@ TEST(DocumentLifecycle, EagerFreeKeepsRssBounded) {
     }
 
     const long base = rss_bytes();
-    ASSERT_GT(base, 0);
     for (int i = 0; i < kEagerIters; i++) {
         LeptrisDocument d =
             leptris_parse_string(doc.data(), doc.size(), nullptr);
         ASSERT_NE(d, nullptr) << "iteration " << i;
         leptris_document_free(d);
     }
-    const long end = rss_bytes();
-    ASSERT_GT(end, 0);
-    EXPECT_LT(end - base, kRssBound)
-        << "eager parse/free grew RSS " << ((end - base) / 1024) << "KB";
+    expect_bounded_rss("eager parse/free", base, kRssBound);
 }
 
 // The drop face must not depend on the recycled span being reused:
@@ -194,7 +207,6 @@ TEST(DocumentLifecycle, MixedSizeBatchDropKeepsRssBounded) {
     }
 
     const long base = rss_bytes();
-    ASSERT_GT(base, 0);
     for (int r = 0; r < kRounds; r++) {
         for (const std::string& doc : shapes) {
             std::vector<LeptrisDocument> docs(25, nullptr);
@@ -209,9 +221,5 @@ TEST(DocumentLifecycle, MixedSizeBatchDropKeepsRssBounded) {
                 leptris_document_free(docs[static_cast<size_t>(j)]);
         }
     }
-    const long end = rss_bytes();
-    ASSERT_GT(end, 0);
-    EXPECT_LT(end - base, kRssBoundMixed)
-        << "mixed-size batch drop grew RSS " << ((end - base) / 1024)
-        << "KB — a recycled span is not required for the drop face";
+    expect_bounded_rss("mixed-size batch drop", base, kRssBoundMixed);
 }
