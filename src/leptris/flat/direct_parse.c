@@ -1405,16 +1405,24 @@ static LEPTRIS_ALWAYS_INLINE int dp_split_hash_name(DParser* p,
     /* Eager on this lane (the IL build has the name in hand); 0 is
      * the lazy-hash sentinel (#2255), never stored. */
     elem->name_hash = h ? h : 1;
+    /* leptris-ruby#778: the IL lane names point into the SCRATCH copy,
+     * not the arena, so on a platform where the two sit >2GB apart the
+     * name offset spills to the overflow table on EVERY element. The
+     * doc-less elem_set_name tags such an entry with the TLS current
+     * document — which this lane never sets (direct_parse is
+     * overflow-table-free), leaving orphan entries no document
+     * cleanup can reach. Stamp with the explicit document instead, the
+     * documented form for every site holding one. */
     if (colon) {
         *colon = '\0';
         leptris_elem_set_prefix_doc(elem, name_start, pool, p->doc);
-        elem_set_name(elem, colon + 1);
+        elem_set_name_doc(elem, colon + 1, p->doc);
         size_t local_len = name_len - prefix_len - 1;
         elem->name_len = (local_len > 254) ? 0xFF : (uint8_t)local_len;
         if (DP_UNLIKELY(dp_local_has_colon(colon + 1, local_len)))
             dp_note_multicolon(p, name_start, colon + 1);
     } else {
-        elem_set_name(elem, name_start);
+        elem_set_name_doc(elem, name_start, p->doc);
         elem->name_len = (name_len > 254) ? 0xFF : (uint8_t)name_len;
 
     }

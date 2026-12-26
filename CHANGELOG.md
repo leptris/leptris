@@ -37,6 +37,30 @@
   contracts by five new `ArenaDirectSpans` specs (the old
   `WithinBudgetSpanNeverGoesDirect` pin — the exact defect — is
   replaced by them).
+- **Overflow-table entries a freed document unlinked are recycled,
+  and the interleaved parse lane tags its name entries with the
+  document (leptris-ruby#778, the interleaved-lane follow-up).** The
+  interleaved lane's names and text contents point into the
+  per-document scratch block, so on a platform where the scratch and
+  the arena sit >2GB apart (linux/aarch64) every element name and
+  text content spills into the process overflow table — ~2 entries
+  per node per document. `leptris_compact_cleanup_document` unlinked
+  a freed document's entries but left them stranded in the table's
+  slabs (only the table destroy frees slab storage), so a long parse
+  loop carved a fresh 10KB slab every 256 entries forever: measured
+  linux/aarch64 RSS +4KB per dropped document, and the CI
+  "interleaved parse lane forced" leg's `DocumentLifecycle` RSS gates
+  failed at 9.4MB / 78MB / 5.1MB. The lane also stamped element names
+  with the doc-less `elem_set_name`, whose spills carry the TLS
+  current document — which `direct_parse` never sets (it is
+  overflow-table-free) — so those entries were orphans no cleanup
+  could reach and the table never emptied. The table now free-lists
+  what cleanup unlinks and `overflow_entry_alloc` reuses it first;
+  the IL lane stamps names with `elem_set_name_doc(doc)`. Post-fix:
+  the three gates pass in both lanes on linux/aarch64 (slots stay at
+  one slab; the table empties at document free). Pinned by
+  `CompactOverflowRecycle.FreedDocumentEntriesAreReusedNotStranded`
+  and the `leptris_compact_overflow_stats` internal probe.
 
 ## [1.10.16] - 2026-12-26
 

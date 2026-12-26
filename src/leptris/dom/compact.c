@@ -61,6 +61,7 @@ LeptrisCompactOverflowTable* leptris_compact_overflow_table_create(size_t bucket
     table->slab_capacity = 0;
     table->slab_next = NULL;
     table->slab_remaining = 0;
+    table->free_list = NULL;
 
     return table;
 }
@@ -68,9 +69,18 @@ LeptrisCompactOverflowTable* leptris_compact_overflow_table_create(size_t bucket
 #define OVERFLOW_SLAB_ENTRIES 256
 
 /* Carve an entry from the current slab, starting a new slab when
- * exhausted. ~1 malloc per 256 entries instead of one per entry. */
+ * exhausted. ~1 malloc per 256 entries instead of one per entry.
+ * Entries that leptris_compact_cleanup_document unlinked come back
+ * from the free list first — the slab storage is never returned
+ * until the table is destroyed, so a workload that registers and
+ * unlinks per-document entries MUST reuse them (leptris-ruby#778). */
 static LeptrisCompactOverflowEntry* overflow_entry_alloc(
     LeptrisCompactOverflowTable* table) {
+    if (table->free_list) {
+        LeptrisCompactOverflowEntry* reused = table->free_list;
+        table->free_list = reused->next;
+        return reused;
+    }
     if (table->slab_remaining == 0) {
         if (table->slab_count == table->slab_capacity) {
             size_t new_cap = table->slab_capacity ? table->slab_capacity * 2 : 4;
@@ -166,6 +176,9 @@ int leptris_compact_overflow_set(LeptrisCompactOverflowTable* table,
         entry->doc_next =
             (struct leptris_compact_overflow_entry*)doc->overflow_entries;
         doc->overflow_entries = entry;
+    } else {
+        /* A recycled entry must not drag its previous chain link. */
+        entry->doc_next = NULL;
     }
 
     if (table->entry_count >= table->bucket_count) {
@@ -285,8 +298,13 @@ void leptris_compact_cleanup_document(struct leptris_document* doc) {
                 if (*entry_ptr == e) {
                     /* Unlink only — entries live in SLABS owned by
                      * the table; free()ing them corrupted the heap
-                     * (#450 sibling-edge follow-up). */
+                     * (#450 sibling-edge follow-up). The slot goes on
+                     * the table's free list so the next registration
+                     * reuses it (leptris-ruby#778: without this the
+                     * slabs only ever grew). */
                     *entry_ptr = e->next;
+                    e->next = g_overflow_table->free_list;
+                    g_overflow_table->free_list = e;
                     removed_count++;
                     break;
                 }
@@ -303,6 +321,29 @@ void leptris_compact_cleanup_document(struct leptris_document* doc) {
         g_overflow_table = NULL;
     }
     LEPTRIS_MUTEX_UNLOCK(&g_overflow_lock);
+}
+
+int leptris_compact_overflow_stats(size_t* slots, size_t* free_slots) {
+    int have = 0;
+    LEPTRIS_MUTEX_LOCK(&g_overflow_lock);
+    if (g_overflow_table) {
+        if (slots)
+            *slots = g_overflow_table->slab_count *
+                     (size_t)OVERFLOW_SLAB_ENTRIES;
+        if (free_slots) {
+            size_t n = 0;
+            for (LeptrisCompactOverflowEntry* e = g_overflow_table->free_list;
+                 e; e = e->next)
+                n++;
+            *free_slots = n;
+        }
+        have = 1;
+    } else {
+        if (slots) *slots = 0;
+        if (free_slots) *free_slots = 0;
+    }
+    LEPTRIS_MUTEX_UNLOCK(&g_overflow_lock);
+    return have;
 }
 
 static LEPTRIS_THREAD_LOCAL struct leptris_document* g_current_document = NULL;

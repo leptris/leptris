@@ -121,6 +121,71 @@ TEST(CompactAllocator, LargeDocumentDoesNotLeakOverflowEntries) {
     /* Zero leaks under valgrind/leaks. */
 }
 
+/* leptris-ruby#778: the process overflow table's slab storage is only
+ * freed at table destroy, so an entry that a document's cleanup
+ * unlinks must be REUSED, not stranded. The interleaved parse lane
+ * hits this on platforms where its zero-copy name/content views
+ * (pointers into the per-document scratch block) sit more than int32
+ * away from the arena: every document registers ~2 entries per node
+ * and unlinks them at free. Without the free list a long parse loop
+ * carved a fresh 10KB slab every 256 entries FOREVER — measured on
+ * linux/aarch64: +4KB RSS per dropped document, flat after the fix.
+ *
+ * The one pinned doc-less entry keeps the table alive across cycles
+ * (a table whose entry_count reaches 0 is destroyed, which would
+ * hide the stranding); the per-cycle field addresses are distinct so
+ * a surviving entry cannot mask the growth by key match. */
+TEST(CompactOverflowRecycle, FreedDocumentEntriesAreReusedNotStranded) {
+    enum { kPerCycle = 64, kCycles = 6 };
+    static int32_t fields[kCycles][kPerCycle];
+    static int32_t pin_field;
+
+    /* Pin: a doc-less registration (no document tag) survives the
+     * per-cycle cleanups and keeps the table alive. */
+    {
+        char* pin_base = reinterpret_cast<char*>(&pin_field);
+        void* pin_far = reinterpret_cast<void*>(
+            pin_base + (static_cast<ptrdiff_t>(8) << 30));
+        int32_t off = leptris_compact_int32_encode(
+            pin_base, pin_far, &pin_field);
+        ASSERT_EQ(off, LEPTRIS_INT32_OVERFLOW_SENTINEL_H);
+        ASSERT_EQ(leptris_compact_int32_decode(
+                      pin_base, off, &pin_field), pin_far);
+    }
+
+    size_t first_slots = 0;
+    for (int cycle = 0; cycle < kCycles; cycle++) {
+        LeptrisDocument doc = leptris_document_create();
+        ASSERT_NE(doc, nullptr) << "cycle " << cycle;
+        for (int i = 0; i < kPerCycle; i++) {
+            char* base = reinterpret_cast<char*>(&fields[cycle][i]);
+            /* 8 GiB out: beyond int32, so every encode spills. */
+            void* far = reinterpret_cast<void*>(
+                base + (static_cast<ptrdiff_t>(8) << 30));
+            int32_t off = leptris_compact_int32_encode_doc(
+                base, far, &fields[cycle][i], doc);
+            ASSERT_EQ(off, LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
+                << "cycle " << cycle << " entry " << i;
+            /* A recycled slot must answer with THIS registration's
+             * target, never a previous cycle's. */
+            EXPECT_EQ(leptris_compact_int32_decode(
+                          base, off, &fields[cycle][i]), far);
+        }
+        size_t slots = 0, free_slots = 0;
+        ASSERT_EQ(leptris_compact_overflow_stats(&slots, &free_slots), 1);
+        ASSERT_GT(slots, 0u);
+        if (cycle == 0)
+            first_slots = slots;
+        else
+            EXPECT_LE(slots, first_slots)
+                << "overflow slab slots grew on cycle " << cycle
+                << " — unlinked entries were stranded instead of reused";
+        leptris_document_free(doc);
+    }
+    /* Drops the pin and the table. */
+    leptris_explicit_cleanup();
+}
+
 /* ---- TODO 178: 1-byte and 2-byte compact pointer round-trip specs ---- */
 
 TEST(CompactPtr8, NullRoundTrips) {
