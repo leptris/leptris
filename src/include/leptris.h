@@ -4372,8 +4372,8 @@ LEPTRIS_API const char* leptris_xinclude_get_encoding(LeptrisElement include_ele
  * CI's export-surface gate diffs the header against the binary. */
 #define LIBLEPTRIS_VERSION_MAJOR 1
 #define LIBLEPTRIS_VERSION_MINOR 10
-#define LIBLEPTRIS_VERSION_PATCH 16
-#define LIBLEPTRIS_VERSION_STRING "1.10.16"
+#define LIBLEPTRIS_VERSION_PATCH 17
+#define LIBLEPTRIS_VERSION_STRING "1.10.17"
 
 /**
  * Get libleptris version string
