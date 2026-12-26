@@ -1,36 +1,48 @@
 ## [Unreleased]
 
-## [1.10.17] - 2026-12-26
+## [1.10.18] - 2026-12-27
+
+The small-document and memory patch: the per-document fixed cost — not
+the scan — was what kept small XML behind pugixml, and a batch of dropped
+documents no longer creeps RSS.
 
 ### Performance
 
-- per-depth tail hints + arena growth chain (leptris/yeptris-py#249) (iterparse)
+- **Small-document parse: 493 → 366–374 ns on the 281-byte serialbench
+  fixture (0.74x → 0.99x pugixml); parse + generate 810 → 620 ns
+  (0.86x → 1.16x); `<a/>` floor 141 → 124 ns; a declaration-bearing
+  document 231 → 192 ns; large (4.4 MB) parse −4.6%, generate −5%
+  (leptris/leptris#2459, #2465).** Same-process CPU-time A/B against
+  pugixml 1.16 with `parse_ws_pcdata` (both engines build the same
+  tree); medium (306 KB) holds. Eight fixed-cost levers:
+  - the UTF-8 gate evaluated `dp_declares_non_utf8` before the census
+    verdict on all four entry lanes — a pure-ASCII document now never
+    scans the declaration;
+  - the bounded lane's first element page for a sub-KB document is 32
+    slots instead of the `len/3` worst case (~4.2 KB zeroed per parse
+    for a handful of elements);
+  - the canonical XML declaration (`version="1.0"` with the optional
+    UTF-8 encoding and/or standalone) is answered from a nine-shape
+    memcmp table instead of the byte-wise tokenizer; every other
+    spelling keeps the tokenizer;
+  - the parsed encoding / version are carved from the document's pool
+    (`meta_pool_owned`) instead of a heap `strdup` + `free` pair per
+    parse; every release goes through
+    `leptris_doc_release_{encoding,version}`;
+  - construction zeroing skips the 1 KB mutation-tail cache — it
+    zeroes on the first mutation that reads a slot;
+  - the overflow-table cleanup and the root-doc document sweep answer
+    from the document's own chain before taking the lock;
+  - the arena's small-span cache takes TLS once per take/give (the
+    `tlv_get_addr` class was ~13% of a tiny parse on macOS), and the
+    depth limit is read once per parse;
+  - `leptris_document_serialize_ex` keeps its control struct on the
+    frame — only the data buffer is heap, and it is the returned
+    string.
+  Pinned by `CensusCopyLane.SubKBDocRefillsTheTinyFirstElementPage` and
+  the `Declaration.Canonical*` /
+  `Declaration.ParsedMetadataSurvivesTheSettersAndTheClear` specs.
 
-
-
-### Performance
-
-- **iterparse's streaming build is linear again
-  (leptris/yeptris-py#249).** The iterator appended every child
-  through the shared direct-mapped `mut_tail` cache; a DFS build
-  allocates each child's subtree between two appends to the same
-  parent, evicting the open parent's slot, so every append fell back
-  to `leptris_elem_last_child`'s O(children) walk — quadratic on wide
-  parents (large.xml's 10k `<record>` children: 3.43 s against
-  3.47 ms for the DOM parse, lxml 92.6 ms). The iterator now carries
-  a per-depth last-child hint stack into the append
-  (`leptris_element_append_child_tail_sync`, the validated hint plus
-  the public append's child-cache/document bookkeeping), and the
-  arena-backed pool's overflow path bump-carves from a geometric
-  growth chain of pool-owned arenas instead of one malloc per
-  request — keeping subtree allocations in one address region so
-  compact-pointer edges skip the overflow table (which cost a global
-  mutex + hash insert per edge on macOS). large.xml iterparse is now
-  ~50 ms CPU in both modes (TOP_LEVEL and FULL_DOCUMENT, 80-100x),
-  and the wide-document scaling sweep is linear. Pinned by
-  `PerfRegression.IterparseWideParentScalesLinearly`,
-  `IterparseV2.WideParent{SiblingsIntact*,TextAndElementsInterleaved}`
-  and the `PoolArenaMode.GrowthChain*` specs.
 ### Fixed
 
 - **A batch of dropped documents no longer creeps RSS
@@ -92,6 +104,32 @@
   one slab; the table empties at document free). Pinned by
   `CompactOverflowRecycle.FreedDocumentEntriesAreReusedNotStranded`
   and the `leptris_compact_overflow_stats` internal probe.
+
+## [1.10.17] - 2026-12-26
+
+### Performance
+
+- **iterparse's streaming build is linear again
+  (leptris/yeptris-py#249).** The iterator appended every child
+  through the shared direct-mapped `mut_tail` cache; a DFS build
+  allocates each child's subtree between two appends to the same
+  parent, evicting the open parent's slot, so every append fell back
+  to `leptris_elem_last_child`'s O(children) walk — quadratic on wide
+  parents (large.xml's 10k `<record>` children: 3.43 s against
+  3.47 ms for the DOM parse, lxml 92.6 ms). The iterator now carries
+  a per-depth last-child hint stack into the append
+  (`leptris_element_append_child_tail_sync`, the validated hint plus
+  the public append's child-cache/document bookkeeping), and the
+  arena-backed pool's overflow path bump-carves from a geometric
+  growth chain of pool-owned arenas instead of one malloc per
+  request — keeping subtree allocations in one address region so
+  compact-pointer edges skip the overflow table (which cost a global
+  mutex + hash insert per edge on macOS). large.xml iterparse is now
+  ~50 ms CPU in both modes (TOP_LEVEL and FULL_DOCUMENT, 80-100x),
+  and the wide-document scaling sweep is linear. Pinned by
+  `PerfRegression.IterparseWideParentScalesLinearly`,
+  `IterparseV2.WideParent{SiblingsIntact*,TextAndElementsInterleaved}`
+  and the `PoolArenaMode.GrowthChain*` specs.
 
 ## [1.10.16] - 2026-12-26
 
