@@ -39,6 +39,16 @@
 int leptris_element_add_namespace(struct leptris_element* elem, struct leptris_namespace* ns);
 struct leptris_namespace* leptris_namespace_new_pooled(const char* prefix, const char* uri, LeptrisMemoryPool* pool);
 
+/* #2459: the mutation-tail cache is not zeroed at document construction
+ * (leptris_doc_storage_zero) — its slots hold whatever the recycled
+ * arena last held. Every reader of a slot calls this first; a document
+ * that is only parsed never pays the memset. */
+void leptris_doc_mut_tail_init(struct leptris_document* doc) {
+    if (doc->mut_tail_inited) return;
+    memset(doc->mut_tail, 0, sizeof(doc->mut_tail));
+    doc->mut_tail_inited = 1;
+}
+
 /* ============================================================================
  * Element Creation
  * ============================================================================ */
@@ -843,6 +853,7 @@ void leptris_element_append_child_hint_doc(LeptrisElement elem,
     struct leptris_document* mut_doc = doc;
     LeptrisNode* mut_tail = NULL;
     if (mut_doc) {
+        leptris_doc_mut_tail_init(mut_doc);
         struct leptris_mut_tail* s =
             &mut_doc->mut_tail[(((uintptr_t)elem) >> 4) & 63];
         if (s->parent == elem && s->child &&

@@ -226,7 +226,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
         WRAPPER_FREE(utf8_buffer);
 
         if (doc) {
-            if (doc->encoding) WRAPPER_FREE(doc->encoding);
+            leptris_doc_release_encoding(doc);
             doc->encoding = leptris_strdup((enc == UTF16_LE) ? "UTF-16LE" : "UTF-16BE");
         }
 
@@ -251,7 +251,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
         WRAPPER_FREE(utf8_buffer);
 
         if (doc) {
-            if (doc->encoding) WRAPPER_FREE(doc->encoding);
+            leptris_doc_release_encoding(doc);
             doc->encoding = leptris_strdup((detected == UTF16_LE) ? "UTF-16LE" : "UTF-16BE");
         }
 
@@ -288,7 +288,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
     struct leptris_document* doc = leptris_parse(utf8_xml, utf8_len);
 
     if (doc && detected_encoding) {
-        if (doc->encoding) WRAPPER_FREE(doc->encoding);
+        leptris_doc_release_encoding(doc);
         doc->encoding = leptris_strdup(detected_encoding);
     }
 
@@ -341,7 +341,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_with_encoding(
             struct leptris_document* doc = leptris_parse(utf8, w);
             free(utf8);
             if (doc) {
-                if (doc->encoding) WRAPPER_FREE(doc->encoding);
+                leptris_doc_release_encoding(doc);
                 doc->encoding = leptris_strdup("ISO-8859-1");
             } else if (status) {
                 *status = LEPTRIS_ERROR_PARSE;

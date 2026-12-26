@@ -208,6 +208,12 @@ struct leptris_document {
     int decl_encoding_verbatim;     /* #1094: set_encoding declared the
                                      * body's encoding; never re-spell it */
     int had_declaration;            /* 1 if input had <?xml?>, 0 otherwise */
+    /* #2459: a PARSED declaration's encoding / xml_version are carved
+     * from the document's own pool (no strdup+free pair per parse).
+     * Bit 0 = encoding pool-owned, bit 1 = xml_version pool-owned;
+     * every replacement installs a heap copy and clears its bit. The
+     * release goes through leptris_doc_release_{encoding,version}. */
+    int meta_pool_owned;
     /* 1 if ANY namespace declaration exists anywhere in the
      * document (parse or mutation). XPath 1.0 §2.3: an unprefixed
      * name test matches only no-namespace elements; when this is 0
@@ -413,6 +419,12 @@ struct leptris_document {
      * body entry was evicted ~1/8 pairs and each miss walked the
      * whole child chain (O(n^2) on element/entity-heavy pages). */
     } mut_tail[64];
+    /* #2459: mut_tail is NOT zeroed at construction (1 KB of the
+     * 1.6 KB construction memset — a parsed document never mutates).
+     * The slots are garbage until the first mutation reads or writes
+     * them; leptris_doc_mut_tail_init zeroes them once. Lives after
+     * the array so leptris_doc_storage_zero's tail memset covers it. */
+    int mut_tail_inited;
 
     /* FlatDoc + lazy-promote removed — direct_parse builds the
      * LeptrisElement tree eagerly. Retained as an always-zero field
@@ -553,6 +565,23 @@ extern LEPTRIS_THREAD_LOCAL size_t g_leptris_max_entity_expansion;
  * builder (content-derived arena span sizing, #1218). */
 struct leptris_document* leptris_document_create_with_arena_size(
     size_t arena_size);
+
+/* Declaration metadata ownership (#2459). A parsed declaration carves
+ * encoding / xml_version from the document's pool; the setters and the
+ * encoding wrappers install heap copies. Every release of either field
+ * goes through these two — a plain LEPTRIS_FREE would free pool storage.
+ * Defined in core.c. */
+void leptris_doc_release_encoding(struct leptris_document* doc);
+void leptris_doc_release_version(struct leptris_document* doc);
+
+/* Construction zeroing (#2459): everything except the mutation-tail
+ * cache (lazy — leptris_doc_mut_tail_init) and the error buffer's
+ * body ([0]-only contract). Defined in core.c; every document
+ * constructor goes through it. */
+void leptris_doc_storage_zero(struct leptris_document* doc);
+/* Zero the mutation-tail cache on a document's first mutation use.
+ * Defined in dom/element.c. */
+void leptris_doc_mut_tail_init(struct leptris_document* doc);
 
 /* Namespace structure - Matches ext/leptris/leptris.h _namespace */
 struct leptris_namespace {

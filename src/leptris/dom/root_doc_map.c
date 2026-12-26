@@ -304,6 +304,11 @@ void leptris_root_doc_unregister(LeptrisElement root) {
  * preserving the adopted-pool rule above. */
 size_t leptris_root_doc_unregister_doc(struct leptris_document* doc) {
     if (!doc) return 0;
+    /* #2459: the chain is this document's own field (the binding never
+     * touches a freed document), so an empty one answers before the
+     * lock — document_free already unregistered the root by name, which
+     * leaves exactly that shape for every parsed document. */
+    if (!doc->map_entries) return 0;
     LEPTRIS_MUTEX_LOCK(&g_root_doc_lock);
     size_t removed = 0;
     /* #1242: doc sweep mutates the map — kill the memo. */
