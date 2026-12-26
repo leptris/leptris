@@ -4873,6 +4873,107 @@ TEST(XsltStreamApplyDoc, ValueOfOnlySheetMatchesTreePathTwin) {
         << "streamed=[" << streamed << "] tree=[" << tree << "]";
 }
 
+/* leptris#2450: the document face CARRIES the transform's top-level
+ * nodes — a value-of-only sheet answered an EMPTY document on both
+ * paths (the streamed materialization lifted the fragment's child
+ * run with the element-only walker; the result-tree path kept the
+ * text on the exec's pre-root fragment list, off the child chain),
+ * so serialize said nothing where the string face said the text.
+ * Both paths: rootless, one TEXT child, serialize answers the text
+ * with XML escaping. */
+TEST(XsltStreamApplyDoc, ValueOfOnlySheetKeepsTopLevelText) {
+    const char* bodies[2] = {
+        "<xsl:template match='/'>"
+        "<xsl:value-of select='//t'/></xsl:template>",
+        "<xsl:output encoding='iso-8859-1'/>"
+        "<xsl:template match='/'>"
+        "<xsl:value-of select='//t'/></xsl:template>"
+    };
+    const char* xml = "<doc><t>a&lt;b &amp; c</t></doc>";
+    for (int path = 0; path < 2; path++) {
+        std::string sheet = std::string("<xsl:stylesheet ") + KXSL +
+                            " version='1.0'>" + bodies[path] +
+                            "</xsl:stylesheet>";
+        LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+        ASSERT_NE(x, nullptr) << "path " << path;
+        LeptrisDocument d = leptris_parse_string(xml, strlen(xml), nullptr);
+        ASSERT_NE(d, nullptr);
+        LeptrisDocument out = leptris_xslt_apply(x, d);
+        ASSERT_NE(out, nullptr) << "path " << path;
+        EXPECT_EQ(leptris_document_root(out), nullptr)
+            << "path " << path << ": value-of-only sheet grew a root";
+        LeptrisNodeRef c = leptris_document_first_child(out);
+        ASSERT_NE(c, nullptr)
+            << "path " << path << ": top-level text dropped";
+        EXPECT_EQ(leptris_node_get_type(c), LEPTRIS_NODE_TYPE_TEXT)
+            << "path " << path;
+        EXPECT_STREQ(leptris_text_node_get_content(c), "a<b & c")
+            << "path " << path;
+        EXPECT_EQ(leptris_node_next_sibling(c), nullptr) << "path " << path;
+        char* s = leptris_document_serialize(out, nullptr);
+        EXPECT_STREQ(s, "a&lt;b &amp; c") << "path " << path;
+        leptris_free_string(s);
+        /* The string face answers the same bytes (declaration
+         * stripped): escaping moved from node creation to the
+         * serializer, so both faces read the one logical string. */
+        char* sface = leptris_xslt_apply_string(x, d);
+        ASSERT_NE(sface, nullptr) << "path " << path;
+        std::string sf = sface;
+        leptris_free_string(sface);
+        size_t q = sf.find("?>");
+        if (q != std::string::npos) sf = sf.substr(q + 2);
+        size_t nz = sf.find_first_not_of(" \t\r\n");
+        if (nz != std::string::npos) sf = sf.substr(nz);
+        EXPECT_EQ(sf, "a&lt;b &amp; c") << "string face, path " << path;
+        leptris_document_free(out);
+        leptris_document_free(d);
+        leptris_xslt_free(x);
+    }
+}
+
+/* #2450, mixed run: leading text + a comment, the root element, then
+ * trailing text — the document child chain keeps the emitted order
+ * on both paths and serialize walks it once (prolog text, comment,
+ * root, epilog text). The comment is xsl:comment: a literal comment
+ * in a template body is stylesheet material, never result output. */
+TEST(XsltStreamApplyDoc, TopLevelRunKeepsOrderOnBothPaths) {
+    const char* bodies[2] = {
+        "<xsl:template match='/'>pre<xsl:comment>c</xsl:comment>"
+        "<r>x</r>post</xsl:template>",
+        "<xsl:output encoding='iso-8859-1'/>"
+        "<xsl:template match='/'>pre<xsl:comment>c</xsl:comment>"
+        "<r>x</r>post</xsl:template>"
+    };
+    for (int path = 0; path < 2; path++) {
+        std::string sheet = std::string("<xsl:stylesheet ") + KXSL +
+                            " version='1.0'>" + bodies[path] +
+                            "</xsl:stylesheet>";
+        LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+        ASSERT_NE(x, nullptr) << "path " << path;
+        LeptrisDocument d = leptris_parse_string("<doc/>", 6, nullptr);
+        ASSERT_NE(d, nullptr);
+        LeptrisDocument out = leptris_xslt_apply(x, d);
+        ASSERT_NE(out, nullptr) << "path " << path;
+        ASSERT_NE(leptris_document_root(out), nullptr) << "path " << path;
+        int kinds[4] = {LEPTRIS_NODE_TYPE_TEXT, LEPTRIS_NODE_TYPE_COMMENT,
+                        LEPTRIS_NODE_TYPE_ELEMENT, LEPTRIS_NODE_TYPE_TEXT};
+        LeptrisNodeRef n = leptris_document_first_child(out);
+        for (int i = 0; i < 4; i++) {
+            ASSERT_NE(n, nullptr) << "path " << path << " node " << i;
+            EXPECT_EQ(leptris_node_get_type(n), kinds[i])
+                << "path " << path << " node " << i;
+            n = leptris_node_next_sibling(n);
+        }
+        EXPECT_EQ(n, nullptr) << "path " << path;
+        char* s = leptris_document_serialize(out, nullptr);
+        EXPECT_STREQ(s, "pre<!--c--><r>x</r>post") << "path " << path;
+        leptris_free_string(s);
+        leptris_document_free(out);
+        leptris_document_free(d);
+        leptris_xslt_free(x);
+    }
+}
+
 /* SOTA C1 (leak-f4fb611c, fuzz_xslt): a union match with an EMPTY
  * alternative ("a| |b") leaked the part string — the loop's empty-
  * continue skipped the tail free. The fix keeps both the semantics
