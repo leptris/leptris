@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+## [1.10.16] - 2026-12-26
+
+The document-face patch: `leptris_xslt_apply` carries the transform's
+top-level result nodes — a value-of-only stylesheet is no longer an
+empty document, and a text/comment/PI lead survives on both engine
+paths.
+
+### Fixed
+
+- **The XSLT document face carries top-level result nodes on both
+  paths (leptris/leptris#2450).** `leptris_xslt_apply` returned an
+  EMPTY document for a value-of-only stylesheet (`serialize` said
+  nothing where `leptris_xslt_apply_string` answered the text) and
+  dropped a non-element lead on both of its paths: the streamed
+  materialization lifted the fragment's child run with the
+  element-only walker, and the result-tree path kept the pre-root
+  nodes on the exec's ordered fragment list, off the document child
+  chain (the serializer's epilog walk is chain-gated, so trailing
+  nodes after the root were lost too when no lead existed). The
+  streamed path now lifts the first child of any kind; the tree path
+  chains exactly what the string face emits — the fragments, then the
+  root run — the same document-children shape the streamed
+  materialization builds. `serialize_rootless_pis` emits TEXT/CDATA
+  through the text serializer, and the prolog/epilog top-level text
+  emissions take it too, so markup characters escape exactly as they
+  do inside an element.
+- **Fragment-level result text stores the logical string.** The fix
+  exposed a second defect on the tree path: fragment text was
+  PRE-escaped at node creation (`escape_fragment_text`), so the
+  document face double-escaped it (`a&amp;lt;b`) the moment it
+  carried the node. Escaping is the serializer's job now
+  (`serialize_frag_node_text` routes TEXT through
+  `serialize_text_internal`; DOE keeps its raw flag on the node) — the
+  same contract as element content and the RTF capture (bug-90). The
+  string face's bytes are unchanged. Pinned by
+  `XsltStreamApplyDoc.ValueOfOnlySheetKeepsTopLevelText` and
+  `XsltStreamApplyDoc.TopLevelRunKeepsOrderOnBothPaths`.
+
 ## [1.10.15] - 2026-12-25
 
 The recover-diagnostics patch: a malformed entity reference the recover
