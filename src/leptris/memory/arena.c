@@ -185,15 +185,18 @@ static char* small_take(size_t request, size_t* capacity) {
     /* Stands down under custom allocators, same as the pool
      * recycler: hooked accounting must see every malloc/free pair. */
     if (leptris_custom_allocator_active()) return NULL;
-    for (size_t i = g_small.count; i > 0; i--) {
+    /* #2459: one TLS access per call — &g_small resolves tlv_get_addr
+     * once on macOS; every field through the pointer is a plain load. */
+    ArenaSmallCache* c = &g_small;
+    for (size_t i = c->count; i > 0; i--) {
         size_t idx = i - 1;
-        if (g_small.size[idx] == request) {
-            char* found = g_small.base[idx];
-            *capacity = g_small.size[idx];
-            g_small.bytes -= g_small.size[idx];
-            g_small.base[idx] = g_small.base[g_small.count - 1];
-            g_small.size[idx] = g_small.size[g_small.count - 1];
-            g_small.count--;
+        if (c->size[idx] == request) {
+            char* found = c->base[idx];
+            *capacity = c->size[idx];
+            c->bytes -= c->size[idx];
+            c->base[idx] = c->base[c->count - 1];
+            c->size[idx] = c->size[c->count - 1];
+            c->count--;
             return found;
         }
     }
@@ -205,13 +208,14 @@ static char* small_take(size_t request, size_t* capacity) {
 static int small_give(char* base, size_t size) {
     if (size >= ARENA_RETAIN_MIN) return 0;
     if (leptris_custom_allocator_active()) return 0;
-    if (g_small.count >= ARENA_TLS_SPANS ||
-        g_small.bytes + size > ARENA_TLS_MAX_BYTES)
+    ArenaSmallCache* c = &g_small;
+    if (c->count >= ARENA_TLS_SPANS ||
+        c->bytes + size > ARENA_TLS_MAX_BYTES)
         return 0;
-    g_small.base[g_small.count] = base;
-    g_small.size[g_small.count] = size;
-    g_small.count++;
-    g_small.bytes += size;
+    c->base[c->count] = base;
+    c->size[c->count] = size;
+    c->count++;
+    c->bytes += size;
     return 1;
 }
 

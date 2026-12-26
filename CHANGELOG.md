@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.17] - 2026-12-26
+
+### Performance
+
+- per-depth tail hints + arena growth chain (leptris/yeptris-py#249) (iterparse)
+
+
+
 ### Performance
 
 - **iterparse's streaming build is linear again

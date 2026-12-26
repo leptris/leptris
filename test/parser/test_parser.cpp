@@ -1890,3 +1890,107 @@ TEST(ParseWellFormedness, InplaceEntrySplitsMultiColonAttributeNamesAlike) {
     EXPECT_STREQ(leptris_attribute_prefix(attr), "a");
     leptris_document_free(doc);
 }
+
+/* ---- #2459: the canonical XML declaration shapes --------------------
+ * The direct lane recognizes the byte-exact canonical declaration with
+ * one memcmp per shape instead of the byte-wise tokenizer. The table
+ * must be self-consistent, every shape must answer the same metadata the
+ * tokenizer would, and every other spelling must still take the
+ * tokenizer. The parsed values are pool-owned (#2459): the setters and
+ * the clear replace them with heap copies. */
+extern "C" size_t leptris_dp_decl_shape_for_tests(size_t idx, const char** data,
+                                                  size_t* len, size_t* ver_off,
+                                                  size_t* enc_off, size_t* enc_len,
+                                                  int* standalone);
+
+TEST(Declaration, CanonicalShapeTableIsSelfConsistent) {
+    size_t n = leptris_dp_decl_shape_for_tests(0, nullptr, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr);
+    ASSERT_GT(n, 0u);
+    for (size_t i = 0; i < n; i++) {
+        const char* data = nullptr;
+        size_t len = 0, ver_off = 0, enc_off = 0, enc_len = 0;
+        int sa = -2;
+        leptris_dp_decl_shape_for_tests(i, &data, &len, &ver_off, &enc_off,
+                                        &enc_len, &sa);
+        ASSERT_NE(data, nullptr);
+        ASSERT_EQ(std::strlen(data), len) << "shape " << i;
+        ASSERT_EQ(data[ver_off - 1], '"') << "shape " << i;
+        ASSERT_EQ(std::string(data + ver_off, 3), "1.0") << "shape " << i;
+        ASSERT_EQ(data[ver_off + 3], '"') << "shape " << i;
+        if (enc_off != (size_t)-1) {
+            ASSERT_EQ(data[enc_off - 1], '"') << "shape " << i;
+            std::string enc(data + enc_off, enc_len);
+            ASSERT_TRUE(enc == "UTF-8" || enc == "utf-8") << "shape " << i;
+            ASSERT_EQ(data[enc_off + enc_len], '"') << "shape " << i;
+        }
+        ASSERT_TRUE(sa >= -1 && sa <= 1) << "shape " << i;
+    }
+}
+
+TEST(Declaration, CanonicalShapesParseToTheTokenizerSMetadata) {
+    struct { const char* xml; const char* enc; int sa; } cases[] = {
+        {"<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>", "UTF-8", -1},
+        {"<?xml version=\"1.0\" encoding=\"utf-8\"?><r/>", "utf-8", -1},
+        {"<?xml version=\"1.0\"?><r/>", nullptr, -1},
+        {"<?xml version=\"1.0\" standalone=\"yes\"?><r/>", nullptr, 1},
+        {"<?xml version=\"1.0\" standalone=\"no\"?><r/>", nullptr, 0},
+        {"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><r/>", "UTF-8", 1},
+        {"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?><r/>", "UTF-8", 0},
+    };
+    for (const auto& c : cases) {
+        LeptrisDocument d = leptris_parse_string(c.xml, std::strlen(c.xml), nullptr);
+        ASSERT_NE(d, nullptr) << c.xml;
+        EXPECT_STREQ(leptris_document_version(d), "1.0") << c.xml;
+        if (c.enc) EXPECT_STREQ(leptris_document_encoding(d), c.enc) << c.xml;
+        else EXPECT_EQ(leptris_document_encoding(d), nullptr) << c.xml;
+        EXPECT_EQ(leptris_document_standalone(d), c.sa) << c.xml;
+        /* the parsed declaration serializes back */
+        LeptrisSerializeOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.xml_declaration = 1;
+        char* out = leptris_document_serialize(d, &opts);
+        ASSERT_NE(out, nullptr);
+        EXPECT_NE(std::strstr(out, "version=\"1.0\""), nullptr) << out;
+        leptris_free_string(out);
+        leptris_document_free(d);
+    }
+}
+
+TEST(Declaration, NonCanonicalSpellingsTakeTheTokenizer) {
+    struct { const char* xml; const char* ver; const char* enc; int sa; } cases[] = {
+        {"<?xml version='1.0' encoding='UTF-8'?><r/>", "1.0", "UTF-8", -1},
+        {"<?xml version=\"1.1\"?><r/>", "1.1", nullptr, -1},
+        {"<?xml version=\"1.0\"  encoding=\"UTF-8\"?><r/>", "1.0", "UTF-8", -1},
+        {"<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><r/>",
+         "1.0", "UTF-8", 1},
+    };
+    for (const auto& c : cases) {
+        LeptrisDocument d = leptris_parse_string(c.xml, std::strlen(c.xml), nullptr);
+        ASSERT_NE(d, nullptr) << c.xml << ": " << leptris_last_error();
+        EXPECT_STREQ(leptris_document_version(d), c.ver) << c.xml;
+        if (c.enc) EXPECT_STREQ(leptris_document_encoding(d), c.enc) << c.xml;
+        else EXPECT_EQ(leptris_document_encoding(d), nullptr) << c.xml;
+        EXPECT_EQ(leptris_document_standalone(d), c.sa) << c.xml;
+        leptris_document_free(d);
+    }
+}
+
+TEST(Declaration, ParsedMetadataSurvivesTheSettersAndTheClear) {
+    const char* xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>";
+    LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), nullptr);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_document_set_encoding(d, "ISO-8859-1"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_document_encoding(d), "ISO-8859-1");
+    EXPECT_EQ(leptris_document_set_version(d, "1.1"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_document_version(d), "1.1");
+    leptris_document_free(d);
+
+    d = leptris_parse_string(xml, std::strlen(xml), nullptr);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_document_clear_declaration(d), LEPTRIS_OK);
+    EXPECT_EQ(leptris_document_encoding(d), nullptr);
+    EXPECT_EQ(leptris_document_version(d), nullptr);
+    EXPECT_EQ(leptris_document_standalone(d), -1);
+    leptris_document_free(d);
+}

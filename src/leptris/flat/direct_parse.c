@@ -329,6 +329,68 @@ static inline int dp_nul(DParser* p, char* at) {
     return 0;
 }
 
+/* ---- #2459: the canonical XML declaration --------------------------
+ * `<?xml version="1.0"?>` — with the optional UTF-8 encoding and/or
+ * standalone in grammar order — is the shape virtually every serialized
+ * document carries. The byte-wise tokenizer below cost ~25% of a small
+ * document's parse on it; one memcmp per shape answers the same
+ * version / encoding / standalone, NUL-terminating the values in the
+ * scratch exactly where the tokenizer would. Every other spelling
+ * (single quotes, another version, odd spacing) takes the tokenizer.
+ * The table is pinned by test_parser's Declaration.Canonical* specs. */
+typedef struct dp_decl_shape {
+    const char* data;
+    size_t len;
+    size_t ver_off;          /* first byte of "1.0" */
+    size_t enc_off;          /* first encoding-value byte; SIZE_MAX = none */
+    size_t enc_len;
+    int standalone;          /* -1 = absent */
+} dp_decl_shape;
+
+#define DP_NO_ENC ((size_t)-1)
+static const dp_decl_shape dp_decl_shapes[] = {
+    { "version=\"1.0\" encoding=\"UTF-8\"", 30, 9, 24, 5, -1 },
+    { "version=\"1.0\" encoding=\"utf-8\"", 30, 9, 24, 5, -1 },
+    { "version=\"1.0\"", 13, 9, DP_NO_ENC, 0, -1 },
+    { "version=\"1.0\" standalone=\"yes\"", 30, 9, DP_NO_ENC, 0, 1 },
+    { "version=\"1.0\" standalone=\"no\"", 29, 9, DP_NO_ENC, 0, 0 },
+    { "version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"", 47, 9, 24, 5, 1 },
+    { "version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"", 46, 9, 24, 5, 0 },
+    { "version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"", 47, 9, 24, 5, 1 },
+    { "version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"", 46, 9, 24, 5, 0 },
+};
+
+static int dp_decl_canonical(char* data, size_t len, DParser* p) {
+    for (size_t i = 0; i < sizeof(dp_decl_shapes) / sizeof(dp_decl_shapes[0]);
+         i++) {
+        const dp_decl_shape* s = &dp_decl_shapes[i];
+        if (s->len != len || memcmp(data, s->data, len) != 0) continue;
+        data[s->ver_off + 3] = '\0';
+        p->version = data + s->ver_off;
+        if (s->enc_off != DP_NO_ENC) {
+            data[s->enc_off + s->enc_len] = '\0';
+            p->encoding = data + s->enc_off;
+        }
+        p->standalone = s->standalone;
+        return 1;
+    }
+    return 0;
+}
+
+/* Test hook: the shape table by index. A NULL `data` (or an index past
+ * the end) is the count-only query. */
+size_t leptris_dp_decl_shape_for_tests(size_t idx, const char** data,
+                                        size_t* len, size_t* ver_off,
+                                        size_t* enc_off, size_t* enc_len,
+                                        int* standalone) {
+    size_t n = sizeof(dp_decl_shapes) / sizeof(dp_decl_shapes[0]);
+    if (idx >= n || !data) return n;
+    const dp_decl_shape* s = &dp_decl_shapes[idx];
+    *data = s->data; *len = s->len; *ver_off = s->ver_off;
+    *enc_off = s->enc_off; *enc_len = s->enc_len; *standalone = s->standalone;
+    return n;
+}
+
 static inline void dp_skip_ws(DParser* p) {
     /* Sentinel-terminated (parse endgame): the parse buffer always
      * carries a NUL at buf[len] (copy and in-place entries both
@@ -3327,6 +3389,12 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     cpi_stride = (cpi_stride + 7u) & ~(size_t)7u;
     size_t elem_page_cap = est_elems < DP_ELEM_PAGE_CAP ? est_elems : DP_ELEM_PAGE_CAP;
     if (elem_page_cap < 8u) elem_page_cap = 8u;
+    /* #2459: the bounded lane's lt bound (len/3) is a worst-case element
+     * count — a sub-KB document would zero a ~100-slot first page for a
+     * handful of real elements. Size the tiny first page down; a denser
+     * document refills once at the steady DP_ELEM_PAGE_CAP. */
+    if (census_in_copy && len <= 1024u && elem_page_cap > 32u)
+        elem_page_cap = 32u;
     size_t text_page_cap = lt_count < DP_TEXT_PAGE_CAP ? lt_count : DP_TEXT_PAGE_CAP;
     if (text_page_cap < 8u) text_page_cap = 8u;
     size_t attr_page_cap = attr_est < DP_ATTR_PAGE_CAP ? attr_est : DP_ATTR_PAGE_CAP;
@@ -3379,8 +3447,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         int census_cr = 0;
         leptris_copy_census_cr(scratch, buf, len, &census_saw_high,
                                &census_amp, &census_valws, &census_cr);
-        if (!recover && !dp_declares_non_utf8(buf, len) &&
-            census_saw_high && !dp_utf8_valid(buf, len)) {
+        if (!recover && census_saw_high && !dp_declares_non_utf8(buf, len) &&
+            !dp_utf8_valid(buf, len)) {
             leptris_pool_destroy(pool);
             return dp_fail_invalid_utf8(buf, len);
         }
@@ -3421,11 +3489,9 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         leptris_pool_destroy(pool);
         return NULL;
     }
-    /* Lane-18 round 17c: the 256-byte error buffer is the struct's
-         * LAST field and is never bulk-zeroed — writers NUL-terminate,
-         * the reader gates on [0]; one byte buys back 255. */
-        memset(doc, 0, sizeof(*doc) - sizeof(doc->last_error_message));
-        doc->last_error_message[0] = '\0';
+    /* Construction zeroing (#2459: skips the lazy mutation-tail
+     * cache and the error buffer's body). */
+    leptris_doc_storage_zero(doc);
     /* #1842 sprint 1: pre-size the position journal from the
      * count3 element estimate; elem_pos_grow only fires for
      * documents that exceed the estimate (pathological shapes). */
@@ -3465,9 +3531,12 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.end = buf + len;
     p.pool = pool;
     p.doc = doc;
+    /* #2459: one TLS read for the depth limit — the stack sizing and
+     * the loop's ho_max_depth take the same value. */
+    const int cfg_max_depth = g_leptris_max_depth;
     {
-        size_t dcap = g_leptris_max_depth > 0
-            ? (size_t)g_leptris_max_depth : (size_t)DP_MAX_DEPTH;
+        size_t dcap = cfg_max_depth > 0
+            ? (size_t)cfg_max_depth : (size_t)DP_MAX_DEPTH;
         if (!dp_stacks_init(&p, dcap)) goto fail;
     }
     p.skip_flags = skip_flags;
@@ -3548,7 +3617,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
      * slack verdict (a DParser field per probe site); neither changes
      * during a parse. */
     const int ho_max_depth =
-        g_leptris_max_depth > 0 ? g_leptris_max_depth : DP_MAX_DEPTH;
+        cfg_max_depth > 0 ? cfg_max_depth : DP_MAX_DEPTH;
     const int ho_probe_slack = p.probe_slack;
     const int ho_page_loop = dp_page_loop_enabled() &&
         !ho_recover && !ho_drop_ws_text && !ho_keep_entity_refs &&
@@ -4513,6 +4582,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             /* XML declaration handling. */
             if (strcmp(target_start, "xml") == 0) {
                 p.had_declaration = 1;
+                if (dp_decl_canonical(data_start, data_len, &p)) continue;
                 /* Parse version/encoding/standalone from data. Values
                  * are NUL-terminated in-place by overwriting the
                  * closing quote; the final heap-strdup is required
@@ -4649,16 +4719,21 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         leptris_dtd_apply_attribute_defaults(doc);
     doc->had_declaration = p.had_declaration;
     doc->standalone = p.standalone;
-    /* encoding/xml_version arrive as scratch views; they are
-     * heap-strdup'd here (doc_free LEPTRIS_FREEs them) — nothing
-     * borrows xml_buffer for them at rest. */
+    /* encoding/xml_version arrive as scratch views (NUL-terminated in
+     * the scratch by the declaration scan) and are re-materialized
+     * into POOL storage (#2459: the heap strdup + free pair per parse
+     * was ~8% of a small document's parse). Pool ownership is marked
+     * in meta_pool_owned; every release goes through
+     * leptris_doc_release_{encoding,version}. */
     if (p.encoding) {
-        doc->encoding = strdup(p.encoding);
+        doc->encoding = leptris_pool_strdup(pool, p.encoding);
         if (!doc->encoding) goto fail;
+        doc->meta_pool_owned |= 1;
     }
     if (p.version) {
-        doc->xml_version = strdup(p.version);
+        doc->xml_version = leptris_pool_strdup(pool, p.version);
         if (!doc->xml_version) goto fail;
+        doc->meta_pool_owned |= 2;
     }
 
     /* 7. Freeze tree (match legacy parser behavior).
@@ -5116,11 +5191,9 @@ static struct leptris_document* dp_il_build(
         (struct leptris_document*)leptris_pool_alloc(
             pool, sizeof(struct leptris_document));
     if (!doc) goto oom_pool;
-    /* Lane-18 round 17c: the 256-byte error buffer is the struct's
-         * LAST field and is never bulk-zeroed — writers NUL-terminate,
-         * the reader gates on [0]; one byte buys back 255. */
-        memset(doc, 0, sizeof(*doc) - sizeof(doc->last_error_message));
-        doc->last_error_message[0] = '\0';
+    /* Construction zeroing (#2459: skips the lazy mutation-tail
+     * cache and the error buffer's body). */
+    leptris_doc_storage_zero(doc);
     doc->doc_pool_allocated = 1;
     doc->strict_mode = g_leptris_strict_mode;
     doc->pool = pool;
@@ -5890,7 +5963,7 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
      * (dp_declares_non_utf8 == 1: its bytes are legitimate in the
      * declared encoding and transcode downstream — leptris-ruby#514).
      * Only UNDECLARED high-byte input must prove valid UTF-8. */
-    if (!dp_declares_non_utf8(xml, len) && saw_high &&
+    if (saw_high && !dp_declares_non_utf8(xml, len) &&
         !dp_utf8_valid(xml, len))
         return dp_fail_invalid_utf8(xml, len);
     {
@@ -5942,9 +6015,8 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                              &amp_count, &valws_count);
     /* RECOVER keeps the #1660 best-effort contract (never NULL for
      * malformed input); the fatal encoding check is strict-lane. */
-    if (!(parse_flags & LEPTRIS_PARSE_RECOVER) &&
-        !dp_declares_non_utf8(xml, len) && saw_high &&
-        !dp_utf8_valid(xml, len)) {
+    if (!(parse_flags & LEPTRIS_PARSE_RECOVER) && saw_high &&
+        !dp_declares_non_utf8(xml, len) && !dp_utf8_valid(xml, len)) {
         return dp_fail_invalid_utf8(xml, len);
     }
     /* The interleaved lane has no recovery support (#1660) — RECOVER
@@ -5988,7 +6060,7 @@ struct leptris_document* direct_parse_inplace(char* buf, size_t len) {
                              &lt_count, &dq_count, &sq_count, &saw_high,
                              &amp_count, &valws_count);
     /* Declared non-UTF-8 is exempt (see direct_parse). */
-    if (!dp_declares_non_utf8(buf, len) && saw_high &&
+    if (saw_high && !dp_declares_non_utf8(buf, len) &&
         !dp_utf8_valid(buf, len))
         return dp_fail_invalid_utf8(buf, len);
     /* No sentinel write past len: the caller owns exactly `len`

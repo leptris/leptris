@@ -38,17 +38,16 @@
  * Buffer Management
  * ============================================================================ */
 
-static SerializeBuffer* buffer_create_cap(int indent_spaces, size_t initial_cap) {
-    SerializeBuffer* buf = LEPTRIS_ALLOC(SerializeBuffer);
-    if (!buf) return NULL;
-
+/* #2459: the control struct's initializer, shared by the heap shape
+ * (buffer_create_cap) and the stack shape of the document entry
+ * (leptris_document_serialize_ex) — only the data buffer is heap, and
+ * it becomes the returned string on detach. */
+static int buffer_init(SerializeBuffer* buf, int indent_spaces,
+                       size_t initial_cap) {
     if (initial_cap < INITIAL_BUFFER_CAPACITY) initial_cap = INITIAL_BUFFER_CAPACITY;
     buf->capacity = initial_cap;
     buf->data = LEPTRIS_ALLOC_N(char, buf->capacity);
-    if (!buf->data) {
-        LEPTRIS_FREE(buf);
-        return NULL;
-    }
+    if (!buf->data) return 0;
 
     buf->size = 0;
     buf->data[0] = '\0';
@@ -66,7 +65,16 @@ static SerializeBuffer* buffer_create_cap(int indent_spaces, size_t initial_cap)
     buf->cdata_names = NULL;
     buf->cdata_count = 0;
     buf->alloc_failed = 0;
+    return 1;
+}
 
+static SerializeBuffer* buffer_create_cap(int indent_spaces, size_t initial_cap) {
+    SerializeBuffer* buf = LEPTRIS_ALLOC(SerializeBuffer);
+    if (!buf) return NULL;
+    if (!buffer_init(buf, indent_spaces, initial_cap)) {
+        LEPTRIS_FREE(buf);
+        return NULL;
+    }
     return buf;
 }
 
@@ -191,20 +199,24 @@ char* buffer_to_string(SerializeBuffer* buf) {
     return result;
 }
 
-/* Transfer ownership of buf->data directly when it is already close to
- * exact size (avoids a full-document malloc + memcpy + free on seeded
- * round-trip serializations). Always consumes and frees buf. */
-static char* buffer_detach_string(SerializeBuffer* buf) {
+/* Detach the data buffer as the result, transferring its ownership
+ * directly when it is already close to exact size (avoids a
+ * full-document malloc + memcpy + free on seeded round-trip
+ * serializations) and copying otherwise. The caller's struct storage
+ * is not consumed. */
+static char* buffer_detach_data(SerializeBuffer* buf) {
     if (!buf) return NULL;
     if (buf->data && buf->capacity <= buf->size * 2 + 16384u) {
         buf->data[buf->size] = '\0';
         char* result = buf->data;
         buf->data = NULL;
-        LEPTRIS_FREE(buf);
         return result;
     }
     char* result = buffer_to_string(buf);
-    buffer_free(buf);
+    if (buf->data) {
+        LEPTRIS_FREE(buf->data);
+        buf->data = NULL;
+    }
     return result;
 }
 
@@ -2828,8 +2840,12 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
     size_t seed = (doc->xml_buffer_len > INITIAL_BUFFER_CAPACITY)
         ? (doc->xml_buffer_len + DOCUMENT_SEED_SLACK)
         : INITIAL_BUFFER_CAPACITY;
-    SerializeBuffer* buf = buffer_create_cap(indent_spaces, seed);
-    if (!buf) return NULL;
+    /* #2459: the control struct lives on this frame — only the data
+     * buffer is heap, and it IS the returned string after detach (one
+     * malloc/free pair less per serialization on small documents). */
+    SerializeBuffer stack_buf;
+    if (!buffer_init(&stack_buf, indent_spaces, seed)) return NULL;
+    SerializeBuffer* buf = &stack_buf;
     /* #1309: the document's HTML mode (HTML parse entries,
      * create_html) defaults the serialization method; the extended
      * block overrides when the caller passes options. */
@@ -3010,7 +3026,7 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
     }
     }
 
-    return buffer_detach_string(buf);
+    return buffer_detach_data(buf);
 }
 
 /* Public entry (ABI-frozen options only — issue #568): reads

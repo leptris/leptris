@@ -266,6 +266,12 @@ void leptris_compact_cleanup(void) {
 
 void leptris_compact_cleanup_document(struct leptris_document* doc) {
     if (!doc) return;
+    /* #2459: a document that registered no overflow edge (every
+     * direct_parse document) pays no lock on free. The chain field is
+     * this document's own — the binding never touches a freed document,
+     * so no other thread mutates it concurrently (the root-doc map's
+     * rule); the table pointer stays under the lock. */
+    if (!doc->overflow_entries) return;
 
     LEPTRIS_MUTEX_LOCK(&g_overflow_lock);
     if (!g_overflow_table) {
