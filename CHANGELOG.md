@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+## [1.10.18] - 2026-12-26
+
+### Fixed
+
+- document-scale arena spans go direct and munmap when the park is full (leptris-ruby#778) (#2466) (memory)
+
+### Performance
+
+- small-document fixed cost — 0.74x to 0.99x pugixml (#2459) (#2465) (parse)
+
+
+
 ## [1.10.17] - 2026-12-26
 
 ### Performance
