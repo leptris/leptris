@@ -472,6 +472,7 @@ LeptrisArena* leptris_arena_create(size_t size) {
     arena->used = 0;
     arena->failed = 0;
     arena->direct = direct;
+    arena->next = NULL;
     return arena;
 }
 

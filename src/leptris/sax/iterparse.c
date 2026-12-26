@@ -45,6 +45,14 @@ struct leptris_iterparse {
     LeptrisDocument root_doc;     /* full mode: the root element's own pool */
     LeptrisArena* sub_arena;      /* reused across subtrees (#563) */
     LeptrisElement stack[IT_MAX_DEPTH];
+    /* leptris/yeptris-py#249: per-depth last-child hints. The shared direct-mapped
+     * mut_tail cache does not survive a DFS build — each child's
+     * subtree allocates into colliding slots, evicting the open
+     * parent and turning every append into an O(children) tail walk
+     * (quadratic on wide parents: large.xml's 10k records took
+     * 3.4 s). The append helper validates the hint, so a stale slot
+     * can never corrupt the chain. */
+    LeptrisNode* tail[IT_MAX_DEPTH];
     int depth;                    /* open element depth (root=1) */
     LeptrisIterparseMode mode;
     int keep_first_dup;           /* SKIP_DUP_DETECTION: DOM-parity (#1459) */
@@ -135,6 +143,20 @@ static void set_error(struct leptris_iterparse* it, const char* msg) {
                                 msg ? strlen(msg) : 11);
 }
 
+/* leptris/yeptris-py#249: append a freshly created node to its open parent through
+ * the per-depth tail hint (see struct leptris_iterparse.tail). The
+ * hint is always the node just appended to that parent; the append
+ * helper revalidates it, so a stale slot falls back harmlessly. */
+static void it_append_child(struct leptris_iterparse* it,
+                            LeptrisElement parent, LeptrisNode* child,
+                            LeptrisDocument doc) {
+    int slot = it->depth - 1;
+    LeptrisNode* hint =
+        (slot >= 0 && slot < IT_MAX_DEPTH) ? it->tail[slot] : NULL;
+    leptris_element_append_child_tail_sync(parent, child, doc, hint);
+    if (slot >= 0 && slot < IT_MAX_DEPTH) it->tail[slot] = child;
+}
+
 static void it_flush_text(struct leptris_iterparse* it) {
     /* Text must be created in its PARENT's pool. At depth 1 the
      * parent is the document root (root_doc, full mode only); in v1
@@ -156,10 +178,9 @@ static void it_flush_text(struct leptris_iterparse* it) {
         (full_mode || root_level) ? it->root_doc : it->doc;
     it->text_buf[it->text_len] = '\0';
     LeptrisNodeRef t = leptris_text_node_create(pool_doc, it->text_buf);
-    if (t) {
-        leptris_element_append_child(it->stack[it->depth - 1],
-                                     (LeptrisElement)t);
-    }
+    if (t)
+        it_append_child(it, it->stack[it->depth - 1], (LeptrisNode*)t,
+                        pool_doc);
     it->text_len = 0;
 }
 
@@ -360,9 +381,13 @@ static LeptrisElement handle_start(struct leptris_iterparse* it,
          * lives in root_doc and must stay INTACT. */
         leptris_document_set_root(it->doc, e);
     } else {
-        leptris_element_append_child(it->stack[it->depth - 1], e);
+        it_append_child(it, it->stack[it->depth - 1], (LeptrisNode*)e,
+                        target);
     }
-    if (it->depth < IT_MAX_DEPTH) it->stack[it->depth] = e;
+    if (it->depth < IT_MAX_DEPTH) {
+        it->stack[it->depth] = e;
+        it->tail[it->depth] = NULL;   /* a fresh element has no children */
+    }
     it->depth++;
     return e;
 }

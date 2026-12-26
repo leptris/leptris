@@ -12,6 +12,7 @@ extern "C" {
 #include "leptris.h"
 #include "leptris/sax/sax.h"
 }
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -245,6 +246,147 @@ TEST(IterparseV2, DoorAFlagsFileVariant) {
     EXPECT_EQ(leptris_iterparse_error(it), nullptr);
     leptris_iterparse_free(it);
     remove(path.c_str());
+}
+
+/* leptris/yeptris-py#249: wide parents exercise the iterator's per-depth last-child
+ * hint stack — the shared direct-mapped mut_tail cache thrashes
+ * under DFS, so before the hint stack every append to a wide parent
+ * walked the whole child chain (quadratic). Both modes must keep the
+ * mixed element/text sibling chain in exact source order. */
+static std::string WideRecordsXml(int n) {
+    std::string xml = "<root>\n  <wide>\n";
+    char buf[128];
+    for (int i = 0; i < n; i++) {
+        std::snprintf(buf, sizeof(buf),
+                      "    <rec id=\"%d\">\n      <v>%d</v>\n    </rec>\n",
+                      i, i);
+        xml += buf;
+    }
+    xml += "  </wide>\n</root>";
+    return xml;
+}
+
+static long WideChildrenCheck(LeptrisElement wide, int n) {
+    long elems = 0;
+    LeptrisElement first = nullptr, last = nullptr;
+    long nodes = 0;
+    /* node-level walk: the pretty-printed sheet interleaves a
+     * whitespace text node between every pair of element children */
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)wide);
+         c; c = leptris_node_next_sibling(c)) {
+        const int is_elem =
+            leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT;
+        if (nodes % 2 == 0)
+            EXPECT_FALSE(is_elem) << "nodes=" << nodes;
+        else
+            EXPECT_TRUE(is_elem) << "nodes=" << nodes;
+        if (is_elem) {
+            LeptrisElement ce = (LeptrisElement)c;
+            if (!first) first = ce;
+            last = ce;
+            elems++;
+        }
+        nodes++;
+    }
+    EXPECT_EQ(elems, n);
+    EXPECT_EQ(nodes, 2L * n + 1);
+    if (first) {
+        EXPECT_STREQ(leptris_element_attribute(first, "id"), "0");
+        EXPECT_EQ(leptris_element_parent(first), wide);
+        EXPECT_EQ(leptris_element_child(wide, 0), first);
+    }
+    if (last) {
+        char want[32];
+        std::snprintf(want, sizeof(want), "%d", n - 1);
+        EXPECT_STREQ(leptris_element_attribute(last, "id"), want);
+        EXPECT_EQ(leptris_element_parent(last), wide);
+        EXPECT_EQ(leptris_element_child(wide, (size_t)(n - 1)), last);
+    }
+    return elems;
+}
+
+/* The per-depth tail hint must track TEXT tails too: non-whitespace
+ * text siblings interleave with element siblings in source order. */
+TEST(IterparseV2, WideParentTextAndElementsInterleaved) {
+    const char xml[] =
+        "<r><wide>t0<a x=\"1\">v</a>t1<b>v</b>t2<c/></wide></r>";
+    const char* expect_types[] = {"TEXT", "ELEM", "TEXT", "ELEM", "TEXT",
+                                  "ELEM"};
+    const char* expect_text[] = {"t0", NULL, "t1", NULL, "t2", NULL};
+    const char* expect_elem[] = {NULL, "a", NULL, "b", NULL, "c"};
+    for (int mode = 0; mode < 2; mode++) {
+        LeptrisIterparse it = leptris_iterparse_new_ex(
+            xml, strlen(xml), (LeptrisIterparseMode)mode);
+        ASSERT_NE(it, nullptr);
+        LeptrisElement wide = nullptr;
+        LeptrisElement e;
+        while ((e = leptris_iterparse_next(it)) != nullptr)
+            if (strcmp(leptris_element_name(e), "wide") == 0) wide = e;
+        EXPECT_EQ(leptris_iterparse_error(it), nullptr);
+        ASSERT_NE(wide, nullptr) << "mode=" << mode;
+        int i = 0;
+        for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)wide);
+             c; c = leptris_node_next_sibling(c), i++) {
+            ASSERT_LT(i, 6);
+            if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_TEXT) {
+                EXPECT_STREQ(expect_types[i], "TEXT") << "i=" << i;
+                EXPECT_STREQ(leptris_text_node_get_content(c),
+                             expect_text[i]);
+            } else {
+                EXPECT_STREQ(expect_types[i], "ELEM") << "i=" << i;
+                EXPECT_STREQ(leptris_element_name((LeptrisElement)c),
+                             expect_elem[i]);
+            }
+        }
+        EXPECT_EQ(i, 6) << "mode=" << mode;
+        leptris_iterparse_free(it);
+    }
+}
+
+TEST(IterparseV2, WideParentSiblingsIntactTopLevel) {
+    const int n = 4000;
+    std::string xml = WideRecordsXml(n);
+    LeptrisIterparse it = leptris_iterparse_new_ex(
+        xml.data(), xml.size(), LEPTRIS_ITERPARSE_TOP_LEVEL);
+    ASSERT_NE(it, nullptr);
+    LeptrisElement wide = leptris_iterparse_next(it);
+    ASSERT_NE(wide, nullptr);
+    EXPECT_STREQ(leptris_element_name(wide), "wide");
+    EXPECT_EQ(leptris_iterparse_error(it), nullptr);
+    WideChildrenCheck(wide, n);
+    EXPECT_EQ(leptris_iterparse_next(it), nullptr);
+    EXPECT_EQ(leptris_iterparse_error(it), nullptr);
+    leptris_iterparse_free(it);
+}
+
+TEST(IterparseV2, WideParentSiblingsIntactFullDocument) {
+    const int n = 1000;
+    std::string xml = WideRecordsXml(n);
+    LeptrisIterparse it = leptris_iterparse_new_ex(
+        xml.data(), xml.size(), LEPTRIS_ITERPARSE_FULL_DOCUMENT);
+    ASSERT_NE(it, nullptr);
+    LeptrisElement wide = nullptr;
+    long events = 0;
+    LeptrisElement e;
+    while ((e = leptris_iterparse_next(it)) != nullptr) {
+        /* post-order: each rec's <v> completes before its <rec> */
+        const char* want =
+            (events % 2 == 0) ? "v" : "rec";
+        if (events < 2L * n)
+            EXPECT_STREQ(leptris_element_name(e), want)
+                << "event " << events;
+        else if (events == 2L * n)
+            EXPECT_STREQ(leptris_element_name(e), "wide");
+        else
+            EXPECT_STREQ(leptris_element_name(e), "root");
+        if (strcmp(leptris_element_name(e), "wide") == 0) wide = e;
+        events++;
+    }
+    EXPECT_EQ(events, 2L * n + 2);
+    EXPECT_EQ(leptris_iterparse_error(it), nullptr);
+    ASSERT_NE(wide, nullptr);
+    WideChildrenCheck(wide, n);
+    leptris_iterparse_free(it);
 }
 
 }  // namespace

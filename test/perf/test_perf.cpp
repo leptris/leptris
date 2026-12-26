@@ -20,11 +20,14 @@
 
 #include <gtest/gtest.h>
 #include <cstring>
+#include <cstdio>
+#include <ctime>
 #include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include "leptris.h"
+#include "leptris/sax/sax.h"
 
 #include <string>
 
@@ -452,6 +455,70 @@ TEST(PerfRegression, PositionalPatternScalesLinearly) {
     EXPECT_LT(large, 500.0)
         << "Positional pattern absolute regression: " << large << " ms";
 #endif
+}
+
+/* leptris/yeptris-py#249: iterparse's DFS build appends each child through the shared
+ * direct-mapped mut_tail cache; each child's subtree allocates into
+ * colliding slots, evicting the open parent, so every append fell
+ * back to leptris_elem_last_child's O(children) walk. large.xml's
+ * 10k records took 4.5 s (the parser itself: 3.6 ms). Fixed by the
+ * iterator's per-depth tail-hint stack. Fixed-shape wide sheet, N
+ * and 4N record-shaped children: linear work => ratio ~4; the
+ * tail-walk pathology measured ~54x on this box (macOS pays an
+ * overflow-table tax on repeat decodes) and >=16x on hosts where
+ * the walk is a plain decode loop. CPU time (std::clock), min-of-3
+ * reps — wall clock is useless on shared runners. */
+static double IterparseWideMs(int records) {
+    std::string xml = "<root>\n  <wide>\n";
+    char buf[256];
+    for (int i = 0; i < records; i++) {
+        std::snprintf(buf, sizeof(buf),
+                      "      <record id=\"%d\">\n"
+                      "        <a>%d</a>\n"
+                      "        <b>%d</b>\n"
+                      "        <nested>\n"
+                      "          <item>x%d</item>\n"
+                      "          <item>y%d</item>\n"
+                      "        </nested>\n"
+                      "      </record>\n",
+                      i, i, i * 2, i, i);
+        xml += buf;
+    }
+    xml += "  </wide>\n</root>";
+    double best = 1e18;
+    for (int rep = 0; rep < 3; rep++) {
+        LeptrisIterparse it = leptris_iterparse_new_ex(
+            xml.data(), xml.size(), LEPTRIS_ITERPARSE_TOP_LEVEL);
+        if (!it) return -1.0;
+        std::clock_t start = std::clock();
+        long yielded = 0;
+        LeptrisElement e;
+        while ((e = leptris_iterparse_next(it)) != NULL) {
+            yielded++;
+            if (leptris_element_name(e) == NULL) yielded = -1;
+        }
+        std::clock_t end = std::clock();
+        const int ok = leptris_iterparse_error(it) == NULL;
+        leptris_iterparse_free(it);
+        if (!ok || yielded != 1) return -1.0;
+        double ms = 1000.0 * (double)(end - start) / CLOCKS_PER_SEC;
+        if (ms < best) best = ms;
+    }
+    return best;
+}
+
+TEST(PerfRegression, IterparseWideParentScalesLinearly) {
+    double small = IterparseWideMs(2000);
+    double large = IterparseWideMs(8000);
+    ASSERT_GT(small, 0.0);
+    ASSERT_GT(large, 0.0);
+    /* 4x the records: healthy ~4-5x; the quadratic tail walk
+     * measures >=16x (and ~54x with the overflow-table tax). Budget
+     * 12x separates linear from quadratic with margin for loaded
+     * runners. */
+    EXPECT_LT(large, 12.0 * small)
+        << "iterparse wide-parent complexity regression: 8000-record "
+        << large << " ms vs 2000-record " << small << " ms";
 }
 
 }  // namespace

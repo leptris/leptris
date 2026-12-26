@@ -2,8 +2,9 @@
 // (TODO 183 Phase 2).
 //
 // The pool API must behave identically whether backed by pages or by
-// one contiguous arena — except exhaustion is a hard NULL (never a
-// scattered fallback malloc) and node+content is always contiguous.
+// one contiguous arena — overflow extends through the growth chain
+// (or a tracked block when no chunk can be allocated), never inside
+// the sized span, and node+content is always contiguous.
 
 #include <gtest/gtest.h>
 
@@ -15,6 +16,8 @@ extern "C" {
 #include <cstring>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cstdint>
 
 namespace {
 
@@ -164,6 +167,61 @@ TEST(PoolArenaMode, StatsReflectArena) {
     EXPECT_EQ(leptris_pool_page_count(pool), 1u);
     ASSERT_NE(leptris_pool_alloc(pool, 100), nullptr);
     EXPECT_EQ(leptris_pool_used_size(pool), 104u);  /* aligned to 8 */
+    leptris_pool_destroy(pool);
+}
+
+/* leptris/yeptris-py#249: overflow beyond the sized span is served from a geometric
+ * growth chain of pool-owned arena chunks (bump-carved), not one
+ * malloc per request — the locality matters to compact-pointer tree
+ * edges, which spill to the global overflow table when allocations
+ * land >2GB apart. Every grown pointer must be pool-owned so
+ * pool_contains and destroy see the whole document. */
+TEST(PoolArenaMode, GrowthChainServesOverflowAndIsPoolOwned) {
+    LeptrisArena* arena = leptris_arena_create(1024);
+    ASSERT_NE(arena, nullptr);
+    LeptrisMemoryPool* pool = leptris_pool_create_arena_backed(arena, 1);
+    ASSERT_NE(pool, nullptr);
+    const char* base = (const char*)leptris_arena_base(arena);
+    std::vector<void*> ptrs;
+    for (int i = 0; i < 2000; i++) {
+        void* p = leptris_pool_alloc(pool, 72);
+        ASSERT_NE(p, nullptr) << "i=" << i;
+        EXPECT_EQ((uintptr_t)p % 8, 0u);
+        EXPECT_TRUE(leptris_pool_contains(pool, p));
+        ptrs.push_back(p);
+    }
+    std::sort(ptrs.begin(), ptrs.end());
+    EXPECT_EQ(std::unique(ptrs.begin(), ptrs.end()), ptrs.end());
+    bool outside = false;
+    for (void* p : ptrs) {
+        if ((const char*)p < base || (const char*)p >= base + 1024) {
+            outside = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(outside) << "growth chain must serve overflow outside the span";
+    /* span accounting unchanged by growth, as with extension blocks */
+    EXPECT_LE(leptris_pool_used_size(pool), 1024u);
+    leptris_pool_destroy(pool);
+}
+
+TEST(PoolArenaMode, GrowthChainNodeWithContentStaysContiguous) {
+    LeptrisArena* arena = leptris_arena_create(2048);
+    ASSERT_NE(arena, nullptr);
+    LeptrisMemoryPool* pool = leptris_pool_create_arena_backed(arena, 1);
+    ASSERT_NE(pool, nullptr);
+    for (int i = 0; i < 200; i++) {
+        char* content = nullptr;
+        void* node = leptris_pool_alloc_node_with_content(
+            pool, 64, 300, &content);
+        ASSERT_NE(node, nullptr) << "i=" << i;
+        ASSERT_NE(content, nullptr);
+        EXPECT_EQ(content, (char*)node + 64);
+        EXPECT_TRUE(leptris_pool_contains(pool, node));
+        EXPECT_TRUE(leptris_pool_contains(pool, content));
+        memset(content, 'a' + (i % 26), 300);
+        content[299] = '\0';
+    }
     leptris_pool_destroy(pool);
 }
 
