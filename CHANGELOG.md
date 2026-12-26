@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.16] - 2026-12-26
+
+### Fixed
+
+- the document face carries top-level result nodes (#2450) (#2457) (xslt)
+
+
+
 ## [1.10.15] - 2026-12-25
 
 The recover-diagnostics patch: a malformed entity reference the recover
