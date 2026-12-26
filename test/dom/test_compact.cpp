@@ -159,17 +159,19 @@ TEST(CompactOverflowRecycle, FreedDocumentEntriesAreReusedNotStranded) {
         ASSERT_NE(doc, nullptr) << "cycle " << cycle;
         for (int i = 0; i < kPerCycle; i++) {
             char* base = reinterpret_cast<char*>(&fields[cycle][i]);
-            /* 8 GiB out: beyond int32, so every encode spills. */
-            void* far = reinterpret_cast<void*>(
+            /* 8 GiB out: beyond int32, so every encode spills.
+             * (`far_ptr`, not `far`: the latter is a legacy Windows
+             * macro in winnt.h and breaks the MSVC build.) */
+            void* far_ptr = reinterpret_cast<void*>(
                 base + (static_cast<ptrdiff_t>(8) << 30));
             int32_t off = leptris_compact_int32_encode_doc(
-                base, far, &fields[cycle][i], doc);
+                base, far_ptr, &fields[cycle][i], doc);
             ASSERT_EQ(off, LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
                 << "cycle " << cycle << " entry " << i;
             /* A recycled slot must answer with THIS registration's
              * target, never a previous cycle's. */
             EXPECT_EQ(leptris_compact_int32_decode(
-                          base, off, &fields[cycle][i]), far);
+                          base, off, &fields[cycle][i]), far_ptr);
         }
         size_t slots = 0, free_slots = 0;
         ASSERT_EQ(leptris_compact_overflow_stats(&slots, &free_slots), 1);
