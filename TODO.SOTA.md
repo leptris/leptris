@@ -64,7 +64,10 @@ forward walk (#2414, v1.10.9); process-wide compact overflow table
 invalidation on rename (#2428, v1.10.11); fragment recover parity,
 stray-`<` drop and extra-content record (#2435, v1.10.12); Ractor-safe
 XPath AST cache, declared-only iconv encoding, truncated-tag and
-valueless-attribute recover (#2442/#2443/#2444, v1.10.13).
+valueless-attribute recover (#2442/#2443/#2444, v1.10.13). Thereafter:
+process-wide XSLT dispatch generation (#2451, v1.10.14); recover-lane
+entity-reference diagnostics + out-of-bounds char-ref U+FFFD (#2453,
+v1.10.15).
 
 ## Gate B — Performance: every published row ≥1.00x
 
@@ -110,9 +113,10 @@ valueless-attribute recover (#2442/#2443/#2444, v1.10.13).
       leaks), ThreadSanitizer; ILP32 x86 -m32 and s390x big-endian
       qemu legs all green.
 - [x] **C3 reproducible builds** — `build-manifest.json` attached per
-      release (platform hashes + live binding pins; v1.10.13:
-      rubygems 1.10.13.0, pypi 1.10.13.0, npm 0.1.122, crates_io
-      1.10.13).
+      release (platform hashes + live binding pins; v1.10.15:
+      rubygems 1.10.15.0, pypi 1.10.14.0 — the 1.10.15.0 upload is
+      held at the PyPI 10 GB size cap (leptris-py#442) — npm 0.1.124,
+      crates_io 1.10.15).
 - [x] **C4 SECURITY.md** — advisory channel, CVE-response process,
       hardening inventory (shipped 2026-10-21, PR #1804).
 - [x] **C5 memory model documented** — docs/guide/memory-model.md.
@@ -122,21 +126,22 @@ valueless-attribute recover (#2442/#2443/#2444, v1.10.13).
 - [x] **D1 differential CI** — ruby == python == wasm == rust
       byte-identical (30-doc corpus); `differential` green on main
       8ab179a3 (2026-12-17).
-- [x] **D2 rides** — v1.10.13: gem 1.10.13.0, PyPI 1.10.13.0, npm
-      0.1.122 (registry-verified by installing the published artifacts);
-      crates_io 1.10.13.
+- [x] **D2 rides** — v1.10.15: gem 1.10.15.0, npm 0.1.124 and crates_io
+      1.10.15 (registry-verified by installing the published artifacts);
+      the PyPI 1.10.15.0 wheel upload is held at the 10 GB project size
+      cap (leptris-py#442 — the 1.9.x deletion is owner-gated).
 - [x] **D3 descriptor crate** — `leptris-descriptor` live on crates.io.
 - [x] **D4 migration guide** — docs/guide/migrating-from-libxml2.md.
 - [x] **D5 Cargo publish lane** — OIDC-free trusted publishing wired.
 - [ ] **D6 system packaging** — homebrew / conan / debian formulas
-      in-repo (packaging/, recipes bumped to v1.10.13, 2026-12-25);
+      in-repo (packaging/, recipes bumped to v1.10.15, 2026-12-26);
       channel submission is an owner decision; vcpkg consumable at the
       repo root.
 
 ## Gate E — the seal
 
 - [x] **v1.0.0** shipped through the release workflow; current line
-      **v1.10.13** — patch trains only (standing rule: never a new
+      **v1.10.15** — patch trains only (standing rule: never a new
       minor/major).
 - [x] **export-surface gates** — SymbolExportCheck, export_surface_drift,
       ffi_mirror_drift green on every push; platform matrix green
