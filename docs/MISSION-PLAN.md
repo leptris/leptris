@@ -11,9 +11,9 @@ the verdict. Every number below is **last-known (date)** — this file is
 the single source of truth for measured numbers (issue #2049) and was
 re-baselined **2026-12-18 at v1.10.2** (deep audit; supersedes the
 2026-10-21 baseline); v1.10.3 refresh 2026-12-19 (#2375 and
-leptris-py#424 closed). The line has since advanced to **v1.10.13**
-(2026-12-25) — the measurements below are the 2026-12-18/19 records;
-the v1.10.8 through v1.10.13 rides and manifests are recorded in the
+leptris-py#424 closed). The line has since advanced to **v1.10.15**
+(2026-12-26) — the measurements below are the 2026-12-18/19 records;
+the v1.10.8 through v1.10.15 rides and manifests are recorded in the
 scoreboard.
 
 ---
@@ -141,7 +141,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.13** (patch trains only: standing rule — never a new
+  line is **v1.10.15** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
@@ -175,7 +175,11 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | Build manifest | `v1.10.12/build-manifest.json` | 2026-12-24 | **attached** — live binding pins recorded |
 | Rides v1.10.13 | rubygems / PyPI / npm / crates | 2026-12-25 | **1.10.13.0 / 1.10.13.0 / 0.1.122 / 1.10.13** (registry-verified) |
 | Build manifest | `v1.10.13/build-manifest.json` | 2026-12-25 | **attached** — live binding pins recorded |
-| Issues | all repos | 2026-12-25 | every user-reported issue closed — #2439 and #2440 (filed by the 1.10.12 wave) and leptris-ruby#757 (Ractor XPath-cache segfault) fixed in v1.10.13; leptris-ruby#761 (explicit `Document#free` inside a worker Ractor on x86_64) open |
+| Rides v1.10.14 | rubygems / PyPI / npm / crates | 2026-12-25 | **1.10.14.0 / 1.10.14.0 (7 of 24 files — PyPI size cap) / 0.1.123 / 1.10.14** |
+| Build manifest | `v1.10.14/build-manifest.json` | 2026-12-25 | **attached** — live binding pins recorded |
+| Rides v1.10.15 | rubygems / PyPI / npm / crates | 2026-12-26 | **1.10.15.0 / held (PyPI size cap) / 0.1.124 / 1.10.15** (registry-verified) |
+| Build manifest | `v1.10.15/build-manifest.json` | 2026-12-26 | **attached** — live binding pins recorded (rubygems 1.10.15.0 after the post-ride refresh) |
+| Issues | all repos | 2026-12-26 | every user-reported issue closed — leptris-ruby#759 (recover-lane entity-ref diagnostics) fixed in v1.10.15; #2439/#2440/#757/#761 closed; leptris-ruby#764 (stable `ruby:4.1-*` docker tags) and leptris-py#442 (PyPI size cap) open |
 
 ---
 
