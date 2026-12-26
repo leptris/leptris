@@ -710,6 +710,25 @@ LeptrisStatus leptris_element_add_child_addr_installed(
     return LEPTRIS_OK;
 }
 
+/* leptris/yeptris-py#249: build-loop append with a caller-tracked last-child hint.
+ * The shared mut_tail cache is direct-mapped by parent address, and
+ * a DFS build allocates each child's subtree between two appends to
+ * the same parent — the parent's slot is clobbered constantly, so
+ * every append fell back to leptris_elem_last_child's O(children)
+ * walk (quadratic on wide parents). The hint is validated inside
+ * leptris_element_append_child_tail (stale slots are ignored); the
+ * remaining bookkeeping matches the public append's fresh fast path
+ * so an in-flight tree's caches never describe a stale shape. */
+void leptris_element_append_child_tail_sync(LeptrisElement elem,
+                                            LeptrisNode* child,
+                                            struct leptris_document* doc,
+                                            LeptrisNode* hint) {
+    if (!elem || !child) return;
+    leptris_element_append_child_tail(elem, child, doc, hint);
+    leptris_element_invalidate_child_cache(elem);
+    if (doc) leptris_element_index_invalidate(doc);
+}
+
 LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement child) {
     if (!parent || !child) return LEPTRIS_ERROR_NULL_ARG;
 

@@ -120,13 +120,28 @@ struct leptris_memory_pool {
 
     /* Arena mode (TODO 183 Phase 2). When non-NULL, every allocation
      * routes to this single contiguous arena instead of pages: pool
-     * allocs are guaranteed within [arena->base, +size), and overflow
-     * is a hard NULL (never a scattered malloc) — the property tree
-     * compact-pointer edges need. Page fields are unused in this mode.
-     * arena_owned: destroy the arena with the pool (parser-owned
-     * arenas set 0 when the caller manages lifetime itself). */
+     * allocs for the sized span are guaranteed within
+     * [arena->base, +size), the property tree compact-pointer edges
+     * need. Overflow extends through the growth chain below (tracked
+     * blocks only when a chunk cannot be allocated). Page fields are
+     * unused in this mode. arena_owned: destroy the arena with the
+     * pool (parser-owned arenas set 0 when the caller manages
+     * lifetime itself). */
     LeptrisArena* arena;
     int arena_owned;
+    /* Growth chain for arena mode (leptris/yeptris-py#249): when the sized span
+     * fills (iterparse's small reusable subtree span, mutation docs),
+     * extension requests are bump-carved from geometrically larger
+     * pool-owned arenas instead of one malloc per request — the
+     * per-request lane scattered small blocks >2GB away from the
+     * span (macOS zones), forcing every compact-pointer edge through
+     * the overflow table (insert + global mutex + hash lookup).
+     * arena_grow is the current chunk, arena_grow_head the list
+     * (linked via LeptrisArena.next), arena_grow_next the size the
+     * next chunk is created with. */
+    LeptrisArena* arena_grow;
+    LeptrisArena* arena_grow_head;
+    size_t arena_grow_next;
 };
 
 /* LeptrisMemoryPool typedef comes from common/types_internal.h

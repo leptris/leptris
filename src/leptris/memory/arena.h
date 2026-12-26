@@ -41,6 +41,7 @@ typedef struct leptris_arena {
     size_t failed; /* 1 once any request has been refused (sticky) */
     int direct;    /* 1 when the span is an anonymous mmap owned by the
                     * arena — destroy must munmap, not park or free */
+    struct leptris_arena* next; /* pool growth-chain link (pool-owned) */
 } LeptrisArena;
 
 /* Create an arena of `size` bytes (one malloc). Returns NULL on
