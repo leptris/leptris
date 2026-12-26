@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Performance
+
+- **iterparse's streaming build is linear again
+  (leptris/yeptris-py#249).** The iterator appended every child
+  through the shared direct-mapped `mut_tail` cache; a DFS build
+  allocates each child's subtree between two appends to the same
+  parent, evicting the open parent's slot, so every append fell back
+  to `leptris_elem_last_child`'s O(children) walk — quadratic on wide
+  parents (large.xml's 10k `<record>` children: 3.43 s against
+  3.47 ms for the DOM parse, lxml 92.6 ms). The iterator now carries
+  a per-depth last-child hint stack into the append
+  (`leptris_element_append_child_tail_sync`, the validated hint plus
+  the public append's child-cache/document bookkeeping), and the
+  arena-backed pool's overflow path bump-carves from a geometric
+  growth chain of pool-owned arenas instead of one malloc per
+  request — keeping subtree allocations in one address region so
+  compact-pointer edges skip the overflow table (which cost a global
+  mutex + hash insert per edge on macOS). large.xml iterparse is now
+  ~50 ms CPU in both modes (TOP_LEVEL and FULL_DOCUMENT, 80-100x),
+  and the wide-document scaling sweep is linear. Pinned by
+  `PerfRegression.IterparseWideParentScalesLinearly`,
+  `IterparseV2.WideParent{SiblingsIntact*,TextAndElementsInterleaved}`
+  and the `PoolArenaMode.GrowthChain*` specs.
+
 ## [1.10.16] - 2026-12-26
 
 The document-face patch: `leptris_xslt_apply` carries the transform's

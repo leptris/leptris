@@ -591,7 +591,10 @@ TEST(DocumentChildren, AdoptedAttrsStayPoolOwnedAtEveryArenaBoundary) {
         ASSERT_EQ(leptris_element_remove_child(root, svg), LEPTRIS_OK);
         leptris_document_free(scratch);
 
-        if (pool->first_big_alloc) ++crossed;
+        /* Either overflow lane counts as having left the sized span:
+         * the tracked extension block (allocation-failure fallback) or
+         * the arena growth chain (the normal overflow path). */
+        if (pool->first_big_alloc || pool->arena_grow_head) ++crossed;
 
         std::string why;
         const bool owned = AttrsArePoolOwned(root, pool, &why);

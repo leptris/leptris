@@ -267,6 +267,9 @@ LeptrisMemoryPool* leptris_pool_create_arena_backed(LeptrisArena* arena,
     pool->last_big_alloc_link = &pool->first_big_alloc;
     pool->arena = arena;
     pool->arena_owned = owns_arena;
+    pool->arena_grow = NULL;
+    pool->arena_grow_head = NULL;
+    pool->arena_grow_next = 0;
     return pool;
 }
 
@@ -403,6 +406,11 @@ int leptris_pool_contains(const LeptrisMemoryPool* pool,
             (const char*)addr < pool->arena->base + pool->arena->used)
             return 1;
     }
+    for (const LeptrisArena* ga = pool->arena_grow_head; ga; ga = ga->next) {
+        if (ga->base && (const char*)addr >= ga->base &&
+            (const char*)addr < ga->base + ga->used)
+            return 1;
+    }
     return 0;
 }
 
@@ -431,6 +439,16 @@ void leptris_pool_destroy(LeptrisMemoryPool* pool) {
             }
             leptris_free_hook(big);
             big = next;
+        }
+        /* Growth-chain chunks are pool-owned regardless of the
+         * primary arena's ownership: destroy them before the
+         * snapshot below (an owning pool's struct may live inside
+         * the primary span). */
+        LeptrisArena* grow = pool->arena_grow_head;
+        while (grow) {
+            LeptrisArena* grow_next = grow->next;
+            leptris_arena_destroy(grow);
+            grow = grow_next;
         }
         /* Round 10: snapshot the ownership triples BEFORE the arena
          * destroy — an arena-carved pool struct dies WITH the span,
@@ -585,15 +603,58 @@ static void* pool_alloc_arena_extension(LeptrisMemoryPool* pool, size_t size) {
     return ptr;
 }
 
+/* Arena growth chain (leptris/yeptris-py#249): a chunk at least this big, then
+ * doubling. Large enough that malloc places chunks in the same
+ * address region as the primary span and node blocks (macOS keeps
+ * sub-KB allocations in a zone tens of TB away), so compact-pointer
+ * edges stay inside the int32 range and skip the overflow table. */
+#define POOL_ARENA_GROW_MIN (64u * 1024u)
+
+static LeptrisArena* pool_arena_grow_new(LeptrisMemoryPool* pool,
+                                         size_t need) {
+    size_t want = pool->arena_grow_next;
+    if (want == 0) {
+        want = pool->arena ? pool->arena->size * 2 : 0;
+        if (want < POOL_ARENA_GROW_MIN) want = POOL_ARENA_GROW_MIN;
+    }
+    if (want < need) want = need;
+    want = (want + 7u) & ~(size_t)7u;
+    LeptrisArena* a = leptris_arena_create(want);
+    if (!a) return NULL;
+    a->next = pool->arena_grow_head;
+    pool->arena_grow_head = a;
+    pool->arena_grow = a;
+    pool->arena_grow_next = (want <= ((size_t)-1) / 2) ? want * 2 : want;
+    return a;
+}
+
+/* Bump-allocate from the growth chain, creating a chunk when the
+ * current one cannot fit. NULL when no chunk can be had (the caller
+ * falls back to the tracked-block lane). */
+static void* pool_arena_grow_alloc(LeptrisMemoryPool* pool, size_t size) {
+    if (pool->arena_grow) {
+        void* p = leptris_arena_alloc(pool->arena_grow, size);
+        if (p) return p;
+    }
+    LeptrisArena* a = pool_arena_grow_new(pool, ALIGN_SIZE(size));
+    if (!a) return NULL;
+    return leptris_arena_alloc(a, size);
+}
+
 LEPTRIS_HOT void* leptris_pool_alloc(LeptrisMemoryPool* pool, size_t size) {
     if (!pool || size == 0) return NULL;
 
     /* Arena mode: parse-time allocations live in the one contiguous
-     * span. Overflow (post-parse mutation growth) extends via a
-     * tracked block — the pool never hard-fails, matching the page
-     * pool's contract; only the SPAN's contiguity is parse-scoped. */
+     * span. Overflow (post-parse mutation growth) extends via the
+     * growth chain — a few large bump-carved chunks, never a
+     * scattered malloc per request — and only if no chunk can be
+     * allocated falls through to the tracked-block lane. The pool
+     * never hard-fails, matching the page pool's contract; only the
+     * SPAN's contiguity is parse-scoped. */
     if (pool->arena) {
         void* p = leptris_arena_alloc(pool->arena, size);
+        if (p) return p;
+        p = pool_arena_grow_alloc(pool, size);
         if (p) return p;
         return pool_alloc_arena_extension(pool, size);
     }
@@ -651,9 +712,12 @@ void* leptris_pool_alloc_batch(LeptrisMemoryPool* pool, size_t item_size, size_t
     /* Arena mode: one bump for the whole batch — contiguous by
      * construction. Overflow extends (mutation growth). */
     if (pool->arena) {
-        void* p = leptris_arena_alloc(pool->arena, item_size * count);
+        size_t total = item_size * count;
+        void* p = leptris_arena_alloc(pool->arena, total);
         if (p) return p;
-        return pool_alloc_arena_extension(pool, item_size * count);
+        p = pool_arena_grow_alloc(pool, total);
+        if (p) return p;
+        return pool_alloc_arena_extension(pool, total);
     }
 
     /* Align item size */
@@ -711,6 +775,19 @@ LEPTRIS_HOT void* leptris_pool_alloc_node_with_content(LeptrisMemoryPool* pool,
         void* node = leptris_arena_alloc_node_with_content(
             pool->arena, struct_size, content_size, content_out);
         if (node) return node;
+        if (pool->arena_grow) {
+            node = leptris_arena_alloc_node_with_content(
+                pool->arena_grow, struct_size, content_size, content_out);
+            if (node) return node;
+        }
+        size_t total = ALIGN_SIZE(struct_size) +
+                       ALIGN_SIZE(content_size + 1);
+        LeptrisArena* grow = pool_arena_grow_new(pool, total);
+        if (grow) {
+            node = leptris_arena_alloc_node_with_content(
+                grow, struct_size, content_size, content_out);
+            if (node) return node;
+        }
         char* struct_ptr = (char*)leptris_pool_alloc(pool, struct_size);
         if (!struct_ptr) return NULL;
         char* content = (char*)leptris_pool_alloc(pool, content_size + 1);

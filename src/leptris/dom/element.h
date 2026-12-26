@@ -1433,6 +1433,14 @@ void leptris_element_append_child_tail(LeptrisElement elem,
                                        LeptrisNode* child,
                                        struct leptris_document* doc,
                                        LeptrisNode* hint);
+/* leptris/yeptris-py#249: leptris_element_append_child_tail plus the public append's
+ * document bookkeeping (child-cache invalidate + element prefix
+ * index/rank invalidate). For build loops that track their own tail
+ * stack (iterparse). */
+void leptris_element_append_child_tail_sync(LeptrisElement elem,
+                                            LeptrisNode* child,
+                                            struct leptris_document* doc,
+                                            LeptrisNode* hint);
 void leptris_element_prepend_child_internal(LeptrisElement elem, LeptrisNode* child);
 
 /* Bulk allocation for subtree copy (10-15% faster for large subtrees) */
