@@ -31,6 +31,67 @@
   `PerfRegression.IterparseWideParentScalesLinearly`,
   `IterparseV2.WideParent{SiblingsIntact*,TextAndElementsInterleaved}`
   and the `PoolArenaMode.GrowthChain*` specs.
+### Fixed
+
+- **A batch of dropped documents no longer creeps RSS
+  (leptris-ruby#778).** A host that releases documents in batches —
+  every Ruby GC cycle, any pooled worker — grew RSS monotonically
+  while the engine's live allocations went back to zero after every
+  round: `leptris-ruby` measured ~30 KB of resident memory per
+  dropped 1.2 KB document across 20,000 parses, with the wrappers,
+  the handles and every engine allocation demonstrably freed (one
+  allocation and one free per document through
+  `leptris_set_memory_management_functions`). Nothing leaked; the
+  pages stayed resident. The mechanism: each parse owns one arena
+  span (~100x its input — 167 KB for this document), the recycle
+  tiers park at most 8 small spans per thread and 4 blocks
+  process-wide, and every span beyond that went back to libc, which
+  neither reuses nor releases freed 48KB+ spans promptly. Measured
+  darwin/arm64: a plain `malloc`/`free` loop of 300 spans per round
+  (48KB-192KB) drives RSS to 3-6x the batch working set with ~0 bytes
+  in use, and the same shape on `mmap`/`munmap` is flat — the
+  residency was the allocator's, and the batch drop fed it. The
+  #1947 direct transport was oversized-only (> 96 MB); it now covers
+  every document-scale span: a fresh span at or above 32 KB whose
+  recycle tiers miss is taken anonymous-mmap, a released direct span
+  parks on a per-thread LIFO (8 spans / 4 MB per thread — the eager
+  parse/free cycle still hands the previous document's span back with
+  no syscall and no first-touch faults), and what the park cannot
+  hold is munmapped. RSS follows the live document set again: the
+  standalone 200-documents-per-round loop went 38.9 MB -> 1.7 MB
+  (1000-document rounds: 110 MB -> 1.6 MB), the eager lane is
+  unchanged at 1.4 MB and 1.45-1.55 us/doc, and the mixed-size cycle
+  is unchanged too (min-of-5: 1.61 -> 1.67 us/doc). Pinned RED-first
+  by `DocumentLifecycle.BatchDropKeepsRssBounded` (pre-fix 12.4 MB of
+  growth over 12 rounds, post-fix 0) and
+  `DocumentLifecycle.MixedSizeBatchDropKeepsRssBounded`; the transport
+  contracts by five new `ArenaDirectSpans` specs (the old
+  `WithinBudgetSpanNeverGoesDirect` pin — the exact defect — is
+  replaced by them).
+- **Overflow-table entries a freed document unlinked are recycled,
+  and the interleaved parse lane tags its name entries with the
+  document (leptris-ruby#778, the interleaved-lane follow-up).** The
+  interleaved lane's names and text contents point into the
+  per-document scratch block, so on a platform where the scratch and
+  the arena sit >2GB apart (linux/aarch64) every element name and
+  text content spills into the process overflow table — ~2 entries
+  per node per document. `leptris_compact_cleanup_document` unlinked
+  a freed document's entries but left them stranded in the table's
+  slabs (only the table destroy frees slab storage), so a long parse
+  loop carved a fresh 10KB slab every 256 entries forever: measured
+  linux/aarch64 RSS +4KB per dropped document, and the CI
+  "interleaved parse lane forced" leg's `DocumentLifecycle` RSS gates
+  failed at 9.4MB / 78MB / 5.1MB. The lane also stamped element names
+  with the doc-less `elem_set_name`, whose spills carry the TLS
+  current document — which `direct_parse` never sets (it is
+  overflow-table-free) — so those entries were orphans no cleanup
+  could reach and the table never emptied. The table now free-lists
+  what cleanup unlinks and `overflow_entry_alloc` reuses it first;
+  the IL lane stamps names with `elem_set_name_doc(doc)`. Post-fix:
+  the three gates pass in both lanes on linux/aarch64 (slots stay at
+  one slab; the table empties at document free). Pinned by
+  `CompactOverflowRecycle.FreedDocumentEntriesAreReusedNotStranded`
+  and the `leptris_compact_overflow_stats` internal probe.
 
 ## [1.10.16] - 2026-12-26
 

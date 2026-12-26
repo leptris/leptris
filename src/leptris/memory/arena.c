@@ -335,6 +335,10 @@ void leptris_arena_retain_drain(void) {
     g_retain_large.count = 0;
     g_retain_large.bytes = 0;
     retain_unlock();
+
+    /* The direct park is mmap'd pages — munmap, never free(). Same
+     * calling-thread shape as the small tier above. */
+    leptris_arena_direct_park_drain();
 }
 
 char* leptris_arena_buffer_alloc(size_t size) {
@@ -403,6 +407,95 @@ static void span_direct_release(char* base, size_t size) {
 
 #endif
 
+/* ---- Direct-span park (leptris-ruby#778 batch-drop residency) -----
+ * The #1947 direct transport is the answer to libc residency: a span
+ * that cannot be parked is munmapped, so the drop face collapses RSS
+ * deterministically. This per-thread LIFO keeps that transport
+ * AFFORDABLE on the repeated-parse shape: the first document of a
+ * thread's steady state takes its span from mmap, every later one
+ * takes it back from here — no allocator, no syscall, no first-touch
+ * faults. A full park munmaps the span, which is exactly the batch
+ * drop (a host GC releasing hundreds of documents at once): the
+ * spans libc would have kept resident go back to the OS instead.
+ *
+ * Same contract as the TLS small cache: EXACT size take (a reused
+ * span reports exactly the requested capacity), NOT zeroed, stands
+ * down under custom allocators (hooked accounting must see every
+ * byte) and under ASAN (the malloc path keeps use-after-free
+ * visible to the shadow). Entries here are mmap'd pages, so they are
+ * released with munmap — never through leptris_free_hook. */
+/* The small lane's direct floor and its park bound. Below the floor
+ * libc's small zone reuses pages well (measured: 300 x 32KB
+ * malloc/free per round costs ~1MB of RSS per round); at 48KB and
+ * above the freed spans stay resident and are not handed back
+ * (measured 3-6x the batch working set). Real document spans are
+ * ~100x their input, so even a 38-byte document asks for 34KB — the
+ * floor keeps the tiny allocations on the cheap libc path and takes
+ * every document-scale span direct. The CEILING is ARENA_RETAIN_MIN:
+ * above it the global tiers park by design (#1846/#1947 — a
+ * large-document arena must survive its free for the next parse), so
+ * that lane keeps the libc allocator. */
+#define ARENA_DIRECT_MIN (32u * 1024u)
+#define ARENA_DIRECT_SPANS 8u
+/* Per-THREAD footprint bound, in line with the TLS small cache's 2MB:
+ * the park exists to absorb the steady state (one span) and the first
+ * few documents of a burst, not to hold a batch — spans beyond it
+ * munmap, which is the point. */
+#define ARENA_DIRECT_MAX_BYTES (2u * 1024u * 1024u)
+
+static LEPTRIS_THREAD_LOCAL struct {
+    char* base[ARENA_DIRECT_SPANS];
+    size_t size[ARENA_DIRECT_SPANS];
+    size_t count;
+    size_t bytes;
+} g_direct_park;
+
+static int direct_park_enabled(void) {
+#if defined(LEPTRIS_HAS_DIRECT_SPANS) && !defined(ARENA_RETAIN_ASAN)
+    return !leptris_custom_allocator_active();
+#else
+    return 0;
+#endif
+}
+
+static char* direct_take(size_t request) {
+    if (!direct_park_enabled()) return NULL;
+    for (size_t i = g_direct_park.count; i > 0; i--) {
+        size_t idx = i - 1;
+        if (g_direct_park.size[idx] == request) {
+            char* found = g_direct_park.base[idx];
+            g_direct_park.bytes -= g_direct_park.size[idx];
+            g_direct_park.base[idx] =
+                g_direct_park.base[g_direct_park.count - 1];
+            g_direct_park.size[idx] =
+                g_direct_park.size[g_direct_park.count - 1];
+            g_direct_park.count--;
+            return found;
+        }
+    }
+    return NULL;
+}
+
+/* Returns 1 when the span was parked, 0 when the caller must munmap. */
+static int direct_give(char* base, size_t size) {
+    if (!direct_park_enabled()) return 0;
+    if (g_direct_park.count >= ARENA_DIRECT_SPANS ||
+        g_direct_park.bytes + size > ARENA_DIRECT_MAX_BYTES)
+        return 0;
+    g_direct_park.base[g_direct_park.count] = base;
+    g_direct_park.size[g_direct_park.count] = size;
+    g_direct_park.count++;
+    g_direct_park.bytes += size;
+    return 1;
+}
+
+void leptris_arena_direct_park_drain(void) {
+    for (size_t i = 0; i < g_direct_park.count; i++)
+        span_direct_release(g_direct_park.base[i], g_direct_park.size[i]);
+    g_direct_park.count = 0;
+    g_direct_park.bytes = 0;
+}
+
 void leptris_arena_buffer_release(void* p, size_t size) {
     if (!p) return;
     retain_give((char*)p, size);
@@ -460,10 +553,38 @@ LeptrisArena* leptris_arena_create(size_t size) {
     if (!span) {
         span = retain_take(want, &capacity);
         if (!span) {
-            span = (char*)leptris_alloc_hook(want);
-            capacity = want;
-            if (!span) return NULL;
-            arena_advise_hugepages(span, capacity);
+            /* leptris-ruby#778: the recycled tiers missed, so this span
+             * will be released into a FULL park whenever documents are
+             * dropped in batches (a host GC releasing hundreds at once).
+             * Libc keeps freed 32KB+ spans resident without reusing them
+             * (measured on darwin: 300 spans/round at 48KB-192KB grow
+             * RSS to 3-6x the batch working set with ~0 bytes in use),
+             * so a batch drop creeps RSS by a fraction of a span per
+             * document forever. Taking the fresh span direct makes that
+             * overflow munmap instead: RSS follows the LIVE document
+             * set. The park answers the steady state, so the eager
+             * parse/free cycle still pays no syscall. */
+            if (want >= ARENA_DIRECT_MIN && want < ARENA_RETAIN_MIN) {
+                span = direct_take(want);
+                if (span) {
+                    capacity = want;
+                    direct = 1;
+                } else if (direct_park_enabled() &&
+                           span_direct_acquire(&span, want)) {
+                    capacity = want;
+                    direct = 1;
+                    retain_lock();
+                    g_span_direct_taken++;
+                    retain_unlock();
+                    arena_advise_hugepages(span, capacity);
+                }
+            }
+            if (!span) {
+                span = (char*)leptris_alloc_hook(want);
+                capacity = want;
+                if (!span) return NULL;
+                arena_advise_hugepages(span, capacity);
+            }
         }
     }
     LeptrisArena* arena = (LeptrisArena*)span;
@@ -493,7 +614,14 @@ void leptris_arena_destroy(LeptrisArena* arena) {
     const size_t hdr = (sizeof(LeptrisArena) + ARENA_ALIGNMENT - 1) &
                        ~(ARENA_ALIGNMENT - 1);
     if (arena->direct) {
-        span_direct_release(arena->span, arena->size + hdr);
+        const size_t span_size = arena->size + hdr;
+        /* Oversized spans (#1947, above the retain budget) never park;
+         * the small lane (#778) parks while it can so the repeated
+         * parse/free cycle keeps its no-syscall steady state. */
+        if (span_size < ARENA_RETAIN_MIN &&
+            direct_give(arena->span, span_size))
+            return;
+        span_direct_release(arena->span, span_size);
         retain_lock();
         g_span_direct_released++;
         retain_unlock();

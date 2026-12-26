@@ -320,8 +320,18 @@ TEST(IterparseV2, WideParentTextAndElementsInterleaved) {
         ASSERT_NE(it, nullptr);
         LeptrisElement wide = nullptr;
         LeptrisElement e;
-        while ((e = leptris_iterparse_next(it)) != nullptr)
-            if (strcmp(leptris_element_name(e), "wide") == 0) wide = e;
+        while ((e = leptris_iterparse_next(it)) != nullptr) {
+            if (strcmp(leptris_element_name(e), "wide") == 0) {
+                wide = e;
+                /* TOP_LEVEL releases the yielded subtree's document on
+                 * the NEXT next() call (the bounded-memory contract) —
+                 * name lookups survive that release only where the
+                 * compact offsets stayed inline, and fail on any layout
+                 * that spilled them (ASan/TSan linux). Read the children
+                 * while the subtree is live. */
+                break;
+            }
+        }
         EXPECT_EQ(leptris_iterparse_error(it), nullptr);
         ASSERT_NE(wide, nullptr) << "mode=" << mode;
         int i = 0;

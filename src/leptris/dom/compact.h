@@ -83,6 +83,14 @@ typedef struct leptris_compact_overflow_table {
     size_t slab_capacity;
     LeptrisCompactOverflowEntry* slab_next;  /* carve cursor */
     size_t slab_remaining;
+    /* leptris-ruby#778: entries unlinked by
+     * leptris_compact_cleanup_document are recycled here instead of
+     * being stranded in the slabs — a workload that registers
+     * per-document entries (the interleaved lane's zero-copy name and
+     * content views on a platform where the scratch and the arena sit
+     * >2GB apart) otherwise consumed one slab per ~256 entries
+     * FOREVER, since only the table destroy frees slab storage. */
+    LeptrisCompactOverflowEntry* free_list;
 } LeptrisCompactOverflowTable;
 
 /* ============================================================================
@@ -331,6 +339,15 @@ void leptris_compact_cleanup(void);
  * @param doc  Document whose overflow entries should be removed
  */
 void leptris_compact_cleanup_document(struct leptris_document* doc);
+
+/**
+ * leptris-ruby#778: internal observability for specs — the process
+ * overflow table's slab SLOT capacity (slab_count * 256) and how many
+ * of its entries are sitting on the reuse free list. Returns 1 when a
+ * table exists, 0 when none does (outputs zeroed). Not part of the
+ * public ABI.
+ */
+int leptris_compact_overflow_stats(size_t* slots, size_t* free_slots);
 
 /**
  * Increment overflow table reference count
