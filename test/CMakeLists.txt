@@ -395,6 +395,8 @@ leptris_add_test(test_layout_pin memory/test_layout_pin.cpp)
 leptris_add_test(test_interleaved parser/test_interleaved.cpp)
 leptris_add_test(test_pool_arena memory/test_pool_arena.cpp)
 leptris_add_test(test_mut_recycle memory/test_mut_recycle.cpp)
+# leptris-ruby#778: the batch-drop residency gate (document lifecycle).
+leptris_add_test(test_document_lifecycle memory/test_document_lifecycle.cpp)
 leptris_add_test(test_xpath      xpath/test_xpath.cpp)
 leptris_add_test(test_exslt       xpath/test_exslt.cpp)
 leptris_add_test(test_compiled   xpath/test_compiled.cpp)

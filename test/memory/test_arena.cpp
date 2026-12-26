@@ -502,9 +502,21 @@ TEST(ArenaDirectSpans, StandDownUnderCustomAllocator) {
     leptris_set_memory_management_functions(NULL, NULL);
 }
 
-TEST(ArenaDirectSpans, WithinBudgetSpanNeverGoesDirect) {
+// ---- leptris-ruby#778: document-scale spans share the direct lane ----
+// The #1947 transport was oversized-only. But the residency it fixes
+// is not a size property — it is what happens to a span NO tier can
+// park: a batch drop (a host GC releasing hundreds of documents at
+// once) overruns the small-span TLS cache (8 entries) and the global
+// tiers, and every further span went to libc, which keeps freed 48KB+
+// pages resident without reusing them (measured darwin/arm64: 300
+// spans/round -> 3-6x the batch working set in RSS, ~0 bytes in use).
+// Document-scale spans therefore go direct when the recycle tiers
+// miss, and a direct span that cannot be parked munmaps on destroy.
+// The park keeps the repeated-parse shape syscall-free: a same-size
+// create takes the previous document's span back with no new mapping.
+TEST(ArenaDirectSpans, DocumentScaleSpanGoesDirectWhenTiersMiss) {
 #if defined(ARENA_TESTS_ASAN)
-    GTEST_SKIP() << "retain cache disabled under ASAN";
+    GTEST_SKIP() << "direct spans disabled under ASAN (malloc path keeps UAF visible)";
 #endif
     if (!leptris_arena_has_direct_spans())
         GTEST_SKIP() << "platform has no anonymous-mmap span path";
@@ -512,15 +524,139 @@ TEST(ArenaDirectSpans, WithinBudgetSpanNeverGoesDirect) {
     size_t taken0 = 0, released0 = 0;
     leptris_arena_span_stats(&taken0, &released0);
 
-    LeptrisArena* a = leptris_arena_create(1u * 1024u * 1024u);
+    const size_t kDocScale = 192u * 1024u; /* a real document's span */
+    LeptrisArena* a = leptris_arena_create(kDocScale);
+    ASSERT_NE(a, nullptr);
+    /* A transport swap, never a capacity change. */
+    EXPECT_EQ(leptris_arena_remaining(a), kDocScale);
+
+    size_t taken1 = 0, released1 = 0;
+    leptris_arena_span_stats(&taken1, &released1);
+    EXPECT_EQ(taken1, taken0 + 1)
+        << "a document-scale span that no tier could park went to libc";
+    leptris_arena_destroy(a);
+    leptris_arena_retain_drain();
+}
+
+// The park is what keeps the direct lane affordable: the previous
+// document's span comes back with no new mapping (and no first-touch
+// faults), which is the eager parse/free cycle every binding rides.
+TEST(ArenaDirectSpans, ParkedDirectSpanIsHandedBackWithoutANewMapping) {
+#if defined(ARENA_TESTS_ASAN)
+    GTEST_SKIP() << "direct spans disabled under ASAN";
+#endif
+    if (!leptris_arena_has_direct_spans())
+        GTEST_SKIP() << "platform has no anonymous-mmap span path";
+    leptris_arena_retain_drain();
+    size_t taken0 = 0, released0 = 0;
+    leptris_arena_span_stats(&taken0, &released0);
+
+    const size_t kDocScale = 192u * 1024u;
+    LeptrisArena* a1 = leptris_arena_create(kDocScale);
+    ASSERT_NE(a1, nullptr);
+    void* base1 = leptris_arena_base(a1);
+    leptris_arena_destroy(a1);
+
+    size_t taken_parked = 0, released_parked = 0;
+    leptris_arena_span_stats(&taken_parked, &released_parked);
+    EXPECT_EQ(released_parked, released0)
+        << "a within-budget direct span munmapped instead of parking";
+
+    LeptrisArena* a2 = leptris_arena_create(kDocScale);
+    ASSERT_NE(a2, nullptr);
+    /* Exact capacity again — the fail-fast bound never widens. */
+    EXPECT_EQ(leptris_arena_remaining(a2), kDocScale);
+    EXPECT_EQ(leptris_arena_base(a2), base1)
+        << "the parked direct span was not handed back";
+    size_t taken2 = 0, released2 = 0;
+    leptris_arena_span_stats(&taken2, &released2);
+    EXPECT_EQ(taken2, taken_parked) << "the reuse took a fresh mapping";
+    leptris_arena_destroy(a2);
+
+    leptris_arena_retain_drain();
+}
+
+// A batch drop overruns the park: the spans it cannot hold munmap
+// (that release is the whole point), never libc free().
+TEST(ArenaDirectSpans, BatchDropMunmapsWhatTheParkCannotHold) {
+#if defined(ARENA_TESTS_ASAN)
+    GTEST_SKIP() << "direct spans disabled under ASAN";
+#endif
+    if (!leptris_arena_has_direct_spans())
+        GTEST_SKIP() << "platform has no anonymous-mmap span path";
+    leptris_arena_retain_drain();
+    size_t taken0 = 0, released0 = 0;
+    leptris_arena_span_stats(&taken0, &released0);
+
+    const int kSpans = 64; /* far beyond ARENA_DIRECT_SPANS */
+    const size_t kDocScale = 192u * 1024u;
+    std::vector<LeptrisArena*> arenas;
+    for (int i = 0; i < kSpans; i++) {
+        LeptrisArena* a = leptris_arena_create(kDocScale);
+        ASSERT_NE(a, nullptr);
+        arenas.push_back(a);
+    }
+    for (int i = 0; i < kSpans; i++) leptris_arena_destroy(arenas[i]);
+
+    size_t taken1 = 0, released1 = 0;
+    leptris_arena_span_stats(&taken1, &released1);
+    EXPECT_GT(released1, released0)
+        << "a dropped batch left its spans in libc magazines";
+    EXPECT_EQ(taken1, taken0 + static_cast<size_t>(kSpans));
+    leptris_arena_retain_drain();
+}
+
+// Below the floor, libc's small zone reuses pages well and mmap would
+// only add syscalls — those spans keep the malloc lane.
+TEST(ArenaDirectSpans, BelowTheFloorStaysOnTheLibcLane) {
+    if (!leptris_arena_has_direct_spans())
+        GTEST_SKIP() << "platform has no anonymous-mmap span path";
+    leptris_arena_retain_drain();
+    size_t taken0 = 0, released0 = 0;
+    leptris_arena_span_stats(&taken0, &released0);
+
+    LeptrisArena* a = leptris_arena_create(4u * 1024u);
     ASSERT_NE(a, nullptr);
     leptris_arena_destroy(a);
 
     size_t taken1 = 0, released1 = 0;
     leptris_arena_span_stats(&taken1, &released1);
-    /* Retain-budget spans keep the park-and-reuse lane: the repeated
-     * parse fault fix depends on it. */
-    EXPECT_EQ(taken1, taken0);
+    EXPECT_EQ(taken1, taken0) << "a tiny span paid for a mapping";
     EXPECT_EQ(released1, released0);
     leptris_arena_retain_drain();
 }
+
+// The park stands down under custom allocators exactly like the small
+// cache: hooked accounting must see every byte as a malloc/free pair.
+TEST(ArenaDirectSpans, SmallLaneStandsDownUnderCustomAllocator) {
+#if defined(ARENA_TESTS_ASAN)
+    GTEST_SKIP() << "direct spans disabled under ASAN";
+#endif
+    if (!leptris_arena_has_direct_spans())
+        GTEST_SKIP() << "platform has no anonymous-mmap span path";
+    leptris_arena_retain_drain();
+    leptris_set_memory_management_functions(
+        recycle_counting_alloc, recycle_counting_free);
+    g_recycle_allocs = 0;
+    g_recycle_frees = 0;
+    size_t taken0 = 0, released0 = 0;
+    leptris_arena_span_stats(&taken0, &released0);
+
+    for (int i = 0; i < 16; i++) {
+        LeptrisArena* a = leptris_arena_create(192u * 1024u);
+        ASSERT_NE(a, nullptr);
+        leptris_arena_destroy(a);
+    }
+
+    size_t taken1 = 0, released1 = 0;
+    leptris_arena_span_stats(&taken1, &released1);
+    EXPECT_EQ(taken1, taken0) << "the direct lane ran under hooks";
+    EXPECT_EQ(released1, released0);
+    /* The span came through the hook: under hooks the small cache
+     * stands down too, so every cycle is a hooked malloc/free pair. */
+    EXPECT_GE(g_recycle_allocs, 1);
+
+    leptris_arena_retain_drain();
+    leptris_set_memory_management_functions(NULL, NULL);
+}
+

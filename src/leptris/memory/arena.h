@@ -61,6 +61,12 @@ void leptris_arena_destroy(LeptrisArena* arena);
 /* Release retained arena blocks (leptris_thread_cleanup drain). */
 void leptris_arena_retain_drain(void);
 
+/* leptris-ruby#778: release the calling thread's parked DIRECT spans
+ * (mmap'd pages — munmap, never free). Called by
+ * leptris_arena_retain_drain; internal observability for specs, not
+ * part of the public ABI. */
+void leptris_arena_direct_park_drain(void);
+
 /* #1947 lever 2: spans above the retain budget never park, so they
  * bypass the libc allocator — anonymous mmap on acquire, munmap on
  * destroy — and a dropped document's pages return to the OS
