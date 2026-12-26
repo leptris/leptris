@@ -2,11 +2,34 @@
 
 ## [1.10.15] - 2026-12-25
 
+The recover-diagnostics patch: a malformed entity reference the recover
+lane drops now leaves libxml2's FATAL diagnostic instead of vanishing
+silently, and an out-of-bounds character reference recovers as U+FFFD.
+
 ### Fixed
 
-- recover lane records libxml2's diagnostics for dropped entity refs (#2453) (parse)
-
-
+- **Recover mode records libxml2's diagnostics for every entity
+  reference it drops, and recovers an out-of-bounds character
+  reference as U+FFFD (leptris-ruby#759, #2453).** Since 1.10.11 the
+  recover lane drops a malformed entity reference in text exactly as
+  libxml2's `XML_PARSE_RECOVER` does — a bare `&`, an unterminated or
+  unknown `&name`, a broken `&#...` — but silently, where libxml2
+  records a FATAL diagnostic. Dropping a character with no record is
+  data loss a consumer cannot detect. Each dropped reference now
+  records one `LEPTRIS_DIAG_MALFORMED_ENTITY_REF` (append-only kind
+  13) carrying libxml2 2.13's message: `xmlParseEntityRef: no name`,
+  `EntityRef: expecting ';'`, `Entity 'foo' not defined`,
+  `CharRef: invalid hexadecimal value` / `invalid decimal value`,
+  `xmlParseCharRef: invalid xmlChar value 0`,
+  `xmlParseCharRef: character reference out of bounds`. The kind is a
+  recoverable-lane record of a strict-fatal class — the
+  `LEPTRIS_DIAG_UNESCAPED_LT` precedent; bindings map it to fatal.
+  Alongside: an out-of-bounds character reference (`&#x110000;`) now
+  recovers with U+FFFD as libxml2 does (it was dropped). The dropped
+  text itself is unchanged, and strict mode still rejects every one of
+  these shapes. Pinned by
+  `ParseRecover.MalformedReferencesRecordLibxml2Diagnostics` and
+  `ParseRecover.OutOfBoundsCharRefBecomesReplacementChar`.
 
 ## [1.10.14] - 2026-12-25
 
