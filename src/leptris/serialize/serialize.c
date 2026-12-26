@@ -1016,7 +1016,11 @@ static char* serialize_rootless_pis(struct leptris_document* doc,
         buffer_append(pibuf, "?>");
     }
     /* Document children (issue #580): comment/PI nodes in document
-     * order — the interleaving the old side lists lost. */
+     * order — the interleaving the old side lists lost. TEXT and
+     * CDATA ride too (#2450): an XSLT value-of-only result is a
+     * rootless document whose top-level text IS the output — through
+     * the text serializer, so markup characters escape exactly as
+     * they do inside an element. */
     for (LeptrisNode* c = (LeptrisNode*)doc->doc_children_head; c;
          c = leptris_node_get_next_sibling(c)) {
         if (c->type == LEPTRIS_NODE_TYPE_PI) {
@@ -1033,6 +1037,10 @@ static char* serialize_rootless_pis(struct leptris_document* doc,
             buffer_append(pibuf,
                 leptris_comment_get_content((LeptrisCommentNode*)c));
             buffer_append(pibuf, "-->");
+        } else if (c->type == LEPTRIS_NODE_TYPE_TEXT) {
+            serialize_text_internal((LeptrisTextNode*)c, pibuf);
+        } else if (c->type == LEPTRIS_NODE_TYPE_CDATA) {
+            serialize_cdata_internal((LeptrisCDATANode*)c, pibuf);
         }
     }
     char* out = buffer_to_string(pibuf);
@@ -2959,10 +2967,10 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
             }
         } else if (c->type == LEPTRIS_NODE_TYPE_TEXT) {
             /* Top-level text (copied source whitespace between
-             * prolog nodes — bug-195) emits verbatim. */
-            const char* tc =
-                leptris_text_get_content((LeptrisTextNode*)c);
-            if (tc) buffer_append(buf, tc);
+             * prolog nodes — bug-195; XSLT result lead text — #2450)
+             * takes the text serializer: markup characters escape
+             * exactly as they do inside an element. */
+            serialize_text_internal((LeptrisTextNode*)c, buf);
         }
     }
 
@@ -2997,9 +3005,7 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
                 buffer_append_newline(buf);
             }
         } else if (c->type == LEPTRIS_NODE_TYPE_TEXT) {
-            const char* tc =
-                leptris_text_get_content((LeptrisTextNode*)c);
-            if (tc) buffer_append(buf, tc);
+            serialize_text_internal((LeptrisTextNode*)c, buf);
         }
     }
     }

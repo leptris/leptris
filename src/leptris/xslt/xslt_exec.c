@@ -1073,31 +1073,6 @@ static int op_result_elem(XsltExec* ex, const XsltInstr* in,
     return rc;
 }
 
-/* Escape & < > for fragment-level accumulation under the xml/html
- * methods (the accumulators concatenate verbatim; §16.3 text method
- * never escapes). DOE text stays raw. */
-static char* escape_fragment_text(const char* t, int doe) {
-    if (!t || doe) return (char*)t;
-    size_t n = 0;
-    for (const char* p = t; *p; p++) {
-        if (*p == '&') n += 5;       /* &amp; */
-        else if (*p == '<' || *p == '>') n += 4;   /* &lt; &gt; */
-        else n++;
-    }
-    if (n == strlen(t)) return (char*)t;   /* nothing to escape */
-    char* out = (char*)malloc(n + 1);
-    if (!out) return (char*)t;
-    char* o = out;
-    for (const char* p = t; *p; p++) {
-        if (*p == '&') { memcpy(o, "&amp;", 5); o += 5; }
-        else if (*p == '<') { memcpy(o, "&lt;", 4); o += 4; }
-        else if (*p == '>') { memcpy(o, "&gt;", 4); o += 4; }
-        else *o++ = *p;
-    }
-    *o = 0;
-    return out;
-}
-
 
 /* Fragment-level node (comment/PI with no pending parent): chain as
  * a child of the current result root when one exists, else hold on
@@ -1167,18 +1142,26 @@ static int op_text(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
         free(tvt);
         return 0;
     }
-    /* Fragment-level: accumulate verbatim-safe — escape unless DOE
-     * or method=text (§16.3 never escapes). RTF capture stores the
-     * LOGICAL text: a pure-text fragment binds as a string, and
-     * string($rtf) is unescaped — pre-escaping here leaked &amp;
-     * into param values (bug-90). */
-    char* v = text ? escape_fragment_text(
-                   text,
-                   in->doe || ex->sheet->out_method_text ||
-                       ex->rtf_capturing) : NULL;
-    if (v) {
-        out_append_text(ex, NULL, v);
-        if (v != text) free(v);
+    /* Fragment-level: the node carries the LOGICAL text (#2450) —
+     * escaping belongs to the serializer (the string face escapes
+     * through serialize_frag_node_text, the document face through the
+     * text serializer), exactly as it does for text inside an element.
+     * Pre-escaping here made the document face double-escape a
+     * value-of result (`a&amp;lt;b`) the moment it started carrying
+     * the nodes. DOE keeps its raw flag on the node; RTF capture
+     * stores the logical text (a pure-text fragment binds as a
+     * string, string($rtf) is unescaped — bug-90); method=text never
+     * escapes (§16.3) — its string path concatenates node content. */
+    if (text) {
+        if (in->doe && !ex->rtf_capturing) {
+            LeptrisNodeRef t = leptris_text_node_create(ex->result, text);
+            if (t) {
+                ((LeptrisTextNode*)t)->base.raw = 1;
+                xslt_append_fragment_node(ex, t);
+            }
+        } else {
+            out_append_text(ex, NULL, text);
+        }
     }
     free(tvt);
     return 0;
@@ -3745,10 +3728,9 @@ static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
             if (ex->pending_parent) {
                 out_append_text(ex, ex->pending_parent, t ? t : "");
             } else if (t) {
-                char* v = escape_fragment_text(
-                    t, ex->sheet->out_method_text);
-                out_append_text(ex, NULL, v);
-                if (v != t) free(v);
+                /* Logical text at fragment level (#2450): the node
+                 * is escaped by the serializer, not pre-escaped. */
+                out_append_text(ex, NULL, t);
             }
             if (r) leptris_xpath_result_free(r);
             return 0;
@@ -3868,10 +3850,8 @@ static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
                 if (ex->pending_parent) {
                     out_append_text(ex, ex->pending_parent, t ? t : "");
                 } else if (t) {
-                    char* v = escape_fragment_text(
-                        t, ex->sheet->out_method_text);
-                    out_append_text(ex, NULL, v);
-                    if (v != t) free(v);
+                    /* Logical text at fragment level (#2450). */
+                    out_append_text(ex, NULL, t);
                 }
                 continue;
             }

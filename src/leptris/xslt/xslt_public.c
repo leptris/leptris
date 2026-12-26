@@ -155,9 +155,12 @@ static LeptrisDocument apply_doc_ex(LeptrisXslt xslt,
          * wiring shape (xslt_exec's fragment doc does exactly
          * this). The first ELEMENT child takes the root slots and
          * the root-doc map registration; bare-text runs keep the
-         * pre-streaming top-level-text shape. */
+         * pre-streaming top-level-text shape. The run starts at
+         * the first child of ANY kind (#2450): the element-only
+         * walker dropped a text/comment/PI lead — a value-of-only
+         * sheet materialized to an empty document. */
         LeptrisNodeRef run =
-            (LeptrisNodeRef)leptris_element_first_child_any(sy);
+            leptris_node_first_child(leptris_element_as_node(sy));
         sy->first_child_off = 0;
         int stamped = 0;
         for (LeptrisNodeRef n = run; n; ) {
@@ -187,6 +190,45 @@ static LeptrisDocument apply_doc_ex(LeptrisXslt xslt,
     }
     LeptrisDocument out = ex->result;
     ex->result = NULL;    /* ownership moved */
+    /* #2450: the result tree keeps its pre-root nodes (text,
+     * comment, PI) on the exec's ordered fragment list, off the
+     * document child chain — the string face walks that list, the
+     * document face never saw it: a value-of-only sheet returned an
+     * EMPTY document, and a sheet whose first top-level node was not
+     * an element lost its lead (trailing nodes after the root were
+     * chained but the serializer's epilog walk is chain-gated). Chain
+     * exactly what the string face emits, in order: the fragments,
+     * then the root run — the same document-children shape the
+     * streamed materialization builds above. */
+    if (out) {
+        struct leptris_document* rd = (struct leptris_document*)out;
+        if (!rd->doc_children_head) {
+            LeptrisNodeRef rootn = (LeptrisNodeRef)(rd->new_dom_root
+                                     ? rd->new_dom_root : rd->root);
+            LeptrisNodeRef head = NULL, tail = NULL;
+            for (XsltFragNode* f = (XsltFragNode*)ex->frag_nodes; f;
+                 f = f->next) {
+                LeptrisNodeRef n = f->node;
+                if (!n) continue;
+                leptris_node_set_next_sibling(n, NULL);
+                if (!head) head = n;
+                else leptris_node_set_next_sibling(tail, n);
+                tail = n;
+            }
+            /* Nothing to lift when the root stands alone: a
+             * chain-less result document keeps its serializer walk. */
+            if (head || (rootn && leptris_node_get_next_sibling(rootn))) {
+                if (head && rootn)
+                    leptris_node_set_next_sibling(tail, rootn);
+                if (!head) head = rootn;
+                LeptrisNodeRef t = rootn ? rootn : tail;
+                while (leptris_node_get_next_sibling(t))
+                    t = leptris_node_get_next_sibling(t);
+                rd->doc_children_head = head;
+                rd->doc_children_tail = t;
+            }
+        }
+    }
     xslt_exec_free(ex);
     return out;
 }
@@ -222,9 +264,20 @@ static char* serialize_frag_node_text(
         return ext ? leptris_element_serialize_ex((LeptrisElement)n,
                                                   opts, ext)
                    : leptris_element_serialize((LeptrisElement)n, opts);
+    if (ty == LEPTRIS_NODE_TYPE_TEXT) {
+        /* Fragment text carries the LOGICAL string (#2450) — the text
+         * serializer escapes it exactly as element content (the DOE
+         * raw flag rides on the node). */
+        SerializeBuffer* tb = buffer_create(0);
+        if (!tb) return NULL;
+        serialize_text_internal((LeptrisTextNode*)n, tb);
+        char* ts = buffer_to_string(tb);
+        buffer_free(tb);
+        return ts;
+    }
     const char* body = NULL;
     const char* target = NULL;
-    if (ty == LEPTRIS_NODE_TYPE_TEXT || ty == LEPTRIS_NODE_TYPE_CDATA)
+    if (ty == LEPTRIS_NODE_TYPE_CDATA)
         body = leptris_text_node_get_content(n);
     else if (ty == LEPTRIS_NODE_TYPE_COMMENT)
         body = leptris_comment_node_get_content(n);
