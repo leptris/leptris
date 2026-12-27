@@ -95,11 +95,11 @@ int leptris_element_add_namespace(struct leptris_element* elem,
 #define DP_TINY_RAW_CHUNK (32u)
 /* The densest legal sub-KB unit: `<b a=""/>t` spends 10 input bytes on
  * one element (36), one attribute (40), one raw-attr entry (24), one ns
- * cache (64) and one text node (28) = 192 B. `est_elems` counts 4-byte
- * markup units (len/4 + margin; len/3 under RECOVER, where a 3-byte
- * `<a>` is legal), and the 10-byte unit is 2.5 of them, so the pool is
- * est_elems * 192 * 2 / 5 = 76.8 B per unit (see the #2473 sizing
- * block). */
+ * cache (64) and one text node (28) = 192 B. `est_elems` counts markup
+ * units: 4 input bytes strict (len/4 + margin), 3 under RECOVER (a bare
+ * `<a>` fragment is a legal document there). The 10-byte strict unit is
+ * 2.5 of its units (192 * 2 / 5 = 76.8 B/unit); the densest RECOVER
+ * unit `<b a="">t` is 9 bytes = 3 units (192 / 3 = 64 B/unit). */
 #define DP_TINY_UNIT_BYTES (sizeof(struct leptris_element) + \
     sizeof(struct leptris_attribute) + sizeof(struct leptris_raw_attr) + \
     sizeof(struct leptris_ns_cache) + sizeof(struct leptris_text_node))
@@ -3545,15 +3545,19 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
          * no shape spends its bytes on more node storage per byte:
          * elements alone cost 36 B/unit, attributes alone 64, `<a/>t`
          * text 51, `<?a?>` 32, a prefixed element 67, `<b a=""/>` 73,
-         * `<b a=""/>t` 77 — and under RECOVER the same constant rides
-         * the wider len/3 unit (a `<b a="">t` unit is 21.3 B per input
-         * byte against the pool's 26.7). Carve granularity rides the
-         * same class (DP_TINY_PAGE_SLOTS refills, 16/32-entry chunks:
-         * tiny_pages below), so the carve stays inside the pool. The
-         * position journal, the first pages, the text-copy budget, the
-         * mutation slack and the scratch/pristine/pool carves are not
-         * markup and keep their own terms. */
-        arena_size = (est_elems * DP_TINY_UNIT_BYTES * 2u) / 5u
+         * `<b a=""/>t` 77 — and under RECOVER the 3-byte markup unit
+         * carries the densest RECOVER unit `<b a="">t` (9 bytes, 3
+         * units) at 192/3 = 64 B per unit, so the pool keys on the
+         * lane's own unit cost. Carve granularity rides the same class
+         * (DP_TINY_PAGE_SLOTS refills, 16/32-entry chunks: tiny_pages
+         * below), so the carve stays inside the pool. The position
+         * journal, the first pages, the text-copy budget, the mutation
+         * slack and the scratch/pristine/pool carves are not markup
+         * and keep their own terms. */
+        size_t tiny_pool = recover
+            ? (est_elems * DP_TINY_UNIT_BYTES) / 3u
+            : (est_elems * DP_TINY_UNIT_BYTES * 2u) / 5u;
+        arena_size = tiny_pool
             + page_slack + (has_copy_sources ? len : 0) + slack
             + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes;
     } else {

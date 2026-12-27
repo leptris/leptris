@@ -933,10 +933,11 @@ TEST_F(CensusCopyArena, RecoverConfigStaysUnderMacosAllocatorCliff) {
      * fragment is a legal RECOVER document, so len/4 is not a bound
      * there — which put the 281-byte config shape at 35,481 B (8% over
      * the cliff) on the #2472 build. The pooled sub-KB reservation
-     * absorbs the wider bound: 19,774 B measured, 24 KB pinned. */
+     * keys on the 3-byte RECOVER unit: 18,277 B measured, 20 KB
+     * pinned. */
     ASSERT_EQ(sizeof(kConfigShapeXml) - 1u, 281u);
     expect_pooled_span(kConfigShapeXml, sizeof(kConfigShapeXml) - 1u,
-                       1, 24u * 1024u, 10u, 0u);
+                       1, 20u * 1024u, 10u, 0u);
 }
 
 TEST_F(CensusCopyArena, AttrBearingConfigsStayUnderMacosAllocatorCliff) {
