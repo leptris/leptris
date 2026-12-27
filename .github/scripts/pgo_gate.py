@@ -40,6 +40,13 @@ RULES = {
     # total_us fields (the actual measured time per operation).
     "bench_serialize": (r'"total_us":\s*([\d.]+)', "sum", "lower"),
     "bench_modify_leptris": (r'"total_us":\s*([\d.]+)', "sum", "lower"),
+    # #2464: the same six mutation ops at volume, read on the shared
+    # harness's CPU-time summary — the stable mutation row. The modify
+    # row above sums six single-shot wall loops (one is ~1 ms, the
+    # rest 6-130 us) and read +5.8% then -0.2% on two hosts from the
+    # same source (run 51877092361); this row measures the same ops
+    # as CPU time.
+    "bench_mutate_ops": DEFAULT_RULE,
     # C++ flagship rows have their own line formats. Note benchmark_parse
     # indents its comparison lines — no line-start anchor there.
     "dom_benchmark_v2": (r"Leptris:\s+([\d.]+)", "sum", "lower"),

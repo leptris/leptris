@@ -232,6 +232,10 @@ leptris_add_benchmark(bench_serialize        serialization/bench_leptris_seriali
 leptris_add_benchmark(bench_modify_leptris    modification/bench_leptris_modify.c)
 # Lane 18 (#1179 tail): the create/append split behind the gate row.
 leptris_add_benchmark(bench_append_split      modification/bench_append_split.cpp)
+# #2464: the six public mutation ops at volume — the PGO battery's
+# training weight for the modify row (bench_modify_leptris runs each
+# op once over 1000 nodes) and a CPU-time mutation row for its gate.
+leptris_add_benchmark(bench_mutate_ops        modification/bench_mutate_ops.c)
 
 # Lane 18 (#1179): append + attr-parse vs pugixml (the lane bar is
 # <=1x on both shapes). Needs C++ (pugixml.hpp) and the pugixml
