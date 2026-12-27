@@ -178,6 +178,7 @@ XPathTextNode* xpath_synth_text(const char* content, size_t len) {
     memcpy(copy, content, len);
     copy[len] = 0;
     tn->node_type = LEPTRIS_NODE_TEXT;
+    tn->refs = 1;   /* the nodeset it is added to holds the first ref */
     tn->content = copy;
     return tn;
 }
@@ -363,10 +364,25 @@ XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src) {
     for (size_t i = 0; i < src->count; i++) {
         void* n = src->nodes[i];
         if (n && XPATH_NODE_TYPE(n) == LEPTRIS_NODE_TEXT) {
+            XPathTextNode* st = (XPathTextNode*)n;
+            if (st->refs > 0) {
+                /* #2460: a refcounted member is SHARED, not cloned.
+                 * The clone this replaces cost one 24-byte node plus
+                 * one string copy per member, on every copy of every
+                 * sequence — an xsl:iterate that threads a growing
+                 * xs:string* param paid O(n^2) of them (10000 records
+                 * = ~150M allocations, 8.8 s for a transform whose
+                 * for-each twin runs in 23 ms). The node parks only
+                 * when its last holder disposes it, so the copy
+                 * outlives the source exactly as the clone did. */
+                st->refs++;
+                xpath_nodeset_add(dst, n);
+                continue;
+            }
             /* RAW content copy — the \x03N numeric marker is part
              * of the internal value (get_node_text strips it for
              * public string consumers; deep copies must not). */
-            const char* c = ((XPathTextNode*)n)->content;
+            const char* c = st->content;
             XPathTextNode* tn =
                 xpath_synth_text(c ? c : "", c ? strlen(c) : 0);
             if (tn) xpath_nodeset_add(dst, tn);

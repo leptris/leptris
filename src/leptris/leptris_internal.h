@@ -632,6 +632,14 @@ typedef struct leptris_namespace_node {
 /* Text node structure - for XPath text() function results (virtual text nodes) */
 typedef struct xpath_text_node {
     uint8_t node_type;      /* Always LEPTRIS_NODE_TEXT */
+    /* #2460: share count for xpath_synth_text nodes. A refcounted
+     * member can be handed to another nodeset (xpath_nodeset_deep_copy
+     * shares it instead of cloning) and only parks when the last
+     * holder disposes it. 0 = unshared legacy node (dispose parks as
+     * before) — every creator that does not set it keeps the old
+     * behaviour, so the refcount is purely additive. Sits in the
+     * padding after node_type: struct size stays 24 bytes. */
+    uint32_t refs;
     char* content;                 /* Text content */
     struct leptris_element* owner;           /* Parent element */
 } XPathTextNode;
