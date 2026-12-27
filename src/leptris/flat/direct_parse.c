@@ -84,6 +84,25 @@ int leptris_element_add_namespace(struct leptris_element* elem,
  * allocate from the same document arena; 4 KB is ~4x a 1 KB document's own
  * reservation and the growth chain covers anything past it. */
 #define DP_TINY_SLACK_FLOOR (4u * 1024u)
+/* #2473: sub-KB carve granularity. A dense sub-KB document refills its
+ * per-kind pages at the tiny slot count (not the steady 256/128: a 1 KB
+ * document holds at most ~250 nodes of any kind, so one steady-class
+ * refill would be several times the document) and mints ns-cache /
+ * raw-attr chunks at 16 / 32 entries (a tiny document holds at most
+ * ~170 namespace-active elements and ~256 attributes; the steady chunks
+ * cost 4,096 + 3,072 B for a document with ONE attribute). */
+#define DP_TINY_NSC_CHUNK (16u)
+#define DP_TINY_RAW_CHUNK (32u)
+/* The densest legal sub-KB unit: `<b a=""/>t` spends 10 input bytes on
+ * one element (36), one attribute (40), one raw-attr entry (24), one ns
+ * cache (64) and one text node (28) = 192 B. `est_elems` counts 4-byte
+ * markup units (len/4 + margin; len/3 under RECOVER, where a 3-byte
+ * `<a>` is legal), and the 10-byte unit is 2.5 of them, so the pool is
+ * est_elems * 192 * 2 / 5 = 76.8 B per unit (see the #2473 sizing
+ * block). */
+#define DP_TINY_UNIT_BYTES (sizeof(struct leptris_element) + \
+    sizeof(struct leptris_attribute) + sizeof(struct leptris_raw_attr) + \
+    sizeof(struct leptris_ns_cache) + sizeof(struct leptris_text_node))
 
 /* #1125 immutable buffer: the parser scans a scratch COPY of the
  * input — NUL-terminating names/values in place, exactly as the
@@ -192,6 +211,10 @@ typedef struct {
     struct leptris_text_node* text_cursor;
     struct leptris_text_node* text_end;
     size_t text_page_cap;
+    /* #2473: sub-KB carve granularity — every per-kind refill keeps the
+     * tiny slot count and the ns-cache / raw-attr chunks shrink, so a
+     * dense sub-KB document's carve fits the pooled tiny reservation. */
+    unsigned char tiny_pages;
     char* cpi_cursor;
     char* cpi_end;
     size_t cpi_stride;
@@ -924,14 +947,15 @@ static LEPTRIS_NOINLINE void dp_attr_dup_diag(
                       "Attribute %s redefined", qname);
 }
 
-/* Raw-view journal (#635) refill: one 128-entry pool chunk; returns the
- * first entry with p->raw_cursor past it, or NULL on OOM. Shared by
- * dp_add_attr_inline and the fast loop. */
+/* Raw-view journal (#635) refill: one pool chunk (128 entries, 32 in the
+ * sub-KB class — #2473); returns the first entry with p->raw_cursor past
+ * it, or NULL on OOM. Shared by dp_add_attr_inline and the fast loop. */
 static LEPTRIS_NOINLINE struct leptris_raw_attr* dp_raw_refill(DParser* p) {
+    size_t n = p->tiny_pages ? DP_TINY_RAW_CHUNK : 128u;
     struct leptris_raw_attr* ra = (struct leptris_raw_attr*)leptris_pool_alloc(
-        p->pool, 128 * sizeof(struct leptris_raw_attr));
+        p->pool, n * sizeof(struct leptris_raw_attr));
     if (!ra) return NULL;
-    p->raw_end = ra + 128;
+    p->raw_end = ra + n;
     p->raw_cursor = ra + 1;
     return ra;
 }
@@ -941,7 +965,7 @@ static LEPTRIS_NOINLINE struct leptris_raw_attr* dp_raw_refill(DParser* p) {
  * under tight OOM limits) and leaves the cursor past the returned slot. */
 static LEPTRIS_NOINLINE LeptrisElement dp_elem_refill(DParser* p) {
     size_t n = p->elem_page_cap;
-    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+    p->elem_page_cap = p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_ELEM_PAGE_CAP;
     LeptrisElement blk = (LeptrisElement)leptris_pool_alloc(
         p->pool, n * sizeof(struct leptris_element));
     if (DP_UNLIKELY(!blk)) {
@@ -959,7 +983,7 @@ static LEPTRIS_NOINLINE LeptrisElement dp_elem_refill(DParser* p) {
 
 static LEPTRIS_NOINLINE struct leptris_attribute* dp_attr_refill(DParser* p) {
     size_t n = p->attr_page_cap;
-    p->attr_page_cap = DP_ATTR_PAGE_CAP;
+    p->attr_page_cap = p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_ATTR_PAGE_CAP;
     struct leptris_attribute* blk = (struct leptris_attribute*)leptris_pool_alloc(
         p->pool, n * sizeof(struct leptris_attribute));
     if (DP_UNLIKELY(!blk)) {
@@ -2154,10 +2178,12 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
     if (p->nsc_cursor < p->nsc_end) {
         c = p->nsc_cursor++;
     } else {
+        /* One 64-entry chunk (16 in the sub-KB class — #2473). */
+        size_t n = p->tiny_pages ? DP_TINY_NSC_CHUNK : 64u;
         c = (struct leptris_ns_cache*)leptris_pool_alloc(
-            p->pool, 64 * sizeof(struct leptris_ns_cache));
+            p->pool, n * sizeof(struct leptris_ns_cache));
         if (!c) return NULL;
-        p->nsc_end = c + 64;
+        p->nsc_end = c + n;
         p->nsc_cursor = c + 1;
     }
     c->prefix = NULL;
@@ -2190,10 +2216,11 @@ static int dp_raw_attr(DParser* p, LeptrisElement elem,
     if (p->raw_cursor < p->raw_end) {
         ra = p->raw_cursor++;
     } else {
+        size_t n = p->tiny_pages ? DP_TINY_RAW_CHUNK : 128u;
         ra = (struct leptris_raw_attr*)leptris_pool_alloc(
-            p->pool, 128 * sizeof(struct leptris_raw_attr));
+            p->pool, n * sizeof(struct leptris_raw_attr));
         if (!ra) return -1;
-        p->raw_end = ra + 128;
+        p->raw_end = ra + n;
         p->raw_cursor = ra + 1;
     }
     ra->qname = qname;
@@ -2292,7 +2319,7 @@ static LEPTRIS_ALWAYS_INLINE LeptrisTextNode* dp_text_fill(
 static LEPTRIS_NOINLINE LeptrisTextNode* dp_text_create_grow(
     DParser* p, const char* content, size_t content_len) {
     size_t n = p->text_page_cap;
-    p->text_page_cap = DP_TEXT_PAGE_CAP;
+    p->text_page_cap = p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_TEXT_PAGE_CAP;
     LeptrisTextNode* tn = (LeptrisTextNode*)leptris_pool_alloc(
         p->pool, n * sizeof(LeptrisTextNode));
     if (!tn) {
@@ -2798,6 +2825,17 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
     const int fast_text = doc_no_amp && doc_no_cr;
     int multi_attr_seen = 0;
     int rc = 0;
+    /* #2473: the sub-KB class refills every per-kind page at the tiny
+     * slot count (a 1 KB document holds at most ~250 nodes of a kind),
+     * and mints ns-cache / raw-attr chunks at the tiny entry count. */
+    const size_t elem_refill_cap =
+        p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_ELEM_PAGE_CAP;
+    const size_t text_refill_cap =
+        p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_TEXT_PAGE_CAP;
+    const size_t attr_refill_cap =
+        p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_ATTR_PAGE_CAP;
+    const size_t nsc_chunk = p->tiny_pages ? DP_TINY_NSC_CHUNK : 64u;
+    const size_t raw_chunk = p->tiny_pages ? DP_TINY_RAW_CHUNK : 128u;
 
     while (pos < end) {
         if (*pos != '<') {
@@ -2815,7 +2853,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 LeptrisTextNode* tn = text_cur;
                 if (DP_UNLIKELY(tn >= text_end)) {
                     size_t cap = p->text_page_cap;
-                    p->text_page_cap = DP_TEXT_PAGE_CAP;
+                    p->text_page_cap = text_refill_cap;
                     tn = (LeptrisTextNode*)leptris_arena_alloc(
                         arena, cap * sizeof(LeptrisTextNode));
                     if (DP_UNLIKELY(!tn)) { rc = 1; goto sync_exit; }
@@ -2898,7 +2936,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 struct leptris_element* elem = elem_cur;
                 if (DP_UNLIKELY(elem >= elem_end)) {
                     size_t cap = p->elem_page_cap;
-                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    p->elem_page_cap = elem_refill_cap;
                     elem = (struct leptris_element*)leptris_arena_alloc(
                         arena, cap * sizeof(struct leptris_element));
                     if (DP_UNLIKELY(!elem)) { rc = 1; goto sync_exit; }
@@ -2934,7 +2972,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                         LeptrisTextNode* tn = text_cur;
                         if (DP_UNLIKELY(tn >= text_end)) {
                             size_t cap = p->text_page_cap;
-                            p->text_page_cap = DP_TEXT_PAGE_CAP;
+                            p->text_page_cap = text_refill_cap;
                             tn = (LeptrisTextNode*)leptris_arena_alloc(
                                 arena, cap * sizeof(LeptrisTextNode));
                             if (DP_UNLIKELY(!tn)) {
@@ -3011,7 +3049,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 struct leptris_element* elem = elem_cur;
                 if (DP_UNLIKELY(elem >= elem_end)) {
                     size_t cap = p->elem_page_cap;
-                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    p->elem_page_cap = elem_refill_cap;
                     elem = (struct leptris_element*)leptris_arena_alloc(
                         arena, cap * sizeof(struct leptris_element));
                     if (DP_UNLIKELY(!elem)) { rc = 1; goto sync_exit; }
@@ -3091,7 +3129,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 /* Ensure all four arena slots before mutating any scratch byte. */
                 if (DP_UNLIKELY(elem_cur >= elem_end)) {
                     size_t cap = p->elem_page_cap;
-                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    p->elem_page_cap = elem_refill_cap;
                     struct leptris_element* blk =
                         (struct leptris_element*)leptris_arena_alloc(
                             arena, cap * sizeof(struct leptris_element));
@@ -3101,7 +3139,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 }
                 if (DP_UNLIKELY(attr_cur >= attr_end)) {
                     size_t cap = p->attr_page_cap;
-                    p->attr_page_cap = DP_ATTR_PAGE_CAP;
+                    p->attr_page_cap = attr_refill_cap;
                     struct leptris_attribute* blk =
                         (struct leptris_attribute*)leptris_arena_alloc(
                             arena, cap * sizeof(struct leptris_attribute));
@@ -3112,18 +3150,18 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 if (DP_UNLIKELY(nsc_cur >= nsc_end)) {
                     struct leptris_ns_cache* blk =
                         (struct leptris_ns_cache*)leptris_arena_alloc(
-                            arena, 64 * sizeof(struct leptris_ns_cache));
+                            arena, nsc_chunk * sizeof(struct leptris_ns_cache));
                     if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
                     nsc_cur = blk;
-                    nsc_end = blk + 64;
+                    nsc_end = blk + nsc_chunk;
                 }
                 if (DP_UNLIKELY(raw_cur >= raw_end)) {
                     struct leptris_raw_attr* blk =
                         (struct leptris_raw_attr*)leptris_arena_alloc(
-                            arena, 128 * sizeof(struct leptris_raw_attr));
+                            arena, raw_chunk * sizeof(struct leptris_raw_attr));
                     if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
                     raw_cur = blk;
-                    raw_end = blk + 128;
+                    raw_end = blk + raw_chunk;
                 }
 
                 struct leptris_element* elem = elem_cur++;
@@ -3200,7 +3238,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 multi_attr_seen = 1;
                 if (DP_UNLIKELY(elem_cur >= elem_end)) {
                     size_t cap = p->elem_page_cap;
-                    p->elem_page_cap = DP_ELEM_PAGE_CAP;
+                    p->elem_page_cap = elem_refill_cap;
                     struct leptris_element* blk =
                         (struct leptris_element*)leptris_arena_alloc(
                             arena, cap * sizeof(struct leptris_element));
@@ -3493,9 +3531,36 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     size_t raw_bytes =
         (attr_est * sizeof(struct leptris_raw_attr) + 15u)
         & ~(size_t)15u;
-    size_t arena_size = elem_bytes + page_slack + attr_bytes + text_room
-        + slack + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes
-        + nsc_bytes + raw_bytes;
+    size_t arena_size;
+    if (tiny_bounded) {
+        /* #2473: one content pool for the sub-KB class. The terms above
+         * are each an independent worst case, and together they reserve
+         * for a document that cannot exist: an element (`<a/>`) and an
+         * attribute (`a=""`) each cost >= 4 input bytes from the SAME
+         * budget, so the 839-byte config-with-attributes shape (31
+         * elements, 60 attributes) reserved for 225 of each — 65,782 B
+         * for a 30 KB carve. The pool keys on the densest legal unit
+         * instead (DP_TINY_UNIT_BYTES per 10 input bytes = 76.8 B per
+         * 4-byte markup unit), which covers every legal split because
+         * no shape spends its bytes on more node storage per byte:
+         * elements alone cost 36 B/unit, attributes alone 64, `<a/>t`
+         * text 51, `<?a?>` 32, a prefixed element 67, `<b a=""/>` 73,
+         * `<b a=""/>t` 77 — and under RECOVER the same constant rides
+         * the wider len/3 unit (a `<b a="">t` unit is 21.3 B per input
+         * byte against the pool's 26.7). Carve granularity rides the
+         * same class (DP_TINY_PAGE_SLOTS refills, 16/32-entry chunks:
+         * tiny_pages below), so the carve stays inside the pool. The
+         * position journal, the first pages, the text-copy budget, the
+         * mutation slack and the scratch/pristine/pool carves are not
+         * markup and keep their own terms. */
+        arena_size = (est_elems * DP_TINY_UNIT_BYTES * 2u) / 5u
+            + page_slack + (has_copy_sources ? len : 0) + slack
+            + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes;
+    } else {
+        arena_size = elem_bytes + page_slack + attr_bytes + text_room
+            + slack + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes
+            + nsc_bytes + raw_bytes;
+    }
     LeptrisArena* arena = leptris_arena_create(arena_size);
     if (!arena) return NULL;   /* nothing owned yet */
     LeptrisMemoryPool* pool = leptris_pool_create_arena_backed(arena, 1);
@@ -3624,6 +3689,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.raw_elem_cursor = NULL;
     p.raw_elem_end = NULL;
     p.elem_page_cap = elem_page_cap;
+    p.tiny_pages = tiny_bounded ? 1u : 0u;
     p.elem_count = 0;
     p.attr_cursor = NULL;
     p.attr_end = NULL;
