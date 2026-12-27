@@ -1263,6 +1263,49 @@ LEPTRIS_API LeptrisStatus leptris_document_absorb(LeptrisDocument dst,
                                                LeptrisDocument src);
 
 /**
+ * Release an absorb link when nothing is borrowed (leptris-ruby#784).
+ *
+ * leptris_document_absorb transfers a DOOMED source's pool
+ * ownership to its absorber. While any node carved from the source's
+ * pool is reachable from the absorber's tree (a #1548 splice move),
+ * the pool MUST outlive the absorber's tree — that guarantee is
+ * unchanged and this call refuses to break it.
+ *
+ * A source that only ever DONATED COPIES — its nodes were adopted by
+ * copy into other documents (or none were spliced at all), so no
+ * node in the absorber's tree lives in its pool — has nothing
+ * borrowing its storage. This call detaches it from the absorber's
+ * ownership chain: its own leptris_document_free then performs the
+ * real release, bounding the retention to the source's lifetime.
+ *
+ * @param src A document previously absorbed via
+ *            leptris_document_absorb (caller handle outstanding).
+ * @return LEPTRIS_OK when src is not absorbed (no-op), the absorber
+ *         already deferred its release to this handle (#1557 — the
+ *         free is already the real one), or the link was released
+ *         (no borrowed node remains);
+ *         LEPTRIS_ERROR_INVALID_ARG when any node from src's pool
+ *         is still reachable from the absorber's tree (the borrow
+ *         guarantee — nothing changes); LEPTRIS_ERROR_NULL_ARG on
+ *         NULL src.
+ *
+ * Memory: on LEPTRIS_OK the next leptris_document_free(src)
+ * releases src's pool (and any documents it anchors). On
+ * LEPTRIS_ERROR_INVALID_ARG nothing changes: src stays owned by
+ * its absorber exactly as after leptris_document_absorb.
+ *
+ * Cost: the check walks the absorber's tree once (explicit release
+ * call only). The tree is untouched.
+ *
+ * Ordering contract: a node detached by leptris_document_adopt_move's
+ * absorbed-identity branch (returned as `moved_out`, not yet spliced
+ * into the absorber's tree) is reachable from NO tree and therefore
+ * invisible to the borrow check — do not call this between that move
+ * and the splice. Once spliced, the check sees it and refuses.
+ */
+LEPTRIS_API LeptrisStatus leptris_document_unabsorb(LeptrisDocument src);
+
+/**
  * Move (steal) a subtree from a source document into the destination
  * (#1548). The subtree's storage is re-homed into `src`'s neighbor
  * document `dest_doc` in one pass — element/attribute struct images
