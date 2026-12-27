@@ -78,16 +78,16 @@ extern const char* xpath_token_type_names[];
 /* Use XPathToken and XPathLexer types from leptris_internal.h */
 /* They are already defined there, no need to redefine */
 
-/* AST cache (TODO 113 perf). Lookup/insert parsed expression ASTs
- * so repeated evaluations skip the parse phase. The cache is
- * process-global and every access is mutex-guarded (leptris-ruby#757:
- * the old per-thread owner-mode mutex skip raced under parallel
- * Ractor workers). */
+/* AST cache (TODO 113 perf, #2476). Lookup/insert parsed expression
+ * ASTs so repeated evaluations skip the parse phase. The cache is
+ * process-global (growable chained hash with an LRU cap) and every
+ * access is mutex-guarded (leptris-ruby#757: the old per-thread
+ * owner-mode mutex skip raced under parallel Ractor workers). */
 XPathASTNode* xpath_ast_cache_lookup(const char* expr, size_t expr_len);
 
 /* Insert returns the CANONICAL AST for the expression — use the
  * returned pointer, not the one passed in (a racing insert may have
- * won the slot and freed the caller's twin). The entry comes back
+ * won the entry and freed the caller's twin). The entry comes back
  * pinned for the caller; release it with
  * xpath_ast_cache_release(ast) after the evaluate finishes. */
 XPathASTNode* xpath_ast_cache_insert(const char* expr, size_t expr_len, XPathASTNode* ast);
@@ -128,11 +128,10 @@ struct LeptrisXPathBytecode;  /* forward; full definition in bytecode.h */
 struct LeptrisXPathBytecode* xpath_ast_cache_get_bc(const char* expr,
                                                     size_t expr_len);
 
-/* Store a compiled bytecode in the cache slot for the given
+/* Store a compiled bytecode on the cache entry for the given
  * expression. The cache takes ownership of `bc` and frees it when
- * the slot is overwritten. If the expression is not in the AST
- * cache, the bytecode is freed immediately and the function is a
- * no-op. */
+ * the entry is evicted. If the expression is not in the AST cache,
+ * the bytecode is freed immediately and the function is a no-op. */
 void xpath_ast_cache_store_bc(const char* expr, size_t expr_len,
                                struct LeptrisXPathBytecode* bc);
 

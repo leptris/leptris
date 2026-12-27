@@ -30,6 +30,20 @@ was quadratic.
   are now shared by the copy and park only when the last holder
   disposes them; `refs == 0` keeps the old clone-on-copy behaviour, so
   the change is purely additive.
+- **String-API XPath eval on a >16-expression working set: 1.133 →
+  0.120 µs per eval at 40 distinct expressions (8.59x → 0.95x vs an
+  8-expression working set) (leptris/leptris#2476).** The string path
+  (`leptris_xpath_eval`, `leptris_xpath_eval_ns`,
+  `leptris_xpath_eval_with_vars_context`) hashed its expression into a
+  fixed 16-slot open-addressed AST cache; any working set with more than
+  16 distinct expressions thrashed every slot, so each eval re-parsed and
+  re-compiled. The cache is now a chained hash table whose buckets grow
+  with its live entry count, capped at 1024 entries with least-recently-
+  used eviction; a pinned eviction parks in the graveyard until its last
+  borrower releases, and every entry carries its bytecode. The ns/vars
+  string entry points share the cache instead of re-parsing through
+  `leptris_xpath_compile` on every call.
+  `benchmarks/xpath/bench_xpath_string_cache_pressure.c` gates it.
 
 ## [1.10.18] - 2026-12-27
 
