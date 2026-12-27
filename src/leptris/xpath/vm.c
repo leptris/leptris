@@ -822,6 +822,11 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
     for (size_t i = 0; i < input->count; i++) {
         if (!node_is_element(input->nodes[i])) continue;
         LeptrisElement elem = (LeptrisElement)input->nodes[i];
+        /* #2486: borrow only from a document that outlives the eval
+         * (an eval-owned document dies at context cleanup — before
+         * XQuery publishes — and the borrow would be read after the
+         * free). Free while ctx->owned_docs is empty. */
+        const int borrow = xpath_attr_borrow_allowed(ctx, elem);
         struct leptris_attribute* attr = leptris_element_get_first_attribute(elem);
         while (attr) {
             LeptrisStringView nv = attr->name_view;
@@ -858,10 +863,17 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
 
                 /* #2486: borrow the NUL-terminated document views
                  * (read-only; xpath_result_publish materializes owned
-                 * copies before a result leaves the engine). */
-                if (nv.length > 0 && nv.data) {
+                 * copies before a result leaves the engine). An
+                 * eval-owned document gets owned copies. */
+                if (nv.length > 0 && nv.data && borrow) {
                     an->name = (char*)nv.data;   /* borrowed, read-only */
                     an->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_NAME;
+                } else if (nv.length > 0 && nv.data) {
+                    an->name = (char*)malloc(nv.length + 1);
+                    if (an->name) {
+                        memcpy(an->name, nv.data, nv.length);
+                        an->name[nv.length] = '\0';
+                    }
                 } else {
                     an->name = NULL;
                 }
@@ -886,9 +898,15 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
                             an->value[vv.length] = '\0';
                         }
                     }
-                } else if (vv.length > 0 && vv.data) {
+                } else if (vv.length > 0 && vv.data && borrow) {
                     an->value = (char*)vv.data;   /* borrowed, read-only */
                     an->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_VALUE;
+                } else if (vv.length > 0 && vv.data) {
+                    an->value = (char*)malloc(vv.length + 1);
+                    if (an->value) {
+                        memcpy(an->value, vv.data, vv.length);
+                        an->value[vv.length] = '\0';
+                    }
                 } else {
                     an->value = NULL;
                 }

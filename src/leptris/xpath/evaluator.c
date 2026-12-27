@@ -206,6 +206,26 @@ void xpath_context_free(XPathContext* context) {
     LEPTRIS_FREE(context);
 }
 
+/* #2486: may a synthetic attribute node BORROW its name/value from the
+ * document owning `owner`? Only when that document OUTLIVES the
+ * evaluation. Documents the eval created or loaded (XQuery
+ * constructors, fn:doc — the ctx->owned_docs set) are freed by
+ * xpath_context_cleanup, and a synthetic node that outlives the
+ * cleanup (an XQuery result is published AFTER it; a binding handed to
+ * the caller) would read freed arena bytes through the borrow — ASAN
+ * heap-use-after-free in leptris_strdup from synth_attr_materialize
+ * (XQueryCtors.CtorFollowedByPathStep). Such attributes get owned
+ * copies; the common case pays nothing (the set is empty). */
+int xpath_attr_borrow_allowed(XPathContext* ctx, LeptrisElement owner) {
+    if (!ctx || ctx->n_owned_docs == 0) return 1;
+    struct leptris_document* d = owner
+        ? leptris_element_get_document(owner) : NULL;
+    if (!d) return 0;   /* unknown owner: owned copies, never a borrow */
+    for (size_t i = 0; i < ctx->n_owned_docs; i++)
+        if (ctx->owned_docs[i] == d) return 0;
+    return 1;
+}
+
 /* Release owned resources without freeing the struct (TODO 163).
  * Use after xpath_context_init when the storage is caller-owned
  * (typically stack-allocated). */

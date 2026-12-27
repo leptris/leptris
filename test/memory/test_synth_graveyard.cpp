@@ -198,6 +198,17 @@ TEST(SynthGraveyard, Xslt30IterateAccumulationUnderRssBound) {
     long end = rss_bytes();
     long growth = end - base;
     long bound = kRssBoundPerOp * kMeasuredOps;
+#if defined(SYNTH_GRAVEYARD_TESTS_ASAN)
+    /* ASan quarantines freed chunks, so the RSS growth over the
+     * measured window is allocator residue, not parked nodes — the
+     * bound is meaningless here (same posture as
+     * PredicateDroppedAttributeNodesAreReleased below; Linux CI's LSan
+     * re-proves the leak). The loops above still ran: under ASan this
+     * spec stays a memory-error exercise. */
+    GTEST_SKIP() << "ASan quarantines freed chunks: the RSS bound is "
+                    "meaningless here (loops ran as a memory-error "
+                    "exercise)";
+#endif
     /* Only an UPPER bound is asserted: the kernel/allocator may
      * legitimately return pages (ASan quarantine release, glibc
      * madvise) — a negative growth is not a failure (same posture as

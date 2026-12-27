@@ -103,8 +103,20 @@ static LEPTRIS_CACHELINE_ALIGNED void collect_descendants_or_self(
  * synthetic node. Entity-bearing values still decode into a private
  * copy (the axis must return the decoded string — libxslt bug-59).
  * Borrowed strings are read-only; xpath_result_publish materializes
- * owned copies before a result leaves the engine. */
-static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* attr,
+ * owned copies before a result leaves the engine. A document the EVAL
+ * owns (ctx->owned_docs) cannot be borrowed from — it dies at context
+ * cleanup, before XQuery publishes (xpath_attr_borrow_allowed). */
+static char* attr_view_copy(const char* data, size_t len) {
+    char* copy = LEPTRIS_ALLOC_N(char, len + 1);
+    if (copy) {
+        memcpy(copy, data, len);
+        copy[len] = '\0';
+    }
+    return copy;
+}
+
+static LeptrisAttributeNode* create_attribute_node(XPathContext* ctx,
+                                                   struct leptris_attribute* attr,
                                                    LeptrisElement owner) {
     if (!attr) return NULL;
 
@@ -116,11 +128,19 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
     memset(attr_node, 0, sizeof(*attr_node));
     attr_node->node_type = LEPTRIS_NODE_ATTRIBUTE;
 
-    /* Name — borrow the NUL-terminated view. */
+    /* #2486: borrow only from a document that outlives the eval. */
+    int borrow = xpath_attr_borrow_allowed(ctx, owner);
+
+    /* Name — borrow the NUL-terminated view (owned copy otherwise). */
     if (!leptris_sv_is_empty(&attr->name_view) &&
         attr->name_view.data) {
-        attr_node->name = (char*)attr->name_view.data;  /* borrowed */
-        attr_node->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_NAME;
+        if (borrow) {
+            attr_node->name = (char*)attr->name_view.data;
+            attr_node->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_NAME;
+        } else {
+            attr_node->name = attr_view_copy(attr->name_view.data,
+                                             attr->name_view.length);
+        }
     } else {
         attr_node->name = NULL;
     }
@@ -128,7 +148,8 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
     /* Value — borrow the NUL-terminated view unless the raw text
      * carries entities (those decode first: the axis must return the
      * same string the accessor returns — raw &#38; bytes double-
-     * escaped downstream, libxslt bug-59). */
+     * escaped downstream, libxslt bug-59) or the owner document is
+     * eval-owned (owned copy). */
     LeptrisStringView axv = leptris_attr_value_sv(attr);
     if (!leptris_sv_is_empty(&axv)) {
         if (attr_has_entities(attr)) {
@@ -147,9 +168,11 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
                 }
             }
             attr_node->value = value_copy;
-        } else if (axv.data) {
+        } else if (axv.data && borrow) {
             attr_node->value = (char*)axv.data;   /* borrowed, read-only */
             attr_node->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_VALUE;
+        } else if (axv.data) {
+            attr_node->value = attr_view_copy(axv.data, axv.length);
         } else {
             attr_node->value = NULL;
         }
@@ -581,7 +604,7 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
         if (matches) {
             /* Create proper attribute node */
             DEBUG_LOG("        [%zu] Creating attribute node...", i);
-            LeptrisAttributeNode* attr_node = create_attribute_node(attr, node);
+            LeptrisAttributeNode* attr_node = create_attribute_node(ctx, attr, node);
             DEBUG_LOG("        [%zu] attr_node=%p", i, (void*)attr_node);
             if (attr_node) {
                 DEBUG_LOG("        [%zu] attr_node->node_type=%d (should be 1)",

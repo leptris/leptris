@@ -112,6 +112,12 @@ static inline void xpath_result_free_ctx(XPathContext* ctx,
     xpath_result_free_tls(xpath_ctx_tls(ctx), r);
 }
 
+/* #2486: 1 when a synthetic attribute node may borrow its strings from
+ * the document owning `owner` — 0 when that document is eval-owned
+ * (ctx->owned_docs, freed by xpath_context_cleanup) and the borrow
+ * could outlive it. Callers fall back to owned copies on 0. */
+int xpath_attr_borrow_allowed(XPathContext* ctx, LeptrisElement owner);
+
 /* From evaluator_axes.c */
 XPathNodeSet* apply_axis(XPathContext* ctx, LeptrisNode* node,
                          XPathAxisType axis_id, XPathASTNode* test);

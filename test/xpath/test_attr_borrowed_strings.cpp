@@ -13,12 +13,22 @@
  *   2. A published value is a stable copy: later document mutation
  *      does not change it (a live borrow would — inline values live
  *      inside the attribute struct itself).
+ *   3. Borrows come only from documents that OUTLIVE the evaluation:
+ *      an eval-owned document (ctx->owned_docs — XQuery constructors,
+ *      fn:doc) dies at context cleanup, which runs BEFORE XQuery
+ *      publishes, so its attributes get owned copies instead.
  */
 
 #include <gtest/gtest.h>
 
 #include "leptris.h"
+#include "leptris/xquery/xquery.h"
 
+#include "../leptris/leptris_internal.h"
+#include "../leptris/xpath/evaluator.h"
+#include "../leptris/xpath/evaluator_internal.h"
+
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -153,6 +163,80 @@ TEST(XPathAttrBorrowedStrings, NumberOfEntityAttribute) {
     leptris_free_string(s);
     leptris_xpath_result_free(r);
     leptris_document_free(doc);
+}
+
+/* #2486 (ASAN, XQueryCtors.CtorFollowedByPathStep): an EVAL-OWNED
+ * document — an XQuery constructor's document{...} lives in the
+ * evaluation context's owned_docs and is freed by
+ * xpath_context_cleanup, BEFORE xq_eval_impl publishes the result.
+ * Attribute nodes taken from it must carry owned copies: a borrow
+ * would be read by xpath_result_publish after the free (heap-use-
+ * after-free in leptris_strdup from synth_attr_materialize). Under
+ * ASAN this is the falsifiable check; the plain-name and
+ * entity-bearing value shapes are both exercised. */
+TEST(XPathAttrBorrowedStrings, EvalOwnedDocumentAttributeIsNotBorrowed) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string("<e/>", 4, &st);
+    ASSERT_NE(doc, nullptr);
+    const char* cases[] = {
+        "document{<a x=\"1\"/>}/a/@x",
+        "document{<a x=\"&#49;\"/>}/a/@x",
+    };
+    for (const char* q : cases) {
+        LeptrisXQuery xq = leptris_xquery_parse(q, std::strlen(q));
+        ASSERT_NE(xq, nullptr) << q;
+        LeptrisXPathResult r = leptris_xquery_eval(xq, doc, nullptr);
+        ASSERT_NE(r, nullptr) << q;
+        ASSERT_EQ(leptris_xpath_result_count(r), 1u) << q;
+        EXPECT_STREQ(leptris_xpath_result_node_name(r, 0), "x");
+        EXPECT_STREQ(leptris_xpath_result_node_value(r, 0), "1");
+        leptris_xpath_result_free(r);
+        leptris_xquery_free(xq);
+    }
+    leptris_document_free(doc);
+}
+
+/* The guard itself: a synthetic attribute may borrow only from a
+ * document that outlives the evaluation. Documents in the context's
+ * owned_docs set (XQuery constructors, fn:doc) are rejected; the
+ * context document and the no-owned-docs fast path are allowed. */
+TEST(XPathAttrBorrowedStrings, BorrowGuardRejectsEvalOwnedDocuments) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument docA = leptris_parse_string("<a/>", 3, &st);
+    LeptrisDocument docB = leptris_parse_string("<b/>", 3, &st);
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    LeptrisElement rootA = leptris_document_root(docA);
+    LeptrisElement rootB = leptris_document_root(docB);
+    ASSERT_NE(rootA, nullptr);
+    ASSERT_NE(rootB, nullptr);
+
+    XPathContext ctx;
+    std::memset(&ctx, 0, sizeof(ctx));
+    xpath_context_init(&ctx, docA, rootA);
+
+    /* No owned docs: borrow is allowed (the common path). */
+    EXPECT_EQ(xpath_attr_borrow_allowed(&ctx, rootA), 1);
+    EXPECT_EQ(xpath_attr_borrow_allowed(nullptr, rootA), 1);
+
+    /* docB joins the eval's owned-doc set: its attributes must NOT
+     * borrow (cleanup frees docB before publish); docA still may. */
+    ctx.owned_docs = (struct leptris_document**)
+        std::malloc(sizeof(*ctx.owned_docs));
+    ASSERT_NE(ctx.owned_docs, nullptr);
+    ctx.owned_docs[0] = (struct leptris_document*)docB;
+    ctx.n_owned_docs = 1;
+    EXPECT_EQ(xpath_attr_borrow_allowed(&ctx, rootB), 0);
+    EXPECT_EQ(xpath_attr_borrow_allowed(&ctx, rootA), 1);
+
+    /* Detach before cleanup — cleanup frees owned_docs entries; this
+     * spec frees docB itself below. */
+    ctx.n_owned_docs = 0;
+    std::free(ctx.owned_docs);
+    ctx.owned_docs = NULL;
+    xpath_context_cleanup(&ctx);
+    leptris_document_free(docA);
+    leptris_document_free(docB);
 }
 
 }  // namespace
