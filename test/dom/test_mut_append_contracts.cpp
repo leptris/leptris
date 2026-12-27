@@ -499,12 +499,14 @@ TEST(MutAppend, FastPathRefusesNonElementTail) {
 
     std::vector<int> kinds;
     std::vector<std::string> names;
-    for (LeptrisElement n = leptris_element_first_child_any(root); n;
-         n = leptris_element_next_sibling_any(n)) {
+    // the *_any accessors walk ELEMENT children only — the kind-agnostic
+    // internal walker is what sees the comment in the chain.
+    for (LeptrisNode* n = leptris_node_first_child_internal((LeptrisNode*)root);
+         n; n = leptris_node_get_next_sibling(n)) {
         int kind = (int)leptris_node_get_type((LeptrisNodeRef)n);
         kinds.push_back(kind);
         names.push_back(kind == (int)LEPTRIS_NODE_TYPE_ELEMENT
-                            ? leptris_element_name(n)
+                            ? leptris_element_name((LeptrisElement)n)
                             : std::string());
     }
     ASSERT_EQ(kinds.size(), 4u);
