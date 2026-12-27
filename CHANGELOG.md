@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+The XSLT throughput patch: the published "2.8x behind libxslt" row was
+measuring a cache cliff, not the engine, and XSLT 3.0 sequence threading
+was quadratic.
+
+### Performance
+
+- **XSLT 1.0 transform vs libxslt on the serialbench `xslt` op, measured
+  in the serialbench order (its xslt leg runs after its xml leg):
+  medium 0.46x → 2.74x, large 0.43x → 2.61x (leptris/leptris#2460).**
+  A compiled expression's VM image lived only inside the process-wide
+  16-slot XPath AST cache, so an eval had to hash its expression, take
+  the cache mutex and HIT a slot to get a bytecode; a miss silently
+  dropped the transform onto the AST interpreter (~6x slower). Any
+  process that evaluated more than 16 distinct expressions in its
+  lifetime therefore pushed every LATER transform permanently onto the
+  interpreter. The handle now owns its image, built lazily from the
+  graph it pins for its whole lifetime and published once by CAS —
+  eviction costs only the parse sharing, and every eval stops paying
+  the per-call hash + mutex (apply-only on the medium fixture: 0.68 ms
+  clean / 7.10 ms pressured before, 0.63 / 0.64 ms now).
+  `benchmarks/xslt/bench_xslt_cache_pressure.c` gates it.
+- **XSLT 3.0 `xsl:iterate` sequence threading on the same fixtures:
+  large.xml 8800 → 914 ms, medium.xml 89 → 11 ms (leptris/leptris#2460).**
+  `xpath_nodeset_deep_copy` cloned every synthetic text member — one
+  node plus one string copy each — and an iterate that accumulates a
+  growing `xs:string*` param copies the whole sequence two to three
+  times per pass (10000 records = ~150M allocations). Refcounted members
+  are now shared by the copy and park only when the last holder
+  disposes them; `refs == 0` keeps the old clone-on-copy behaviour, so
+  the change is purely additive.
+
 ## [1.10.18] - 2026-12-27
 
 The small-document and memory patch: the per-document fixed cost — not
