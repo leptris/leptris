@@ -127,4 +127,41 @@ static inline struct leptris_document* leptris_element_get_document_mutation(
     return leptris_element_get_document(elem);
 }
 
+/* #2479 mutcycle: the CALL-FREE form of the same resolver, for a caller
+ * whose hot path must not contain a call at all (a single conditional
+ * call forces that function to save every value it needs across it in
+ * callee-saved registers — the 80-byte frame the append row carried).
+ *
+ * It answers exactly where the mutation tier answers without a call:
+ *
+ *   tier 1 with the name decode's overflow-sentinel branch excluded —
+ *     for any other name_off, elem_name(elem) is (char*)elem + name_off,
+ *     which is the pointer the doc backpointer is read behind, so the
+ *     answer is the same load;
+ *   tier 2 unchanged — the packed memo read and the generation load are
+ *     both inline on every path.
+ *
+ * NULL means "this element needs the full resolver", NOT "no document":
+ * the caller must take a resolving path (the general one) rather than
+ * treat the answer as a document. Answers are otherwise identical to
+ * leptris_element_get_document_mutation by the tier-1/tier-2 arguments
+ * above. */
+static inline struct leptris_document*
+leptris_element_get_document_mutation_nocall(LeptrisElement elem) {
+    if (elem &&
+        ((LeptrisNodeRef)elem)->type == LEPTRIS_NODE_TYPE_ELEMENT &&
+        elem->parent_off == 0) {
+        if ((elem->base.eflags & LEPTRIS_NAMEBP_FLAG) && elem->name_off != 0 &&
+            elem->name_off != LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
+            return ((struct leptris_document* const*)(
+                (char*)elem + elem->name_off))[-1];
+        if (!leptris_elem_has_namebp(elem) &&
+            g_leptris_root_doc_memo.root == elem &&
+            g_leptris_root_doc_memo.generation ==
+                leptris_rootmap_generation_load())
+            return g_leptris_root_doc_memo.doc;
+    }
+    return NULL;
+}
+
 #endif
