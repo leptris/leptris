@@ -276,6 +276,10 @@ leptris_add_benchmark(bench_xpath_string_cache_pressure xpath/bench_xpath_string
 # overhead over the iteration body (<= 4x; the pre-fix engine measured
 # ~40x on the serialbench large row).
 leptris_add_benchmark(bench_xslt_iterate_scaling xslt/bench_xslt_iterate_scaling.c)
+# #2486: the fused `[@attr OP number]` predicate vs its generic twin
+# (synthetic attribute node + result wrapper per candidate). Same-process
+# ratio gate, like the cache-pressure canary above.
+leptris_add_benchmark(bench_xslt_attr_predicate xslt/bench_xslt_attr_predicate.c utils.c)
 # bench_node_creation.c uses the deprecated _fast node-create variants that
 # TODO 18 collapsed into a single entry point; rewrite before re-enabling.
 

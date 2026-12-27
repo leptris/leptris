@@ -221,7 +221,7 @@ char* xpath_map_lookup_result(struct leptris_xpath_result* r,
  * operator and the PATH_EXPR fn-step continuation. */
 XPathNodeSet* xpath_map_fn_over(XPathContext* ctx, XPathNodeSet* ns,
                                 XPathASTNode* fc) {
-    XPathNodeSet* out = xpath_nodeset_new();
+    XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
     if (!out) return NULL;
     out->owns_synthetic_text = 1;
     out->is_sequence = 1;
@@ -239,7 +239,7 @@ XPathNodeSet* xpath_map_fn_over(XPathContext* ctx, XPathNodeSet* ns,
             ctx->context_node = saved_node;
             ctx->context_position = saved_pos;
             ctx->context_size = saved_size;
-            xpath_nodeset_free(out);
+            xpath_nodeset_free_ctx(ctx,out);
             return NULL;
         }
         char* piece =
@@ -247,7 +247,7 @@ XPathNodeSet* xpath_map_fn_over(XPathContext* ctx, XPathNodeSet* ns,
              item->type == XPATH_RESULT_NUMBER && !item->is_int)
                 ? xpath_number_to_string_xq(item->value.number_value)
                 : xpath_to_string(item);
-        xpath_result_free(item);
+        xpath_result_free_ctx(ctx,item);
         XPathTextNode* tn =
             synth_text(piece ? piece : "", piece ? strlen(piece) : 0);
         free(piece);
@@ -261,7 +261,7 @@ XPathNodeSet* xpath_map_fn_over(XPathContext* ctx, XPathNodeSet* ns,
 
 XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
                                    XPathASTNode* expr) {
-    XPathNodeSet* out = xpath_nodeset_new();
+    XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
     if (!out) return NULL;
     /* The owns flags assert facts about EVERY member of the kind —
      * this loop appends raw document nodes (the nodeset branch), so
@@ -283,7 +283,7 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
             ctx->context_node = saved_node;
             ctx->context_position = saved_pos;
             ctx->context_size = saved_size;
-            xpath_nodeset_free(out);
+            xpath_nodeset_free_ctx(ctx,out);
             return NULL;
         }
         if (item->type == XPATH_RESULT_NODESET &&
@@ -317,7 +317,7 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
                 out->owns_synthetic_text = 1;
             }
         }
-        xpath_result_free(item);
+        xpath_result_free_ctx(ctx,item);
     }
     ctx->context_node = saved_node;
     ctx->context_position = saved_pos;
@@ -1144,16 +1144,16 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         memcpy(content, "\x03" "FR", 3);
         if (rl) memcpy(content + 3, ast->value, rl);
         content[3 + rl] = 0;
-        XPathNodeSet* out = xpath_nodeset_new();
+        XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
         if (!out) return NULL;
         out->owns_synthetic_text = 1;
         out->is_sequence = 1;
         XPathTextNode* tn = synth_text(content, rl + 3);
-        if (!tn) { xpath_nodeset_free(out); return NULL; }
+        if (!tn) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         xpath_nodeset_add(out, tn);
         struct leptris_xpath_result* r =
-            xpath_result_new(XPATH_RESULT_NODESET);
-        if (!r) { xpath_nodeset_free(out); return NULL; }
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+        if (!r) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         r->value.nodeset_value = out;
         return r;
     }
@@ -1179,7 +1179,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         struct leptris_xpath_result* cond = evaluate_expr(ctx, ast->children[0]);
         if (!cond) return NULL;
         int truth = xpath_to_boolean(cond);
-        xpath_result_free(cond);
+        xpath_result_free_ctx(ctx,cond);
         return evaluate_expr(ctx, truth ? ast->children[1]
                                         : ast->children[2]);
     }
@@ -1214,9 +1214,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             return NULL;
         }
 
-        XPathNodeSet* out = xpath_nodeset_new();
+        XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
         if (!out) {
-            xpath_result_free(domain);
+            xpath_result_free_ctx(ctx,domain);
             if (scratch) ctx->variable_set = NULL;
             xpath_variable_set_free(scratch);
             return NULL;
@@ -1320,7 +1320,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             XPathVariable* var = xpath_variable_set_add(
                 ctx->variable_set, loop_var, XPATH_VAR_TYPE_NODE_SET);
             if (!var) break;
-            XPathNodeSet* one = xpath_nodeset_new();
+            XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
             if (!one) break;
             if (ns) {
                 /* Document node: the var set owns nothing (the
@@ -1361,7 +1361,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (pos_var) {
                 char nb[24];
                 int nl = snprintf(nb, sizeof(nb), "\x03N%zu", i + 1);
-                XPathNodeSet* pone = xpath_nodeset_new();
+                XPathNodeSet* pone = xpath_nodeset_new_ctx(ctx);
                 if (pone) {
                     pone->owns_synthetic_text = 1;
                     XPathTextNode* ptn = synth_text(nb, (size_t)nl);
@@ -1370,7 +1370,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         ctx->variable_set, pos_var,
                         XPATH_VAR_TYPE_NODE_SET);
                     if (pvar) xpath_variable_set_nodeset(pvar, pone);
-                    else xpath_nodeset_free(pone);
+                    else xpath_nodeset_free_ctx(ctx,pone);
                 }
             }
 
@@ -1384,7 +1384,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 if (item->type == XPATH_RESULT_NODESET &&
                     (!item->value.nodeset_value ||
                      item->value.nodeset_value->count == 0)) {
-                    xpath_result_free(item);
+                    xpath_result_free_ctx(ctx,item);
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
@@ -1433,7 +1433,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                 if (n_obit == 0 && kr &&
                                     kr->type == XPATH_RESULT_STRING)
                                     ob_strmask |= 1u << ki;
-                                if (kr) xpath_result_free(kr);
+                                if (kr) xpath_result_free_ctx(ctx,kr);
                                 ks[ki] = kv ? kv
                                             : leptris_strdup("");
                             }
@@ -1455,7 +1455,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             xpath_nodeset_add(out, tn);
                         }
                     }
-                    xpath_result_free(item);
+                    xpath_result_free_ctx(ctx,item);
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
@@ -1475,7 +1475,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         item->value.nodeset_value->nodes[0]) ==
                         (int)LEPTRIS_NODE_TYPE_ELEMENT) {
                     void* en = item->value.nodeset_value->nodes[0];
-                    xpath_result_free(item);
+                    xpath_result_free_ctx(ctx,item);
                     xpath_nodeset_add(out, en);
                     if (pos_var)
                         xpath_variable_set_remove(
@@ -1490,7 +1490,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         ? xpath_number_to_string_xq(
                               item->value.number_value)
                         : xpath_to_string(item);
-                xpath_result_free(item);
+                xpath_result_free_ctx(ctx,item);
                 XPathTextNode* tn = synth_text(piece ? piece : "",
                                                piece ? strlen(piece) : 0);
                 free(piece);
@@ -1508,7 +1508,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             if (n_obit == 0 && kr &&
                                 kr->type == XPATH_RESULT_STRING)
                                 ob_strmask |= 1u << ki;
-                            if (kr) xpath_result_free(kr);
+                            if (kr) xpath_result_free_ctx(ctx,kr);
                             ks[ki] = kv ? kv : leptris_strdup("");
                             if (!ks[ki]) ok2 = 0;
                         }
@@ -1661,16 +1661,16 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             }
         }
         if (sv.str) free(sv.str);
-        if (sv.ns) xpath_nodeset_free(sv.ns);
+        if (sv.ns) xpath_nodeset_free_ctx(ctx,sv.ns);
         if (psv.str) free(psv.str);
-        if (psv.ns) xpath_nodeset_free(psv.ns);
-        xpath_result_free(domain);
+        if (psv.ns) xpath_nodeset_free_ctx(ctx,psv.ns);
+        xpath_result_free_ctx(ctx,domain);
         if (scratch) ctx->variable_set = NULL;
         xpath_variable_set_free(scratch);
 
         struct leptris_xpath_result* result =
-            xpath_result_new(XPATH_RESULT_NODESET);
-        if (!result) { xpath_nodeset_free(out); return NULL; }
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+        if (!result) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         result->value.nodeset_value = out;
         return result;
     }
@@ -1736,9 +1736,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     XPathVariable* var = xpath_variable_set_add(
                         ctx->variable_set, bind->value,
                         XPATH_VAR_TYPE_NODE_SET);
-                    XPathNodeSet* one = xpath_nodeset_new();
+                    XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
                     if (!var || !one) {
-                        if (one) xpath_nodeset_free(one);
+                        if (one) xpath_nodeset_free_ctx(ctx,one);
                         bound_all = 0;
                         break;
                     }
@@ -1783,7 +1783,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     struct leptris_xpath_result* t =
                         evaluate_expr(ctx, test);
                     int truth = t ? xpath_to_boolean(t) : 0;
-                    if (t) xpath_result_free(t);
+                    if (t) xpath_result_free_ctx(ctx,t);
                     if (truth == want) {
                         outcome = want;
                         break;
@@ -1815,12 +1815,12 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         }
 
         for (size_t b = 0; b < nb; b++)
-            if (dom[b]) xpath_result_free(dom[b]);
+            if (dom[b]) xpath_result_free_ctx(ctx,dom[b]);
         if (scratch) ctx->variable_set = NULL;
         xpath_variable_set_free(scratch);
 
         struct leptris_xpath_result* result =
-            xpath_result_new(XPATH_RESULT_BOOLEAN);
+            xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
         if (!result) return NULL;
         result->value.boolean_value = outcome;
         return result;
@@ -1919,7 +1919,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     default: break;
                 }
             }
-            if (failed) { xpath_result_free(v); break; }
+            if (failed) { xpath_result_free_ctx(ctx,v); break; }
 
             xpath_variable_set_remove(set, name);
 
@@ -1953,7 +1953,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                  ? v->value.string_value : "");
                     break;
             }
-            xpath_result_free(v);
+            xpath_result_free_ctx(ctx,v);
             if (!ok) { bound++; failed = 1; break; }
         }
 
@@ -1993,7 +1993,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         }
         for (size_t j = 0; j < nbind; j++) {
             if (saves[j].str) free(saves[j].str);
-            if (saves[j].ns) xpath_nodeset_free(saves[j].ns);
+            if (saves[j].ns) xpath_nodeset_free_ctx(ctx,saves[j].ns);
         }
         free(saves);
         free(names);
@@ -2004,7 +2004,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             xpath_variable_set_free(scratch);
         }
         if (failed && body) {
-            xpath_result_free(body);
+            xpath_result_free_ctx(ctx,body);
             body = NULL;
         }
         return body;
@@ -2040,17 +2040,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         len += (size_t)snprintf(content + len, 17, "%016llx",
                                 (unsigned long long)(uintptr_t)body);
         cap = len + 2;   /* snprintf may have needed more than 17 */
-        XPathNodeSet* out = xpath_nodeset_new();
+        XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
         if (!out) { free(content); return NULL; }
         out->owns_synthetic_text = 1;
         out->is_sequence = 1;
         XPathTextNode* tn = synth_text(content, len);
         free(content);
-        if (!tn) { xpath_nodeset_free(out); return NULL; }
+        if (!tn) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         xpath_nodeset_add(out, tn);
         struct leptris_xpath_result* r =
-            xpath_result_new(XPATH_RESULT_NODESET);
-        if (!r) { xpath_nodeset_free(out); return NULL; }
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+        if (!r) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         r->value.nodeset_value = out;
         return r;
     }
@@ -2071,7 +2071,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             cc = ((XPathTextNode*)
                       callee->value.nodeset_value->nodes[0])->content;
         if (!cc) {
-            xpath_result_free(callee);
+            xpath_result_free_ctx(ctx,callee);
             return NULL;
         }
         if (strncmp(cc, "\x03" "FR", 3) == 0) {
@@ -2090,17 +2090,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             fc.child_count = ast->child_count - 1;
             struct leptris_xpath_result* out =
                 evaluate_function_call_inline(ctx, &fc);
-            xpath_result_free(callee);
+            xpath_result_free_ctx(ctx,callee);
             return out;
         }
         if (strncmp(cc, "\x03" "FN", 3) != 0) {
-            xpath_result_free(callee);
+            xpath_result_free_ctx(ctx,callee);
             return NULL;
         }
         const char* p = cc + 4;
         const char* pe = strchr(p, '\x02');
         if (!pe || pe[1] == 0) {
-            xpath_result_free(callee);
+            xpath_result_free_ctx(ctx,callee);
             return NULL;
         }
         XPathASTNode* body = (XPathASTNode*)(uintptr_t)strtoull(
@@ -2108,7 +2108,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         XPathVariableSet* scratch = NULL;
         if (!ctx->variable_set) {
             scratch = xpath_variable_set_new();
-            if (!scratch) { xpath_result_free(callee); return NULL; }
+            if (!scratch) { xpath_result_free_ctx(ctx,callee); return NULL; }
             ctx->variable_set = scratch;
         }
         const char* param = p;
@@ -2129,7 +2129,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (pn >= sizeof(pname)) pn = sizeof(pname) - 1;
             memcpy(pname, param, pn);
             pname[pn] = 0;
-            XPathNodeSet* one = xpath_nodeset_new();
+            XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
             if (one) {
                 /* set_remove frees the nodeset: the flag rides ONLY
                  * the synth-append branches — carrier-node members
@@ -2146,7 +2146,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                      * recursive declared folds pass $zero through
                      * here (fold-left/right-103/104). */
                     char* sv = ar ? xpath_item_arg_string(ar) : NULL;
-                    if (ar) xpath_result_free(ar);
+                    if (ar) xpath_result_free_ctx(ctx,ar);
                     char** mem = NULL;
                     size_t mn = 0;
                     if (sv && sv[0] == '\x03' && sv[1] == 'M' &&
@@ -2212,7 +2212,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     }
                 } else {
                     if (ex) ex->value.v.nodeset_value = prev;
-                    xpath_nodeset_free(one);
+                    xpath_nodeset_free_ctx(ctx,one);
                 }
             }
             if (*ne != '\x01') break;
@@ -2237,7 +2237,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 if (v)
                     xpath_variable_set_nodeset(v, saved_prev[bi]);
                 else
-                    xpath_nodeset_free(saved_prev[bi]);
+                    xpath_nodeset_free_ctx(ctx,saved_prev[bi]);
             } else {
                 xpath_variable_set_remove(ctx->variable_set, pname);
             }
@@ -2249,7 +2249,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             ctx->variable_set = NULL;
             xpath_variable_set_free(scratch);
         }
-        xpath_result_free(callee);
+        xpath_result_free_ctx(ctx,callee);
         return out;
     }
 
@@ -2292,7 +2292,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     int created_vs = 0;
                     if (!vs) {
                         vs = xpath_variable_set_new();
-                        if (!vs) { xpath_result_free(v); return NULL; }
+                        if (!vs) { xpath_result_free_ctx(ctx,v); return NULL; }
                         ctx->variable_set = vs;
                         created_vs = 1;
                     }
@@ -2328,7 +2328,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             strcpy(marked + 2, bp);
                         }
                     }
-                    XPathNodeSet* one = xpath_nodeset_new();
+                    XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
                     if (one) {
                         if (v->type == XPATH_RESULT_NODESET &&
                             v->value.nodeset_value &&
@@ -2372,7 +2372,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         if (var)
                             xpath_variable_set_nodeset(var, one);
                         else
-                            xpath_nodeset_free(one);
+                            xpath_nodeset_free_ctx(ctx,one);
                     }
                     if (marked) free(marked);
                     if (vs_) free(vs_);
@@ -2384,17 +2384,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         ctx->variable_set = NULL;
                         xpath_variable_set_free(vs);
                     }
-                    xpath_result_free(v);
+                    xpath_result_free_ctx(ctx,v);
                     return arm;
                 }
-                xpath_result_free(v);
+                xpath_result_free_ctx(ctx,v);
                 return evaluate_expr(ctx, ast->children[case_i]);
             }
             case_i++;
             if (!sep) break;
             p = sep + 1;
         }
-        xpath_result_free(v);
+        xpath_result_free_ctx(ctx,v);
         /* default: the last child */
         return evaluate_expr(ctx, ast->children[ast->child_count - 1]);
     }
@@ -2446,7 +2446,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     {"err:value", ""},
                 };
                 for (size_t b = 0; b < 3; b++) {
-                    XPathNodeSet* one = xpath_nodeset_new();
+                    XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
                     if (!one) continue;
                     one->owns_synthetic_text = 1;
                     XPathTextNode* tn = xpath_synth_text(
@@ -2455,7 +2455,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     XPathVariable* var = xpath_variable_set_add(
                         vs, bindings[b][0], XPATH_VAR_TYPE_NODE_SET);
                     if (var) xpath_variable_set_nodeset(var, one);
-                    else xpath_nodeset_free(one);
+                    else xpath_nodeset_free_ctx(ctx,one);
                 }
                 (void)numbuf;
                 ctx->error_msg[0] = '\0';
@@ -2508,7 +2508,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     free(t);
                 }
             }
-            xpath_result_free(v);
+            xpath_result_free_ctx(ctx,v);
         }
         /* Node materialization: single-root markup parses into a
          * real document and the ctor yields its document NODE, so
@@ -2551,9 +2551,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         ctx->cap_owned_docs = ncap;
                     }
                     ctx->owned_docs[ctx->n_owned_docs++] = pdoc;
-                    XPathNodeSet* ns = xpath_nodeset_new();
+                    XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
                     struct leptris_xpath_result* docres =
-                        ns ? xpath_result_new(XPATH_RESULT_NODESET)
+                        ns ? xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET)
                            : NULL;
                     if (docres) {
                         docres->value.nodeset_value = ns;
@@ -2561,14 +2561,14 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         free(buf);
                         return docres;
                     }
-                    if (ns) xpath_nodeset_free(ns);
+                    if (ns) xpath_nodeset_free_ctx(ctx,ns);
                     return NULL;
                 }
                 leptris_document_free(pdoc);
             }
         }
         struct leptris_xpath_result* out =
-            xpath_result_new(XPATH_RESULT_STRING);
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
         if (!out) { free(buf); return NULL; }
         out->value.string_value = buf;
         return out;
@@ -2589,11 +2589,11 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             struct leptris_xpath_result* v =
                 evaluate_expr(ctx, ast->children[0]);
             if (v) s = xpath_to_string(v);
-            xpath_result_free(v);
+            xpath_result_free_ctx(ctx,v);
         }
         if (!s) s = leptris_strdup("");
         struct leptris_xpath_result* out =
-            xpath_result_new(XPATH_RESULT_STRING);
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
         if (!out) {
             free(s);
             return NULL;
@@ -2605,7 +2605,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         char* buf = (char*)malloc(tl + dl + 8);
         if (!buf) {
             free(s);
-            xpath_result_free(out);
+            xpath_result_free_ctx(ctx,out);
             return NULL;
         }
         if (op == XPATH_OP_PI_CTOR)
@@ -2652,7 +2652,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 } else {
                     s = v ? xpath_to_string(v) : NULL;
                 }
-                if (v) xpath_result_free(v);
+                if (v) xpath_result_free_ctx(ctx,v);
             }
             if (!s) s = leptris_strdup("");
             if (op == XPATH_OP_ATTRIBUTE_CTOR) {
@@ -2673,22 +2673,22 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 carrier[2 + alen] = '\x01';
                 memcpy(carrier + 3 + alen, s, vlen + 1);
                 free(s);
-                XPathNodeSet* ns = xpath_nodeset_new();
+                XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
                 if (!ns) { free(carrier); return NULL; }
                 ns->owns_synthetic_text = 1;
                 ns->is_sequence = 1;
                 XPathTextNode* tn = synth_text(carrier, clen);
                 free(carrier);
-                if (!tn) { xpath_nodeset_free(ns); return NULL; }
+                if (!tn) { xpath_nodeset_free_ctx(ctx,ns); return NULL; }
                 xpath_nodeset_add(ns, tn);
                 struct leptris_xpath_result* out =
-                    xpath_result_new(XPATH_RESULT_NODESET);
-                if (!out) { xpath_nodeset_free(ns); return NULL; }
+                    xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+                if (!out) { xpath_nodeset_free_ctx(ctx,ns); return NULL; }
                 out->value.nodeset_value = ns;
                 return out;
             }
             struct leptris_xpath_result* out =
-                xpath_result_new(XPATH_RESULT_STRING);
+                xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
             if (!out) { free(s); return NULL; }
             out->value.string_value = s;
             return out;
@@ -2734,7 +2734,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     evaluate_expr(ctx, ca->children ? ca->children[0]
                                                     : NULL);
                 char* v = av ? xpath_to_string(av) : NULL;
-                if (av) xpath_result_free(av);
+                if (av) xpath_result_free_ctx(ctx,av);
                 if (!v) v = leptris_strdup("");
                 size_t need = len + strlen(name) + strlen(v) * 6 + 8;
                 while (need + 1 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); if (!buf) return NULL; }
@@ -2814,7 +2814,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     free(t);
                 }
             }
-            xpath_result_free(v);
+            xpath_result_free_ctx(ctx,v);
             }
         }
         /* Empty content self-closes (Saxon serialization). */
@@ -2847,9 +2847,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             for (size_t mi = 0; mi < ctx->n_ctor_cache; mi++)
                 if (ctx->ctor_cache[mi].ast == (void*)ast &&
                     strcmp(ctx->ctor_cache[mi].key, buf) == 0) {
-                    XPathNodeSet* mns = xpath_nodeset_new();
+                    XPathNodeSet* mns = xpath_nodeset_new_ctx(ctx);
                     struct leptris_xpath_result* mr =
-                        mns ? xpath_result_new(XPATH_RESULT_NODESET)
+                        mns ? xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET)
                             : NULL;
                     if (mr) {
                         mr->value.nodeset_value = mns;
@@ -2858,7 +2858,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         free(buf);
                         return mr;
                     }
-                    if (mns) xpath_nodeset_free(mns);
+                    if (mns) xpath_nodeset_free_ctx(ctx,mns);
                     break;
                 }
             size_t blen = strlen(buf);
@@ -2888,9 +2888,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         if (!ne) {
                             /* No cache slot: the node is still
                              * valid, just unmemoized. */
-                            XPathNodeSet* fns = xpath_nodeset_new();
+                            XPathNodeSet* fns = xpath_nodeset_new_ctx(ctx);
                             struct leptris_xpath_result* fout =
-                                fns ? xpath_result_new(
+                                fns ? xpath_result_new_ctx(ctx,
                                           XPATH_RESULT_NODESET)
                                     : NULL;
                             if (fout) {
@@ -2899,7 +2899,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                 free(buf);
                                 return fout;
                             }
-                            if (fns) xpath_nodeset_free(fns);
+                            if (fns) xpath_nodeset_free_ctx(ctx,fns);
                         } else {
                             ctx->ctor_cache = ne;
                             ctx->cap_ctor_cache = nc;
@@ -2917,9 +2917,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             ctx->n_ctor_cache++;
                         }
                     }
-                    XPathNodeSet* ns = xpath_nodeset_new();
+                    XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
                     struct leptris_xpath_result* nout =
-                        ns ? xpath_result_new(XPATH_RESULT_NODESET)
+                        ns ? xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET)
                            : NULL;
                     if (nout) {
                         nout->value.nodeset_value = ns;
@@ -2927,7 +2927,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         free(buf);
                         return nout;
                     }
-                    if (ns) xpath_nodeset_free(ns);
+                    if (ns) xpath_nodeset_free_ctx(ctx,ns);
                     return NULL;
                 }
                 if (!root) leptris_document_free(pdoc);
@@ -2935,7 +2935,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             }
         }
         struct leptris_xpath_result* out =
-            xpath_result_new(XPATH_RESULT_STRING);
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
         if (!out) { free(buf); return NULL; }
         out->value.string_value = buf;
         return out;
@@ -2947,7 +2947,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         struct leptris_xpath_result* v = evaluate_expr(ctx, ast->children[0]);
         if (!v) return NULL;
         char* val = xpath_map_lookup_result(v, ast->value);
-        xpath_result_free(v);
+        xpath_result_free_ctx(ctx,v);
         if (!val) val = leptris_strdup("");
         /* A stored nested aggregate ("MAP...") returns as a
          * CARRIER nodeset member so the next lookup in a chain
@@ -2958,7 +2958,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 if (*q == '\x0E') *q = '\x02';
                 else if (*q == '\x0F') *q = '\x01';
             }
-            XPathNodeSet* out = xpath_nodeset_new();
+            XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
             if (out) {
                 out->owns_synthetic_text = 1;
                 out->is_sequence = 1;
@@ -2968,17 +2968,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 if (tn) {
                     xpath_nodeset_add(out, tn);
                     struct leptris_xpath_result* r =
-                        xpath_result_new(XPATH_RESULT_NODESET);
+                        xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
                     if (r) {
                         r->value.nodeset_value = out;
                         return r;
                     }
-                    xpath_nodeset_free(out);
+                    xpath_nodeset_free_ctx(ctx,out);
                 }
             }
         }
         struct leptris_xpath_result* out =
-            xpath_result_new(XPATH_RESULT_STRING);
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
         if (!out) { free(val); return NULL; }
         out->value.string_value = val;
         return out;
@@ -3015,7 +3015,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 xpath_map_builder_add(b, key, v ? v : "");
                 free(v);
             }
-            xpath_result_free(content);
+            xpath_result_free_ctx(ctx,content);
         }
         return xpath_map_builder_finish(b);
     }
@@ -3027,7 +3027,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             struct leptris_xpath_result* vr =
                 evaluate_expr(ctx, ast->children[i]);
             char* v = vr ? xpath_to_string(vr) : NULL;
-            if (vr) xpath_result_free(vr);
+            if (vr) xpath_result_free_ctx(ctx,vr);
             char key[24];
             snprintf(key, sizeof(key), "%zu", i + 1);
             xpath_map_builder_add(b, key, v ? v : "");
@@ -3051,7 +3051,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             struct leptris_xpath_result* kr =
                 evaluate_expr(ctx, ast->children[i]);
             char* k = kr ? xpath_to_string(kr) : NULL;
-            if (kr) xpath_result_free(kr);
+            if (kr) xpath_result_free_ctx(ctx,kr);
             struct leptris_xpath_result* vr =
                 evaluate_expr(ctx, ast->children[i + 1]);
             /* Nested map/array values keep their RAW carrier
@@ -3098,7 +3098,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     vr->value.nodeset_value->nodes[0]);
             }
             if (!v && vr) v = xpath_to_string(vr);
-            if (vr) xpath_result_free(vr);
+            if (vr) xpath_result_free_ctx(ctx,vr);
             size_t kn = k ? strlen(k) : 0, vn = v ? strlen(v) : 0;
             while (len + kn + vn + 3 > cap) {
                 cap *= 2;
@@ -3189,17 +3189,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 free(keys); free(klens); free(vals); free(vlens);
             }
         }
-        XPathNodeSet* out = xpath_nodeset_new();
+        XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
         if (!out) { free(buf); return NULL; }
         out->owns_synthetic_text = 1;
         out->is_sequence = 1;
         XPathTextNode* tn = synth_text(buf, len);
         free(buf);
-        if (!tn) { xpath_nodeset_free(out); return NULL; }
+        if (!tn) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         xpath_nodeset_add(out, tn);
         struct leptris_xpath_result* result =
-            xpath_result_new(XPATH_RESULT_NODESET);
-        if (!result) { xpath_nodeset_free(out); return NULL; }
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+        if (!result) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         result->value.nodeset_value = out;
         return result;
     }
@@ -3219,19 +3219,19 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (!ns) {
             /* scalar left: map once over the ambient context
              * (defensive parity with the old inline body) */
-            XPathNodeSet* one = xpath_nodeset_new();
+            XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
             if (one && ctx->context_node)
                 xpath_nodeset_add(one, ctx->context_node);
-            xpath_result_free(left);
+            xpath_result_free_ctx(ctx,left);
             if (!one) return NULL;
             XPathNodeSet* out = xpath_map_items_over(ctx, one,
                                                      ast->children[1]);
-            xpath_nodeset_free(one);
+            xpath_nodeset_free_ctx(ctx,one);
             if (!out) return NULL;
             struct leptris_xpath_result* result =
-                xpath_result_new(XPATH_RESULT_NODESET);
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
             if (!result) {
-                xpath_nodeset_free(out);
+                xpath_nodeset_free_ctx(ctx,out);
                 return NULL;
             }
             result->value.nodeset_value = out;
@@ -3239,25 +3239,25 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         }
         /* delegate to the shared per-member mapper */
         {
-            XPathNodeSet* owned = xpath_nodeset_new();
+            XPathNodeSet* owned = xpath_nodeset_new_ctx(ctx);
             if (owned) {
                 for (size_t i = 0; i < ns->count; i++)
                     xpath_nodeset_add(owned, ns->nodes[i]);
             }
             if (!owned) {
-                xpath_result_free(left);
+                xpath_result_free_ctx(ctx,left);
                 return NULL;
             }
             /* map FIRST — `left` owns the synthetic members */
             XPathNodeSet* out = xpath_map_items_over(ctx, owned,
                                                      ast->children[1]);
-            xpath_nodeset_free(owned);
-            xpath_result_free(left);
+            xpath_nodeset_free_ctx(ctx,owned);
+            xpath_result_free_ctx(ctx,left);
             if (!out) return NULL;
             struct leptris_xpath_result* result =
-                xpath_result_new(XPATH_RESULT_NODESET);
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
             if (!result) {
-                xpath_nodeset_free(out);
+                xpath_nodeset_free_ctx(ctx,out);
                 return NULL;
             }
             result->value.nodeset_value = out;
@@ -3314,9 +3314,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         free(ov);
         if (!out) {
             struct leptris_xpath_result* empty =
-                xpath_result_new(XPATH_RESULT_NODESET);
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
             if (empty) {
-                empty->value.nodeset_value = xpath_nodeset_new();
+                empty->value.nodeset_value = xpath_nodeset_new_ctx(ctx);
                 empty->value.nodeset_value->is_sequence = 1;
             }
             return empty;
@@ -3331,12 +3331,12 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             evaluate_expr(ctx, ast->children[0]);
         if (!l) return NULL;
         char* ls = xpath_to_string(l);
-        xpath_result_free(l);
+        xpath_result_free_ctx(ctx,l);
         struct leptris_xpath_result* r =
             evaluate_expr(ctx, ast->children[1]);
         if (!r) { free(ls); return NULL; }
         char* rs = xpath_to_string(r);
-        xpath_result_free(r);
+        xpath_result_free_ctx(ctx,r);
 
         size_t ll = ls ? strlen(ls) : 0;
         size_t rl = rs ? strlen(rs) : 0;
@@ -3349,7 +3349,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         free(rs);
 
         struct leptris_xpath_result* result =
-            xpath_result_new(XPATH_RESULT_STRING);
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
         if (!result) { free(joined); return NULL; }
         result->value.string_value = joined;
         return result;
@@ -3366,13 +3366,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (!lo_r) return NULL;
         struct leptris_xpath_result* hi_r =
             evaluate_expr(ctx, ast->children[1]);
-        if (!hi_r) { xpath_result_free(lo_r); return NULL; }
+        if (!hi_r) { xpath_result_free_ctx(ctx,lo_r); return NULL; }
         double lod = xpath_to_number(lo_r);
         double hid = xpath_to_number(hi_r);
-        xpath_result_free(lo_r);
-        xpath_result_free(hi_r);
+        xpath_result_free_ctx(ctx,lo_r);
+        xpath_result_free_ctx(ctx,hi_r);
 
-        XPathNodeSet* out = xpath_nodeset_new();
+        XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
         if (!out) return NULL;
         out->owns_synthetic_text = 1;
         out->is_sequence = 1;
@@ -3400,8 +3400,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             }
         }
         struct leptris_xpath_result* result =
-            xpath_result_new(XPATH_RESULT_NODESET);
-        if (!result) { xpath_nodeset_free(out); return NULL; }
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+        if (!result) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         result->value.nodeset_value = out;
         return result;
     }
@@ -3457,8 +3457,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
 
         if (op == XPATH_OP_INSTANCE_OF) {
             struct leptris_xpath_result* out =
-                xpath_result_new(XPATH_RESULT_BOOLEAN);
-            if (!out) { xpath_result_free(v); return NULL; }
+                xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
+            if (!out) { xpath_result_free_ctx(ctx,v); return NULL; }
             int m = 0;
             /* Per-member check with cardinality gating (#744): the
              * tag space classifies real nodes (0 element, 1 text,
@@ -3613,13 +3613,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 else m = 0;   /* node kinds: a scalar is not a node */
             }
             out->value.boolean_value = m;
-            xpath_result_free(v);
+            xpath_result_free_ctx(ctx,v);
             return out;
         }
         if (op == XPATH_OP_CASTABLE) {
             struct leptris_xpath_result* out =
-                xpath_result_new(XPATH_RESULT_BOOLEAN);
-            if (!out) { xpath_result_free(v); return NULL; }
+                xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
+            if (!out) { xpath_result_free_ctx(ctx,v); return NULL; }
             int ok = 1;
             int numeric = strcmp(base, "xs:integer") == 0 ||
                           strcmp(base, "xs:double") == 0 ||
@@ -3743,7 +3743,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 free(s);
             }
             out->value.boolean_value = ok;
-            xpath_result_free(v);
+            xpath_result_free_ctx(ctx,v);
             return out;
         }
         /* XPATH_OP_CAST: constructor semantics (xs:integer truncates
@@ -3752,7 +3752,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             struct leptris_xpath_result* out = NULL;
             if (strcmp(base, "xs:string") == 0 ||
                 strcmp(base, "xs:anyURI") == 0) {
-                out = xpath_result_new(XPATH_RESULT_STRING);
+                out = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                 if (out) out->value.string_value = xpath_to_string(v);
             } else if (strcmp(base, "xs:untypedAtomic") == 0) {
                 /* numeric carriers may ride a %.17g binding
@@ -3769,7 +3769,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     free(us);
                     us = us2;
                 }
-                out = xpath_result_new(XPATH_RESULT_STRING);
+                out = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                 if (out) {
                     out->value.string_value = us;
                     /* The U family mark rides sequence members so
@@ -3792,7 +3792,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 /* Typed passthrough target: the atomic type rides
                  * the result so the sequence fold can tag carriers
                  * with their family (equality/grouping identity). */
-                out = xpath_result_new(XPATH_RESULT_STRING);
+                out = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                 if (out) {
                     out->value.string_value = xpath_to_string(v);
                     out->atomic_type = xq_atomic_type_stable(base);
@@ -3802,7 +3802,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                  * non-empty nodeset is always true; cast the STRING
                  * value instead */
                 char* bs = xpath_to_string(v);
-                out = xpath_result_new(XPATH_RESULT_BOOLEAN);
+                out = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
                 if (out)
                     out->value.boolean_value =
                         bs && (strcmp(bs, "true") == 0 ||
@@ -3822,7 +3822,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                              v->value.string_value, base);
                     snprintf(ctx->error_code, sizeof(ctx->error_code),
                              "FORG0001");
-                    xpath_result_free(v);
+                    xpath_result_free_ctx(ctx,v);
                     return NULL;
                 }
                 d = xpath_to_number(v);
@@ -3834,7 +3834,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     d = (d < 0) ? ceil(d) : floor(d);
                 if (strcmp(base, "xs:float") == 0)
                     d = (double)(float)d;   /* store the float value */
-                out = xpath_result_new(XPATH_RESULT_NUMBER);
+                out = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
                 if (out) {
                     out->value.number_value = d;
                     /* the fold tags float/decimal carriers for the
@@ -3853,7 +3853,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     }
                 }
             }
-            xpath_result_free(v);
+            xpath_result_free_ctx(ctx,v);
             return out;
         }
     }
@@ -3870,7 +3870,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         for (size_t i = 0; i < ast->child_count; i++) {
             struct leptris_xpath_result* item =
                 evaluate_expr(ctx, ast->children[i]);
-            if (!item) { if (out) xpath_nodeset_free(out); return NULL; }
+            if (!item) {
+                if (out) xpath_nodeset_free_ctx(ctx, out);
+                return NULL;
+            }
             if (item->type == XPATH_RESULT_NODESET &&
                 item->value.nodeset_value) {
                 XPathNodeSet* is = item->value.nodeset_value;
@@ -4024,7 +4027,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 }
                 free(piece);
             }
-            xpath_result_free(item);
+            xpath_result_free_ctx(ctx,item);
         }
         if (!out) {
             out = xpath_nodeset_new();
@@ -4032,8 +4035,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             out->is_sequence = 1;
         }
         struct leptris_xpath_result* result =
-            xpath_result_new(XPATH_RESULT_NODESET);
-        if (!result) { xpath_nodeset_free(out); return NULL; }
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+        if (!result) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
         result->value.nodeset_value = out;
         return result;
     }
@@ -4043,9 +4046,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         struct leptris_xpath_result* operand = evaluate_expr(ctx, ast->children[0]);
         if (!operand) return NULL;
         double value = xpath_to_number(operand);
-        xpath_result_free(operand);
+        xpath_result_free_ctx(ctx,operand);
 
-        struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_NUMBER);
+        struct leptris_xpath_result* result = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
         if (result) result->value.number_value = -value;
         return result;
     }
@@ -4059,15 +4062,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     /* Short-circuit for logical operators */
     if (op == XPATH_OP_AND) {
         if (!xpath_to_boolean(left)) {
-            xpath_result_free(left);
-            struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_BOOLEAN);
+            xpath_result_free_ctx(ctx,left);
+            struct leptris_xpath_result* result = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
             if (result) result->value.boolean_value = 0;
             return result;
         }
     } else if (op == XPATH_OP_OR) {
         if (xpath_to_boolean(left)) {
-            xpath_result_free(left);
-            struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_BOOLEAN);
+            xpath_result_free_ctx(ctx,left);
+            struct leptris_xpath_result* result = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
             if (result) result->value.boolean_value = 1;
             return result;
         }
@@ -4075,7 +4078,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
 
     struct leptris_xpath_result* right = evaluate_expr(ctx, ast->children[1]);
     if (!right) {
-        xpath_result_free(left);
+        xpath_result_free_ctx(ctx,left);
         return NULL;
     }
 
@@ -4111,7 +4114,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     double v = (op == XPATH_OP_PLUS) ? lmo + rmo
                                                      : lmo - rmo;
                     leptris_dur_format_months(v, mbuf, sizeof mbuf);
-                    mres = xpath_result_new(XPATH_RESULT_STRING);
+                    mres = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                     if (mres)
                         mres->value.string_value =
                             leptris_strdup(mbuf);
@@ -4123,26 +4126,26 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     /* F&O: fractional months round half-up */
                     leptris_dur_format_months(
                         (double)llrint(m * num), mbuf, sizeof mbuf);
-                    mres = xpath_result_new(XPATH_RESULT_STRING);
+                    mres = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                     if (mres)
                         mres->value.string_value =
                             leptris_strdup(mbuf);
                 } else if (op == XPATH_OP_DIV && lmo_ok && rmo_ok) {
-                    mres = xpath_result_new(XPATH_RESULT_NUMBER);
+                    mres = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
                     if (mres)
                         mres->value.number_value = lmo / rmo;
                 } else if (op == XPATH_OP_DIV && lmo_ok) {
                     leptris_dur_format_months(
                         (double)llrint(lmo / xpath_to_number(right)),
                         mbuf, sizeof mbuf);
-                    mres = xpath_result_new(XPATH_RESULT_STRING);
+                    mres = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                     if (mres)
                         mres->value.string_value =
                             leptris_strdup(mbuf);
                 }
                 if (mres) {
-                    xpath_result_free(left);
-                    xpath_result_free(right);
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
                     return mres;
                 }
             }
@@ -4157,13 +4160,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     char dbuf[64];
                     if (leptris_dt_shift_months(ds, delta, dbuf,
                                                 sizeof dbuf)) {
-                        result = xpath_result_new(
+                        result = xpath_result_new_ctx(ctx,
                             XPATH_RESULT_STRING);
                         if (result)
                             result->value.string_value =
                                 leptris_strdup(dbuf);
-                        xpath_result_free(left);
-                        xpath_result_free(right);
+                        xpath_result_free_ctx(ctx,left);
+                        xpath_result_free_ctx(ctx,right);
                         return result;
                     }
                 }
@@ -4184,13 +4187,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         char dbuf[64];
                         if (leptris_dt_shift(ds, delta, dbuf,
                                              sizeof dbuf)) {
-                            result = xpath_result_new(
+                            result = xpath_result_new_ctx(ctx,
                                 XPATH_RESULT_STRING);
                             if (result)
                                 result->value.string_value =
                                     leptris_strdup(dbuf);
-                            xpath_result_free(left);
-                            xpath_result_free(right);
+                            xpath_result_free_ctx(ctx,left);
+                            xpath_result_free_ctx(ctx,right);
                             return result;
                         }
                     }
@@ -4205,11 +4208,11 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         return NULL;   /* FODT0002 range error */
                     if (v == 0) v = 0;   /* 0 * huge: PT0S, no sign */
                     leptris_dur_format(v, buf, sizeof buf);
-                    result = xpath_result_new(XPATH_RESULT_STRING);
+                    result = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                     if (result)
                         result->value.string_value = leptris_strdup(buf);
-                    xpath_result_free(left);
-                    xpath_result_free(right);
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
                     return result;
                 }
                 if (op == XPATH_OP_MULTIPLY) {
@@ -4218,18 +4221,18 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         return NULL;   /* FODT0002 */
                     if (dursec * num == 0) num = 0, dursec = 0;
                     leptris_dur_format(dursec * num, buf, sizeof buf);
-                    result = xpath_result_new(XPATH_RESULT_STRING);
+                    result = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                     if (result)
                         result->value.string_value = leptris_strdup(buf);
-                    xpath_result_free(left);
-                    xpath_result_free(right);
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
                     return result;
                 }
                 if (op == XPATH_OP_DIV && ld && rd) {
-                    result = xpath_result_new(XPATH_RESULT_NUMBER);
+                    result = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
                     if (result) result->value.number_value = lsec / rsec;
-                    xpath_result_free(left);
-                    xpath_result_free(right);
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
                     return result;
                 }
                 if (op == XPATH_OP_DIV && ld) {
@@ -4238,11 +4241,11 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         return NULL;   /* FODT0002 */
                     if (dursec / num == 0) dursec = 0, num = 1;
                     leptris_dur_format(dursec / num, buf, sizeof buf);
-                    result = xpath_result_new(XPATH_RESULT_STRING);
+                    result = xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
                     if (result)
                         result->value.string_value = leptris_strdup(buf);
-                    xpath_result_free(left);
-                    xpath_result_free(right);
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
                     return result;
                 }
             }
@@ -4268,11 +4271,11 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                      "FOAR0001");
             snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                      "division by zero");
-            xpath_result_free(left);
-            xpath_result_free(right);
+            xpath_result_free_ctx(ctx,left);
+            xpath_result_free_ctx(ctx,right);
             return NULL;
         }
-        result = xpath_result_new(XPATH_RESULT_NUMBER);
+        result = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
         if (result) {
             switch (op) {
                 case XPATH_OP_PLUS: result->value.number_value = lval + rval; break;
@@ -4288,7 +4291,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     }
     /* Comparison operators */
     else if (op >= XPATH_OP_EQUAL && op <= XPATH_OP_GREATER_EQUAL) {
-        result = xpath_result_new(XPATH_RESULT_BOOLEAN);
+        result = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
         if (result) {
             /* XPath 1.0 spec Section 3.4:
              * - If both are strings: string comparison for = and !=
@@ -4312,8 +4315,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     right->value.string_value);
                 if (tv >= 0) {
                     result->value.boolean_value = (tv == 1);
-                    xpath_result_free(left);
-                    xpath_result_free(right);
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
                     return result;
                 }
             }
@@ -4569,8 +4572,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             result->value.boolean_value = (c >= 0); break;
                         default: break;
                     }
-                    xpath_result_free(left);
-                    xpath_result_free(right);
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
                     return result;
                 }
                 switch (op) {
@@ -4589,7 +4592,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     else if (op == XPATH_OP_AND || op == XPATH_OP_OR) {
         int lbool = xpath_to_boolean(left);
         int rbool = xpath_to_boolean(right);
-        result = xpath_result_new(XPATH_RESULT_BOOLEAN);
+        result = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
         if (result) {
             result->value.boolean_value = (op == XPATH_OP_AND) ? (lbool && rbool) : (lbool || rbool);
         }
@@ -4600,7 +4603,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
      * two-node sort. */
     else if (op == XPATH_OP_IS || op == XPATH_OP_NODE_BEFORE ||
              op == XPATH_OP_NODE_AFTER) {
-        result = xpath_result_new(XPATH_RESULT_BOOLEAN);
+        result = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
         if (result) {
             void* lnode = NULL;
             void* rnode = NULL;
@@ -4637,14 +4640,14 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             } else if (lnode == rnode) {
                 result->value.boolean_value = 0;
             } else {
-                XPathNodeSet* pair = xpath_nodeset_new();
+                XPathNodeSet* pair = xpath_nodeset_new_ctx(ctx);
                 int lb = 0;
                 if (pair) {
                     xpath_nodeset_add(pair, lnode);
                     xpath_nodeset_add(pair, rnode);
                     xpath_nodeset_sort_doc_order(ctx, pair, 0);
                     lb = pair->nodes[0] == lnode;
-                    xpath_nodeset_free(pair);   /* members borrowed */
+                    xpath_nodeset_free_ctx(ctx,pair);   /* members borrowed */
                 }
                 result->value.boolean_value =
                     (op == XPATH_OP_NODE_BEFORE) ? lb : !lb;
@@ -4657,13 +4660,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     else if (op == XPATH_OP_INTERSECT || op == XPATH_OP_EXCEPT) {
         if (left->type != XPATH_RESULT_NODESET ||
             right->type != XPATH_RESULT_NODESET) {
-            xpath_result_free(left);
-            xpath_result_free(right);
+            xpath_result_free_ctx(ctx,left);
+            xpath_result_free_ctx(ctx,right);
             return NULL;
         }
-        result = xpath_result_new(XPATH_RESULT_NODESET);
+        result = xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
         if (result) {
-            XPathNodeSet* ns = xpath_nodeset_new();
+            XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
             XPathNodeSet* L = left->value.nodeset_value;
             XPathNodeSet* R = right->value.nodeset_value;
             if (ns) {
@@ -4696,8 +4699,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     /* Union operator */
     else if (op == XPATH_OP_UNION) {
         if (left->type != XPATH_RESULT_NODESET || right->type != XPATH_RESULT_NODESET) {
-            xpath_result_free(left);
-            xpath_result_free(right);
+            xpath_result_free_ctx(ctx,left);
+            xpath_result_free_ctx(ctx,right);
             return NULL;
         }
         /* The constructor's contract makes NULL the "empty" state
@@ -4708,9 +4711,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
          * path's unassigned result. */
         XPathNodeSet* lns = left->value.nodeset_value;
         XPathNodeSet* rns = right->value.nodeset_value;
-        result = xpath_result_new(XPATH_RESULT_NODESET);
+        result = xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
         if (result) {
-            XPathNodeSet* ns = xpath_nodeset_new();
+            XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
             /* Concatenate both sides; the sort dedups adjacent
              * duplicates (the old per-candidate linear duplicate
              * scan was O(n^2)). */
@@ -4757,8 +4760,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         }
     }
 
-    xpath_result_free(left);
-    xpath_result_free(right);
+    xpath_result_free_ctx(ctx,left);
+    xpath_result_free_ctx(ctx,right);
     return result;
 }
 /* Lane 07B: call a function item by its closure content with N
@@ -4917,7 +4920,7 @@ struct leptris_xpath_result* xpath_call_function_item(
         memcpy(pname, param, pn);
         pname[pn] = 0;
 
-        XPathNodeSet* one = xpath_nodeset_new();
+        XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
         if (!one) break;
         /* set_remove frees the nodeset — synthetic members must be
          * owned (Linux LSan). */
@@ -4975,7 +4978,7 @@ struct leptris_xpath_result* xpath_call_function_item(
             }
         } else {
             if (ex) ex->value.v.nodeset_value = prev;
-            xpath_nodeset_free(one);
+            xpath_nodeset_free_ctx(ctx,one);
         }
         if (*ne != '\x01') break;
         param = ne + 1;
@@ -5001,7 +5004,7 @@ struct leptris_xpath_result* xpath_call_function_item(
             if (v)
                 xpath_variable_set_nodeset(v, saved_prev[bi]);
             else
-                xpath_nodeset_free(saved_prev[bi]);
+                xpath_nodeset_free_ctx(ctx,saved_prev[bi]);
         } else {
             xpath_variable_set_remove(ctx->variable_set, pname);
         }
