@@ -98,10 +98,31 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
     return leptris_xpath_eval(doc, context, expression);
 }
 
-LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
+/* Shared string-expression evaluation for the public string APIs.
+ *
+ * AST + bytecode cache (TODO 113 + TODO 120 Phase F + #2476): repeated
+ * evaluations of the same expression skip both the parse and the compile
+ * phase. The cache is process-global and now grows with its working set
+ * (chained buckets + LRU eviction) instead of thrashing a fixed 16-slot
+ * table. A hit hands back the entry's bytecode, so the VM runs
+ * immediately; on a miss we parse, insert, compile once and store the
+ * bytecode on the entry.
+ *
+ * Ownership: the cache owns the AST and BC after first parse / compile.
+ * Borrowed entries stay pinned for the duration of one evaluate; never
+ * free them here. `ns` / `vars` may be NULL (plain eval); `pos` / `size`
+ * are the XPath context position defaults (1/1). `syntax_error_to_channel`
+ * preserves leptris_set_error reporting for the ns/vars entry points,
+ * which historically routed through leptris_xpath_compile. */
+static struct leptris_xpath_result* xpath_eval_string(
     LeptrisDocument doc,
     LeptrisElement context,
-    const char* expression
+    const char* expression,
+    struct leptris_xpath_ns_map* ns,
+    XPathVariableSet* vars,
+    size_t pos,
+    size_t size,
+    int syntax_error_to_channel
 ) {
     if (!doc || !expression) return NULL;
 
@@ -116,15 +137,6 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
     /* Call internal implementation with string length */
     size_t expr_len = strlen(expression);
 
-    /* AST + bytecode cache (TODO 113 + TODO 120 Phase F): repeated
-     * evaluations of the same expression skip both the parse and the
-     * compile phase. 16-entry LRU keyed by FNV-1a hash of the
-     * expression string. Single hash + scan via xpath_ast_cache_get
-     * (TODO 159 Phase E drive-by: was two separate lookups).
-     *
-     * Ownership: the cache owns the AST and BC after first parse /
-     * compile. Subsequent calls borrow them for the duration of one
-     * evaluate; never free. */
     XPathCacheEntry ce;
     int cached = xpath_ast_cache_get(expression, expr_len, &ce);
     XPathASTNode* ast = cached ? ce.ast : NULL;
@@ -138,16 +150,15 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
         const char* parse_error = xpath_parser_error(parser);
 
         if (!ast || parse_error) {
+            const char* msg = parse_error && parse_error[0]
+                ? parse_error : "XPath syntax error";
+            if (syntax_error_to_channel)
+                leptris_set_error(LEPTRIS_ERROR_XPATH_SYNTAX, msg);
             /* TODO.concurrency/01: syntax errors also snapshot into
              * the document slot — same contract as eval failures. */
-            if (parse_error && parse_error[0]) {
-                strncpy(doc->last_error_message, parse_error,
-                        sizeof(doc->last_error_message) - 1);
-                doc->last_error_message[sizeof(doc->last_error_message) - 1] = '\0';
-            } else {
-                strncpy(doc->last_error_message, "XPath syntax error",
-                        sizeof(doc->last_error_message) - 1);
-            }
+            strncpy(doc->last_error_message, msg,
+                    sizeof(doc->last_error_message) - 1);
+            doc->last_error_message[sizeof(doc->last_error_message) - 1] = '\0';
             xpath_parser_free(parser);
             return NULL;
         }
@@ -155,8 +166,9 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
         xpath_parser_free(parser);
 
         /* Hand ownership to the cache. Returns the canonical AST —
-         * a racing twin insert may have won the slot, so reassign. */
+         * a racing twin insert may have won the entry, so reassign. */
         ast = xpath_ast_cache_insert(expression, expr_len, ast);
+        if (!ast) return NULL;   /* OOM: cache_insert freed the twin */
         bc = NULL;  /* not yet compiled */
     }
 
@@ -171,6 +183,10 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
         xpath_ast_cache_release(ast);
         return NULL;
     }
+    xpath_ctx->ns_set = ns;
+    xpath_ctx->variable_set = vars;
+    xpath_ctx->context_position = pos;
+    xpath_ctx->context_size = size ? size : 1;
 
     struct leptris_xpath_result* result = NULL;
     if (bc) {
@@ -212,6 +228,14 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
     xpath_ast_cache_release(ast);
 
     return xpath_result_publish(result);
+}
+
+LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
+    LeptrisDocument doc,
+    LeptrisElement context,
+    const char* expression
+) {
+    return xpath_eval_string(doc, context, expression, NULL, NULL, 1, 1, 0);
 }
 
 LEPTRIS_API LeptrisXPathResultType leptris_xpath_result_type(LeptrisXPathResult result) {
@@ -727,20 +751,14 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_ns(
     const char* expression,
     LeptrisXPathNsSet ns)
 {
-    if (!doc || !expression) {
-        return NULL;
-    }
-
-    /* Compiled-handle route (issue #564): the pinned AST comes from
-     * the shared expression cache (no per-call parse) and the
-     * compiled evaluator runs the VM first — its name matcher is
-     * namespace-aware — with the interpreter as fallback. */
-    LeptrisXPathCompiled compiled = leptris_xpath_compile(expression);
-    if (!compiled) return NULL;
-    struct leptris_xpath_result* result =
-        leptris_xpath_compiled_eval_ns(compiled, doc, context, ns);
-    leptris_xpath_compiled_free(compiled);
-    return result;
+    /* Issue #564 + #2476: the shared expression cache supplies the
+     * pinned AST and bytecode (no per-call parse — the old route
+     * re-parsed on every call through leptris_xpath_compile), and the
+     * VM runs first — its name matcher is namespace-aware — with the
+     * interpreter as fallback. */
+    return xpath_eval_string(doc, context, expression,
+                             (struct leptris_xpath_ns_map*)ns, NULL,
+                             1, 1, 1);
 }
 
 LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_with_vars(
@@ -757,20 +775,12 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_with_vars_context(
     const char* expression,
     LeptrisXPathVariableSet variables)
 {
-    if (!doc || !expression) {
-        return NULL;
-    }
-
-    /* Compiled-handle route (issue #565): shared expression cache (no
-     * per-call parse), VM first — variable references resolve through
+    /* Issue #565 + #2476: shared expression cache (no per-call
+     * parse), VM first — variable references resolve through
      * BC_FALLBACK_EVAL subtrees and `@attr=$var` predicates run on the
      * fused opcode — interpreter fallback when the VM declines. */
-    LeptrisXPathCompiled compiled = leptris_xpath_compile(expression);
-    if (!compiled) return NULL;
-    struct leptris_xpath_result* result =
-        leptris_xpath_compiled_eval_vars(compiled, doc, context, variables);
-    leptris_xpath_compiled_free(compiled);
-    return result;
+    return xpath_eval_string(doc, context, expression, NULL,
+                             (XPathVariableSet*)variables, 1, 1, 1);
 }
 
 /* ---- Custom XPath function registration (TODO 148 Phase 5) ----

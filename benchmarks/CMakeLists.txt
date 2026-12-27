@@ -266,6 +266,9 @@ leptris_add_benchmark(bench_xslt_subtree_copy xslt/bench_subtree_copy.c utils.c)
 leptris_add_benchmark(bench_xslt_cache_pressure xslt/bench_xslt_cache_pressure.c utils.c)
 target_compile_definitions(bench_xslt_cache_pressure PRIVATE
     XSLT_PRESSURE_FIXTURE="${CMAKE_SOURCE_DIR}/benchmarks/fixtures/serialbench_users_medium.xml")
+# #2476: string-API XPath eval vs AST-cache pressure — a >16-expression
+# working set must not thrash the expression cache (9.4x cliff at 40).
+leptris_add_benchmark(bench_xpath_string_cache_pressure xpath/bench_xpath_string_cache_pressure.c utils.c)
 # bench_node_creation.c uses the deprecated _fast node-create variants that
 # TODO 18 collapsed into a single entry point; rewrite before re-enabling.
 
