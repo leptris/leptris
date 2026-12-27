@@ -287,6 +287,20 @@ if(LEPTRIS_MATH_LIBS)
     target_link_libraries(leptris_objects PUBLIC ${LEPTRIS_MATH_LIBS})
 endif()
 
+# pthreads: the mutation-recycle thread-exit hook (dom/mut_recycle.c)
+# keeps a pthread_key + pthread_once. glibc < 2.34 ships those in
+# libpthread, a separate library, so anything that links the library's
+# objects (the CLI, a static-linking consumer) needs -lpthread there;
+# glibc >= 2.34, macOS and Windows fold them into libc and FindThreads
+# resolves to nothing. The ruby gnu leg's PGO trainer died at the CLI
+# link on bullseye (glibc 2.31) for exactly this reason — "undefined
+# reference to `pthread_once'" — and the 1.10.x gnu gems shipped the
+# single-stage build (leptris/leptris#2464). Restated PUBLIC on the
+# static/shared libs below for the CMake issue #16093 reason the math
+# libs are.
+find_package(Threads REQUIRED)
+target_link_libraries(leptris_objects PUBLIC Threads::Threads)
+
 # Define _POSIX_C_SOURCE so strdup() and other POSIX functions are
 # properly declared by <string.h>. Without this, strict C99 mode
 # implicitly declares strdup as `int strdup(...)` returning 4 bytes,
@@ -484,6 +498,7 @@ if(LEPTRIS_BUILD_STATIC)
     if(LEPTRIS_ENABLE_ICONV)
         target_link_libraries(leptris_static PUBLIC Iconv::Iconv)
     endif()
+    target_link_libraries(leptris_static PUBLIC Threads::Threads)
 
     add_library(leptris::static ALIAS leptris_static)
     message(STATUS "Static library: ENABLED")
@@ -563,6 +578,7 @@ if(LEPTRIS_BUILD_SHARED)
     if(LEPTRIS_ENABLE_ICONV)
         target_link_libraries(leptris_shared PUBLIC Iconv::Iconv)
     endif()
+    target_link_libraries(leptris_shared PUBLIC Threads::Threads)
 
     add_library(leptris::shared ALIAS leptris_shared)
     message(STATUS "Shared library: ENABLED")
