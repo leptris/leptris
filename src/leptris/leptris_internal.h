@@ -338,6 +338,25 @@ struct leptris_document {
     struct leptris_mut_elem_block* mut_elem_blocks;
     struct leptris_element* mut_elem_cursor;
     struct leptris_element* mut_elem_end;
+    /* #2461 create-freshness certificate: the element this document's
+     * leptris_element_create returned LAST (NULL until the first
+     * create; zeroed by construction, and leptris_document_copy
+     * callocs a fresh struct so a copy never inherits the source's
+     * stamp). Stamped at every create return point — INCLUDING the
+     * pool-fallback ones — and by nothing else.
+     *
+     * It is a SAME-DOCUMENT proof only: a pointer equality against
+     * this per-document slot can hold only for an element THIS
+     * document created, so the #1528 foreign-node adoption check is
+     * answered in one load instead of the mut-block extent compare
+     * (two loads of fields the create call had just stored, plus the
+     * range arithmetic — the create-then-append row paid ~2 ns for
+     * it). It says nothing about the element's current edges: the
+     * childless and parentless probes in leptris_element_append_child
+     * stay load-bearing, because a certified element may since have
+     * gained a child (the #1636 cycle guard) or a parent (the #2132
+     * move contract, SameDocAppendOfAttachedChildMoves Case B). */
+    struct leptris_element* mut_last_created;
     /* Per-doc chain of this document's root-doc-map entries (#1038
      * sweep successor): register pushes, document_free walks THIS
      * list instead of sweeping all 256 TLS buckets — the sweep was

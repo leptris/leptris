@@ -40,6 +40,9 @@
 
 #include "leptris.h"
 
+/* #2461 create-freshness certificate: reach doc->mut_last_created. */
+#include "../leptris/leptris_internal.h"
+
 extern "C" {
 #include "element.h" /* leptris_element_get_document — the resolve under test */
 }
@@ -225,6 +228,216 @@ TEST(MutAppend, SelfAppendAndAncestorCycleRejected) {
     EXPECT_EQ(leptris_element_child_count(r), 1u);
     EXPECT_EQ(leptris_element_child_count(c), 1u);
     EXPECT_EQ(leptris_element_child_count(g), 0u);
+    leptris_document_free(d);
+}
+
+// ---------------------------------------------------------------------------
+// #2461 create-freshness certificate
+//
+// The append's same-document proof has two tiers: the document's
+// mut_last_created slot (one load) and the mut-block extent it replaced
+// (two loads of fields the create call just stored). The certificate is
+// a SAME-DOCUMENT proof ONLY — the childless and parentless probes stay
+// load-bearing, and these specs pin exactly that boundary.
+// ---------------------------------------------------------------------------
+
+// White-box: every create return point stamps, and nothing else does.
+// A stamp written by any other path would let a foreign or mutated node
+// claim this document's own create.
+TEST(MutAppend, CreateStampsTheCertificate) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(d->mut_last_created, nullptr);
+    LeptrisElement a = leptris_element_create(d, "a");
+    ASSERT_NE(a, nullptr);
+    EXPECT_EQ(d->mut_last_created, a);
+    LeptrisElement b = leptris_element_create(d, "b");
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(d->mut_last_created, b);
+    // a long name rides the pool fallback — it must stamp too
+    std::string longname(300, 'L');
+    LeptrisElement pooled = leptris_element_create(d, longname.c_str());
+    ASSERT_NE(pooled, nullptr);
+    EXPECT_EQ(d->mut_last_created, pooled);
+    // appending does NOT re-stamp: the slot answers "created by this
+    // document", never "is currently attached where the caller wants"
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(root, b), LEPTRIS_OK);
+    EXPECT_EQ(d->mut_last_created, root);
+    leptris_document_free(d);
+}
+
+// The childless probe gates the certificate. x is this document's last
+// created element AND already has a child k, so appending x under k is
+// an ancestor cycle: the general path's #1636 walk must reject it. If
+// the certificate were ever allowed to answer for the edges too, this
+// splice would install a cycle and the serializer below would not
+// terminate.
+//
+// The shape is chosen to isolate the CHILDLESS leg: x is the certificate
+// and is still PARENTLESS here (it is not attached to root until after
+// the rejection), so the parentless probe cannot be what rejects the
+// append — only "x has a child" can. (If x were attached to root first,
+// the parentless probe would catch the append and this spec would pass
+// even with the childless probe deleted.)
+TEST(MutAppend, CertifiedChildWithChildrenStillRejectsCycle) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    /* k first, then x: x is the certificate when the appends run. */
+    LeptrisElement k = leptris_element_create(d, "k");
+    LeptrisElement x = leptris_element_create(d, "x");
+    ASSERT_NE(k, nullptr);
+    ASSERT_NE(x, nullptr);
+    ASSERT_EQ(leptris_element_append_child(x, k), LEPTRIS_OK);
+    ASSERT_EQ(d->mut_last_created, x);
+    ASSERT_EQ(leptris_element_parent(x), nullptr);
+    ASSERT_EQ(leptris_element_child_count(x), 1u);
+
+    /* certified + parentless + HAS A CHILD: appending x under its own
+     * child k is an ancestor cycle. */
+    EXPECT_EQ(leptris_element_append_child(k, x), LEPTRIS_ERROR_INVALID_ARG);
+    // the tree is intact: x is parentless, k is still x's child
+    EXPECT_EQ(leptris_element_parent(x), nullptr);
+    EXPECT_EQ(leptris_element_parent(k), x);
+    EXPECT_EQ(leptris_element_child_count(x), 1u);
+    EXPECT_EQ(leptris_element_child_count(k), 0u);
+
+    /* attach the pair and serialize — a cycle would not terminate here */
+    ASSERT_EQ(leptris_element_append_child(root, x), LEPTRIS_OK);
+    char* xml = leptris_document_serialize(d, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<root><x><k/></x></root>");
+    leptris_free_string(xml);
+    leptris_document_free(d);
+}
+
+// The certificate points at the LAST create only. A caller that creates
+// several elements before appending any of them must keep the pre-#2461
+// coverage through the mut-block extent tier.
+TEST(MutAppend, EarlierCreatesStillRideTheExtentFallback) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    LeptrisElement a = leptris_element_create(d, "a");
+    LeptrisElement b = leptris_element_create(d, "b");
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_EQ(d->mut_last_created, b);
+    ASSERT_EQ(leptris_element_append_child(root, a), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_append_child(root, b), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(root), 2u);
+    LeptrisElement first = leptris_element_first_child_any(root);
+    ASSERT_NE(first, nullptr);
+    EXPECT_STREQ(leptris_element_name(first), "a");
+    EXPECT_EQ(leptris_element_parent(a), root);
+    EXPECT_STREQ(
+        leptris_element_name(leptris_element_next_sibling_any(first)), "b");
+    EXPECT_EQ(leptris_element_parent(b), root);
+    leptris_document_free(d);
+}
+
+// The certificate is per-document by construction. d2's slot points at c2
+// at the moment of the append, and c2 is still a FOREIGN node for d1 — it
+// must adopt by copy (#1528), never splice raw.
+TEST(MutAppend, CertificateNeverCrossesDocuments) {
+    LeptrisDocument d1 = leptris_document_create();
+    LeptrisDocument d2 = leptris_document_create();
+    ASSERT_NE(d1, nullptr);
+    ASSERT_NE(d2, nullptr);
+    LeptrisElement r1 = leptris_element_create(d1, "r1");
+    ASSERT_EQ(leptris_document_set_root(d1, r1), LEPTRIS_OK);
+    LeptrisElement c2 = leptris_element_create(d2, "c2");
+    ASSERT_NE(c2, nullptr);
+    ASSERT_EQ(d2->mut_last_created, c2);
+    ASSERT_EQ(leptris_element_append_child(r1, c2), LEPTRIS_OK);
+    LeptrisElement adopted = leptris_element_first_child_any(r1);
+    ASSERT_NE(adopted, nullptr);
+    EXPECT_NE(adopted, c2);
+    // the copy outlives the source document
+    leptris_document_free(d2);
+    EXPECT_EQ(leptris_element_child_count(r1), 1u);
+    EXPECT_STREQ(leptris_element_name(leptris_element_first_child_any(r1)),
+                 "c2");
+    EXPECT_EQ(leptris_element_get_document(
+                  leptris_element_first_child_any(r1)),
+              d1);
+    leptris_document_free(d1);
+}
+
+// A document copy must not inherit the source's stamp: the copy's slot
+// starts NULL, so the source's just-created element is still foreign to
+// it and adopts by copy.
+TEST(MutAppend, CertificateIsNotInheritedByDocumentCopy) {
+    LeptrisDocument d1 = leptris_document_create();
+    ASSERT_NE(d1, nullptr);
+    LeptrisElement r1 = leptris_element_create(d1, "r1");
+    ASSERT_EQ(leptris_document_set_root(d1, r1), LEPTRIS_OK);
+    LeptrisElement c1 = leptris_element_create(d1, "c1");
+    ASSERT_NE(c1, nullptr);
+    ASSERT_EQ(d1->mut_last_created, c1);
+    LeptrisDocument d2 = leptris_document_copy(d1);
+    ASSERT_NE(d2, nullptr);
+    EXPECT_EQ(d2->mut_last_created, nullptr);
+    LeptrisElement r2 = leptris_document_root(d2);
+    ASSERT_NE(r2, nullptr);
+    ASSERT_EQ(leptris_element_append_child(r2, c1), LEPTRIS_OK);
+    LeptrisElement child = leptris_element_first_child_any(r2);
+    ASSERT_NE(child, nullptr);
+    EXPECT_NE(child, c1);
+    leptris_document_free(d1);
+    EXPECT_STREQ(leptris_element_name(leptris_element_first_child_any(r2)),
+                 "c1");
+    leptris_document_free(d2);
+}
+
+// The parentless probe gates the certificate: a certified element that
+// already has a parent (prepend, not append — either mutator must count)
+// MOVES, exactly once.
+TEST(MutAppend, CertifiedElementMovesAfterPrepend) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement r1 = leptris_element_create(d, "r1");
+    LeptrisElement r2 = leptris_element_create(d, "r2");
+    ASSERT_EQ(leptris_document_set_root(d, r1), LEPTRIS_OK);
+    LeptrisElement c = leptris_element_create(d, "c");
+    ASSERT_NE(c, nullptr);
+    ASSERT_EQ(d->mut_last_created, c);
+    ASSERT_EQ(leptris_element_prepend_child(r1, c), LEPTRIS_OK);
+    ASSERT_EQ(d->mut_last_created, c);
+    EXPECT_EQ(leptris_element_append_child(r2, c), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(r1), 0u);
+    EXPECT_EQ(leptris_element_child_count(r2), 1u);
+    EXPECT_EQ(leptris_element_parent(c), r2);
+    EXPECT_EQ(leptris_element_first_child_any(r1), nullptr);
+    leptris_document_free(d);
+}
+
+// Removing a child leaves it parentless and childless again — the
+// certificate may fast-path the re-append, and the result must be a
+// normal single-parent splice.
+TEST(MutAppend, RemovedChildAppendsAgainCleanly) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement r1 = leptris_element_create(d, "r1");
+    LeptrisElement r2 = leptris_element_create(d, "r2");
+    ASSERT_EQ(leptris_document_set_root(d, r1), LEPTRIS_OK);
+    LeptrisElement c = leptris_element_create(d, "c");
+    ASSERT_NE(c, nullptr);
+    ASSERT_EQ(leptris_element_append_child(r1, c), LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_remove_child(r1, c), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_parent(c), nullptr);
+    ASSERT_EQ(leptris_element_append_child(r2, c), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(r1), 0u);
+    EXPECT_EQ(leptris_element_child_count(r2), 1u);
+    EXPECT_EQ(leptris_element_parent(c), r2);
+    char* xml = leptris_document_serialize(d, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<r1/>");
+    leptris_free_string(xml);
     leptris_document_free(d);
 }
 
