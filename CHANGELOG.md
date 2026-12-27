@@ -62,6 +62,25 @@ was quadratic.
   string entry points share the cache instead of re-parsing through
   `leptris_xpath_compile` on every call.
   `benchmarks/xpath/bench_xpath_string_cache_pressure.c` gates it.
+- **Transform predicate fan 0.117 → 0.0236 ms per apply (1.74x → 8.57x
+  ahead of the lxml reference leg on the same machine); dispatch-2000
+  1.51 → 1.25 ms (1.90x → 2.28x) (leptris/leptris#2486).** The
+  `//book[@price > 100]` fold used to stay on the AST interpreter: per
+  candidate element the evaluator walked the attribute axis, built a
+  synthetic attribute node (node + name copy + value copy), wrapped it
+  in a nodeset and a result, compared and disposed the lot. Synthetic
+  attribute nodes now borrow the document's NUL-terminated name/value
+  views (entity-bearing values still decode into owned copies; the
+  publish boundary materializes owned copies so a published result
+  never holds pointers into a freed document), the free-list TLS block
+  is cached in `XPathContext` (no `tlv_get_addr` thunk per alloc/free),
+  a new `XPATH_BC_PRED_ATTR_NUM_CMP` opcode evaluates `[@attr <, <=, >,
+  >= num]` in place, the VM operand stack lives inside `XPathVM` (no
+  heap pair per VM eval), and the XSLT pattern ladder's predicate eval
+  skips the publish pass. dispatch-heavy-120 1.50 → 1.40 ms and
+  dispatch-pred-120 1.45 → 1.34 ms; value-of-50k and subtree-copy
+  unchanged. `benchmarks/xslt/bench_xslt_attr_predicate.c` gates the
+  fused predicate (1.09x pre-fix, 4.6x after; gate 1.5x).
 
 ## [1.10.18] - 2026-12-27
 
