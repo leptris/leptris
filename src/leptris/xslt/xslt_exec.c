@@ -933,13 +933,21 @@ static int op_result_elem(XsltExec* ex, const XsltInstr* in,
         buffer_append_char(ex->sbuf, '<');
         buffer_append(ex->sbuf, out_name ? out_name : "element");
         for (XsltLAttr* a = in->attrs; a; a = a->next) {
-            char* v = eval_avt(ex, a->value, node);
+            /* #2463: a literal attribute value is emitted straight
+             * from the instruction — eval_avt would strpbrk for
+             * braces, strdup (or evaluate + stringify) and free, all
+             * to hand back the same bytes. */
             buffer_append_char(ex->sbuf, ' ');
             buffer_append(ex->sbuf, a->name);
             buffer_append(ex->sbuf, "=\"");
-            stream_emit_attr_value(ex->sbuf, v ? v : "");
+            if (!a->has_avt) {
+                stream_emit_attr_value(ex->sbuf, a->value ? a->value : "");
+            } else {
+                char* v = eval_avt(ex, a->value, node);
+                stream_emit_attr_value(ex->sbuf, v ? v : "");
+                free(v);
+            }
             buffer_append_char(ex->sbuf, '"');
-            free(v);
         }
         buffer_append_char(ex->sbuf, '>');
         size_t mark = ex->sbuf->size;
@@ -1038,6 +1046,14 @@ static int op_result_elem(XsltExec* ex, const XsltInstr* in,
     /* §7.1.4: literal attrs first (they win positions and values);
      * the resolved attribute-set vector then fills missing names. */
     for (XsltLAttr* a = in->attrs; a; a = a->next) {
+        if (!a->has_avt) {
+            /* #2463: literal value — set_attribute copies it, so the
+             * eval_avt round-trip (strpbrk + strdup + free) bought
+             * nothing. */
+            if (a->value)
+                leptris_element_set_attribute(e, a->name, a->value);
+            continue;
+        }
         char* v = eval_avt(ex, a->value, node);
         if (v) {
             leptris_element_set_attribute(e, a->name, v);

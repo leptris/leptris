@@ -4244,14 +4244,30 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     XPathNodeSet* lns = ns_is_left ? ns : on;
                     XPathNodeSet* rns = ns_is_left ? on : ns;
                     for (size_t i = 0; !matches && lns && i < lns->count; i++) {
-                        char* a = is_equality_op
-                            ? op_node_raw_text(lns->nodes[i])
-                            : get_node_text(lns->nodes[i]);
+                        /* #2463: the relational arms only READ the
+                         * value, so a node that already holds a
+                         * NUL-terminated string-value is used in
+                         * place — no strdup + free per member per
+                         * comparison (the equality arms keep their
+                         * marker-aware raw-text form). */
+                        char* a_owned = NULL;
+                        const char* a;
+                        if (is_equality_op) {
+                            a = a_owned = op_node_raw_text(lns->nodes[i]);
+                        } else {
+                            a = xpath_node_text_borrowed(lns->nodes[i]);
+                            if (!a) a = a_owned = get_node_text(lns->nodes[i]);
+                        }
                         if (!a) continue;
                         for (size_t j = 0; !matches && rns && j < rns->count; j++) {
-                            char* b = is_equality_op
-                                ? op_node_raw_text(rns->nodes[j])
-                                : get_node_text(rns->nodes[j]);
+                            char* b_owned = NULL;
+                            const char* b;
+                            if (is_equality_op) {
+                                b = b_owned = op_node_raw_text(rns->nodes[j]);
+                            } else {
+                                b = xpath_node_text_borrowed(rns->nodes[j]);
+                                if (!b) b = b_owned = get_node_text(rns->nodes[j]);
+                            }
                             if (!b) continue;
                             if (is_equality_op) {
                                 /* marker-aware: typed numeric
@@ -4283,9 +4299,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                 matches = op_relational_cmp(
                                     op, atof(a), atof(b));
                             }
-                            LEPTRIS_FREE(b);
+                            LEPTRIS_FREE(b_owned);
                         }
-                        LEPTRIS_FREE(a);
+                        LEPTRIS_FREE(a_owned);
                     }
                     result->value.boolean_value = matches;
                 } else if (is_equality_op) {
@@ -4293,11 +4309,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     char* scalar = xpath_to_string(other);
                     for (size_t i = 0; !matches && ns && scalar &&
                              i < ns->count; i++) {
-                        char* a = get_node_text(ns->nodes[i]);
+                        /* #2463: strcmp only reads — borrow when the
+                         * node already holds its string-value. */
+                        const char* a = xpath_node_text_borrowed(ns->nodes[i]);
+                        char* a_owned = NULL;
+                        if (!a) a = a_owned = get_node_text(ns->nodes[i]);
                         if (!a) continue;
                         matches = negate ? (strcmp(a, scalar) != 0)
                                          : (strcmp(a, scalar) == 0);
-                        LEPTRIS_FREE(a);
+                        LEPTRIS_FREE(a_owned);
                     }
                     if (scalar) LEPTRIS_FREE(scalar);
                     result->value.boolean_value = matches;
@@ -4346,13 +4366,19 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                      * reverse. */
                     double scalar = xpath_to_number(other);
                     for (size_t i = 0; !matches && ns && i < ns->count; i++) {
-                        char* a = get_node_text(ns->nodes[i]);
+                        /* #2463: atof only reads — the attribute node's
+                         * own NUL-terminated value is parsed in place
+                         * instead of through a strdup + free (the
+                         * hottest allocation on the predicate-fan row). */
+                        const char* a = xpath_node_text_borrowed(ns->nodes[i]);
+                        char* a_owned = NULL;
+                        if (!a) a = a_owned = get_node_text(ns->nodes[i]);
                         if (!a) continue;
                         double nv = atof(a);
                         matches = ns_is_left
                             ? op_relational_cmp(op, nv, scalar)
                             : op_relational_cmp(op, scalar, nv);
-                        LEPTRIS_FREE(a);
+                        LEPTRIS_FREE(a_owned);
                     }
                     result->value.boolean_value = matches;
                 }

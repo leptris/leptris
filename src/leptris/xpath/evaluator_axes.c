@@ -744,22 +744,19 @@ XPathAxisType xpath_axis_from_name(const char* name) {
  * dispatcher returns an empty nodeset for those if the context is
  * not an element.
  *
- * TODO 113 Phase 1: switches on the pre-computed axis_id from the
- * AST node, avoiding the strcmp chain. Falls back to from_name if
- * axis_id wasn't set (defensive — should always be set by parser). */
+ * TODO 113 Phase 1: dispatches on the caller's resolved axis enum.
+ * The enum used to be re-derived HERE from the axis NAME, but the
+ * caller passed the node-test node rather than the step, so
+ * `test->axis_id` was always the CHILD default and every non-child
+ * axis paid the strcmp chain once per CONTEXT NODE (#2463: ~4% of
+ * the transform-predicate-fan scorecard row). evaluate_step now
+ * resolves the enum once per step evaluation and hands it down —
+ * the same defensive from_name fallback, hoisted out of the loop. */
 LEPTRIS_CACHELINE_ALIGNED XPathNodeSet* apply_axis(XPathContext* ctx,
                                                    LeptrisNode* node,
-                                                   const char* axis_name,
+                                                   XPathAxisType axis_id,
                                                    XPathASTNode* test) {
-    DEBUG_LOG("      === apply_axis: %s ===", axis_name ? axis_name : "(null/child)");
-
-    XPathAxisType axis_id = test ? test->axis_id : XPATH_AXIS_CHILD;
-    if (axis_name && *axis_name && axis_id == XPATH_AXIS_CHILD &&
-        strcmp(axis_name, "child") != 0) {
-        /* Defensive fallback: re-derive from name if axis_id wasn't
-         * set to the right value but the name is non-default. */
-        axis_id = xpath_axis_from_name(axis_name);
-    }
+    DEBUG_LOG("      === apply_axis: %d ===", (int)axis_id);
 
     int element_only = 0;  /* set per-axis below */
 

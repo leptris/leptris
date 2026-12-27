@@ -456,6 +456,7 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
             if (!la) continue;
             la->name = leptris_strdup(an);
             la->value = leptris_strdup(av);
+            la->has_avt = strpbrk(av, "{}") != NULL;
             *atail = la;
             atail = &la->next;
         }
@@ -1750,6 +1751,7 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
                     leptris_element_attribute(c, "name"));
                 const char* v = leptris_element_child_value(c);
                 la->value = leptris_strdup(v ? v : "");
+                la->has_avt = strpbrk(la->value, "{}") != NULL;
                 la->next = s->attrs;
                 s->attrs = la;   /* newer first, but apply later-staged
                                     sets first because head-of-list is

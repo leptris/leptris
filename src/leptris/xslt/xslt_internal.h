@@ -229,6 +229,10 @@ typedef struct xslt_instr {
 typedef struct xslt_lattr {
     const char* name;
     const char* value;      /* raw, may contain {xpath} templates */
+    /* #2463: 1 when `value` carries an AVT (a brace). Decided once at
+     * parse time so the exec path can hand a literal straight to the
+     * serializer instead of re-scanning and re-copying it per element. */
+    int has_avt;
     struct xslt_lattr* next;
 } XsltLAttr;
 
