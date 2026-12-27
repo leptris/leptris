@@ -1,8 +1,21 @@
 ## [Unreleased]
 
-The XSLT throughput patch: the published "2.8x behind libxslt" row was
-measuring a cache cliff, not the engine, and XSLT 3.0 sequence threading
-was quadratic.
+## [1.10.19] - 2026-12-27
+
+The XSLT + scorecard wave: the published "2.8x behind libxslt" XSLT row was
+a 16-slot cache cliff, not the engine; XSLT 3.0 sequence threading is
+linear; the append row crosses pugixml; the scorecard levers close the last
+sub-2x rows; and absorb retention is bounded.
+
+### Added
+
+- **`leptris_document_unabsorb(src)` — bounded absorb retention
+  (leptris/leptris#2488, leptris-ruby#784).** Releases an absorb link when
+  no node from the source's pool is reachable from the absorber's tree — a
+  document that only ever donated copies is no longer retained for the
+  absorber's life. While a moved node remains the call refuses
+  (`LEPTRIS_ERROR_INVALID_ARG`, nothing changes; the #1548/#1557
+  guarantees, including `absorbed_deferred`, are untouched).
 
 ### Performance
 
@@ -62,6 +75,41 @@ was quadratic.
   string entry points share the cache instead of re-parsing through
   `leptris_xpath_compile` on every call.
   `benchmarks/xpath/bench_xpath_string_cache_pressure.c` gates it.
+
+- **XSLT scorecard levers — predicate-fan 1.23x → 1.62x, dispatch-heavy
+  2.18x → 2.35x (leptris/leptris#2463, #2484).** The axis enum is resolved
+  once per step evaluation instead of once per context node (the
+  pre-computed dispatch never fired: `apply_axis` was handed the
+  node-test node whose axis id is the CHILD default); read-only
+  comparisons borrow the string-value instead of materializing it;
+  literal result attributes skip the AVT path at parse time. Includes the
+  #2462 traversal re-baseline: walk-name 0.883x, walk-plain 1.039x
+  libxml2 — the remaining deficit is the element-name int32 decode
+  (#2485).
+- **Append fast path — create-freshness certificate (leptris/leptris#2461,
+  #2478).** A per-document `mut_last_created` slot (written only by
+  `leptris_element_create`) replaces the child_fresh probe chain; the
+  childless/parentless/empty-list probes test their offset fields instead
+  of decoding them. Create + append: 12.33 → 11.47 ns/child (0.95x → 1.02x
+  pugixml); the cold-tail outline and `LEPTRIS_HOT` placements were
+  rejected (the #2306 layout lottery).
+- **Sub-KB arena span under the macOS 32 KB cliff (leptris/leptris#2459,
+  #2472).** The bounded-census lane reserves from legal densities: strict
+  element bound len/4+8 (RECOVER keeps len/3), attribute bound
+  min(quotes/2, len/4)+64, a 4 KB tiny slack floor and tiny first-page
+  clamps. Config shape 61,301 → 29,901 B; `<a/>` 29,658 → 10,330 B; C rows
+  flat. Residual shapes are tracked in #2473.
+
+### Build and CI
+
+- **PGO mutation battery (leptris/leptris#2464, #2480):** `bench_mutate_ops`
+  joins the battery and `pgo_gate.py` gains the mutation rows (`set_text`
+  −4.7% → −14.7%, `remove_child` +0.57% → −0.19%).
+- **CLI links `Threads::Threads` (leptris/leptris#2464, #2482):** the
+  mutation-recycle thread-exit hook's `pthread_key`/`pthread_once` live in
+  libpthread on glibc < 2.34; the bullseye link failed without it.
+- **Tests:** the 8 GiB far-pointer spec skips on ILP32 (#2477, #2481); the
+  RSS-bound specs skip under TSan as they already did under ASan (#2491).
 
 ## [1.10.18] - 2026-12-27
 
