@@ -65,6 +65,26 @@ int leptris_element_add_namespace(struct leptris_element* elem,
 #define DP_ATTR_PAGE_CAP 128u
 #define DP_CPI_PAGE_CAP  32u
 
+/* #2459: the sub-KB document size class. This is the shape a GC-batched
+ * runtime (Ruby, JS/WASM) holds thousands of at once — documents die in
+ * ~10k batches, so every parse touches a FRESH arena span and pays the
+ * allocator's first-touch bill for it. macOS libmalloc serves a span of
+ * 32 KB or more from its vm-backed zone: 2,000 live-then-freed spans cost
+ * 4.2-5.4 us each at >= 33 KB against 1.1-1.6 us at 15-32 KB. Reservations
+ * in this class are therefore sized from the document's legal density
+ * rather than from worst-case bounds, which is what keeps the span on the
+ * cheap side of that cliff (CensusCopyArena.* pins it). The pool's growth
+ * chain still answers anything the tightened reservations cannot hold —
+ * correct, just slower — so every term below stays a performance knob. */
+#define DP_TINY_DOC_MAX (1024u)
+/* First per-kind page slots for the tiny class (dp_*_refill takes over at
+ * the steady DP_*_PAGE_CAP once the document proves denser). */
+#define DP_TINY_PAGE_SLOTS (32u)
+/* Mutation headroom floor for the tiny class. Post-parse append/set calls
+ * allocate from the same document arena; 4 KB is ~4x a 1 KB document's own
+ * reservation and the growth chain covers anything past it. */
+#define DP_TINY_SLACK_FLOOR (4u * 1024u)
+
 /* #1125 immutable buffer: the parser scans a scratch COPY of the
  * input — NUL-terminating names/values in place, exactly as the
  * zero-copy path always did — while doc->xml_buffer keeps a pristine
@@ -3270,6 +3290,17 @@ sync_exit:
     return rc;
 }
 
+/* #2459: the LEPTRIS_DEBUG_PARSE memo plus the two values the arena-pin
+ * specs read (test_census_copy.cpp). File-scoped, not function-local,
+ * for one reason: leptris_dp_env_cache_reset() re-arms the memo, so a
+ * spec that sets the env var mid-process is actually recorded (a
+ * function-local static would have latched "unset" on the first parse
+ * of the run). Nothing here is written on the ambient path — the memo
+ * gates both the store and the fprintf, exactly as before. */
+static LEPTRIS_THREAD_LOCAL int dp_dbg_parse = -1;
+static LEPTRIS_THREAD_LOCAL size_t dp_dbg_arena_cap;
+static LEPTRIS_THREAD_LOCAL int dp_dbg_arena_spilled;
+
 static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, size_t len,
                                                       unsigned skip_flags,
                                                      int owns_buffer,
@@ -3327,12 +3358,13 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
      * pre-scan doubles as the UTF-8 fast gate there — #1842).
      * census_in_copy (#2132): the entry skipped the standalone
      * pre-scan and passed LEN-DERIVED BOUNDS instead — lt/quote are
-     * upper bounds the overflow fallbacks cover (element density ≤
-     * 1 per 4 bytes legally, 1 per 3 under RECOVER; every quote
-     * pairs inside a ≥4-byte attribute, so quotes ≤ len), and the
-     * amp/valws inputs are the conservative "present" assumption
-     * until the fused census below refines them from the scratch
-     * copy. */
+     * upper bounds the growth chain covers, each keyed on a legal
+     * density: an element costs ≥ 4 input bytes (`<a/>`) on the strict
+     * lane and ≥ 3 under RECOVER (a bare `<a>` fragment is a document
+     * there), and every attribute costs ≥ 4 (`a=''`, two quotes
+     * inside). The amp/valws inputs are the conservative "present"
+     * assumption until the fused census below refines them from the
+     * scratch copy. */
     size_t lt_count = lt_count_in, dq_count = dq_count_in,
            sq_count = sq_count_in;
     /* Track D: '&' and literal tab/LF/CR are the ONLY sources of
@@ -3380,7 +3412,30 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     size_t quote_count = dq_count + sq_count;
     size_t est_elems = lt_count + 8;
     size_t elem_bytes = est_elems * sizeof(struct leptris_element);
-    size_t attr_est = quote_count / 2 + 64;
+    /* #2459: the tiny class gets its first per-kind pages and its
+     * mutation slack sized for the sub-KB document it is; the
+     * bounded-census lane additionally sizes MARKUP from the legal
+     * density bounds above (the exact-count lane already holds the
+     * document's real counts, so its reservations stay put). */
+    int tiny_doc = (len <= DP_TINY_DOC_MAX);
+    int tiny_bounded = (census_in_copy && tiny_doc);
+    size_t attr_est;
+    if (census_in_copy) {
+        /* The bounded lane's quote bound is len, so a text run full of
+         * quote marks reserves attribute slots for a document that has
+         * none — the 281-byte config shape reserved 204 slots and 204
+         * raw-attr records for zero attributes. No attribute can beat
+         * the 4-byte density bound however many quotes sit in text, so
+         * the smaller of the two is still an upper bound. The margin
+         * above it shrinks with the class: the bound is exact, and a
+         * sub-KB document can hold at most 256 attributes in total. */
+        size_t by_quotes = quote_count / 2;
+        size_t by_density = len / 4;
+        attr_est = (by_quotes < by_density ? by_quotes : by_density) +
+                   (tiny_doc ? 16u : 64u);
+    } else {
+        attr_est = quote_count / 2 + 64;
+    }
     size_t attr_bytes = attr_est * sizeof(struct leptris_attribute);
     size_t cpi_stride =
         sizeof(LeptrisPINode) > sizeof(LeptrisCommentNode)
@@ -3389,16 +3444,22 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     cpi_stride = (cpi_stride + 7u) & ~(size_t)7u;
     size_t elem_page_cap = est_elems < DP_ELEM_PAGE_CAP ? est_elems : DP_ELEM_PAGE_CAP;
     if (elem_page_cap < 8u) elem_page_cap = 8u;
-    /* #2459: the bounded lane's lt bound (len/3) is a worst-case element
-     * count — a sub-KB document would zero a ~100-slot first page for a
-     * handful of real elements. Size the tiny first page down; a denser
-     * document refills once at the steady DP_ELEM_PAGE_CAP. */
-    if (census_in_copy && len <= 1024u && elem_page_cap > 32u)
-        elem_page_cap = 32u;
     size_t text_page_cap = lt_count < DP_TEXT_PAGE_CAP ? lt_count : DP_TEXT_PAGE_CAP;
     if (text_page_cap < 8u) text_page_cap = 8u;
     size_t attr_page_cap = attr_est < DP_ATTR_PAGE_CAP ? attr_est : DP_ATTR_PAGE_CAP;
     if (attr_page_cap < 8u) attr_page_cap = 8u;
+    /* #2459: the bounded lane's bounds are worst-case counts — a sub-KB
+     * document would zero a ~100-slot element page, a ~128-slot attribute
+     * page and a ~100-slot text page for a handful of real nodes. Size
+     * all three first pages down; a denser document refills once at the
+     * steady DP_*_PAGE_CAP (dp_*_refill), which is a bump, not a malloc.
+     * Total slot reservations (elem_bytes/attr_bytes/node_overhead) are
+     * untouched — only the carve granularity changes. */
+    if (tiny_bounded) {
+        if (elem_page_cap > DP_TINY_PAGE_SLOTS) elem_page_cap = DP_TINY_PAGE_SLOTS;
+        if (text_page_cap > DP_TINY_PAGE_SLOTS) text_page_cap = DP_TINY_PAGE_SLOTS;
+        if (attr_page_cap > DP_TINY_PAGE_SLOTS) attr_page_cap = DP_TINY_PAGE_SLOTS;
+    }
     size_t cpi_page_cap = len < 4096u ? 4u : DP_CPI_PAGE_CAP;
     size_t page_slack = elem_page_cap * sizeof(struct leptris_element)
         + text_page_cap * sizeof(struct leptris_text_node)
@@ -3406,8 +3467,14 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         + cpi_page_cap * cpi_stride;
     size_t node_overhead = est_elems * 64;
     size_t text_room = (has_copy_sources ? len : 0) + node_overhead;
+    /* Mutation headroom: post-parse append/set calls allocate from the
+     * same arena. len/2 plus a floor that keeps a small document's
+     * headroom worth having — 16 KB on a 281-byte document put its whole
+     * span on the far side of the macOS allocator cliff (#2459), and the
+     * growth chain already covers anything the floor cannot. */
     size_t slack = len / 2 +
-        (len * 8 < 16 * 1024 ? 16 * 1024
+        (tiny_doc ? DP_TINY_SLACK_FLOOR
+         : len * 8 < 16 * 1024 ? 16 * 1024
          : len * 8 > 64 * 1024 ? 64 * 1024
          : len * 8);
     size_t pos_bytes = (est_elems + 8) * sizeof(struct leptris_elem_pos_entry);
@@ -3420,8 +3487,11 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         (sizeof(LeptrisMemoryPool) + 15u) & ~(size_t)15u;
     size_t nsc_bytes = (est_elems * sizeof(struct leptris_ns_cache) + 15u)
         & ~(size_t)15u;
+    /* One raw-attr journal entry per reserved attribute slot (#635: the
+     * entries exist only for elements with namespace activity, so the
+     * reservation is a bound, keyed on the same attr_est). */
     size_t raw_bytes =
-        ((quote_count / 2 + 64) * sizeof(struct leptris_raw_attr) + 15u)
+        (attr_est * sizeof(struct leptris_raw_attr) + 15u)
         & ~(size_t)15u;
     size_t arena_size = elem_bytes + page_slack + attr_bytes + text_room
         + slack + scratch_bytes + pristine_bytes + pos_bytes + pool_bytes
@@ -4745,9 +4815,11 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
      * public leptris_document_freeze API still walks on demand. */
 
     {
-        static LEPTRIS_THREAD_LOCAL int dbg_ok = -1;
-        if (dbg_ok < 0) dbg_ok = getenv("LEPTRIS_DEBUG_PARSE") != NULL;
-        if (dbg_ok) {
+        if (dp_dbg_parse < 0)
+            dp_dbg_parse = getenv("LEPTRIS_DEBUG_PARSE") != NULL;
+        if (dp_dbg_parse) {
+            dp_dbg_arena_cap = arena->size;
+            dp_dbg_arena_spilled = (arena->failed != 0);
             fprintf(stderr, "dp ok: arena_used=%zu arena_cap=%zu elem_idx=%zu attr_idx=%zu\n",
                     arena->used, arena->size, p.elem_count, p.attr_count);
         }
@@ -4775,9 +4847,9 @@ fail:
     {
         /* Cached env lookup — getenv is a linear environ scan, too
          * costly to repeat on every parse. Benign init race. */
-        static LEPTRIS_THREAD_LOCAL int dbg = -1;
-        if (dbg < 0) dbg = getenv("LEPTRIS_DEBUG_PARSE") != NULL;
-        if (dbg) {
+        if (dp_dbg_parse < 0)
+            dp_dbg_parse = getenv("LEPTRIS_DEBUG_PARSE") != NULL;
+        if (dp_dbg_parse) {
             fprintf(stderr, "dp fail: pos=%ld off=%ld depth=%d arena_used=%zu arena_cap=%zu elem_idx=%zu attr_idx=%zu lt=%zu q=%zu est=%zu attrcap=%zu\n",
                     (long)(p.pos - p.buf), (long)(p.end - p.pos), p.depth,
                     arena ? arena->used : 0, arena ? arena->size : 0,
@@ -5664,7 +5736,21 @@ static void dp_env_ready_store(int v) {
 }
 #endif
 
-void leptris_dp_env_cache_reset(void) { dp_env_ready_store(0); }
+void leptris_dp_env_cache_reset(void) {
+    dp_env_ready_store(0);
+    /* #2459: re-arm the LEPTRIS_DEBUG_PARSE memo with the rest of the
+     * cached environment, so the arena-pin specs can arm the record
+     * path mid-process. */
+    dp_dbg_parse = -1;
+}
+
+/* #2459 test hooks: the span the last direct parse reserved, and
+ * whether the parse outgrew it (leptris_arena.failed is sticky — set
+ * by the first request the sized span could not serve, which the pool
+ * then answered from its growth chain / an extension block). Written
+ * only under LEPTRIS_DEBUG_PARSE; both read 0 on the ambient path. */
+size_t leptris_dp_last_arena_cap(void) { return dp_dbg_arena_cap; }
+int leptris_dp_last_arena_spilled(void) { return dp_dbg_arena_spilled; }
 
 static void dp_env_memo_init(void) {
     const char* gate = getenv("LEPTRIS_INTERLEAVED");
@@ -5929,11 +6015,18 @@ static struct leptris_document* dp_fail_invalid_utf8(const char* s,
 #define DP_CENSUS_COPY_DQ_CAP (256u * 1024u)
 
 /* Bounded-lane sizing bounds: exact upper bounds under 96 KB (lt ≤
- * len/3, quotes ≤ len), capped above that so mid-size spans stay
- * census-lean. */
+ * len/4 on the strict lane, len/3 under RECOVER; quotes ≤ len), capped
+ * above that so mid-size spans stay census-lean.
+ *
+ * #2459: the element bound keys on the lane's own legality — a legal
+ * element costs ≥ 4 input bytes (`<a/>`), while RECOVER accepts a 3-byte
+ * `<a>` fragment as a document, so it keeps the wider bound. Strict input
+ * that beats len/4 is malformed and fails anyway; the pool's growth chain
+ * covers the nodes carved before the failure is detected (that document is
+ * discarded, so slower is free). */
 static LEPTRIS_ALWAYS_INLINE void dp_bounded_lane_bounds(
-    size_t len, size_t* lt_est, size_t* dq_est) {
-    size_t lt = len / 3 + 16;
+    size_t len, int recover, size_t* lt_est, size_t* dq_est) {
+    size_t lt = recover ? len / 3 + 16 : len / 4 + 8;
     if (lt > DP_CENSUS_COPY_LT_CAP) lt = DP_CENSUS_COPY_LT_CAP;
     *lt_est = lt;
     *dq_est = len < DP_CENSUS_COPY_DQ_CAP ? len : DP_CENSUS_COPY_DQ_CAP;
@@ -5942,14 +6035,13 @@ static LEPTRIS_ALWAYS_INLINE void dp_bounded_lane_bounds(
 struct leptris_document* direct_parse(const char* xml, size_t len) {
     if (!xml || len == 0) return dp_fail_empty();
     if (len <= DP_CENSUS_COPY_MAX_LEN && !dp_il_eligible(len)) {
-        /* Bounds: lt ≤ len/3 (+margin) — a legal element costs ≥ 4
-         * bytes (`<a/>`), RECOVER fragments ≥ 3; quotes ≤ len (each
-         * pair lives inside a ≥4-byte attribute); amp/valws start
-         * conservative (copy budget + pristine carve armed) until
-         * the fused census refines them. #2255: capped above 96 KB
-         * (see the lane comment). */
+        /* Bounds: lt ≤ len/4 (+margin) — a legal element costs ≥ 4 bytes
+         * (`<a/>`); quotes ≤ len (each pair lives inside a ≥4-byte
+         * attribute); amp/valws start conservative (copy budget +
+         * pristine carve armed) until the fused census refines them.
+         * #2255: capped above 96 KB (see the lane comment). */
         size_t lt_est, dq_est;
-        dp_bounded_lane_bounds(len, &lt_est, &dq_est);
+        dp_bounded_lane_bounds(len, 0, &lt_est, &dq_est);
         return direct_parse_internal((char*)xml, len, 0, 2, 0, 0, 0, 0, 0,
                                      0, lt_est, dq_est, 0, 1, 1, 1);
     }
@@ -5987,7 +6079,9 @@ struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                          LEPTRIS_PARSE_DTDATTR));
     if (len <= DP_CENSUS_COPY_MAX_LEN && !il_maybe) {
         size_t lt_est, dq_est;
-        dp_bounded_lane_bounds(len, &lt_est, &dq_est);
+        dp_bounded_lane_bounds(len,
+                              (parse_flags & LEPTRIS_PARSE_RECOVER) ? 1 : 0,
+                              &lt_est, &dq_est);
         return direct_parse_internal((char*)xml, len,
                                      parse_flags & (LEPTRIS_PARSE_SKIP_DUP_DETECTION |
                                          LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS),
