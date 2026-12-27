@@ -411,6 +411,9 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
 XPathNodeSet* apply_predicates(XPathContext* ctx, XPathNodeSet* nodes,
                                 XPathASTNode** predicates, size_t pred_count) {
     if (!nodes || pred_count == 0) return nodes;
+    /* #2475: the filter writes the item array in place — detach from
+     * a shared copy-on-write array first. */
+    if (nodes->share && !xpath_nodeset_unshare(nodes)) return nodes;
 
     DEBUG_LOG("    === apply_predicates: pred_count=%zu, nodeset size=%zu ===",
              pred_count, xpath_nodeset_count(nodes));
@@ -671,6 +674,9 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                                  int reverse) {
     if (!ns || ns->count < 2) return 0;
     if (!ctx || !ctx->document || !ctx->document->new_dom_root) return 0;
+    /* #2475: the sort permutes the item array in place — detach from
+     * a shared copy-on-write array first. */
+    if (ns->share && !xpath_nodeset_unshare(ns)) return -1;
 
     if (ctx->document->mutation_version == 0 &&
         !getenv("LEPTRIS_SORT_SLOW")) {

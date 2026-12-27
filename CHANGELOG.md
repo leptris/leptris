@@ -21,6 +21,24 @@ was quadratic.
   the per-call hash + mutex (apply-only on the medium fixture: 0.68 ms
   clean / 7.10 ms pressured before, 0.63 / 0.64 ms now).
   `benchmarks/xslt/bench_xslt_cache_pressure.c` gates it.
+- **XSLT 3.0 `xsl:iterate` sequence threading is linear now: the
+  carried-sequence row costs its own body, 914 → 20 ms on the 10000
+  record fixture (the for-each twin: 14–16 ms); doubling the record
+  count 4.12x → 2.01x (leptris/leptris#2475).** Three per-pass O(n)
+  copies remained after #2460: the pushed param binding, the scratch
+  varset rebuild that every push/pop marked dirty, and the variable
+  lookup — plus one guarded `xpath_nodeset_add` per carried member for
+  `($labels, $label)`. `XPathNodeSet` heap item arrays are now
+  refcounted copy-on-write (a deep copy shares the array in O(1); the
+  first mutating add/filter/sort materializes a private one — the
+  #1548 resource law applied to node sets), an append-only sequence
+  claims the shared block's next tail slot in place (a capacity
+  doubling copies the prefix once), and the scratch varset mirrors the
+  frame chain incrementally on push/pop instead of rebuilding. The
+  shared block is the single owner of its members' references, so the
+  #2460 synthetic-text refcounts stay balanced in every join/leave
+  order. `benchmarks/xslt/bench_xslt_iterate_scaling.c` gates the
+  scaling and the overhead over the body.
 - **XSLT 3.0 `xsl:iterate` sequence threading on the same fixtures:
   large.xml 8800 → 914 ms, medium.xml 89 → 11 ms (leptris/leptris#2460).**
   `xpath_nodeset_deep_copy` cloned every synthetic text member — one

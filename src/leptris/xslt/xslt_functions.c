@@ -1431,6 +1431,7 @@ static struct leptris_xpath_result* xslt_fn_user_func(
      * scratch fragment instead of the result tree. */
     XsltVar* saved_vars = ex->vars;
     ex->vars = ex->global_vars;
+    ex->vars_dirty = 1;   /* #2475: direct chain swap — mirror stale */
     struct leptris_xpath_result* saved_result = ex->fn_result;
     int saved_yield = ex->fn_yield;
     LeptrisDocument main_result = ex->result;
@@ -1469,6 +1470,7 @@ static struct leptris_xpath_result* xslt_fn_user_func(
     ex->result = main_result;
     ex->pending_parent = saved_parent;
     ex->vars = saved_vars;
+    ex->vars_dirty = 1;   /* #2475: direct chain restore — mirror stale */
     if (saved_result) leptris_xpath_result_free(saved_result);
 
     if (!got) {
