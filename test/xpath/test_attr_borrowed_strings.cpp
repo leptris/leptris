@@ -24,9 +24,10 @@
 #include "leptris.h"
 #include "leptris/xquery/xquery.h"
 
-#include "../leptris/leptris_internal.h"
+extern "C" {
 #include "../leptris/xpath/evaluator.h"
 #include "../leptris/xpath/evaluator_internal.h"
+}
 
 #include <cstdlib>
 #include <cstring>
@@ -202,8 +203,8 @@ TEST(XPathAttrBorrowedStrings, EvalOwnedDocumentAttributeIsNotBorrowed) {
  * context document and the no-owned-docs fast path are allowed. */
 TEST(XPathAttrBorrowedStrings, BorrowGuardRejectsEvalOwnedDocuments) {
     LeptrisStatus st = LEPTRIS_OK;
-    LeptrisDocument docA = leptris_parse_string("<a/>", 3, &st);
-    LeptrisDocument docB = leptris_parse_string("<b/>", 3, &st);
+    LeptrisDocument docA = leptris_parse_string("<a/>", 4, &st);
+    LeptrisDocument docB = leptris_parse_string("<b/>", 4, &st);
     ASSERT_NE(docA, nullptr);
     ASSERT_NE(docB, nullptr);
     LeptrisElement rootA = leptris_document_root(docA);
