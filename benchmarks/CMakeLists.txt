@@ -256,6 +256,12 @@ leptris_add_benchmark(bench_xslt_dispatch_heavy xslt/bench_dispatch_heavy.c util
 leptris_add_benchmark(bench_xslt_dispatch_pred xslt/bench_dispatch_pred.c utils.c)
 leptris_add_benchmark(bench_xslt_valueof      xslt/bench_valueof.c utils.c)
 leptris_add_benchmark(bench_xslt_subtree_copy xslt/bench_subtree_copy.c utils.c)
+# #2460: transform vs AST-cache pressure — a compiled handle that loses
+# its VM image when the 16-slot cache overflows drops to the interpreter
+# (6x). Gates the handle-owned bytecode.
+leptris_add_benchmark(bench_xslt_cache_pressure xslt/bench_xslt_cache_pressure.c utils.c)
+target_compile_definitions(bench_xslt_cache_pressure PRIVATE
+    XSLT_PRESSURE_FIXTURE="${CMAKE_SOURCE_DIR}/benchmarks/fixtures/serialbench_users_medium.xml")
 # bench_node_creation.c uses the deprecated _fast node-create variants that
 # TODO 18 collapsed into a single entry point; rewrite before re-enabling.
 

@@ -25,7 +25,43 @@ struct leptris_xpath_compiled {
     char* expr;
     size_t expr_len;
     XPathASTNode* ast;   /* canonical, pinned in the cache */
+    /* #2460: the handle's OWN VM image, built lazily from `ast` — the
+     * graph this handle pinned for its whole lifetime, so the image's
+     * AST constants can never dangle. Published once (atomic CAS);
+     * NULL until the first eval builds it. */
+    LeptrisXPathBytecode* bc;
 };
+
+/* Portability per root_doc_map.h: __atomic on GCC/Clang, _Interlocked
+ * on MSVC. The image is published ONCE, so ACQUIRE on the read pairs
+ * with the publish's release and every reader either sees NULL (and
+ * builds a private image) or a fully written image. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+static LeptrisXPathBytecode* compiled_bc_load(LeptrisXPathCompiled c) {
+    return (LeptrisXPathBytecode*)_InterlockedCompareExchangePointer(
+        (void* volatile*)&c->bc, NULL, NULL);
+}
+static LeptrisXPathBytecode* compiled_bc_publish(LeptrisXPathCompiled c,
+                                                 LeptrisXPathBytecode* bc) {
+    void* winner = _InterlockedCompareExchangePointer(
+        (void* volatile*)&c->bc, bc, NULL);
+    return winner ? (LeptrisXPathBytecode*)winner : bc;
+}
+#else
+static LeptrisXPathBytecode* compiled_bc_load(LeptrisXPathCompiled c) {
+    return __atomic_load_n(&c->bc, __ATOMIC_ACQUIRE);
+}
+/* Returns the image to run: ours, or a rival's that won the publish. */
+static LeptrisXPathBytecode* compiled_bc_publish(LeptrisXPathCompiled c,
+                                                 LeptrisXPathBytecode* bc) {
+    LeptrisXPathBytecode* expected = NULL;
+    if (__atomic_compare_exchange_n(&c->bc, &expected, bc, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return bc;
+    return expected;
+}
+#endif
 
 LEPTRIS_API LeptrisXPathCompiled leptris_xpath_compile(const char* expression) {
     if (!expression || !*expression) return NULL;
@@ -61,57 +97,37 @@ LEPTRIS_API LeptrisXPathCompiled leptris_xpath_compile(const char* expression) {
     return c;
 }
 
-/* The pinned bytecode borrow (libxslt bug-147, PR #600): the raw
- * get_bc returns an UNPINNED pointer — a re-entrant store during the
- * run can evict the slot and free the bytecode under a live VM frame
- * whose constants hold cache-AST pointers. The ns-context eval path
- * has run through this since #600; the fast path below ran its VM on
- * the raw pointer and the nightly drove exactly that race (SOTA C1
- * finding 6: UAF at evaluate_function_call_impl via the FN carrier's
- * cache-AST constants). Every eval path goes through here. */
+/* The handle-owned VM image (#2460). Before this, the bytecode lived
+ * ONLY inside the process-wide 16-slot AST cache, and every eval had to
+ * hash its expression, take the cache mutex and HIT a slot to get one.
+ * A miss meant NO bytecode, and the caller fell back to the AST
+ * interpreter — ~6x slower on transform workloads. Any process that
+ * evaluated more than 16 distinct expressions in its lifetime
+ * (serialbench's xml leg, a metanorma compile, any long-lived Nokogiri
+ * session) therefore pushed every LATER transform permanently onto the
+ * interpreter: the published "leptris 2.8x behind libxslt" xslt row
+ * measured that cliff, not the engine.
+ *
+ * The image is built from THIS handle's pinned graph, so eviction from
+ * the string cache now costs only the parse-sharing. The handle's own
+ * pin (taken at insert, dropped in leptris_xpath_compiled_free) keeps
+ * that graph alive for every image built from it — which also retires
+ * the old cross-graph hazard the slot-shared image carried (the
+ * bytecode's AST constants could belong to a graph the slot did not
+ * own; see the finding-6 history in git). */
 static struct leptris_xpath_result* compiled_eval_bc_pinned(
         LeptrisXPathCompiled compiled, XPathContext* xpath_ctx) {
-    struct leptris_xpath_result* result = NULL;
-    XPathCacheEntry ce;
-    int hit = xpath_ast_cache_get(compiled->expr, compiled->expr_len,
-                                  &ce);
-    LeptrisXPathBytecode* bc = hit ? ce.bc : NULL;
-    int fresh_bc = 0;
-    if (hit && !bc) {
-        /* Finding 6, the last edge: compile from THE SLOT'S graph
-         * (ce.ast), never from compiled->ast. Same expression text
-         * can have DIFFERENT parses in different records: this
-         * compiled handle may hold the graveyard's graph (its insert
-         * pinned a pre-eviction parse) while the live slot holds a
-         * fresher parse of the same text. Bytecode compiled from
-         * compiled->ast but STORED into the slot paired its constants
-         * with a graph the slot does not own — the slot's later
-         * holders ran bytecode whose constants pointed into a graph
-         * only the old handle kept alive, and the handle's teardown
-         * freed that graph under them (the nightly's UAF at
-         * evaluate_function_call_impl). */
-        bc = leptris_xpath_compile_ast(ce.ast);
-        fresh_bc = (bc != NULL);
+    LeptrisXPathBytecode* bc = compiled_bc_load(compiled);
+    if (!bc) {
+        bc = leptris_xpath_compile_ast(compiled->ast);
+        if (!bc) return NULL;   /* alloc/emit failure: interpreter */
+        LeptrisXPathBytecode* image = compiled_bc_publish(compiled, bc);
+        if (image != bc) leptris_xpath_bytecode_free(bc);  /* rival won */
+        bc = image;
     }
-    if (bc) {
-        /* leptris-ruby#757: run BEFORE storing (the string path's
-         * order). The old store → re-read canonical → run sequence
-         * ran a freed pointer when a concurrent insert evicted the
-         * pinned entry to the graveyard inside the compile window:
-         * store_bc did not look there, freed our bytecode as an
-         * orphan, and get_bc answered NULL. store_bc now also caches
-         * on graveyard entries (cache_store_bc_locked). */
-        result = leptris_xpath_vm_run_bc(bc, xpath_ctx);
-        if (!result) xpath_ctx->error_msg[0] = '\0';
-        if (fresh_bc) {
-            /* store_bc takes ownership: a twin's winner frees ours
-             * as the loser, an entry-less cache frees it as an
-             * orphan — both only after the run above. */
-            xpath_ast_cache_store_bc(compiled->expr,
-                                     compiled->expr_len, bc);
-        }
-    }
-    if (hit) xpath_ast_cache_release(ce.ast);
+    struct leptris_xpath_result* result =
+        leptris_xpath_vm_run_bc(bc, xpath_ctx);
+    if (!result) xpath_ctx->error_msg[0] = '\0';
     return result;
 }
 
@@ -283,6 +299,9 @@ LEPTRIS_API const char* leptris_xpath_compiled_text(LeptrisXPathCompiled compile
 
 LEPTRIS_API void leptris_xpath_compiled_free(LeptrisXPathCompiled compiled) {
     if (!compiled) return;
+    /* The image's constants reference `ast`, so it dies first — the
+     * pin below is what keeps that graph addressed. */
+    if (compiled->bc) leptris_xpath_bytecode_free(compiled->bc);
     xpath_ast_cache_release(compiled->ast);
     free(compiled->expr);
     free(compiled);
