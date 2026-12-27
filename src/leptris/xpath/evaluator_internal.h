@@ -74,7 +74,7 @@ void xpath_nodeset_add_fast(struct xpath_nodeset* nodeset, void* node);
 
 /* From evaluator_axes.c */
 XPathNodeSet* apply_axis(XPathContext* ctx, LeptrisNode* node,
-                         const char* axis_name, XPathASTNode* test);
+                         XPathAxisType axis_id, XPathASTNode* test);
 XPathAxisType xpath_axis_from_name(const char* name);
 
 /* From xpath_public.c: expression-prefix -> URI lookup in the

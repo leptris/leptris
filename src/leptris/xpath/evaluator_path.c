@@ -893,7 +893,7 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
 static void merge_step_axis_result(XPathContext* ctx,
                                    XPathNodeSet* result,
                                    XPathNodeSet* axis_result,
-                                   const char* axis_name,
+                                   XPathAxisType axis_id,
                                    XPathASTNode* step) {
     if (!axis_result) return;
 
@@ -905,18 +905,18 @@ static void merge_step_axis_result(XPathContext* ctx,
      * it. With the flag arriving after them, every @*[...] leaked each
      * node its predicate dropped (leptris#2305); the VM's attribute
      * axis marks its result before any predicate and never did. */
-    if (strcmp(axis_name, "attribute") == 0)
+    if (axis_id == XPATH_AXIS_ATTRIBUTE)
         axis_result->owns_attributes = 1;
-    else if (strcmp(axis_name, "namespace") == 0)
+    else if (axis_id == XPATH_AXIS_NAMESPACE)
         axis_result->owns_namespaces = 1;
 
     if (step->child_count > 1)
         apply_predicates(ctx, axis_result,
                          &step->children[1], step->child_count - 1);
 
-    if (strcmp(axis_name, "attribute") == 0)
+    if (axis_id == XPATH_AXIS_ATTRIBUTE)
         result->owns_attributes = 1;
-    else if (strcmp(axis_name, "namespace") == 0)
+    else if (axis_id == XPATH_AXIS_NAMESPACE)
         result->owns_namespaces = 1;
 
     for (size_t j = 0; j < xpath_nodeset_count(axis_result); j++)
@@ -939,6 +939,16 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
     }
 
     const char* axis_name = step->value ? step->value : "child";
+    /* #2463: resolve the axis enum ONCE per step evaluation. Every
+     * branch below used to strcmp the axis NAME — per context node,
+     * per step, on the hottest path in the engine (the transform
+     * scorecard's predicate fan paid ~10 compares per node). The
+     * parser stamps step->axis_id (TODO 113); the from_name fallback
+     * stays for hand-built ASTs, but now runs once instead of per
+     * node. */
+    XPathAxisType axis_id = step->axis_id;
+    if (axis_id == XPATH_AXIS_CHILD && strcmp(axis_name, "child") != 0)
+        axis_id = xpath_axis_from_name(axis_name);
     XPathASTNode* node_test = (step->child_count > 0) ? step->children[0] : NULL;
     DEBUG_LOG("    axis_name = %s", axis_name);
     DEBUG_LOG("    node_test = %p (type=%d)", (void*)node_test, node_test ? node_test->type : -1);
@@ -974,20 +984,20 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
             if (!doc_root) doc_root = dd->root;
             XPathNodeSet* axis_result = xpath_nodeset_new();
             if (!axis_result) continue;
-            if (strcmp(axis_name, "child") == 0) {
+            if (axis_id == XPATH_AXIS_CHILD) {
                 LeptrisNode* start = (LeptrisNode*)dd->doc_children_head;
                 if (!start) start = (LeptrisNode*)doc_root;
                 for (LeptrisNode* c = start; c;
                      c = leptris_node_get_next_sibling(c))
                     if (matches_node_test(ctx, c, node_test))
                         xpath_nodeset_add(axis_result, c);
-            } else if (strcmp(axis_name, "self") == 0) {
+            } else if (axis_id == XPATH_AXIS_SELF) {
                 if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
                                       node_test))
                     xpath_nodeset_add(axis_result,
                                       (LeptrisNode*)node_ptr);
-            } else if (strcmp(axis_name, "descendant") == 0 ||
-                       strcmp(axis_name, "descendant-or-self") == 0) {
+            } else if (axis_id == XPATH_AXIS_DESCENDANT ||
+                       axis_id == XPATH_AXIS_DESCENDANT_OR_SELF) {
                 /* bug-16-: two document-node rules. (1) '-' sits at
                  * index 10 of "descendant-or-self", not 11 — the
                  * self-add never fired, so //NAME's first step lost
@@ -997,7 +1007,7 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * #580: document-level nodes are descendants too —
                  * walk the chain in order, recursing into the root
                  * subtree at the root's position. */
-                int or_self = axis_name[10] == '-';
+                int or_self = (axis_id == XPATH_AXIS_DESCENDANT_OR_SELF);
                 if (or_self &&
                     matches_node_test(ctx, (LeptrisNode*)node_ptr,
                                       node_test))
@@ -1009,7 +1019,8 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                      c = leptris_node_get_next_sibling(c)) {
                     if (c->type == LEPTRIS_NODE_TYPE_ELEMENT) {
                         XPathNodeSet* sub = apply_axis(
-                            ctx, c, "descendant-or-self", node_test);
+                            ctx, c, XPATH_AXIS_DESCENDANT_OR_SELF,
+                            node_test);
                         if (sub) {
                             for (size_t j = 0;
                                  j < xpath_nodeset_count(sub); j++)
@@ -1025,7 +1036,7 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
             }
             /* parent/ancestor/etc. from the document: empty */
             merge_step_axis_result(ctx, result, axis_result,
-                                   axis_name, step);
+                                   axis_id, step);
             continue;
         }
 
@@ -1036,7 +1047,7 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                 DEBUG_LOG("      Input is an attribute node, name=%s", attr_node->name);
 
                 /* Special case: parent axis from attribute should return owner directly */
-                if (strcmp(axis_name, "parent") == 0) {
+                if (axis_id == XPATH_AXIS_PARENT) {
                     if (attr_node->owner && matches_node_test(ctx, (LeptrisNode*)attr_node->owner, node_test)) {
                         xpath_nodeset_add(result, (LeptrisNode*)attr_node->owner);
                     }
@@ -1047,14 +1058,14 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * owner's chain; self::node() on an attribute is the
                  * ATTRIBUTE itself (XPath §2.2 — attributes are
                  * nodes in their own right). */
-                if (strcmp(axis_name, "self") == 0) {
+                if (axis_id == XPATH_AXIS_SELF) {
                     if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
                                           node_test))
                         xpath_nodeset_add(result, node_ptr);
                     continue;
                 }
-                if (strcmp(axis_name, "ancestor") == 0 ||
-                    strcmp(axis_name, "ancestor-or-self") == 0) {
+                if (axis_id == XPATH_AXIS_ANCESTOR ||
+                    axis_id == XPATH_AXIS_ANCESTOR_OR_SELF) {
 
                     /* Use the owner element as context */
                     node = attr_node->owner;
@@ -1071,18 +1082,18 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * is the ns node itself. */
                 LeptrisElement owner =
                     ((LeptrisNamespaceNode*)node_ptr)->owner;
-                if (strcmp(axis_name, "self") == 0) {
+                if (axis_id == XPATH_AXIS_SELF) {
                     if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
                                           node_test))
                         xpath_nodeset_add(result, node_ptr);
-                } else if (strcmp(axis_name, "parent") == 0) {
+                } else if (axis_id == XPATH_AXIS_PARENT) {
                     if (owner &&
                         matches_node_test(ctx, (LeptrisNode*)owner,
                                           node_test))
                         xpath_nodeset_add(result, (LeptrisNode*)owner);
                 } else if (owner &&
-                           (strcmp(axis_name, "ancestor") == 0 ||
-                            strcmp(axis_name, "ancestor-or-self") == 0)) {
+                           (axis_id == XPATH_AXIS_ANCESTOR ||
+                            axis_id == XPATH_AXIS_ANCESTOR_OR_SELF)) {
                     node = owner;
                 } else {
                     continue;
@@ -1095,11 +1106,11 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * siblings — key use expressions evaluated from text
                  * contexts, bug-133); child/descendant axes are
                  * empty from these nodes. */
-                if (strcmp(axis_name, "self") == 0) {
+                if (axis_id == XPATH_AXIS_SELF) {
                     if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
                                           node_test))
                         xpath_nodeset_add(result, (LeptrisNode*)node_ptr);
-                } else if (strcmp(axis_name, "parent") == 0) {
+                } else if (axis_id == XPATH_AXIS_PARENT) {
                     /* leptris_node_parent returns LeptrisElement —
                      * musl GCC rejects the mismatched store (#582). */
                     LeptrisElement up = leptris_node_parent(
@@ -1108,12 +1119,12 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                         matches_node_test(ctx, (LeptrisNode*)up, node_test))
                         xpath_nodeset_add(result, (LeptrisNode*)up);
                     continue;
-                } else if (strcmp(axis_name, "ancestor") == 0 ||
-                           strcmp(axis_name, "ancestor-or-self") == 0 ||
-                           strcmp(axis_name, "preceding-sibling") == 0 ||
-                           strcmp(axis_name, "following-sibling") == 0 ||
-                           strcmp(axis_name, "preceding") == 0 ||
-                           strcmp(axis_name, "following") == 0) {
+                } else if (axis_id == XPATH_AXIS_ANCESTOR ||
+                           axis_id == XPATH_AXIS_ANCESTOR_OR_SELF ||
+                           axis_id == XPATH_AXIS_PRECEDING_SIBLING ||
+                           axis_id == XPATH_AXIS_FOLLOWING_SIBLING ||
+                           axis_id == XPATH_AXIS_PRECEDING ||
+                           axis_id == XPATH_AXIS_FOLLOWING) {
                     /* Fall through: the generic walkers below use the
                      * node links, which text/comment/PI nodes carry
                      * (bug-133 — evaluated from text contexts). */
@@ -1135,11 +1146,11 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
         DEBUG_LOG("      node->name = %s",
                  leptris_element_get_name(node) ? leptris_element_get_name(node) : "(null)");
 
-        XPathNodeSet* axis_result = apply_axis(ctx, (LeptrisNode*)node, axis_name, node_test);
+        XPathNodeSet* axis_result = apply_axis(ctx, (LeptrisNode*)node, axis_id, node_test);
         DEBUG_LOG("      axis_result count = %zu", axis_result ? xpath_nodeset_count(axis_result) : 0);
 
         merge_step_axis_result(ctx, result, axis_result,
-                               axis_name, step);
+                               axis_id, step);
     }
 
     DEBUG_LOG("    Final result count = %zu", xpath_nodeset_count(result));
@@ -1151,10 +1162,10 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
      * Single-context steps come out of the axis walks already
      * ordered. */
     if (xpath_nodeset_count(input) > 1 && result->count > 1) {
-        int reverse = (strcmp(axis_name, "ancestor") == 0 ||
-                       strcmp(axis_name, "ancestor-or-self") == 0 ||
-                       strcmp(axis_name, "preceding") == 0 ||
-                       strcmp(axis_name, "preceding-sibling") == 0);
+        int reverse = (axis_id == XPATH_AXIS_ANCESTOR ||
+                       axis_id == XPATH_AXIS_ANCESTOR_OR_SELF ||
+                       axis_id == XPATH_AXIS_PRECEDING ||
+                       axis_id == XPATH_AXIS_PRECEDING_SIBLING);
                 xpath_nodeset_sort_doc_order(ctx, result, reverse);
     }
 
