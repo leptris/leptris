@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+## [1.10.19] - 2026-12-27
+
+### Added
+
+- leptris_document_unabsorb — bounded absorb retention (leptris-ruby#784) (#2488) (memory)
+
+### Performance
+
+- linear xsl:iterate sequence threading (#2475) (#2490) (xslt)
+- growable LRU expression cache for string eval (#2476) (#2487) (xpath)
+- #2463 scorecard levers + #2462 traversal re-baseline (#2484) (xslt/xpath)
+- create-freshness certificate for the append fast path (#2461) (#2478) (dom)
+- transform throughput vs libxslt — compiled handles own their VM image + refcounted sequence text (#2460) (#2474) (xslt)
+- keep a sub-KB document's arena span under 32 KB (#2472) (direct-parse)
+
+
+
 The XSLT throughput patch: the published "2.8x behind libxslt" row was
 measuring a cache cliff, not the engine, and XSLT 3.0 sequence threading
 was quadratic.
