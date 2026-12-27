@@ -327,11 +327,15 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
     if (nt != 1) return nt;
     for (int pi = 0; pi < s->n_preds; pi++) {
         LeptrisXPathCompiled pred = s->preds[pi];
+        /* #2486: the pattern predicate result is consumed (boolean
+         * test) and freed right here — the unpublished eval skips the
+         * publish pass (owned-member listing) the public entry pays.
+         * The ns route keeps its published entry. */
         struct leptris_xpath_result* r =
             ns ? leptris_xpath_compiled_eval_ns(pred, doc,
                                                 (LeptrisElement)n, ns)
-               : leptris_xpath_compiled_eval(pred, doc,
-                                             (LeptrisElement)n);
+               : leptris_xpath_compiled_eval_plain(pred, doc,
+                                                   (LeptrisElement)n);
         int m;
         if (!r) return 0;
         if (r->type == XPATH_RESULT_NUMBER) {

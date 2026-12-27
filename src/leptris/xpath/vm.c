@@ -50,8 +50,15 @@
 #include <stdio.h>
 #include <math.h>
 
+/* #2486: the operand stack lives inside the XPathVM struct for the
+ * common shallow evaluation (a handful of operands). The old
+ * realloc(NULL, 16 ptrs) + free paid one heap pair on EVERY VM eval —
+ * ~8k evals per dispatch-2000 apply (pattern predicates, value-of,
+ * AVTs). Deeper programs spill to the heap as before. */
+#define XPATH_VM_INLINE_STACK 32
 typedef struct {
     struct leptris_xpath_result** stack;
+    struct leptris_xpath_result* inline_stack[XPATH_VM_INLINE_STACK];
     size_t sp;
     size_t cap;
     int error;
@@ -63,10 +70,18 @@ typedef struct {
 
 static int vm_push(XPathVM* vm, struct leptris_xpath_result* v) {
     if (vm->sp >= vm->cap) {
-        size_t new_cap = vm->cap ? vm->cap * 2 : 16;
-        struct leptris_xpath_result** grown =
-            (struct leptris_xpath_result**)realloc(vm->stack,
+        size_t new_cap = vm->cap ? vm->cap * 2 : XPATH_VM_INLINE_STACK;
+        struct leptris_xpath_result** grown;
+        if (vm->stack == vm->inline_stack) {
+            grown = (struct leptris_xpath_result**)malloc(
                 new_cap * sizeof(struct leptris_xpath_result*));
+            if (grown && vm->sp)
+                memcpy(grown, vm->inline_stack,
+                       vm->sp * sizeof(struct leptris_xpath_result*));
+        } else {
+            grown = (struct leptris_xpath_result**)realloc(vm->stack,
+                new_cap * sizeof(struct leptris_xpath_result*));
+        }
         if (!grown) { vm->error = 1; return -1; }
         vm->stack = grown;
         vm->cap = new_cap;
@@ -845,7 +860,7 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
                  * (read-only; xpath_result_publish materializes owned
                  * copies before a result leaves the engine). */
                 if (nv.length > 0 && nv.data) {
-                    an->name = nv.data;
+                    an->name = (char*)nv.data;   /* borrowed, read-only */
                     an->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_NAME;
                 } else {
                     an->name = NULL;
@@ -872,7 +887,7 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
                         }
                     }
                 } else if (vv.length > 0 && vv.data) {
-                    an->value = vv.data;
+                    an->value = (char*)vv.data;   /* borrowed, read-only */
                     an->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_VALUE;
                 } else {
                     an->value = NULL;
@@ -1811,6 +1826,8 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
 static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                                            XPathContext* ctx) {
     XPathVM vm = {0};
+    vm.stack = vm.inline_stack;
+    vm.cap = XPATH_VM_INLINE_STACK;
     vm.tls = xpath_ctx_tls(ctx);
     const unsigned char* pc = bc->code;
     const unsigned char* end = bc->code + bc->code_len;
@@ -3335,7 +3352,7 @@ done:
             struct leptris_xpath_result* r = vm_pop(&vm);
             if (r) xpath_result_free_ctx(ctx,r);
         }
-        free(vm.stack);
+        if (vm.stack != vm.inline_stack) free(vm.stack);
         return NULL;
     }
 
@@ -3345,7 +3362,7 @@ done:
         struct leptris_xpath_result* extra = vm_pop(&vm);
         if (extra) xpath_result_free_ctx(ctx,extra);
     }
-    free(vm.stack);
+    if (vm.stack != vm.inline_stack) free(vm.stack);
     return result;
 }
 

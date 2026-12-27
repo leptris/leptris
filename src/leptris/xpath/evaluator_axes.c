@@ -119,7 +119,7 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
     /* Name — borrow the NUL-terminated view. */
     if (!leptris_sv_is_empty(&attr->name_view) &&
         attr->name_view.data) {
-        attr_node->name = attr->name_view.data;
+        attr_node->name = (char*)attr->name_view.data;  /* borrowed */
         attr_node->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_NAME;
     } else {
         attr_node->name = NULL;
@@ -148,7 +148,7 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
             }
             attr_node->value = value_copy;
         } else if (axv.data) {
-            attr_node->value = axv.data;
+            attr_node->value = (char*)axv.data;   /* borrowed, read-only */
             attr_node->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_VALUE;
         } else {
             attr_node->value = NULL;
