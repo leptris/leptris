@@ -324,6 +324,54 @@ char* get_node_text(void* node) {
     }
 }
 
+/* #2463: borrowed string-value — the read-only twin of get_node_text.
+ *
+ * Returns a NUL-terminated pointer that lives exactly as long as the
+ * NODE when the node already holds one: synthetic attribute and
+ * namespace nodes (their own heap strings) and real DOM text, CDATA,
+ * comment and PI content (document-owned). Returns NULL for every kind
+ * whose string-value has to be BUILT — elements (descendant text,
+ * concatenated), documents (the whole chain) and synthetic sequence
+ * members (their \x03 typed marker is stripped differently per marker).
+ *
+ * get_node_text hands back a copy the caller frees, so a predicate
+ * comparison paid strdup + free per node per comparison; on
+ * `//book[@price > 100]` (499 books) that copy was the largest single
+ * allocation in the scorecard row. Callers must only READ the result. */
+const char* xpath_node_text_borrowed(void* node) {
+    if (!node) return "";
+    switch ((int)XPATH_NODE_TYPE(node)) {
+        case LEPTRIS_NODE_ATTRIBUTE: {
+            LeptrisAttributeNode* a = (LeptrisAttributeNode*)node;
+            return a->value ? a->value : "";
+        }
+        case LEPTRIS_NODE_NAMESPACE: {
+            LeptrisNamespaceNode* ns = (LeptrisNamespaceNode*)node;
+            return ns->uri ? ns->uri : "";
+        }
+        case LEPTRIS_NODE_TYPE_TEXT: {
+            const char* s = leptris_text_get_content((LeptrisTextNode*)node);
+            return s ? s : "";
+        }
+        case LEPTRIS_NODE_TYPE_CDATA: {
+            const char* s =
+                leptris_cdata_get_content((LeptrisCDATANode*)node);
+            return s ? s : "";
+        }
+        case LEPTRIS_NODE_TYPE_COMMENT: {
+            const char* s =
+                leptris_comment_get_content((LeptrisCommentNode*)node);
+            return s ? s : "";
+        }
+        case LEPTRIS_NODE_TYPE_PI: {
+            const char* s = leptris_pi_get_data((LeptrisPINode*)node);
+            return s ? s : "";
+        }
+        default:
+            return NULL;
+    }
+}
+
 int xpath_to_boolean(struct leptris_xpath_result* result) {
     if (!result) return 0;
 
@@ -383,6 +431,25 @@ int xpath_to_boolean(struct leptris_xpath_result* result) {
     }
 }
 
+/* #2463: number(string) over a NUL-terminated buffer. Shared by the
+ * STRING result case and the NODESET case below (which used to
+ * duplicate it around a heap copy). */
+static double xpath_number_from_cstr(const char* s) {
+    if (!s) return NAN;
+    const char* p = s;
+    while (isspace((unsigned char)*p)) p++;
+    /* XPath 1.0 §4.4 number(string): a string that is not
+     * optional-whitespace + a valid Number converts to NaN — the
+     * empty string included (bug-61: number('') is NaN; the old 0.0
+     * misread the spec, masked by the interpreter-only path). */
+    if (*p == '\0') return NAN;
+    char* endptr;
+    double value = strtod(p, &endptr);
+    while (isspace((unsigned char)*endptr)) endptr++;
+    /* Must consume the entire string */
+    return (*endptr == '\0') ? value : NAN;
+}
+
 double xpath_to_number(struct leptris_xpath_result* result) {
     if (!result) return NAN;
 
@@ -391,30 +458,8 @@ double xpath_to_number(struct leptris_xpath_result* result) {
             return result->value.number_value;
         case XPATH_RESULT_BOOLEAN:
             return result->value.boolean_value ? 1.0 : 0.0;
-        case XPATH_RESULT_STRING: {
-            if (!result->value.string_value) return NAN;
-            const char* str = result->value.string_value;
-
-            /* Skip leading whitespace */
-            while (isspace((unsigned char)*str)) str++;
-
-            /* XPath 1.0 §4.4 number(string): a string that is not
-             * optional-whitespace + a valid Number converts to NaN —
-             * the empty string included (bug-61: number('') is NaN;
-             * the old 0.0 misread the spec, masked by the
-             * interpreter-only path). */
-            if (*str == '\0') return NAN;
-
-            /* Parse number */
-            char* endptr;
-            double value = strtod(str, &endptr);
-
-            /* Skip trailing whitespace */
-            while (isspace((unsigned char)*endptr)) endptr++;
-
-            /* Must consume entire string */
-            return (*endptr == '\0') ? value : NAN;
-        }
+        case XPATH_RESULT_STRING:
+            return xpath_number_from_cstr(result->value.string_value);
         case XPATH_RESULT_NODESET: {
             /* Convert first node's string value to number */
             XPathNodeSet* nodeset = result->value.nodeset_value;
@@ -422,24 +467,18 @@ double xpath_to_number(struct leptris_xpath_result* result) {
                 return NAN;
             }
             void* first = xpath_nodeset_get(nodeset, 0);
+            /* #2463: a node that already holds a NUL-terminated
+             * string-value (every attribute in a predicate comparison
+             * — the synthetic node's own heap copy) is parsed in
+             * place. The strdup + free this replaces was ~2% of the
+             * transform-predicate-fan scorecard row on its own. */
+            const char* borrowed = xpath_node_text_borrowed(first);
+            if (borrowed) return xpath_number_from_cstr(borrowed);
             char* str = get_node_text(first);
             if (!str) return NAN;
-
-            /* Parse the string */
-            const char* p = str;
-            while (isspace((unsigned char)*p)) p++;
-            if (*p == '\0') {
-                LEPTRIS_FREE(str);
-                return NAN;
-            }
-
-            char* endptr;
-            double value = strtod(p, &endptr);
-            while (isspace((unsigned char)*endptr)) endptr++;
-
-            int valid = (*endptr == '\0');
+            double value = xpath_number_from_cstr(str);
             LEPTRIS_FREE(str);
-            return valid ? value : NAN;
+            return value;
         }
         default:
             return NAN;
