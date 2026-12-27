@@ -101,6 +101,17 @@ static void set_env(const char* k, const char* v) { setenv(k, v, 1); leptris_dp_
 static void unset_env(const char* k) { unsetenv(k); leptris_dp_env_cache_reset(); }
 #endif
 
+/* #2459 test hooks (flat/direct_parse.c): the arena span the last
+ * direct parse RESERVED, and whether that span was exhausted
+ * mid-parse (the growth chain / extension-block lane answered a
+ * request). Both are written only on the LEPTRIS_DEBUG_PARSE path, so
+ * the ambient parse stores nothing — the hook itself costs the C row
+ * nothing. The arena-pin specs below arm that path. */
+extern "C" {
+size_t leptris_dp_last_arena_cap(void);
+int leptris_dp_last_arena_spilled(void);
+}
+
 /* The lane specs pin the CLASSIC-parse census family (the bounded
  * lane and the exact-count lane — the interleaved lane never
  * consults the census and, being env-gated, is otherwise covered by
@@ -124,6 +135,21 @@ protected:
     }
     bool had_min_;
     std::string old_min_;
+};
+
+/* #2459: the arena-pin specs need the debug-record path armed (the
+ * hooks live behind LEPTRIS_DEBUG_PARSE). Derived from the lane
+ * fixture so the bounded lane stays forced. */
+class CensusCopyArena : public CensusCopyLane {
+protected:
+    void SetUp() override {
+        CensusCopyLane::SetUp();
+        set_env("LEPTRIS_DEBUG_PARSE", "1");
+    }
+    void TearDown() override {
+        unset_env("LEPTRIS_DEBUG_PARSE");
+        CensusCopyLane::TearDown();
+    }
 };
 
 }  // namespace
@@ -657,7 +683,185 @@ TEST_F(CensusCopyLane, MultiPageCarveAndCrossPageAttrLinkOver256KB) {
     leptris_document_free(d);
 }
 
+/* ---- #2459: the sub-KB arena span vs the macOS allocator cliff ---- */
+
+/* The serialbench `small` fixture verbatim (281 B): the config shape —
+ * 10 elements, 5 text nodes, 0 attributes, no namespaces. */
+static const char kConfigShapeXml[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<config>\n"
+    "  <database>\n"
+    "    <host>localhost</host>\n"
+    "    <port>5432</port>\n"
+    "    <name>myapp</name>\n"
+    "    <user>admin</user>\n"
+    "    <password>secret</password>\n"
+    "  </database>\n"
+    "  <cache>\n"
+    "    <enabled>true</enabled>\n"
+    "    <ttl>3600</ttl>\n"
+    "  </cache>\n"
+    "</config>\n";
+
+/* macOS libmalloc serves a span of 32 KB or more from its vm-backed
+ * large zone: 2,000 live-then-freed spans cost 4.2-5.4 us each at
+ * >= 33 KB against 1.1-1.6 us at 15-32 KB (measured in C on this
+ * engine, Apple Silicon). A GC-batched runtime (Ruby, JS/WASM) holds
+ * thousands of documents at once, so every parse touches a FRESH span
+ * and pays that bill — the small-document row is bounded by arena
+ * bytes per document, not by engine time. The bounded lane used to
+ * reserve 61 KB for the 281-byte config shape (18 KB of use), i.e. the
+ * expensive side of the cliff. */
+#define DP_MACOS_ALLOCATOR_CLIFF (32u * 1024u)
+
+/* Assert one sub-KB shape: it parses, the whole parse stayed inside the
+ * span it reserved, and that span is under the allocator cliff. */
+static void expect_small_span_under_cliff(const char* xml, size_t len) {
+    SCOPED_TRACE(std::string("len=") + std::to_string(len));
+    LeptrisDocument d = leptris_parse_string(xml, len, NULL);
+    ASSERT_NE(d, nullptr);
+    const size_t cap = leptris_dp_last_arena_cap();
+    ASSERT_GT(cap, 0u) << "the arena hook did not record (LEPTRIS_DEBUG_PARSE)";
+    EXPECT_LT(cap, DP_MACOS_ALLOCATOR_CLIFF)
+        << "a " << len << "-byte document reserved " << cap << " bytes";
+    EXPECT_EQ(leptris_dp_last_arena_spilled(), 0)
+        << "the " << cap << "-byte span was exhausted mid-parse";
+    leptris_document_free(d);
+}
+
+TEST_F(CensusCopyArena, SmallDocArenaStaysUnderMacosAllocatorCliff) {
+    ASSERT_EQ(sizeof(kConfigShapeXml) - 1u, 281u);
+    expect_small_span_under_cliff(kConfigShapeXml, sizeof(kConfigShapeXml) - 1u);
+    expect_small_span_under_cliff("<a/>", 4u);
+    expect_small_span_under_cliff(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>", 42u);
+}
+
+TEST_F(CensusCopyArena, DenseTinyDocStillParsesAfterBoundTightening) {
+    /* Every tightened bound rides a legal-density claim; each shape
+     * below sits AT its bound inside the sub-KB class and must still
+     * carve every node inside the reserved span (no spill, no loss).
+     * `leptris_dp_last_arena_spilled` is the falsifiable half: a bound
+     * that is too tight shows up as a span the parse outgrew. */
+
+    /* 1. Element bound: `<a/>` is the 4-byte element. */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 250; i++) xml += "<a/>";
+        xml += "</r>";
+        ASSERT_LT(xml.size(), 1024u);
+        LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+        ASSERT_NE(d, nullptr);
+        LeptrisElement r = leptris_document_root(d);
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(leptris_element_child_count(r), 250u);
+        char* out = leptris_document_serialize(d, NULL);
+        ASSERT_NE(out, nullptr);
+        EXPECT_EQ(std::string(out), xml);
+        leptris_free_string(out);
+        EXPECT_EQ(leptris_dp_last_arena_spilled(), 0) << "element-bound shape";
+        leptris_document_free(d);
+    }
+
+    /* 2. Attribute bound: `a=""` is the 4-byte attribute (2 quotes). */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 100; i++) xml += "<b a=\"\"/>";
+        xml += "</r>";
+        ASSERT_LT(xml.size(), 1024u);
+        LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+        ASSERT_NE(d, nullptr);
+        LeptrisElement r = leptris_document_root(d);
+        ASSERT_NE(r, nullptr);
+        ASSERT_EQ(leptris_element_child_count(r), 100u);
+        size_t seen = 0;
+        for (LeptrisElement c = leptris_element_first_child_any(r); c;
+             c = leptris_element_next_sibling_any(c), seen++) {
+            const char* names[2];
+            const char* vals[2];
+            ASSERT_EQ(leptris_element_attributes_raw(c, names, vals, 2), 1u)
+                << "child " << seen;
+            EXPECT_STREQ(names[0], "a") << "child " << seen;
+            EXPECT_STREQ(vals[0], "") << "child " << seen;
+        }
+        EXPECT_EQ(seen, 100u);
+        EXPECT_EQ(leptris_dp_last_arena_spilled(), 0) << "attr-bound shape";
+        leptris_document_free(d);
+    }
+
+    /* 3. Text bound: one text node per element (the node_overhead and
+     * text-page reservations). */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 120; i++) xml += "<a>x</a>";
+        xml += "</r>";
+        ASSERT_LT(xml.size(), 1024u);
+        LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+        ASSERT_NE(d, nullptr);
+        LeptrisElement r = leptris_document_root(d);
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(leptris_element_child_count(r), 120u);
+        char* out = leptris_document_serialize(d, NULL);
+        ASSERT_NE(out, nullptr);
+        EXPECT_EQ(std::string(out), xml);
+        leptris_free_string(out);
+        EXPECT_EQ(leptris_dp_last_arena_spilled(), 0) << "text-bound shape";
+        leptris_document_free(d);
+    }
+
+    /* 4. Comment/PI nodes: no element, no text — the cpi lane. */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 70; i++) xml += "<!--<<<<<<-->";
+        xml += "</r>";
+        ASSERT_LT(xml.size(), 1024u);
+        LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+        ASSERT_NE(d, nullptr);
+        char* out = leptris_document_serialize(d, NULL);
+        ASSERT_NE(out, nullptr);
+        EXPECT_EQ(std::string(out), xml);
+        leptris_free_string(out);
+        EXPECT_EQ(leptris_dp_last_arena_spilled(), 0) << "comment shape";
+        leptris_document_free(d);
+    }
+
+    /* 5. Namespace activity: every element carries a prefix and an
+     * xmlns declaration, so each one claims an ns_cache slot and a
+     * raw-attr journal entry. */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 40; i++) xml += "<a xmlns:n=\"u\" n:b=\"c\"/>";
+        xml += "</r>";
+        ASSERT_LT(xml.size(), 1024u);
+        LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+        ASSERT_NE(d, nullptr);
+        LeptrisElement r = leptris_document_root(d);
+        ASSERT_NE(r, nullptr);
+        ASSERT_EQ(leptris_element_child_count(r), 40u);
+        LeptrisElement c = leptris_element_first_child_any(r);
+        ASSERT_NE(c, nullptr);
+        const char* names[4];
+        const char* vals[4];
+        const size_t na = leptris_element_attributes_raw(c, names, vals, 4);
+        EXPECT_GE(na, 1u);
+        if (na >= 1u) {
+            EXPECT_STREQ(names[na - 1], "n:b");
+            EXPECT_STREQ(vals[na - 1], "c");
+        }
+        EXPECT_EQ(leptris_dp_last_arena_spilled(), 0) << "namespace shape";
+        leptris_document_free(d);
+    }
+
+    /* No entity-expansion shape here: an internal-subset `<!ENTITY e
+     * "<a/>">` expands to TEXT in this engine (the tree keeps a text
+     * run, not an `<a/>` element), so `&e;` at 3 bytes cannot beat the
+     * 4-byte element density. `len/4` is therefore an exact upper
+     * bound on the element count for every document this parser
+     * accepts on the strict lane. */
+}
+
 TEST(CopyCensusCrKernel, MatchesScalarAcrossOffsetsAndClasses) {
+
     /* #2352 phase 2: verify leptris_copy_census_cr agrees with its scalar
      * oracle across every byte lane (0..96) for CR, LF, tab, '&', and
      * high-bit bytes. */
