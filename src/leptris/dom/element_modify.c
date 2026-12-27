@@ -776,8 +776,8 @@ void leptris_element_append_child_tail_sync(LeptrisElement elem,
  *   - an edge offset that would spill into the overflow table;
  *   - a live element index (its free + invalidation);
  *   - a sentinel-encoded ns-cache edge (its overflow-table decode).
- * NOINLINE: those calls live HERE so the public entry — which only
- * tail-calls into this form — needs no callee-saved register at all. */
+ * NOINLINE: those calls live HERE so the public entry — which enters
+ * with nothing live across the call — needs no callee-saved register. */
 static LEPTRIS_NOINLINE LeptrisStatus leptris_element_append_child_fresh_full(
     struct leptris_document* doc, LeptrisElement parent, LeptrisElement child) {
     leptris_doc_mut_tail_init(doc);
@@ -978,8 +978,11 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
         return leptris_element_append_child_fresh_full(doc, parent, child);
 
     /* #2479: the splice, with the two offset stores LAST — nothing is
-     * live after them, so the entry stays a leaf: no frame, no
-     * callee-saved spill, one `bl` from the caller's create. */
+     * live after them, so the entry needs no callee-saved register:
+     * its only remaining call on any path is the tier-2 TLS memo probe,
+     * which preserves the argument registers, and every other callee
+     * is a tail call. (The 16-byte fp/lr frame the tier-2 `blr` forces
+     * is the whole frame; the tier-1 path executes no call at all.) */
     parent->base.aux++;
     s->parent = parent;
     s->child = (LeptrisNode*)child;

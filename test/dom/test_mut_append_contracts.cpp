@@ -533,16 +533,19 @@ TEST(MutAppend, FastPathRefusesLiveElementIndex) {
         LeptrisElement c = leptris_element_create(d, "c");
         ASSERT_EQ(leptris_element_append_child(root, c), LEPTRIS_OK);
     }
-    // LEPTRIS_ELEMENT_INDEX_MIN_QUERIES = 8: run past it to build the index.
+    // LEPTRIS_ELEMENT_INDEX_MIN_QUERIES = 8: descendant-axis queries past
+    // the threshold build the index (a child-axis /root/c never does).
     for (int i = 0; i < 12; i++) {
-        LeptrisXPathResult r = leptris_xpath_eval(d, root, "/root/c");
+        LeptrisXPathResult r = leptris_xpath_eval(d, root, "//c");
         ASSERT_NE(r, nullptr);
         ASSERT_EQ(leptris_xpath_result_count(r), 3u);
         leptris_xpath_result_free(r);
     }
+    ASSERT_NE(d->element_index, nullptr);
     LeptrisElement e = leptris_element_create(d, "c");
     ASSERT_EQ(leptris_element_append_child(root, e), LEPTRIS_OK);
-    LeptrisXPathResult r = leptris_xpath_eval(d, root, "/root/c");
+    EXPECT_EQ(d->element_index, nullptr);
+    LeptrisXPathResult r = leptris_xpath_eval(d, root, "//c");
     ASSERT_NE(r, nullptr);
     EXPECT_EQ(leptris_xpath_result_count(r), 4u);
     leptris_xpath_result_free(r);
