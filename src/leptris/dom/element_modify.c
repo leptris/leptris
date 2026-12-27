@@ -362,6 +362,11 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
                 elem->name_hash = shared_hash;
                 elem->name_len =
                     (name_len > 254) ? 0xFF : (uint8_t)name_len;
+                /* #2461: stamp the create certificate (see
+                 * leptris_document.mut_last_created). Both return
+                 * points stamp — the append's same-document proof
+                 * reads it on the very next call. */
+                doc->mut_last_created = elem;
                 return elem;
             }
             char* name_copy = leptris_dom_name_slot_carve(doc, name, name_len);
@@ -421,6 +426,9 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
         elem = leptris_element_create_pooled(name, doc->pool);
         if (elem) leptris_root_doc_register(elem, doc);
     }
+    /* #2461: the certificate covers the pool-fallback elements too —
+     * they are as much this document's own create as a carved one. */
+    if (elem) doc->mut_last_created = elem;
     return elem;
 }
 
@@ -475,8 +483,9 @@ LeptrisElement leptris_element_create_child(LeptrisElement parent, const char* n
             &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
         /* #1220: an empty child list must win over any cached tail —
          * a recycled slot can validate spuriously (the stale chain
-         * still reads parent == parent). */
-        int list_empty = (leptris_elem_first_child(parent) == NULL);
+         * still reads parent == parent). #2461: the field test — see
+         * leptris_element_append_child's note. */
+        int list_empty = (parent->first_child_off == 0);
         LeptrisNode* tail = NULL;
         if (!list_empty && s->parent == parent && s->child &&
             leptris_node_parent_inline(s->child) == parent)
@@ -519,6 +528,33 @@ static int node_in_current_mut_block(struct leptris_document* doc,
     return doc && doc->mut_elem_cursor &&
            child >= doc->mut_elem_end - MUT_ELEM_BLOCK_COUNT &&
            child < doc->mut_elem_cursor;
+}
+
+/* #2461: is this child provably THIS document's own create? Two
+ * independent proofs of the same fact, cheapest first:
+ *
+ *   1. the create certificate — doc->mut_last_created is written by
+ *      nothing but this document's leptris_element_create, so pointer
+ *      equality is a same-document proof in ONE load;
+ *   2. the mut-block extent (#1528 hot bail) — the fallback keeps the
+ *      coverage the row had before the certificate existed: a caller
+ *      that creates SEVERAL elements before appending any of them
+ *      leaves the certificate pointing at the last one only, and the
+ *      earlier ones still answer through the extent.
+ *
+ * Both disjuncts establish the same conclusion — "this document created
+ * child" — so every case the extent accepted is still accepted, and the
+ * one case the certificate adds (a create that fell back to the pool and
+ * so lives outside the block) satisfies the same three proofs the fast
+ * path needs: same-document by the stamp, and childless/parentless by
+ * the probes below. What changes is only the cost of the common
+ * create-then-append shape, where the extent's two loads land on fields
+ * the create call has just STORED — that is where the ~2 ns went. */
+static inline int child_is_this_docs_create(struct leptris_document* doc,
+                                            LeptrisElement child) {
+    return doc &&
+           (doc->mut_last_created == child ||
+            node_in_current_mut_block(doc, child));
 }
 
 /* #1528: a node arriving from a DIFFERENT document is adopted by
@@ -755,11 +791,12 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
      * Lane 18: the freshness probe below runs FIRST. A child is
      * provably childless — and therefore cannot be an ancestor of
      * parent (nor equal any node that has descendants) — only when
-     * BOTH hold: it was carved from the current mut block (recent
-     * create) AND its child list is still empty. The extent alone is
-     * NOT enough: a block-extent element may have been given
-     * children since its create, and appending an ancestor under its
-     * own descendant must keep rejecting. parent == child stays
+     * BOTH hold: it was created by THIS document (see
+     * child_is_this_docs_create — the #2461 create certificate or the
+     * mut-block extent) AND its child list is still empty. Provenance
+     * alone is NOT enough: a created element may have been given
+     * children since, and appending an ancestor under its own
+     * descendant must keep rejecting. parent == child stays
      * unconditional and the walk still sees the ORIGINAL child
      * before any #1528 adoption, so accept/reject decisions are
      * identical to the unconditioned guard.
@@ -767,28 +804,38 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
      * #2132 (spec: SameDocAppendOfAttachedChildMoves Case B): the
      * splice below also assumes the child has NO parent — the
      * create-time zeroed parent edge, "no unlink". A fresh childless
-     * child that was already appended elsewhere is still in the
-     * extent, and splicing it under a second parent left the old
-     * parent counting it (double parentage). The parentless leg
-     * completes the proof chain; attached children take the general
-     * path, whose unlink gives the move contract the non-fresh path
-     * already defined. */
-    int child_fresh = node_in_current_mut_block(doc, child) &&
-                      (leptris_elem_first_child(child) == NULL) &&
-                      (leptris_elem_parent(child) == NULL);
+     * child that was already appended elsewhere is still this
+     * document's own and still childless, and splicing it under a
+     * second parent left the old parent counting it (double
+     * parentage). The parentless leg completes the proof chain;
+     * attached children take the general path, whose unlink gives the
+     * move contract the non-fresh path already defined.
+     *
+     * #2461: both edge probes test the OFFSET FIELDS instead of
+     * decoding them (leptris_element_get_document_mutation's precedent
+     * in root_doc_map.h). decode_inline answers NULL only for the 0
+     * offset, so the field test is the same question minus the two
+     * overflow-sentinel compares — and where the two can differ at all
+     * (an INT32_MIN slot whose overflow-table lookup misses) the field
+     * test reads "not empty" and routes to the general path, which is
+     * the safe answer. */
+    int child_fresh = child_is_this_docs_create(doc, child) &&
+                      child->first_child_off == 0 &&
+                      child->parent_off == 0;
 
     if (parent == child) return LEPTRIS_ERROR_INVALID_ARG;
 
     /* The fused fresh fast path (#2132): the create-then-append
      * shape carries three proofs that let the whole three-layer
-     * chain collapse to the chain fixup. The mut-block extent
-     * proves same-document (no adoption, #1528); the empty child
-     * list proves the child cannot be an ancestor of parent (no
-     * cycle walk, #1636); the parentless probe above proves the
-     * create-time zeroed parent edge (no unlink). The type gate
-     * holds by construction — our own create made it an element.
-     * Every revalidation the wrapper/internal/hint chain performs is
-     * already proven by the time this branch runs. */
+     * chain collapse to the chain fixup. This document's own create
+     * (certificate or mut-block extent, #2461/#1528) proves
+     * same-document (no adoption); the empty child list proves the
+     * child cannot be an ancestor of parent (no cycle walk, #1636);
+     * the parentless probe above proves the create-time zeroed parent
+     * edge (no unlink). The type gate holds by construction — our own
+     * create made it an element. Every revalidation the
+     * wrapper/internal/hint chain performs is already proven by the
+     * time this branch runs. */
     if (child_fresh) {
         leptris_doc_mut_tail_init(doc);
         struct leptris_mut_tail* s =
@@ -798,8 +845,14 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
          * tail — a recycled slot can validate spuriously (the
          * stale chain still reads parent == parent), and appending
          * through it splices onto a detached node while
-         * first_child stays NULL. */
-        int list_empty = (leptris_elem_first_child(parent) == NULL);
+         * first_child stays NULL.
+         * #2461: the field test, not the decode — the answer is used
+         * only as a boolean, and decode_inline answers NULL exactly for
+         * the 0 offset. The two can diverge only on an INT32_MIN slot
+         * whose overflow lookup misses (an already-unreadable edge);
+         * there reading "non-empty" and letting the cache validation
+         * below decide is the conservative answer. */
+        int list_empty = (parent->first_child_off == 0);
         if (!list_empty && s->parent == parent && s->child &&
             leptris_node_parent_inline(s->child) == parent)
             tail = s->child;
