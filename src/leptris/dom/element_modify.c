@@ -766,17 +766,93 @@ void leptris_element_append_child_tail_sync(LeptrisElement elem,
     if (doc) leptris_element_index_invalidate(doc);
 }
 
-LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement child) {
-    if (!parent || !child) return LEPTRIS_ERROR_NULL_ARG;
+/* #2479 mutcycle: the fresh splice's FULL form — the authoritative
+ * implementation (#2132/#2461, unchanged). Every shape the call-free
+ * splice in leptris_element_append_child refuses lands here:
+ *   - mut_tail not yet initialised (the document's first mutation);
+ *   - a non-empty child list whose cached tail does not validate (the
+ *     O(children) last_child walk, #1220/#682);
+ *   - a non-element cached tail (the type-dispatching node setter);
+ *   - an edge offset that would spill into the overflow table;
+ *   - a live element index (its free + invalidation);
+ *   - a sentinel-encoded ns-cache edge (its overflow-table decode).
+ * NOINLINE: those calls live HERE so the public entry — which enters
+ * with nothing live across the call — needs no callee-saved register. */
+static LEPTRIS_NOINLINE LeptrisStatus leptris_element_append_child_fresh_full(
+    struct leptris_document* doc, LeptrisElement parent, LeptrisElement child) {
+    leptris_doc_mut_tail_init(doc);
+    struct leptris_mut_tail* s =
+        &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
+    LeptrisNode* tail = NULL;
+    /* #1220: an empty child list must win over any cached
+     * tail — a recycled slot can validate spuriously (the
+     * stale chain still reads parent == parent), and appending
+     * through it splices onto a detached node while
+     * first_child stays NULL.
+     * #2461: the field test, not the decode — the answer is used
+     * only as a boolean, and decode_inline answers NULL exactly for
+     * the 0 offset. The two can diverge only on an INT32_MIN slot
+     * whose overflow lookup misses (an already-unreadable edge);
+     * there reading "non-empty" and letting the cache validation
+     * below decide is the conservative answer. */
+    int list_empty = (parent->first_child_off == 0);
+    if (!list_empty && s->parent == parent && s->child &&
+        leptris_node_parent_inline(s->child) == parent)
+        tail = s->child;
+    else if (!list_empty)
+        /* The cache missed on a NON-empty list (an interleaved
+         * parent collision — the #682 shape): the fallback is
+         * the O(children) tail walk, never a first-child store
+         * (that clobbers the chain — the interleaved-strict-
+         * order failure this path's first draft hit). */
+        tail = leptris_elem_last_child(parent);
+    if (tail) {
+        /* Lane 18 P3: sequential appends' tail is an element —
+         * the offset store directly; the type-dispatching node
+         * setter only pays off for mixed-kind tails. */
+        if (tail->type == LEPTRIS_NODE_TYPE_ELEMENT)
+            leptris_elem_set_next_sibling((LeptrisElement)tail,
+                                          (LeptrisNode*)child);
+        else
+            leptris_node_set_next_sibling(tail,
+                                          (LeptrisNode*)child);
+    } else {
+        leptris_elem_set_first_child(parent, (LeptrisNode*)child);
+    }
+    leptris_element_set_parent(child, parent);
+    parent->base.aux++;
+    s->parent = parent;
+    s->child = (LeptrisNode*)child;
+    leptris_element_invalidate_child_cache(parent);
+    /* The index invalidate's fast half: bump the version always
+     * (the doc-order rank cache keys on it, #485); the index
+     * itself is only freed when one was ever built. */
+    doc->mutation_version++;
+    if (doc->element_index) leptris_element_index_invalidate(doc);
+    return LEPTRIS_OK;
+}
 
-    /* Single document resolution per mutation (TODO 195c): the
-     * root walk + map lookup was paid three times per append
-     * (twice here, once inside the internal for the tail cache).
-     * #2132: the builder-loop shape answers through the inlined
-     * first tier (leptris_element_get_document_mutation) — the
-     * out-of-line call was ~11% of the profiled mutcycle row. */
-    struct leptris_document* doc =
-        leptris_element_get_document_mutation(parent);
+/* #2479: the append's general path — every shape the call-free fresh
+ * splice in leptris_element_append_child cannot answer. `doc` is the
+ * document its caller already resolved, or NULL to resolve here through
+ * the resolver's slow tiers (an ATTACHED parent — tiers 1 and 2 both
+ * require parent_off == 0 — or an element the inline tiers cannot
+ * read); the fresh splice still runs for such shapes, through the full
+ * form. The #1636 cycle walk, the #1528 foreign-node adoption and the
+ * internal splice are carried verbatim. */
+static LEPTRIS_NOINLINE LeptrisStatus leptris_element_append_child_general(
+    LeptrisElement parent, LeptrisElement child, struct leptris_document* doc) {
+    if (!doc) doc = leptris_element_get_document_mutation(parent);
+
+    /* The #2461 proofs, evaluated on the offset fields: the extent
+     * disjunct keeps the coverage of a caller that created SEVERAL
+     * elements before appending any of them (the certificate then
+     * names only the last one). See leptris_element_append_child. */
+    int child_fresh = child_is_this_docs_create(doc, child) &&
+                      child->first_child_off == 0 &&
+                      child->parent_off == 0;
+    if (child_fresh)
+        return leptris_element_append_child_fresh_full(doc, parent, child);
 
     /* #1636: appending a node into its own descendant subtree
      * builds a parent cycle — every tree walker (serializer
@@ -784,111 +860,10 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
      * (_chkstk SEGV on Windows). Parse-built trees cannot cycle
      * (the open stack is a stack); only mutation can. Reject the
      * ancestor edge: walk child's parent chain for parent. The
-     * same-document fast path below never sees foreign copies as
-     * ancestors, so the walk runs on the caller's node — O(depth),
-     * depth bounded by the parse cap.
-     *
-     * Lane 18: the freshness probe below runs FIRST. A child is
-     * provably childless — and therefore cannot be an ancestor of
-     * parent (nor equal any node that has descendants) — only when
-     * BOTH hold: it was created by THIS document (see
-     * child_is_this_docs_create — the #2461 create certificate or the
-     * mut-block extent) AND its child list is still empty. Provenance
-     * alone is NOT enough: a created element may have been given
-     * children since, and appending an ancestor under its own
-     * descendant must keep rejecting. parent == child stays
-     * unconditional and the walk still sees the ORIGINAL child
-     * before any #1528 adoption, so accept/reject decisions are
-     * identical to the unconditioned guard.
-     *
-     * #2132 (spec: SameDocAppendOfAttachedChildMoves Case B): the
-     * splice below also assumes the child has NO parent — the
-     * create-time zeroed parent edge, "no unlink". A fresh childless
-     * child that was already appended elsewhere is still this
-     * document's own and still childless, and splicing it under a
-     * second parent left the old parent counting it (double
-     * parentage). The parentless leg completes the proof chain;
-     * attached children take the general path, whose unlink gives the
-     * move contract the non-fresh path already defined.
-     *
-     * #2461: both edge probes test the OFFSET FIELDS instead of
-     * decoding them (leptris_element_get_document_mutation's precedent
-     * in root_doc_map.h). decode_inline answers NULL only for the 0
-     * offset, so the field test is the same question minus the two
-     * overflow-sentinel compares — and where the two can differ at all
-     * (an INT32_MIN slot whose overflow-table lookup misses) the field
-     * test reads "not empty" and routes to the general path, which is
-     * the safe answer. */
-    int child_fresh = child_is_this_docs_create(doc, child) &&
-                      child->first_child_off == 0 &&
-                      child->parent_off == 0;
-
-    if (parent == child) return LEPTRIS_ERROR_INVALID_ARG;
-
-    /* The fused fresh fast path (#2132): the create-then-append
-     * shape carries three proofs that let the whole three-layer
-     * chain collapse to the chain fixup. This document's own create
-     * (certificate or mut-block extent, #2461/#1528) proves
-     * same-document (no adoption); the empty child list proves the
-     * child cannot be an ancestor of parent (no cycle walk, #1636);
-     * the parentless probe above proves the create-time zeroed parent
-     * edge (no unlink). The type gate holds by construction — our own
-     * create made it an element. Every revalidation the
-     * wrapper/internal/hint chain performs is already proven by the
-     * time this branch runs. */
-    if (child_fresh) {
-        leptris_doc_mut_tail_init(doc);
-        struct leptris_mut_tail* s =
-            &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
-        LeptrisNode* tail = NULL;
-        /* #1220: an empty child list must win over any cached
-         * tail — a recycled slot can validate spuriously (the
-         * stale chain still reads parent == parent), and appending
-         * through it splices onto a detached node while
-         * first_child stays NULL.
-         * #2461: the field test, not the decode — the answer is used
-         * only as a boolean, and decode_inline answers NULL exactly for
-         * the 0 offset. The two can diverge only on an INT32_MIN slot
-         * whose overflow lookup misses (an already-unreadable edge);
-         * there reading "non-empty" and letting the cache validation
-         * below decide is the conservative answer. */
-        int list_empty = (parent->first_child_off == 0);
-        if (!list_empty && s->parent == parent && s->child &&
-            leptris_node_parent_inline(s->child) == parent)
-            tail = s->child;
-        else if (!list_empty)
-            /* The cache missed on a NON-empty list (an interleaved
-             * parent collision — the #682 shape): the fallback is
-             * the O(children) tail walk, never a first-child store
-             * (that clobbers the chain — the interleaved-strict-
-             * order failure this path's first draft hit). */
-            tail = leptris_elem_last_child(parent);
-        if (tail) {
-            /* Lane 18 P3: sequential appends' tail is an element —
-             * the offset store directly; the type-dispatching node
-             * setter only pays off for mixed-kind tails. */
-            if (tail->type == LEPTRIS_NODE_TYPE_ELEMENT)
-                leptris_elem_set_next_sibling((LeptrisElement)tail,
-                                              (LeptrisNode*)child);
-            else
-                leptris_node_set_next_sibling(tail,
-                                              (LeptrisNode*)child);
-        } else {
-            leptris_elem_set_first_child(parent, (LeptrisNode*)child);
-        }
-        leptris_element_set_parent(child, parent);
-        parent->base.aux++;
-        s->parent = parent;
-        s->child = (LeptrisNode*)child;
-        leptris_element_invalidate_child_cache(parent);
-        /* The index invalidate's fast half: bump the version always
-         * (the doc-order rank cache keys on it, #485); the index
-         * itself is only freed when one was ever built. */
-        doc->mutation_version++;
-        if (doc->element_index) leptris_element_index_invalidate(doc);
-        return LEPTRIS_OK;
-    }
-    if (!child_fresh) {
+     * same-document fast path never sees foreign copies as
+     * ancestors, so the walk runs on the caller's node —
+     * O(depth), depth bounded by the parse cap. */
+    {
         LeptrisElement p = leptris_element_parent(parent);
         int guard = 0;
         while (p && guard++ < 8192) {
@@ -899,22 +874,15 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
 
     /* #1528: a foreign document's node is adopted by copy, never
      * spliced raw. The freshly-created-then-appended shape proves
-     * same-doc in two hot loads: a child inside the CURRENT mut
-     * block extent [end - BLOCK_COUNT, cursor) was carved from
-     * THIS document's block by the create call just executed — no
-     * foreign allocation can live inside it. Everything else takes
-     * the full check (Lane 18 append bar). */
-    if (!child_fresh) {
-        child = (LeptrisElement)adopt_for_splice((LeptrisNode*)child,
-                                                 doc);
-        if (!child) return LEPTRIS_ERROR_MEMORY;
-    }
+     * same-doc in two hot loads (the fresh branch above); everything
+     * else takes the full check (Lane 18 append bar). */
+    child = (LeptrisElement)adopt_for_splice((LeptrisNode*)child,
+                                             doc);
+    if (!child) return LEPTRIS_ERROR_MEMORY;
 
     /* Call internal void function, assume success */
     leptris_element_append_child_internal_doc(parent, (LeptrisNode*)child, doc);
     leptris_element_invalidate_child_cache(parent);
-
-
 
     /* Invalidate element index (TODO 132): the new child changes
      * the document's element set. The index will be rebuilt lazily
@@ -922,6 +890,114 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
     if (doc) {
         leptris_element_index_invalidate(doc);
     }
+    return LEPTRIS_OK;
+}
+
+/* #1636 / #2132 / #2461 — the proofs, and where each is established.
+ * The cycle guard rejects parent == child here, before anything else;
+ * an ancestor edge is impossible for the fresh shape (a childless child
+ * cannot be an ancestor of anything) and is walked in the general path
+ * otherwise. The splice assumes the child has NO parent (#2132: the
+ * create-time zeroed edge, "no unlink") — a fresh childless child that
+ * was already appended elsewhere must take the general path, whose
+ * unlink gives the move contract. Both edge probes test the OFFSET
+ * FIELDS instead of decoding them (decode_inline answers NULL only for
+ * the 0 offset; where the two can differ at all — an INT32_MIN slot
+ * whose overflow lookup misses — the field test reads "not empty" and
+ * routes to the general path, the safe answer). */
+LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement child) {
+    if (!parent || !child) return LEPTRIS_ERROR_NULL_ARG;
+    if (parent == child) return LEPTRIS_ERROR_INVALID_ARG;
+
+    /* #2132: the inline first-tier resolve; #2479: its CALL-FREE form,
+     * because one conditional call in this body is enough to force the
+     * entry to save every value it needs across it in callee-saved
+     * registers — the 80-byte frame this row carried. NULL here means
+     * "needs the full resolver", which the general path performs. */
+    struct leptris_document* doc =
+        leptris_element_get_document_mutation_nocall(parent);
+
+    /* The fresh shape's three proofs, cheapest first: same-document by
+     * the #2461 create certificate (one load; the mut-block extent
+     * stays in the general path for a caller that created several
+     * elements before appending any), childless by the field test
+     * (#1636), parentless by the field test (#2132). Any miss hands the
+     * WHOLE decision to the general path with the document already
+     * resolved — so a refused shape costs nothing twice. */
+    if (!doc ||
+        doc->mut_last_created != child ||
+        child->first_child_off != 0 ||
+        child->parent_off != 0)
+        return leptris_element_append_child_general(parent, child, doc);
+
+    struct leptris_mut_tail* s =
+        &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
+    LeptrisNode* tail = NULL;
+    if (parent->first_child_off != 0) {
+        /* Non-empty list: the cached tail must validate with no call —
+         * an element (the direct offset store; anything else is the
+         * type-dispatching setter's job) whose parent edge decodes
+         * inline back to this parent. A miss is the full form's
+         * O(children) walk. */
+        LeptrisNode* cached = s->child;
+        if (s->parent != parent || !cached ||
+            cached->type != LEPTRIS_NODE_TYPE_ELEMENT)
+            return leptris_element_append_child_fresh_full(doc, parent,
+                                                           child);
+        int32_t poff = ((LeptrisTreeNodeHdr*)cached)->parent_off;
+        if (poff == 0 || poff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H ||
+            (char*)cached + poff != (char*)parent)
+            return leptris_element_append_child_fresh_full(doc, parent,
+                                                           child);
+        tail = cached;
+    }
+
+    /* The remaining probes are all plain loads; each refuses into the
+     * full form BEFORE any store lands, so a refused shape has done
+     * nothing and the full form performs the whole splice. */
+    if (!doc->mut_tail_inited || doc->element_index)
+        return leptris_element_append_child_fresh_full(doc, parent, child);
+
+    /* The ns-cache invalidation's inline decode (element.h's
+     * leptris_element_invalidate_child_cache): 0 = no cache, the
+     * sentinel = the full form's overflow-table decode. */
+    int32_t nsoff = parent->ns_cache_off;
+    if (nsoff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
+        return leptris_element_append_child_fresh_full(doc, parent, child);
+
+    /* The three edge encodes, range-checked with no call. The bounds are
+     * leptris_compact_int32_encode_inline's own (INT32_MIN is the
+     * overflow sentinel, INT32_MAX the shared-"" sentinel): a delta
+     * outside them takes the full form, whose checked encodes register
+     * the overflow-table entry. */
+    char* link_base = tail ? (char*)tail : (char*)parent;
+    ptrdiff_t d_link = (char*)child - link_base;
+    ptrdiff_t d_par = (char*)parent - (char*)child;
+    if (d_link <= INT32_MIN || d_link >= INT32_MAX ||
+        d_par <= INT32_MIN || d_par >= INT32_MAX)
+        return leptris_element_append_child_fresh_full(doc, parent, child);
+
+    /* #2479: the splice, with the two offset stores LAST — nothing is
+     * live after them, so the entry needs no callee-saved register:
+     * its only remaining call on any path is the tier-2 TLS memo probe,
+     * which preserves the argument registers, and every other callee
+     * is a tail call. (The 16-byte fp/lr frame the tier-2 `blr` forces
+     * is the whole frame; the tier-1 path executes no call at all.) */
+    parent->base.aux++;
+    s->parent = parent;
+    s->child = (LeptrisNode*)child;
+    if (nsoff != 0) {
+        struct leptris_ns_cache* nsc =
+            (struct leptris_ns_cache*)((char*)parent + nsoff);
+        nsc->child_gen++;
+        nsc->child_node = NULL;
+    }
+    doc->mutation_version++;
+    if (tail)
+        ((LeptrisTreeNodeHdr*)tail)->next_sibling_off = (int32_t)d_link;
+    else
+        parent->first_child_off = (int32_t)d_link;
+    child->parent_off = (int32_t)d_par;
     return LEPTRIS_OK;
 }
 
