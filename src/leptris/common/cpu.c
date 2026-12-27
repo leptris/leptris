@@ -38,6 +38,21 @@ static void leptris_canary_sigill(int sig) {
     siglongjmp(leptris_canary_env, 1);
 }
 
+/* The canary opcode lives in its own function under the avx2 target
+ * attribute: a 32-bit x86 baseline TU is compiled without SSE
+ * (-march=i686), where the compiler refuses an xmm clobber in inline
+ * asm ("the register 'xmm0' cannot be clobbered in 'asm' for the
+ * current target" — the canon-py i686 wheel legs). The attribute turns
+ * the vector register set on for this function alone; the caller's code
+ * stays baseline, and the call sits inside the SIGILL guard. */
+__attribute__((target("avx2"), noinline))
+static void leptris_canary_vpaddb(void) {
+    /* Reads/writes only xmm0 (caller-saved, clobber-declared): no
+     * memory operand, no state change — a pure "can the pipeline
+     * retire this opcode" probe. */
+    __asm__ volatile("vpaddb %%xmm0, %%xmm0, %%xmm0" : : : "xmm0");
+}
+
 /* 1 = AVX2 instructions actually execute; 0 = CPUID lied. A probe
  * setup failure trusts CPUID (signal() unavailable is not a case any
  * supported platform hits, and the previous behavior was unconditional
@@ -50,10 +65,7 @@ static int leptris_avx2_executable(void) {
     int ok = 1;
     leptris_canary_fired = 0;
     if (sigsetjmp(leptris_canary_env, 1) == 0) {
-        /* Reads/writes only xmm0 (caller-saved, clobber-declared): no
-         * memory operand, no state change — a pure "can the pipeline
-         * retire this opcode" probe. */
-        __asm__ volatile("vpaddb %%xmm0, %%xmm0, %%xmm0" : : : "xmm0");
+        leptris_canary_vpaddb();
     }
     if (leptris_canary_fired) {
         ok = 0;

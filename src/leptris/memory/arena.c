@@ -5,9 +5,17 @@
  * feature-test macros must precede every include of this TU. The
  * build adds _POSIX_C_SOURCE=200809L publicly, which puts Apple's
  * headers in strict mode — _DARWIN_C_SOURCE restores the BSD names
- * (MAP_ANON/MAP_ANONYMOUS) there. */
+ * (MAP_ANON/MAP_ANONYMOUS) there.
+ *
+ * glibc < 2.19 (manylinux2014 is 2.17) predates _DEFAULT_SOURCE: there
+ * the BSD feature macro is what exposes the BSD names, so define it
+ * too. Newer glibc accepts both (the deprecation warning only fires
+ * when _BSD_SOURCE is set without _DEFAULT_SOURCE). */
 #if defined(__linux__) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE 1
+#endif
+#if defined(__linux__) && !defined(_BSD_SOURCE)
+#define _BSD_SOURCE 1
 #endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
