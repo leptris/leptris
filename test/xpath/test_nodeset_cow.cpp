@@ -157,6 +157,89 @@ TEST(NodeSetCow, SharedSyntheticMembersOutliveTheFreedCopy) {
               (int)LEPTRIS_NODE_XPATH_PARKED);
 }
 
+TEST(NodeSetCow, TailAppendClaimsTheSharedBlockInPlace) {
+    XPathNodeSet* src = make_seq(40);
+    ASSERT_NE(src, nullptr);
+    /* capacity 41 > count 40: one unclaimed tail slot. */
+    ASSERT_GT(src->capacity, src->count);
+    XPathNodeSet* dst = xpath_nodeset_deep_copy(src);
+    ASSERT_NE(dst, nullptr);
+    ASSERT_EQ(dst->nodes, src->nodes);
+
+    XPathTextNode* extra = xpath_synth_text("tail", 4);
+    ASSERT_NE(extra, nullptr);
+    xpath_nodeset_append_tail(dst, extra);
+
+    /* In place: the shared array is reused, only dst's count moves. */
+    EXPECT_EQ(dst->nodes, src->nodes);
+    EXPECT_EQ(dst->count, (size_t)41);
+    EXPECT_EQ(src->count, (size_t)40);
+    EXPECT_EQ(dst->nodes[40], extra);
+
+    /* A second holder appending at its own (older) count conflicts
+     * with the claimed tail — it materializes a private array. */
+    XPathNodeSet* other = xpath_nodeset_deep_copy(src);
+    ASSERT_NE(other, nullptr);
+    ASSERT_EQ(other->count, (size_t)40);
+    XPathTextNode* extra2 = xpath_synth_text("tail2", 5);
+    ASSERT_NE(extra2, nullptr);
+    xpath_nodeset_append_tail(other, extra2);
+    EXPECT_NE(other->nodes, src->nodes);
+    EXPECT_EQ(other->count, (size_t)41);
+    EXPECT_EQ(other->nodes[40], extra2);
+    EXPECT_EQ(dst->nodes[40], extra);
+
+    xpath_nodeset_free(other);
+    xpath_nodeset_free(dst);
+    xpath_nodeset_free(src);
+}
+
+TEST(NodeSetCow, TailAppendGrowsTheBlockOncePerDoubling) {
+    /* capacity == count: the tail append must grow into a fresh
+     * block, copying the prefix once. */
+    XPathNodeSet* src = make_seq(32);
+    ASSERT_NE(src, nullptr);
+    src->capacity = src->count;
+    XPathNodeSet* dst = xpath_nodeset_deep_copy(src);
+    ASSERT_NE(dst, nullptr);
+
+    XPathTextNode* extra = xpath_synth_text("tail", 4);
+    ASSERT_NE(extra, nullptr);
+    xpath_nodeset_append_tail(dst, extra);
+    EXPECT_NE(dst->nodes, src->nodes);
+    EXPECT_EQ(dst->count, (size_t)33);
+    EXPECT_EQ(dst->nodes[32], extra);
+    EXPECT_EQ(src->count, (size_t)32);
+    for (size_t i = 0; i < 32; i++)
+        EXPECT_EQ(dst->nodes[i], src->nodes[i]);
+
+    xpath_nodeset_free(dst);
+    xpath_nodeset_free(src);
+}
+
+TEST(NodeSetCow, TailAppendRefcountsBalanceAcrossFreeOrder) {
+    XPathNodeSet* src = make_seq(40);
+    ASSERT_NE(src, nullptr);
+    XPathTextNode* m0 = (XPathTextNode*)src->nodes[0];
+    XPathNodeSet* dst = xpath_nodeset_deep_copy(src);
+    ASSERT_NE(dst, nullptr);
+    XPathTextNode* extra = xpath_synth_text("tail", 4);
+    ASSERT_NE(extra, nullptr);
+    xpath_nodeset_append_tail(dst, extra);
+
+    /* Freeing the source leaves the copy (and the tail member) live. */
+    xpath_nodeset_free(src);
+    EXPECT_EQ((int)XPATH_NODE_TYPE(m0), (int)LEPTRIS_NODE_TEXT);
+    EXPECT_EQ((int)XPATH_NODE_TYPE(extra), (int)LEPTRIS_NODE_TEXT);
+
+    /* The last holder parks every block member exactly once. */
+    xpath_nodeset_free(dst);
+    EXPECT_EQ((int)XPATH_NODE_TYPE(m0),
+              (int)LEPTRIS_NODE_XPATH_PARKED);
+    EXPECT_EQ((int)XPATH_NODE_TYPE(extra),
+              (int)LEPTRIS_NODE_XPATH_PARKED);
+}
+
 TEST(NodeSetCow, InlineSmallSetStillCopies) {
     XPathNodeSet* src = xpath_nodeset_new();
     ASSERT_NE(src, nullptr);

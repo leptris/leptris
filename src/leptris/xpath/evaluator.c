@@ -861,23 +861,23 @@ void xpath_nodeset_append_tail(XPathNodeSet* nodeset, void* node) {
                 if (nodeset->count)
                     memcpy(ni, nodeset->nodes,
                            nodeset->count * sizeof(void*));
-                for (size_t i = 0; i < nodeset->count; i++) {
-                    void* m = ni[i];
-                    if (!m || XPATH_NODE_TYPE(m) != LEPTRIS_NODE_TEXT)
-                        continue;
-                    XPathTextNode* tn = (XPathTextNode*)m;
-                    if (tn->refs == 0) {
-                        const char* c = tn->content;
-                        XPathTextNode* c2 = xpath_synth_text(
-                            c ? c : "", c ? strlen(c) : 0);
-                        if (c2) ni[i] = c2;
-                    } else {
-                        tn->refs++;   /* the new block's claim */
-                    }
-                }
                 XPathNodeSetShare* nsh =
                     (XPathNodeSetShare*)LEPTRIS_ALLOC(XPathNodeSetShare);
                 if (nsh) {
+                    for (size_t i = 0; i < nodeset->count; i++) {
+                        void* m = ni[i];
+                        if (!m || XPATH_NODE_TYPE(m) != LEPTRIS_NODE_TEXT)
+                            continue;
+                        XPathTextNode* tn = (XPathTextNode*)m;
+                        if (tn->refs == 0) {
+                            const char* c = tn->content;
+                            XPathTextNode* c2 = xpath_synth_text(
+                                c ? c : "", c ? strlen(c) : 0);
+                            if (c2) ni[i] = c2;
+                        } else {
+                            tn->refs++;   /* the new block's claim */
+                        }
+                    }
                     nsh->refs = 1;
                     nsh->used = (uint32_t)(nodeset->count + 1);
                     nsh->capacity = newcap;
@@ -1216,11 +1216,6 @@ struct leptris_xpath_result* xpath_result_publish(
     if (!result || result->type != XPATH_RESULT_NODESET) return result;
     XPathNodeSet* ns = result->value.nodeset_value;
     if (!ns || result->owned_nodes) return result;
-    /* #2475: publishing clears the nodeset's ownership flags and lists
-     * the owned members on the result — detach from a shared
-     * copy-on-write array first so the other holders keep their own
-     * claim and the member refcounts stay balanced. */
-    if (ns->share && !xpath_nodeset_unshare(ns)) return result;
     if (!(ns->owns_attributes || ns->owns_namespaces ||
           ns->owns_synthetic_text))
         return result;
@@ -1240,6 +1235,11 @@ struct leptris_xpath_result* xpath_result_publish(
         }
     }
     if (!carries_document_node) return result;
+    /* #2475: publishing clears the nodeset's ownership flags and lists
+     * the owned members on the result — detach from a shared
+     * copy-on-write array first so the other holders keep their own
+     * claim and the member refcounts stay balanced. */
+    if (ns->share && !xpath_nodeset_unshare(ns)) return result;
     if (owned == 0) {
         /* A predicate kept the flag and dropped every owned member:
          * nothing to list, and the release must still read nothing. */
