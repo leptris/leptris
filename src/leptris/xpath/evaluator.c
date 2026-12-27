@@ -702,6 +702,15 @@ void xpath_nodeset_dispose_node(void* node) {
     if (ty != LEPTRIS_NODE_ATTRIBUTE && ty != LEPTRIS_NODE_NAMESPACE &&
         ty != LEPTRIS_NODE_TEXT)
         return;
+    /* #2460: a refcounted synthetic text node with other holders
+     * stays live — xpath_nodeset_deep_copy shares such nodes instead
+     * of cloning them, so the disposing holder drops one reference
+     * instead of parking the node out from under the others. refs
+     * reaching 0 parks exactly as before. */
+    if (ty == LEPTRIS_NODE_TEXT) {
+        XPathTextNode* tn = (XPathTextNode*)node;
+        if (tn->refs > 0 && --tn->refs > 0) return;
+    }
     if (!g_xpath_tls.park_ring) {
         g_xpath_tls.park_ring =
             LEPTRIS_ALLOC_N(ParkedSynth, SYNTH_PARK_CAP);
