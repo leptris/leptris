@@ -74,6 +74,44 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
  * guarantee well-formed nodeset. See evaluator.c for the contract. */
 void xpath_nodeset_add_fast(struct xpath_nodeset* nodeset, void* node);
 
+/* #2486: cached-TLS free-list entry points (evaluator.c). Callers
+ * with an XPathContext pass ctx->tls — the block address was resolved
+ * once at context init, so alloc/free skip the per-access
+ * tlv_get_addr thunk. Bare (context-less) callers keep the
+ * xpath_nodeset_new/free, xpath_result_new/free exports. */
+XPathNodeSet* xpath_nodeset_new_with_capacity_tls(XPathTlsBlock* tls,
+                                                  size_t capacity);
+void xpath_nodeset_free_tls(XPathTlsBlock* tls, XPathNodeSet* nodeset);
+void xpath_nodeset_dispose_node_tls(XPathTlsBlock* tls, void* node);
+struct leptris_xpath_result* xpath_result_new_tls(XPathTlsBlock* tls,
+                                                  XPathResultType type);
+void xpath_result_free_tls(XPathTlsBlock* tls,
+                           struct leptris_xpath_result* result);
+
+static inline XPathTlsBlock* xpath_ctx_tls(XPathContext* ctx) {
+    return (ctx && ctx->tls) ? ctx->tls : xpath_tls_block();
+}
+static inline XPathNodeSet* xpath_nodeset_new_ctx(XPathContext* ctx) {
+    return xpath_nodeset_new_with_capacity_tls(xpath_ctx_tls(ctx),
+                                               XPATH_NODESET_INLINE_CAPACITY);
+}
+static inline void xpath_nodeset_free_ctx(XPathContext* ctx,
+                                          XPathNodeSet* ns) {
+    xpath_nodeset_free_tls(xpath_ctx_tls(ctx), ns);
+}
+static inline void xpath_nodeset_dispose_node_ctx(XPathContext* ctx,
+                                                  void* node) {
+    xpath_nodeset_dispose_node_tls(xpath_ctx_tls(ctx), node);
+}
+static inline struct leptris_xpath_result* xpath_result_new_ctx(
+        XPathContext* ctx, XPathResultType type) {
+    return xpath_result_new_tls(xpath_ctx_tls(ctx), type);
+}
+static inline void xpath_result_free_ctx(XPathContext* ctx,
+                                         struct leptris_xpath_result* r) {
+    xpath_result_free_tls(xpath_ctx_tls(ctx), r);
+}
+
 /* From evaluator_axes.c */
 XPathNodeSet* apply_axis(XPathContext* ctx, LeptrisNode* node,
                          XPathAxisType axis_id, XPathASTNode* test);

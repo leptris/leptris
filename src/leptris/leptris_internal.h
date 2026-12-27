@@ -631,9 +631,22 @@ void leptris_root_doc_drain_thread_caches(void);
  * XPath Node Type System
  * ============================================================================ */
 
+/* #2486: LeptrisAttributeNode.borrow_flags bits — the string points
+ * into the source document (parse-built views are NUL-terminated,
+ * document-lifetime; inline values live in the attr's own slot) rather
+ * than a private heap copy. Borrowed strings are READ-ONLY and must
+ * NOT outlive the document: synth_node_destroy skips freeing them, and
+ * xpath_result_publish materializes owned copies before a result
+ * leaves the engine. Zero = every string is heap-owned — the original
+ * behavior, and what every clone/deep-copy site (memset-zeroed) gets. */
+#define LEPTRIS_ATTR_STR_BORROWED_NAME  0x01u
+#define LEPTRIS_ATTR_STR_BORROWED_VALUE 0x02u
+#define LEPTRIS_ATTR_STR_BORROWED_NS    0x04u
+
 /* Attribute node structure - dedicated type for attribute nodes in XPath */
 typedef struct leptris_attribute_node {
     uint8_t node_type;    /* Always LEPTRIS_NODE_ATTRIBUTE */
+    uint8_t borrow_flags; /* #2486: document-borrowed string bits */
     char* name;                  /* Attribute name */
     char* value;                 /* Attribute value */
     char* namespace_uri;         /* Namespace URI (can be NULL) */
@@ -940,6 +953,25 @@ struct leptris_xpath_result {
     size_t owned_count;
 };
 
+/* Thread-local XPath free-list block (evaluator.c). All per-thread
+ * caches live in ONE object so a cached pointer (XPathContext.tls)
+ * reaches every field with a plain load — no tlv_get_addr thunk per
+ * alloc/free call (#2486: the thunks were 14% of the predicate
+ * scorecard row). */
+typedef struct xpath_tls_block {
+    XPathNodeSet* nodeset_head;
+    size_t nodeset_count;
+    struct leptris_xpath_result* result_head;
+    size_t result_count;
+    void* park_ring;             /* ParkedSynth[cap] ring, lazy */
+    size_t park_head;
+    size_t park_count;
+} XPathTlsBlock;
+
+/* This thread's XPath TLS block (evaluator.c). Resolve once per
+ * context / cold entry; hot loops thread the pointer through. */
+XPathTlsBlock* xpath_tls_block(void);
+
 /* Namespace mapping for XPath context (v0.8.0) */
 typedef struct xpath_namespace_mapping {
     char* prefix;                /* Namespace prefix (NULL = default namespace) */
@@ -995,6 +1027,13 @@ typedef struct xpath_context {
     int to_boolean;              /* Only checking existence */
     int max_results;             /* Stop after N results (0 = unlimited) */
     int enable_early_exit;       /* Master switch for early termination */
+
+    /* #2486: this thread's free-list block, resolved once at context
+     * init — hot alloc/free paths read through this pointer instead
+     * of a tlv_get_addr thunk per access. A context lives on the
+     * thread that initialized it (the engine's threading contract);
+     * a context carried across threads must be re-initialized. */
+    XPathTlsBlock* tls;
 
     /* TODO 148 Phase 5: per-call user_data for custom XPath fns.
      * Set by the dispatch (evaluate_function_call_impl) before

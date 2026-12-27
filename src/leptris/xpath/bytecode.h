@@ -187,6 +187,16 @@ typedef enum {
      * child's text as a number, and applying OP against RHS. Inline
      * two-pointer filter; no AST re-evaluation. */
     XPATH_BC_PRED_CHILD_NUM_CMP,
+    /* Fused attribute-axis numeric comparison (#2486). Operands: u8
+     * operator (XPathOperatorType), u16 attr name idx, double literal
+     * RHS. Filters the input nodeset by looking up each element's
+     * attribute (hash-pre-filtered), parsing its value as a number
+     * and applying OP against RHS — no synthetic attribute node, no
+     * result wrapper, no AST re-evaluation. Semantics match the
+     * generic nodeset-vs-number comparison: an element without the
+     * attribute (or a non-element) does not match; entity-bearing
+     * values decode first. */
+    XPATH_BC_PRED_ATTR_NUM_CMP,
 
     XPATH_BC_BINARY_OP,        /* u8 operand: XPathOperatorType */
     XPATH_BC_FUNC_CALL,        /* u16 operand: const-pool index (FUNC AST) */
