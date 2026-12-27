@@ -415,6 +415,10 @@ leptris_add_test(test_result_release_order xpath/test_result_release_order.cpp)
 leptris_add_test(test_xpath_string_cache xpath/test_xpath_string_cache.cpp)
 target_include_directories(test_xpath_string_cache PRIVATE
     ${PROJECT_SOURCE_DIR}/src/leptris/xpath)
+# #2475: XPathNodeSet copy-on-write — a deep copy shares the item
+# array (O(1)) and materializes a private one on the first mutating
+# add; shared synthetic members park only when the last holder goes.
+leptris_add_test(test_nodeset_cow xpath/test_nodeset_cow.cpp)
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 if(LEPTRIS_ENABLE_DUCET)
     target_compile_definitions(test_xslt PRIVATE LEPTRIS_HAS_DUCET=1)

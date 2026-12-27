@@ -269,6 +269,13 @@ target_compile_definitions(bench_xslt_cache_pressure PRIVATE
 # #2476: string-API XPath eval vs AST-cache pressure — a >16-expression
 # working set must not thrash the expression cache (9.4x cliff at 40).
 leptris_add_benchmark(bench_xpath_string_cache_pressure xpath/bench_xpath_string_cache_pressure.c utils.c)
+# #2475: xsl:iterate param threading — the carried sequence must ride
+# copy-on-write (shared item array, materialized on the first mutating
+# add) and the scratch varset must survive a non-shadowing push/pop.
+# Gates the scaling (2N/N < 3x; the pre-fix quadratic was ~4x) and the
+# overhead over the iteration body (<= 4x; the pre-fix engine measured
+# ~40x on the serialbench large row).
+leptris_add_benchmark(bench_xslt_iterate_scaling xslt/bench_xslt_iterate_scaling.c)
 # bench_node_creation.c uses the deprecated _fast node-create variants that
 # TODO 18 collapsed into a single entry point; rewrite before re-enabling.
 

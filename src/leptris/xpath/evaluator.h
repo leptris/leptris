@@ -137,6 +137,42 @@ void* xpath_nodeset_get(XPathNodeSet* nodeset, size_t index);
  */
 void xpath_nodeset_add(XPathNodeSet* nodeset, void* node);
 
+/**
+ * Detach a nodeset from a shared (copy-on-write) item array.
+ * #2475: xpath_nodeset_deep_copy shares the heap item array in O(1);
+ * a mutating operation materializes a private array here first.
+ *
+ * @param nodeset Nodeset to unshare
+ * @return 1 when the set owns a private array (or was already
+ *         private), 0 on allocation failure
+ */
+int xpath_nodeset_unshare(XPathNodeSet* nodeset);
+
+/**
+ * Ensure room for at least `need` members (bulk sequence append).
+ * Detaches from a shared array first if needed.
+ *
+ * @param nodeset Nodeset to grow
+ * @param need Minimum capacity required
+ * @return 1 on success, 0 on allocation failure / size guard
+ */
+int xpath_nodeset_reserve(XPathNodeSet* nodeset, size_t need);
+
+/**
+ * Append a member to an append-only sequence under construction
+ * (#2475). When the set is a copy-on-write tail whose shared block
+ * owns synthetic text and has not yet claimed the slot (count ==
+ * block used), the pointer is written in place — amortized O(1) over a
+ * growing sequence (a capacity doubling copies the prefix once).
+ * Otherwise it falls back to xpath_nodeset_add (unshare + append).
+ * The caller must keep ownership flags consistent (owns_synthetic_text
+ * already set on the set/block for an owned synthetic member).
+ *
+ * @param nodeset Sequence nodeset to append to
+ * @param node Typed node pointer to append
+ */
+void xpath_nodeset_append_tail(XPathNodeSet* nodeset, void* node);
+
 /* ============================================================================
  * Result Management
  * ============================================================================ */

@@ -1652,7 +1652,10 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
                  * empty (rn/ln NULL), and gating the transfer on
                  * `ln && rn` left the result sharing an owned node
                  * the owning operand still freed at cleanup — the
-                 * pushed result handed out disposed memory. */
+                 * pushed result handed out disposed memory.
+                 * #2475: detach shared COW arrays before the flags move. */
+                if (ln && ln->share) xpath_nodeset_unshare(ln);
+                if (rn && rn->share) xpath_nodeset_unshare(rn);
                 result->value.nodeset_value->owns_attributes =
                     (ln ? ln->owns_attributes : 0) ||
                     (rn ? rn->owns_attributes : 0);
@@ -2709,6 +2712,9 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                                          ? bc->constants[idx].v.string : NULL;
                 XPathNodeSet* input = vm_detach_input_nodeset(&vm);
                 if (!input) { vm.error = 1; break; }
+                /* #2475: the filter below writes the item array in
+                 * place — detach from a shared COW array first. */
+                if (input->share) xpath_nodeset_unshare(input);
 
                 /* TODO 159 Phase E: hoist strlen + hash out of the
                  * inner attribute-walk loop. Previous code called
@@ -2761,6 +2767,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                                          ? bc->constants[idx].v.string : NULL;
                 XPathNodeSet* input = vm_detach_input_nodeset(&vm);
                 if (!input) { vm.error = 1; break; }
+                /* #2475: in-place filter — detach a shared array. */
+                if (input->share) xpath_nodeset_unshare(input);
 
                 size_t name_len = attr_name ? strlen(attr_name) : 0;
                 uint16_t name_hash = attr_name ? attr_hash15(attr_name, name_len) : 0;
@@ -2809,6 +2817,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                                         ? bc->constants[value_idx].v.string : NULL;
                 XPathNodeSet* input = vm_detach_input_nodeset(&vm);
                 if (!input) { vm.error = 1; break; }
+                /* #2475: in-place filter — detach a shared array. */
+                if (input->share) xpath_nodeset_unshare(input);
 
                 /* TODO 159 Phase E: hoist strlen's out of the inner
                  * loop. Previous code called strlen(attr_name) and
@@ -2857,6 +2867,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 uint8_t pos = read_u8(&pc);
                 XPathNodeSet* input = vm_detach_input_nodeset(&vm);
                 if (!input) { vm.error = 1; break; }
+                /* #2475: in-place truncation — detach a shared array. */
+                if (input->share) xpath_nodeset_unshare(input);
 
                 /* Keep only the pos-th element (1-based). */
                 if (pos == 0 || (size_t)pos > input->count) {
@@ -2889,6 +2901,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                     vm.error = 1;
                     break;
                 }
+                /* #2475: in-place filter — detach a shared array. */
+                if (input->share) xpath_nodeset_unshare(input);
 
                 /* Pre-compute the target hash so we can compare 2 bytes
                  * before strcmp on every child. */
