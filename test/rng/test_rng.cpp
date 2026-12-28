@@ -391,6 +391,9 @@ static void check_bookmarks(const char* schema, const char* prefix,
         {"<bookmark/>", id_required ? "missing-required-attr" : nullptr, "bookmark"},
         {"<bookmark id='i' extra='x'/>", "attr-not-allowed", "bookmark"},
         {"<bookmark id='i'>text</bookmark>", "char-content-invalid", "bookmark"},
+        {"<bookmark id='i'><![CDATA[text]]></bookmark>",
+         "char-content-invalid", "bookmark"},
+        {"<bookmark id='i'><![CDATA[ \t\n]]></bookmark>", nullptr, nullptr},
         {"<bookmark id='i'><bad/></bookmark>", "not-allowed-anywhere", "bad"},
     };
     for (const auto& c : cases) {
@@ -420,6 +423,51 @@ TEST(Rng2345, RequiredIdBeforeEmpty) {
         "<empty/></element></start>"
         "<define name='RequiredId'><attribute name='id'/></define>"),
         "", "");
+}
+
+TEST(Rng2345, ExplicitGroupAroundRequiredIdAndEmpty) {
+    check_bookmarks(SCHEMA(
+        "<start><element name='bookmark'><group><ref name='RequiredId'/>"
+        "<empty/></group></element></start>"
+        "<define name='RequiredId'><attribute name='id'/></define>"),
+        "", "");
+}
+
+TEST(Rng2345, ReferencedGroupAroundRequiredIdAndEmpty) {
+    check_bookmarks(SCHEMA(
+        "<start><element name='bookmark'><ref name='Body'/></element></start>"
+        "<define name='Body'><group><ref name='RequiredId'/><empty/></group></define>"
+        "<define name='RequiredId'><attribute name='id'/></define>"),
+        "", "");
+}
+
+TEST(Rng2345, OneOrMoreWildcardAttributesBeforeEmpty) {
+    const char schema[] = SCHEMA(
+        "<start><element name='bookmark'><ref name='Attrs'/><empty/></element></start>"
+        "<define name='Attrs'><oneOrMore><attribute><anyName/></attribute>"
+        "</oneOrMore></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, sizeof(schema) - 1, nullptr);
+    ASSERT_NE(rng, nullptr);
+    struct { const char* xml; bool valid; } cases[] = {
+        {"<bookmark/>", false},
+        {"<bookmark id='i'/>", true},
+        {"<bookmark title='t' href='h'/>", true},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.xml);
+        LeptrisDocument doc = leptris_parse_string(c.xml, strlen(c.xml), nullptr);
+        ASSERT_NE(doc, nullptr);
+        EXPECT_EQ(leptris_rng_validate(rng, doc), c.valid ? 1 : 0);
+        const LeptrisRngErrorRecord* report = nullptr;
+        size_t n = leptris_rng_error_report(rng, &report);
+        EXPECT_EQ(n, c.valid ? 0u : 1u);
+        if (!c.valid && n) {
+            EXPECT_STREQ(report[0].kind, "missing-required-attr");
+            EXPECT_STREQ(report[0].offender, "bookmark");
+        }
+        leptris_document_free(doc);
+    }
+    leptris_rng_free(rng);
 }
 
 TEST(Rng2345, ReferencedIdOrEmptyBeforeEmpty) {
@@ -1172,6 +1220,23 @@ TEST(Rng2345, OptionalSequenceKeepsAttributeChoiceExclusive) {
     EXPECT_EQ(validates(schema, "<bookmark/>"), 1);
     EXPECT_EQ(validates(schema, "<bookmark id='i'><title/></bookmark>"), 1);
     EXPECT_EQ(validates(schema, "<bookmark id='i' href='h'><title/></bookmark>"), 0);
+}
+
+TEST(Rng2345, WildcardMinimumFollowsReferencesAndOptionality) {
+    const char* required =
+        "<start><element name='bookmark'><oneOrMore><ref name='Attr'/>"
+        "</oneOrMore><empty/></element></start>"
+        "<define name='Attr'><attribute><anyName/></attribute></define>";
+    EXPECT_EQ(validates(required, "<bookmark/>"), 0);
+    EXPECT_EQ(validates(required, "<bookmark id='i'/>"), 1);
+
+    const char* optional =
+        "<start><element name='bookmark'><optional><ref name='Attrs'/>"
+        "</optional><empty/></element></start>"
+        "<define name='Attrs'><oneOrMore><attribute><anyName/></attribute>"
+        "</oneOrMore></define>";
+    EXPECT_EQ(validates(optional, "<bookmark/>"), 1);
+    EXPECT_EQ(validates(optional, "<bookmark id='i'/>"), 1);
 }
 
 TEST(RngValidate, AcceptsAMatchingDocument) {

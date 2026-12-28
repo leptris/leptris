@@ -194,10 +194,15 @@ static size_t elem_children(LeptrisElement e, LeptrisNodeRef* out,
 static int all_text_ws(LeptrisElement e) {
     for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)e); c;
          c = leptris_node_next_sibling(c)) {
-        if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_TEXT) {
-            const char* t =
-                leptris_text_node_get_content(c);
-            if (!ws_only(t ? t : "")) return 0;
+        switch (leptris_node_get_type(c)) {
+            case LEPTRIS_NODE_TYPE_TEXT:
+                if (!ws_only(leptris_text_node_get_content(c))) return 0;
+                break;
+            case LEPTRIS_NODE_TYPE_CDATA:
+                if (!ws_only(leptris_cdata_node_get_content(c))) return 0;
+                break;
+            default:
+                break;
         }
     }
     return 1;
@@ -328,11 +333,23 @@ static int optional_attrs_present(RngVal* v, RngPattern* body,
     return 0;
 }
 
-static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e);
+typedef enum {
+    ATTR_REQUIRED, ATTR_OPTIONAL, ATTR_ONE_OR_MORE
+} AttrRequirement;
 
-static int check_required_list(RngVal* v, RngPattern* head, LeptrisElement e) {
+/* Bare anyName permits arbitrary attributes in legacy schemas. An
+ * enclosing oneOrMore gives the wildcard a minimum count of one. */
+static int attr_required(RngPattern* attr, AttrRequirement req) {
+    return attr->any_name ? req == ATTR_ONE_OR_MORE : req != ATTR_OPTIONAL;
+}
+
+static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
+                               AttrRequirement req);
+
+static int check_required_list(RngVal* v, RngPattern* head, LeptrisElement e,
+                               AttrRequirement req) {
     for (RngPattern* c = head; c; c = c->next)
-        if (!check_required_node(v, c, e)) return 0;
+        if (!check_required_node(v, c, e, req)) return 0;
     return 1;
 }
 
@@ -352,24 +369,32 @@ static int branch_covers_attrs(RngVal* v, RngPattern* choice,
     return 1;
 }
 
+static int attr_present(RngPattern* attr, LeptrisElement e) {
+    if (attr->any_name) return leptris_element_get_first_attribute(e) != NULL;
+    return leptris_element_attribute(e, attr->name) != NULL;
+}
+
 /* Choice alternatives are speculative. Leave reporting to diagnose_attrs
  * so a failed alternative cannot poison a successful one. */
-static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e) {
+static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
+                               AttrRequirement req) {
     switch (c->kind) {
         case RNG_ATTRIBUTE:
-            return c->any_name || leptris_element_attribute(e, c->name) != NULL;
+            return !attr_required(c, req) || attr_present(c, e);
+        case RNG_ONE_OR_MORE:
+            return check_required_list(v, c->first_child, e, ATTR_ONE_OR_MORE);
         case RNG_OPTIONAL:
             if (!optional_attrs_present(v, c->first_child, e)) return 1;
             /* fall through */
-        case RNG_GROUP: case RNG_INTERLEAVE: case RNG_ONE_OR_MORE:
-            return check_required_list(v, c->first_child, e);
+        case RNG_GROUP: case RNG_INTERLEAVE:
+            return check_required_list(v, c->first_child, e, req);
         case RNG_REF: {
             RngDefine* d = find_define(v->g, c->name);
-            return !d || check_required_list(v, d->body, e);
+            return !d || check_required_list(v, d->body, e, req);
         }
         case RNG_CHOICE:
             for (RngPattern* alt = c->first_child; alt; alt = alt->next) {
-                if (check_required_node(v, alt, e) &&
+                if (check_required_node(v, alt, e, req) &&
                     branch_covers_attrs(v, c, alt, e)) return 1;
             }
             return 0;
@@ -384,7 +409,7 @@ static int match_attrs(RngVal* v, RngPattern* content, LeptrisElement e) {
         if (!list_consumes_attr(v, content->first_child, e, attr_cname(a)))
             return 0;
     }
-    return check_required_list(v, content->first_child, e);
+    return check_required_list(v, content->first_child, e, ATTR_REQUIRED);
 }
 
 /* --- sequence matching ------------------------------------------- */
@@ -872,6 +897,31 @@ static int content_allows_text(RngGrammar* g, RngPattern* content,
 
 static int attributes_only(RngGrammar* g, RngPattern* head, int depth);
 
+/* Once match_attrs succeeds, these patterns consume no child content.
+ * Explicit groups and the implicit groups in define bodies are equivalent. */
+static int node_attributes_only(RngGrammar* g, RngPattern* c, int depth) {
+    switch (c->kind) {
+        case RNG_ATTRIBUTE: case RNG_EMPTY:
+            return 1;
+        case RNG_REF: {
+            RngDefine* d = find_define(g, c->name);
+            return d && attributes_only(g, d->body, depth + 1);
+        }
+        case RNG_GROUP: case RNG_INTERLEAVE: case RNG_CHOICE:
+        case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
+            return attributes_only(g, c->first_child, depth + 1);
+        default:
+            return 0;
+    }
+}
+
+static int attributes_only(RngGrammar* g, RngPattern* head, int depth) {
+    if (!head || depth > 32) return 0;
+    for (RngPattern* c = head; c; c = c->next)
+        if (!node_attributes_only(g, c, depth)) return 0;
+    return 1;
+}
+
 /* Does the content model contain ELEMENT patterns anywhere? The
  * wrapper kinds must not answer this by themselves: an
  * <optional> around an ATTRIBUTE beside a <data> leaf is still a
@@ -945,13 +995,10 @@ static int has_element_patterns(RngVal* v, RngPattern* content) {
     int saw_leaf = 0;
     if (has_element_patterns_deep(v->g, content, 0, &saw_leaf))
         return 1;
-    /* No element patterns: the TEXT branch handles text leaves
-     * (data/value/text) and empty. But content with NO leaves at
-     * all — attribute-only defines, bare refs to them — belongs to
-     * the element branch, which walks attributes and the zero-child
-     * checks (#1709's attribute-choice-with-text shape rejected
-     * everything when routed to the text branch). */
-    return !saw_leaf;
+    /* A ref can hide the entire empty group. Use the same empty-content
+     * checks and diagnostics as for an inline group. Other refs without
+     * a visible text leaf still need match_seq's expansion (#1709). */
+    return !saw_leaf && !attributes_only(v->g, content, 0);
 }
 
 /* <list>: the element text tokenizes on whitespace; every token
@@ -1070,30 +1117,6 @@ static size_t fold_list(RngVal* v, RngPattern* p, LeptrisNodeRef* kids,
     return fold_list(v, p->next, kids, n, r);
 }
 
-/* These patterns consume no child content. An empty choice branch
- * makes the other branch optional. Check the entire define list. */
-static int attributes_only(RngGrammar* g, RngPattern* head, int depth) {
-    if (!head || depth > 32) return 0;
-    for (RngPattern* c = head; c; c = c->next) {
-        switch (c->kind) {
-            case RNG_ATTRIBUTE: case RNG_EMPTY:
-                break;
-            case RNG_REF: {
-                RngDefine* d = find_define(g, c->name);
-                if (!d || !attributes_only(g, d->body, depth + 1)) return 0;
-                break;
-            }
-            case RNG_GROUP: case RNG_INTERLEAVE: case RNG_CHOICE:
-            case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
-                if (!attributes_only(g, c->first_child, depth + 1)) return 0;
-                break;
-            default:
-                return 0;
-        }
-    }
-    return 1;
-}
-
 static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
     if (!names_match(p, e)) {
         /* #878/#1137: surface the name mismatch in the diagnose
@@ -1113,25 +1136,10 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
          * reject there too (#1153). */
         int saw_leaf = 0;
         for (RngPattern* c = p->first_child; c; c = c->next) {
-            if (c->kind == RNG_ATTRIBUTE) continue;
-            if (c->kind == RNG_CHOICE &&
-                attributes_only(v->g, c->first_child, 0))
-                continue;
-            if (c->kind == RNG_REF) {
-                RngDefine* d = find_define(v->g, c->name);
-                if (d && attributes_only(v->g, d->body, 0)) continue;
-            }
+            if (node_attributes_only(v->g, c, 0)) continue;
             saw_leaf = 1;
             if (c->kind == RNG_LIST) {
                 if (!list_ok(v, c, e)) return 0;
-                continue;
-            }
-            if (c->kind == RNG_EMPTY) {
-                if (!all_text_ws(e)) {
-                    diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "element \"%s\" must be empty", p->name, NULL);
-                    return 0;
-                }
                 continue;
             }
             if (!match_text_content(v, c, e) && !text_leaf_ok(v, c, e)) {
@@ -1630,7 +1638,7 @@ static RngPattern* find_element_pattern(RngVal* v, RngPattern* p,
 
 static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
                                  RngPattern** out, int* optional,
-                                 int n, int cap, int opt,
+                                 int n, int cap, AttrRequirement req,
                                  RngPattern** seen, int* nseen);
 
 /* Element patterns named `x` inside `p`, NOT following refs (every
@@ -1659,7 +1667,7 @@ static int attrs_named_in(RngVal* v, RngPattern* el, LeptrisElement e) {
     RngPattern* seen[128];
     int nseen = 0;
     int nc = collect_attr_patterns(v, el->first_child, e, cands, cand_opt,
-                                   0, 64, 0, seen, &nseen);
+                                   0, 64, ATTR_REQUIRED, seen, &nseen);
     for (struct leptris_attribute* a =
              leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
@@ -1722,7 +1730,7 @@ static void diagnose_child(RngVal* v, RngPattern* content,
  * seen-set. */
 static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
                                  RngPattern** out, int* optional,
-                                 int n, int cap, int opt,
+                                 int n, int cap, AttrRequirement req,
                                  RngPattern** seen, int* nseen) {
     for (RngPattern* c = head; c && n < cap; c = c->next) {
         int visited = 0;
@@ -1732,7 +1740,7 @@ static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
         if (*nseen < 128) seen[(*nseen)++] = c;
         if (c->kind == RNG_ATTRIBUTE) {
             out[n] = c;
-            optional[n] = opt;
+            optional[n] = !attr_required(c, req);
             n++;
         } else if (c->kind == RNG_OPTIONAL ||
                    c->kind == RNG_ZERO_OR_MORE ||
@@ -1740,17 +1748,20 @@ static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
                    c->kind == RNG_ONE_OR_MORE ||
                    c->kind == RNG_INTERLEAVE ||
                    c->kind == RNG_CHOICE) {
-            int child_opt = opt || c->kind == RNG_ZERO_OR_MORE ||
-                            c->kind == RNG_CHOICE ||
-                            (c->kind == RNG_OPTIONAL &&
-                             !optional_attrs_present(v, c->first_child, e));
+            AttrRequirement child_req = req;
+            if (c->kind == RNG_ZERO_OR_MORE || c->kind == RNG_CHOICE ||
+                (c->kind == RNG_OPTIONAL &&
+                 !optional_attrs_present(v, c->first_child, e)))
+                child_req = ATTR_OPTIONAL;
+            else if (c->kind == RNG_ONE_OR_MORE && req != ATTR_OPTIONAL)
+                child_req = ATTR_ONE_OR_MORE;
             n = collect_attr_patterns(v, c->first_child, e, out,
-                                      optional, n, cap, child_opt, seen, nseen);
+                                      optional, n, cap, child_req, seen, nseen);
         } else if (c->kind == RNG_REF) {
             RngDefine* d = find_define(v->g, c->name);
             if (d && d->body)
                 n = collect_attr_patterns(v, d->body, e, out, optional,
-                                          n, cap, opt, seen, nseen);
+                                          n, cap, req, seen, nseen);
         }
     }
     return n;
@@ -1901,7 +1912,7 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
     RngPattern* seen[128];
     int nseen = 0;
     int n_attr_patterns = collect_attr_patterns(
-        v, p->first_child, e, cands, cand_opt, 0, 64, 0, seen, &nseen);
+        v, p->first_child, e, cands, cand_opt, 0, 64, ATTR_REQUIRED, seen, &nseen);
     /* Extra attributes. */
     for (struct leptris_attribute* a = leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
@@ -1971,9 +1982,14 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
         int nm = 0;
         for (int i = 0; i < n_attr_patterns && nm < 24; i++) {
             RngPattern* c = cands[i];
-            if (!c->name || cand_opt[i]) continue;
-            if (!leptris_element_attribute(e, c->name))
-                missing[nm++] = c->name;
+            if (cand_opt[i] || attr_present(c, e)) continue;
+            if (c->any_name) {
+                diag(v, LEPTRIS_DIAG_MISSING_REQUIRED_ATTR, e,
+                     "element \"%s\" requires at least one attribute",
+                     leptris_element_name(e));
+                continue;
+            }
+            missing[nm++] = c->name;
         }
         if (nm == 1) {
             diag(v, LEPTRIS_DIAG_MISSING_REQUIRED_ATTR,  e,
@@ -1990,22 +2006,22 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
     /* Individually allowed attributes can still span incompatible
      * branches. Prefer the specific messages above when available. */
     if (n_attr_patterns && v->r->diag_count == before &&
-        !check_required_list(v, p->first_child, e))
+        !check_required_list(v, p->first_child, e, ATTR_REQUIRED))
         diag(v, LEPTRIS_DIAG_ATTR_NOT_ALLOWED, e,
              "attribute combination matches no branch of the attribute choice");
 }
 
 /* Text/data/value/list diagnosis with Jing wording. */
 static void diagnose_text(RngVal* v, RngPattern* p, LeptrisElement e) {
+    if (attributes_only(v->g, p->first_child, 0)) {
+        diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
+             "element \"%s\" must be empty", leptris_element_name(e));
+        return;
+    }
     const char* t = leptris_element_text(e);
     t = t ? t : "";
     for (RngPattern* c = p->first_child; c; c = c->next) {
         if (c->kind == RNG_ATTRIBUTE) continue;
-        if (c->kind == RNG_EMPTY) {
-            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
-                 "element \"%s\" must be empty", leptris_element_name(e));
-            return;
-        }
         if (c->kind == RNG_LIST) {
             /* Tokenize; the first offending token reports. */
             char buf[512];
