@@ -49,10 +49,22 @@ fi
 # The leptris rows only. Competitor binaries (bench_*_libxml2, pugixml
 # sides) instrument nothing in OUR library — running them would pad the
 # training time for zero profile signal.
+#
+# bench_mutate_ops (#2464): bench_modify_leptris runs each mutation op
+# ONCE over 1000 nodes, so on its own it leaves remove/set/remove-attr
+# at 1000-call counts beside the parse rows' tens of millions. The USE
+# build then de-inlines them (gcc-14 Linux A/B: remove_child 524→288
+# bytes, set_attribute 4680→3324, remove_attribute 1160→540) and the
+# release proof read the modify row +5.8%/+6.8% on two training cycles
+# (run 51877092361 attempt 1; the rerun on another host read -0.2%).
+# The volume row gives those ops the counts the rest of the battery
+# carries (remove_child returns to 512 bytes, set_text 144→336), and it
+# is a CPU-time mutation row for pgo_gate.py — which the 1000-iteration
+# wall loops never were.
 bins="bench_dom_leptris bench_xpath_leptris bench_xpath_axes_leptris \
 bench_xpath_functions_leptris bench_sax_leptris bench_serialize \
-bench_modify_leptris benchmark_parse dom_benchmark_v2 bench_parse_ab \
-bench_append_attr_pugixml bench_pipeline_shapes"
+bench_modify_leptris bench_mutate_ops benchmark_parse dom_benchmark_v2 \
+bench_parse_ab bench_append_attr_pugixml bench_pipeline_shapes"
 
 if [ "$mode" = "train" ] && [ "$toolchain" = "clang" ]; then
   # CMake hardcodes -fprofile-instr-generate=<dir>/default.profraw at

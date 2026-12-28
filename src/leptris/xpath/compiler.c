@@ -429,7 +429,13 @@ static int try_compile_specialized_axis(CompilerState* st, XPathASTNode* step);
  *   - [child::n OP num]  → PRED_KIND_CHILD_NUM_CMP (TODO 159)
  *       Predicate compares a child element's text content (parsed
  *       as a number) against a numeric literal. OP ∈ {EQ, NEQ,
- *       LT, LTE, GT, GTE}. */
+ *       LT, LTE, GT, GTE}.
+ *   - [@attr OP num]     → PRED_KIND_ATTR_NUM_CMP (#2486)
+ *       Predicate compares an attribute's value (parsed as a
+ *       number) against a numeric literal. OP ∈ {LT, LTE, GT,
+ *       GTE} — equality stays generic (its nodeset arm compares
+ *       STRINGS, not numbers). Replaces the synthetic attribute
+ *       node + result wrapper the generic evaluator built per node. */
 typedef enum {
     PRED_KIND_NONE,
     PRED_KIND_ATTR_EXISTS,
@@ -437,7 +443,8 @@ typedef enum {
     PRED_KIND_ATTR_EQ_STRING,
     PRED_KIND_ATTR_EQ_VAR,
     PRED_KIND_POSITION,
-    PRED_KIND_CHILD_NUM_CMP
+    PRED_KIND_CHILD_NUM_CMP,
+    PRED_KIND_ATTR_NUM_CMP
 } PredKind;
 
 static const char* pred_attr_name(XPathASTNode* pred) {
@@ -577,6 +584,19 @@ static PredKind classify_predicate(XPathASTNode* pred,
             op == XPATH_OP_GREATER || op == XPATH_OP_GREATER_EQUAL) {
             XPathASTNode* lhs = pred->children[0];
             XPathASTNode* rhs = pred->children[1];
+            if (rhs && rhs->type == XPATH_AST_NUMBER &&
+                op != XPATH_OP_EQUAL && op != XPATH_OP_NOT_EQUAL) {
+                /* [@attr OP num] — fused attribute numeric compare
+                 * (#2486). Relational operators ONLY: the generic
+                 * nodeset-vs-number equality arm compares STRINGS
+                 * (string() of the literal), which a numeric compare
+                 * would not reproduce ("05" = 5). */
+                const char* attr = pred_attr_name(lhs);
+                if (attr) {
+                    *out_attr_name = attr;
+                    return PRED_KIND_ATTR_NUM_CMP;
+                }
+            }
             const char* child_name = pred_child_step_name(lhs);
             if (!child_name) child_name = pred_number_child_step_name(lhs);
             if (child_name && rhs && rhs->type == XPATH_AST_NUMBER) {
@@ -587,6 +607,25 @@ static PredKind classify_predicate(XPathASTNode* pred,
     }
 
     return PRED_KIND_NONE;
+}
+
+/* #2486: emit the fused attribute-numeric-comparison predicate into
+ * the code stream: u8 operator, u16 attr-name const index, f64 RHS. */
+static void emit_pred_attr_num_cmp(CompilerState* st,
+                                   XPathASTNode* pred_ast,
+                                   const char* attr) {
+    XPathOperatorType op = (XPathOperatorType)pred_ast->number_value;
+    double rhs = pred_ast->children[1]->number_value;
+    uint16_t name_idx = add_const_string(st, attr);
+    if (reserve_code(st, 12) == 0) {
+        st->bc->code[st->bc->code_len++] =
+            (unsigned char)XPATH_BC_PRED_ATTR_NUM_CMP;
+        st->bc->code[st->bc->code_len++] = (unsigned char)op;
+        st->bc->code[st->bc->code_len++] = (name_idx >> 8) & 0xFF;
+        st->bc->code[st->bc->code_len++] = name_idx & 0xFF;
+        memcpy(&st->bc->code[st->bc->code_len], &rhs, sizeof(double));
+        st->bc->code_len += sizeof(double);
+    }
 }
 
 /* Try to compile a STEP with its predicates specialized (TODO 128).
@@ -802,6 +841,9 @@ static int try_compile_specialized_axis(CompilerState* st, XPathASTNode* step) {
                 }
                 break;
             }
+            case PRED_KIND_ATTR_NUM_CMP:
+                emit_pred_attr_num_cmp(st, pred, a);
+                break;
             default:
                 return 0;  /* unreachable due to gating above */
         }
@@ -875,7 +917,8 @@ static void compile_step_sequence(CompilerState* st, XPathASTNode** children,
                         if (pk != PRED_KIND_ATTR_EXISTS &&
                             pk != PRED_KIND_ATTR_NOT_EXISTS &&
                             pk != PRED_KIND_ATTR_EQ_STRING &&
-                            pk != PRED_KIND_CHILD_NUM_CMP) {
+                            pk != PRED_KIND_CHILD_NUM_CMP &&
+                            pk != PRED_KIND_ATTR_NUM_CMP) {
                             preds_ok = 0;
                             break;
                         }
@@ -951,6 +994,8 @@ static void compile_step_sequence(CompilerState* st, XPathASTNode** children,
                                     memcpy(&st->bc->code[st->bc->code_len], &rhs, sizeof(double));
                                     st->bc->code_len += sizeof(double);
                                 }
+                            } else if (k == PRED_KIND_ATTR_NUM_CMP) {
+                                emit_pred_attr_num_cmp(st, pred_ast, a);
                             }
                         }
                         i++;  /* consume the child step too */
@@ -1165,7 +1210,8 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
                         if (pk != PRED_KIND_ATTR_EXISTS &&
                             pk != PRED_KIND_ATTR_NOT_EXISTS &&
                             pk != PRED_KIND_ATTR_EQ_STRING &&
-                            pk != PRED_KIND_CHILD_NUM_CMP) {
+                            pk != PRED_KIND_CHILD_NUM_CMP &&
+                            pk != PRED_KIND_ATTR_NUM_CMP) {
                             /* ATTR_EQ_VAR is accepted below ONLY in
                              * the single-pred named fused emission —
                              * anything else would fall through to the
@@ -1285,6 +1331,8 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
                                     memcpy(&st->bc->code[st->bc->code_len], &rhs, sizeof(double));
                                     st->bc->code_len += sizeof(double);
                                 }
+                            } else if (k == PRED_KIND_ATTR_NUM_CMP) {
+                                emit_pred_attr_num_cmp(st, pred_ast, a);
                             }
                             /* PRED_KIND_POSITION is excluded by preds_ok. */
                         }

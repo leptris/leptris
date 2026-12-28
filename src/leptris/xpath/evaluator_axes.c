@@ -94,8 +94,29 @@ static LEPTRIS_CACHELINE_ALIGNED void collect_descendants_or_self(
     }
 }
 
-/* Helper: Create attribute node from leptris_attribute */
-static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* attr,
+/* Helper: Create attribute node from leptris_attribute.
+ *
+ * #2486: the source attribute's views are NUL-terminated and
+ * document-lifetime (parse-built slices are NUL-terminated in place by
+ * the parser; mutation/expansion copies are owned and NUL-terminated),
+ * so the plain case BORROWS them instead of copying name + value per
+ * synthetic node. Entity-bearing values still decode into a private
+ * copy (the axis must return the decoded string — libxslt bug-59).
+ * Borrowed strings are read-only; xpath_result_publish materializes
+ * owned copies before a result leaves the engine. A document the EVAL
+ * owns (ctx->owned_docs) cannot be borrowed from — it dies at context
+ * cleanup, before XQuery publishes (xpath_attr_borrow_allowed). */
+static char* attr_view_copy(const char* data, size_t len) {
+    char* copy = LEPTRIS_ALLOC_N(char, len + 1);
+    if (copy) {
+        memcpy(copy, data, len);
+        copy[len] = '\0';
+    }
+    return copy;
+}
+
+static LeptrisAttributeNode* create_attribute_node(XPathContext* ctx,
+                                                   struct leptris_attribute* attr,
                                                    LeptrisElement owner) {
     if (!attr) return NULL;
 
@@ -107,44 +128,54 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
     memset(attr_node, 0, sizeof(*attr_node));
     attr_node->node_type = LEPTRIS_NODE_ATTRIBUTE;
 
-    /* Handle name - copy from the single-representation view */
-    if (!leptris_sv_is_empty(&attr->name_view)) {
-        size_t len = attr->name_view.length;
-        char* name_copy = LEPTRIS_ALLOC_N(char, len + 1);
-        if (name_copy) {
-            memcpy(name_copy, attr->name_view.data, len);
-            name_copy[len] = '\0';
-            attr_node->name = name_copy;
+    /* #2486: borrow only from a document that outlives the eval. */
+    int borrow = xpath_attr_borrow_allowed(ctx, owner);
+
+    /* Name — borrow the NUL-terminated view (owned copy otherwise). */
+    if (!leptris_sv_is_empty(&attr->name_view) &&
+        attr->name_view.data) {
+        if (borrow) {
+            attr_node->name = (char*)attr->name_view.data;
+            attr_node->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_NAME;
         } else {
-            attr_node->name = NULL;
+            attr_node->name = attr_view_copy(attr->name_view.data,
+                                             attr->name_view.length);
         }
     } else {
         attr_node->name = NULL;
     }
 
-    /* Handle value - copy from the single-representation view.
-     * Entity-bearing views decode first — the axis must return the
-     * same string the accessor returns (raw &#38; bytes
-     * double-escaped downstream, libxslt bug-59). */
+    /* Value — borrow the NUL-terminated view unless the raw text
+     * carries entities (those decode first: the axis must return the
+     * same string the accessor returns — raw &#38; bytes double-
+     * escaped downstream, libxslt bug-59) or the owner document is
+     * eval-owned (owned copy). */
     LeptrisStringView axv = leptris_attr_value_sv(attr);
     if (!leptris_sv_is_empty(&axv)) {
-        size_t len = axv.length;
-        char* value_copy = NULL;
         if (attr_has_entities(attr)) {
+            size_t len = axv.length;
+            char* value_copy = NULL;
             LeptrisMemoryPool* pool = leptris_element_get_pool(owner);
             if (pool) {
                 char* dec = leptris_decode_entities_view(&axv, pool);
                 if (dec) value_copy = leptris_strdup(dec);
             }
-        }
-        if (!value_copy) {
-            value_copy = LEPTRIS_ALLOC_N(char, len + 1);
-            if (value_copy) {
-                memcpy(value_copy, leptris_attr_value_sv(attr).data, len);
-                value_copy[len] = '\0';
+            if (!value_copy) {
+                value_copy = LEPTRIS_ALLOC_N(char, len + 1);
+                if (value_copy) {
+                    memcpy(value_copy, axv.data, len);
+                    value_copy[len] = '\0';
+                }
             }
+            attr_node->value = value_copy;
+        } else if (axv.data && borrow) {
+            attr_node->value = (char*)axv.data;   /* borrowed, read-only */
+            attr_node->borrow_flags |= LEPTRIS_ATTR_STR_BORROWED_VALUE;
+        } else if (axv.data) {
+            attr_node->value = attr_view_copy(axv.data, axv.length);
+        } else {
+            attr_node->value = NULL;
         }
-        attr_node->value = value_copy;
     } else {
         attr_node->value = NULL;
     }
@@ -163,7 +194,7 @@ static LeptrisAttributeNode* create_attribute_node(struct leptris_attribute* att
  * children — return an empty nodeset for non-element context. */
 static XPathNodeSet* axis_child(XPathContext* ctx, LeptrisNode* node,
                                XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     /* Document node: children = the document's root element (and,
@@ -200,7 +231,7 @@ static XPathNodeSet* axis_child(XPathContext* ctx, LeptrisNode* node,
 /* descendant:: axis */
 static XPathNodeSet* axis_descendant(XPathContext* ctx, LeptrisElement node,
                                     XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
     collect_descendants(ctx, node, result, test);
     return result;
@@ -210,7 +241,7 @@ static XPathNodeSet* axis_descendant(XPathContext* ctx, LeptrisElement node,
 static XPathNodeSet* axis_descendant_or_self(XPathContext* ctx,
                                             LeptrisElement node,
                                             XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
     collect_descendants_or_self(ctx, node, result, test);
     return result;
@@ -219,7 +250,7 @@ static XPathNodeSet* axis_descendant_or_self(XPathContext* ctx,
 /* parent:: axis */
 static XPathNodeSet* axis_parent(XPathContext* ctx, LeptrisElement node,
                                 XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     /* The input node may be any node type (text/comment nodes
@@ -240,7 +271,7 @@ static XPathNodeSet* axis_parent(XPathContext* ctx, LeptrisElement node,
 /* ancestor:: axis */
 static XPathNodeSet* axis_ancestor(XPathContext* ctx, LeptrisElement node,
                                   XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     LeptrisElement current = leptris_node_parent_inline(
@@ -259,7 +290,7 @@ static XPathNodeSet* axis_ancestor(XPathContext* ctx, LeptrisElement node,
 static XPathNodeSet* axis_ancestor_or_self(XPathContext* ctx,
                                           LeptrisElement node,
                                           XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     if (matches_node_test(ctx, (LeptrisNode*)node, test)) {
@@ -290,7 +321,7 @@ static XPathNodeSet* axis_ancestor_or_self(XPathContext* ctx,
 /* self:: axis */
 static XPathNodeSet* axis_self(XPathContext* ctx, LeptrisElement node,
                               XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     if (matches_node_test(ctx, (LeptrisNode*)node, test)) {
@@ -325,7 +356,7 @@ static LeptrisNodeRef top_level_chain_head(LeptrisNodeRef node) {
 static XPathNodeSet* axis_following_sibling(XPathContext* ctx,
                                            LeptrisElement node,
                                            XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     /* Any-kind links (text/comment contexts position correctly —
@@ -361,7 +392,7 @@ static XPathNodeSet* axis_following_sibling(XPathContext* ctx,
 static XPathNodeSet* axis_preceding_sibling(XPathContext* ctx,
                                            LeptrisElement node,
                                            XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     /* Any-kind parent + child links: the context may be a
@@ -401,7 +432,7 @@ static XPathNodeSet* axis_preceding_sibling(XPathContext* ctx,
 /* following:: axis - all nodes after context in document order */
 static XPathNodeSet* axis_following(XPathContext* ctx, LeptrisElement node,
                                    XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     /* Get following siblings and their descendants */
@@ -432,7 +463,7 @@ static XPathNodeSet* axis_following(XPathContext* ctx, LeptrisElement node,
         for (size_t i = 0; i < xpath_nodeset_count(parent_following); i++) {
             xpath_nodeset_add(result, xpath_nodeset_get(parent_following, i));
         }
-        xpath_nodeset_free(parent_following);
+        xpath_nodeset_free_ctx(ctx, parent_following);
     }
 
     return result;
@@ -441,7 +472,7 @@ static XPathNodeSet* axis_following(XPathContext* ctx, LeptrisElement node,
 /* preceding:: axis - all nodes before context in document order */
 static XPathNodeSet* axis_preceding(XPathContext* ctx, LeptrisElement node,
                                    XPathASTNode* test) {
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     /* Get preceding siblings and their descendants */
@@ -466,7 +497,7 @@ static XPathNodeSet* axis_preceding(XPathContext* ctx, LeptrisElement node,
         for (size_t i = 0; i < xpath_nodeset_count(parent_preceding); i++) {
             xpath_nodeset_add(result, xpath_nodeset_get(parent_preceding, i));
         }
-        xpath_nodeset_free(parent_preceding);
+        xpath_nodeset_free_ctx(ctx, parent_preceding);
     }
 
     return result;
@@ -484,7 +515,7 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
     DEBUG_LOG("        node=%p, name=%s", (void*)node, node ? leptris_element_get_name(node) : "(null)");
     DEBUG_LOG("        attr_count=%zu", node ? (size_t)leptris_element_attribute_count(node) : 0);
 
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) {
         DEBUG_LOG("        EARLY RETURN: result=%p, node=%p", (void*)result, (void*)node);
         return result;
@@ -573,7 +604,7 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
         if (matches) {
             /* Create proper attribute node */
             DEBUG_LOG("        [%zu] Creating attribute node...", i);
-            LeptrisAttributeNode* attr_node = create_attribute_node(attr, node);
+            LeptrisAttributeNode* attr_node = create_attribute_node(ctx, attr, node);
             DEBUG_LOG("        [%zu] attr_node=%p", i, (void*)attr_node);
             if (attr_node) {
                 DEBUG_LOG("        [%zu] attr_node->node_type=%d (should be 1)",
@@ -658,7 +689,7 @@ static void ns_axis_push(XPathNodeSet* result,
 static XPathNodeSet* axis_namespace(XPathContext* ctx, LeptrisElement node,
                                     XPathASTNode* test) {
     (void)ctx;
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result || !node) return result;
 
     char** seen_prefixes = NULL;
@@ -776,7 +807,7 @@ LEPTRIS_CACHELINE_ALIGNED XPathNodeSet* apply_axis(XPathContext* ctx,
                     axis_id == XPATH_AXIS_PRECEDING);
 
     if (element_only && node && node->type != LEPTRIS_NODE_TYPE_ELEMENT) {
-        return xpath_nodeset_new();
+        return xpath_nodeset_new_ctx(ctx);
     }
 
     /* Attribute inputs: the parent axis resolves through the OWNER
@@ -786,7 +817,7 @@ LEPTRIS_CACHELINE_ALIGNED XPathNodeSet* apply_axis(XPathContext* ctx,
      * return empty (leptris#1866, the standoc svg-uniqueids face). */
     if (axis_id == XPATH_AXIS_PARENT && node && node->type == LEPTRIS_NODE_TYPE_ATTRIBUTE) {
         LeptrisElement owner = ((LeptrisAttributeNode*)node)->owner;
-        XPathNodeSet* result = xpath_nodeset_new();
+        XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
         if (!result) return result;
         if (owner && matches_node_test(ctx, (LeptrisNode*)owner, test)) {
             xpath_nodeset_add(result, owner);
@@ -821,6 +852,6 @@ LEPTRIS_CACHELINE_ALIGNED XPathNodeSet* apply_axis(XPathContext* ctx,
         case XPATH_AXIS_NAMESPACE:
             return axis_namespace(ctx, elem, test);
         default:
-            return xpath_nodeset_new();  /* Unknown axis */
+            return xpath_nodeset_new_ctx(ctx);  /* Unknown axis */
     }
 }

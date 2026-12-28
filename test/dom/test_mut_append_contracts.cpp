@@ -469,6 +469,139 @@ TEST(MutAppend, GetDocumentAcrossTreeShapes) {
 }
 
 // ---------------------------------------------------------------------------
+// #2479 — refusal routes of the call-free fresh splice
+//
+// leptris_element_append_child's hot path performs no call at all: a
+// shape it cannot splice with inline loads tail-calls into the full
+// form BEFORE any store lands (a refused shape has done nothing), or
+// into the general path. Each refusal is exercised end to end below.
+// ---------------------------------------------------------------------------
+
+// A non-element cached tail (the type-dispatching setter's job): append
+// an element, then a comment, then more elements. The next element must
+// chain AFTER the comment — a first-child store here (the #1220 failure
+// mode) would drop the chain.
+TEST(MutAppend, FastPathRefusesNonElementTail) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    LeptrisElement a = leptris_element_create(d, "a");
+    ASSERT_EQ(leptris_element_append_child(root, a), LEPTRIS_OK);
+    LeptrisNodeRef note = leptris_comment_node_create(d, "note");
+    ASSERT_NE(note, nullptr);
+    ASSERT_EQ(leptris_element_append_child(root, (LeptrisElement)note),
+              LEPTRIS_OK);
+    LeptrisElement b = leptris_element_create(d, "b");
+    ASSERT_EQ(leptris_element_append_child(root, b), LEPTRIS_OK);
+    LeptrisElement c = leptris_element_create(d, "c");
+    ASSERT_EQ(leptris_element_append_child(root, c), LEPTRIS_OK);
+
+    std::vector<int> kinds;
+    std::vector<std::string> names;
+    // the *_any accessors walk ELEMENT children only — the kind-agnostic
+    // internal walker is what sees the comment in the chain.
+    for (LeptrisNode* n = leptris_node_first_child_internal((LeptrisNode*)root);
+         n; n = leptris_node_get_next_sibling(n)) {
+        int kind = (int)leptris_node_get_type((LeptrisNodeRef)n);
+        kinds.push_back(kind);
+        names.push_back(kind == (int)LEPTRIS_NODE_TYPE_ELEMENT
+                            ? leptris_element_name((LeptrisElement)n)
+                            : std::string());
+    }
+    ASSERT_EQ(kinds.size(), 4u);
+    EXPECT_EQ(kinds[0], (int)LEPTRIS_NODE_TYPE_ELEMENT);
+    EXPECT_EQ(kinds[1], (int)LEPTRIS_NODE_TYPE_COMMENT);
+    EXPECT_EQ(kinds[2], (int)LEPTRIS_NODE_TYPE_ELEMENT);
+    EXPECT_EQ(kinds[3], (int)LEPTRIS_NODE_TYPE_ELEMENT);
+    EXPECT_EQ(names[0], "a");
+    EXPECT_EQ(names[2], "b");
+    EXPECT_EQ(names[3], "c");
+    EXPECT_EQ(leptris_element_parent(b), root);
+    EXPECT_EQ(leptris_element_parent(c), root);
+    EXPECT_EQ(leptris_element_child_count(root), 3u);
+    leptris_document_free(d);
+}
+
+// A live element index (the full form's free + invalidation): after
+// enough axis queries to build the index, an append must still
+// invalidate it — the next query must see the new child.
+TEST(MutAppend, FastPathRefusesLiveElementIndex) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    for (int i = 0; i < 3; i++) {
+        LeptrisElement c = leptris_element_create(d, "c");
+        ASSERT_EQ(leptris_element_append_child(root, c), LEPTRIS_OK);
+    }
+    // LEPTRIS_ELEMENT_INDEX_MIN_QUERIES = 8: descendant-axis queries past
+    // the threshold build the index (a child-axis /root/c never does).
+    for (int i = 0; i < 12; i++) {
+        LeptrisXPathResult r = leptris_xpath_eval(d, root, "//c");
+        ASSERT_NE(r, nullptr);
+        ASSERT_EQ(leptris_xpath_result_count(r), 3u);
+        leptris_xpath_result_free(r);
+    }
+    ASSERT_NE(d->element_index, nullptr);
+    LeptrisElement e = leptris_element_create(d, "c");
+    ASSERT_EQ(leptris_element_append_child(root, e), LEPTRIS_OK);
+    EXPECT_EQ(d->element_index, nullptr);
+    LeptrisXPathResult r = leptris_xpath_eval(d, root, "//c");
+    ASSERT_NE(r, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(r), 4u);
+    leptris_xpath_result_free(r);
+    leptris_document_free(d);
+}
+
+// The per-element child-iteration cache (ns_cache child_gen): the hot
+// splice bumps the generation inline. A child() read before the append
+// must not resume from its pre-append snapshot.
+TEST(MutAppend, FastPathInvalidatesChildIterationCache) {
+    LeptrisDocument d = leptris_document_create();
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_element_create(d, "root");
+    ASSERT_EQ(leptris_document_set_root(d, root), LEPTRIS_OK);
+    for (int i = 0; i < 3; i++) {
+        LeptrisElement c = leptris_element_create(d, "c");
+        ASSERT_EQ(leptris_element_append_child(root, c), LEPTRIS_OK);
+    }
+    ASSERT_NE(leptris_element_child(root, 0), nullptr);
+    ASSERT_NE(leptris_element_child(root, 1), nullptr);
+    LeptrisElement e = leptris_element_create(d, "c");
+    ASSERT_EQ(leptris_element_append_child(root, e), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child(root, 3), e);
+    EXPECT_EQ(leptris_element_child_count(root), 4u);
+    leptris_document_free(d);
+}
+
+// The CI mutation row's shape: a PARSE-BUILT root (no namebp backpointer)
+// resolves through the packed memo tier. The fresh splice must answer
+// for it exactly as for a created root.
+TEST(MutAppend, ParseBuiltRootSplicesFreshChildren) {
+    LeptrisStatus st = (LeptrisStatus)0;
+    LeptrisDocument d = leptris_parse_string("<r/>", 4, &st);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    const int kN = 64;
+    for (int i = 0; i < kN; i++) {
+        LeptrisElement c = leptris_element_create(d, "c");
+        ASSERT_NE(c, nullptr);
+        ASSERT_EQ(leptris_element_append_child(root, c), LEPTRIS_OK);
+    }
+    EXPECT_EQ(leptris_element_child_count(root), (size_t)kN);
+    int i = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(root); c;
+         c = leptris_element_next_sibling_any(c), i++) {
+        EXPECT_EQ(leptris_element_parent(c), root);
+        EXPECT_STREQ(leptris_element_name(c), "c");
+    }
+    EXPECT_EQ(i, kN);
+    leptris_document_free(d);
+}
+
+// ---------------------------------------------------------------------------
 // Carve contracts — recycled mutation blocks yield fully initialized
 // elements (the assign-instead-of-clear load-bearing pin)
 // ---------------------------------------------------------------------------

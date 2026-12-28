@@ -387,7 +387,7 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
         else if (xpath_to_boolean(pred_result)) {
             matches = 1;
         }
-        xpath_result_free(pred_result);
+        xpath_result_free_ctx(ctx, pred_result);
     }
 
     /* Restore context */
@@ -411,6 +411,9 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
 XPathNodeSet* apply_predicates(XPathContext* ctx, XPathNodeSet* nodes,
                                 XPathASTNode** predicates, size_t pred_count) {
     if (!nodes || pred_count == 0) return nodes;
+    /* #2475: the filter writes the item array in place — detach from
+     * a shared copy-on-write array first. */
+    if (nodes->share && !xpath_nodeset_unshare(nodes)) return nodes;
 
     DEBUG_LOG("    === apply_predicates: pred_count=%zu, nodeset size=%zu ===",
              pred_count, xpath_nodeset_count(nodes));
@@ -466,13 +469,13 @@ XPathNodeSet* apply_predicates(XPathContext* ctx, XPathNodeSet* nodes,
                  * nodeset free only walks surviving entries). */
                 if (nodes->owns_attributes &&
                     node && XPATH_NODE_TYPE(node) == LEPTRIS_NODE_ATTRIBUTE)
-                    xpath_nodeset_dispose_node(node);
+                    xpath_nodeset_dispose_node_ctx(ctx, node);
                 else if (nodes->owns_namespaces &&
                          node && XPATH_NODE_TYPE(node) == LEPTRIS_NODE_NAMESPACE)
-                    xpath_nodeset_dispose_node(node);
+                    xpath_nodeset_dispose_node_ctx(ctx, node);
                 else if (nodes->owns_synthetic_text &&
                          node && XPATH_NODE_TYPE(node) == LEPTRIS_NODE_TEXT)
-                    xpath_nodeset_dispose_node(node);
+                    xpath_nodeset_dispose_node_ctx(ctx, node);
             }
         }
 
@@ -671,6 +674,9 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                                  int reverse) {
     if (!ns || ns->count < 2) return 0;
     if (!ctx || !ctx->document || !ctx->document->new_dom_root) return 0;
+    /* #2475: the sort permutes the item array in place — detach from
+     * a shared copy-on-write array first. */
+    if (ns->share && !xpath_nodeset_unshare(ns)) return -1;
 
     if (ctx->document->mutation_version == 0 &&
         !getenv("LEPTRIS_SORT_SLOW")) {
@@ -924,7 +930,7 @@ static void merge_step_axis_result(XPathContext* ctx,
 
     axis_result->owns_attributes = 0;
     axis_result->owns_namespaces = 0;
-    xpath_nodeset_free(axis_result);
+    xpath_nodeset_free_ctx(ctx, axis_result);
 }
 
 LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
@@ -957,7 +963,7 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
     }
     DEBUG_LOG("    input nodeset count = %zu", xpath_nodeset_count(input));
 
-    XPathNodeSet* result = xpath_nodeset_new();
+    XPathNodeSet* result = xpath_nodeset_new_ctx(ctx);
     if (!result) {
         DEBUG_LOG("    FAILED to create result nodeset");
         return NULL;
@@ -982,7 +988,7 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                 ((LeptrisDocumentNode*)node_ptr)->doc;
             LeptrisElement doc_root = (LeptrisElement)dd->new_dom_root;
             if (!doc_root) doc_root = dd->root;
-            XPathNodeSet* axis_result = xpath_nodeset_new();
+            XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
             if (!axis_result) continue;
             if (axis_id == XPATH_AXIS_CHILD) {
                 LeptrisNode* start = (LeptrisNode*)dd->doc_children_head;
@@ -1027,7 +1033,7 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                                 xpath_nodeset_add(
                                     axis_result,
                                     xpath_nodeset_get(sub, j));
-                            xpath_nodeset_free(sub);
+                            xpath_nodeset_free_ctx(ctx, sub);
                         }
                     } else if (matches_node_test(ctx, c, node_test)) {
                         xpath_nodeset_add(axis_result, c);
@@ -1171,14 +1177,15 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
 
     DEBUG_LOG("  === evaluate_step END ===");
 
-    struct leptris_xpath_result* res = xpath_result_new(XPATH_RESULT_NODESET);
+    struct leptris_xpath_result* res =
+        xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
     if (res) res->value.nodeset_value = result;
     return res;
 }
 
 struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                                                     XPathASTNode* path) {
-    XPathNodeSet* current = xpath_nodeset_new();
+    XPathNodeSet* current = xpath_nodeset_new_ctx(ctx);
     if (!current) return NULL;
 
     /* PATH_EXPR: a filter-expression head feeding steps —
@@ -1192,7 +1199,7 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
         struct leptris_xpath_result* head =
             evaluate_expr(ctx, path->children[0]);
         if (!head) {
-            xpath_nodeset_free(current);
+            xpath_nodeset_free_ctx(ctx, current);
             return NULL;
         }
         if (head->type != XPATH_RESULT_NODESET) {
@@ -1202,10 +1209,10 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
              * result must CARRY its empty nodeset: a NODESET-typed
              * result with a NULL union crashed the union operator's
              * ownership transfer (nightly 43848591647, "0//i|em"). */
-            xpath_result_free(head);
-            xpath_nodeset_free(current);
+            xpath_result_free_ctx(ctx, head);
+            xpath_nodeset_free_ctx(ctx, current);
             struct leptris_xpath_result* empty =
-                xpath_result_new(XPATH_RESULT_NODESET);
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
             if (empty) empty->value.nodeset_value = xpath_nodeset_new();
             return empty;
         }
@@ -1215,18 +1222,18 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                 source->owns_namespaces) {
                 XPathNodeSet* copy = xpath_nodeset_deep_copy(source);
                 if (!copy) {
-                    xpath_result_free(head);
-                    xpath_nodeset_free(current);
+                    xpath_result_free_ctx(ctx, head);
+                    xpath_nodeset_free_ctx(ctx, current);
                     return NULL;
                 }
-                xpath_nodeset_free(current);
+                xpath_nodeset_free_ctx(ctx, current);
                 current = copy;
             } else {
                 for (size_t i = 0; i < source->count; i++)
                     xpath_nodeset_add(current, source->nodes[i]);
             }
         }
-        xpath_result_free(head);
+        xpath_result_free_ctx(ctx, head);
         /* Process remaining children as steps. */
         for (size_t i = 1; i < path->child_count; i++) {
             XPathASTNode* child = path->children[i];
@@ -1234,26 +1241,26 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                 struct leptris_xpath_result* step_result =
                     evaluate_step(ctx, child, current);
                 if (!step_result) {
-                    xpath_nodeset_free(current);
+                    xpath_nodeset_free_ctx(ctx, current);
                     return NULL;
                 }
-                xpath_nodeset_free(current);
+                xpath_nodeset_free_ctx(ctx, current);
                 current = step_result->value.nodeset_value;
                 step_result->value.nodeset_value = NULL;
-                xpath_result_free(step_result);
+                xpath_result_free_ctx(ctx, step_result);
             } else if (child->type == XPATH_AST_RELATIVE_PATH) {
                 for (size_t j = 0; j < child->child_count; j++) {
                     XPathASTNode* step = child->children[j];
                     struct leptris_xpath_result* step_result =
                         evaluate_step(ctx, step, current);
                     if (!step_result) {
-                        xpath_nodeset_free(current);
+                        xpath_nodeset_free_ctx(ctx, current);
                         return NULL;
                     }
-                    xpath_nodeset_free(current);
+                    xpath_nodeset_free_ctx(ctx, current);
                     current = step_result->value.nodeset_value;
                     step_result->value.nodeset_value = NULL;
-                    xpath_result_free(step_result);
+                    xpath_result_free_ctx(ctx, step_result);
                 }
             } else if (child->type == XPATH_AST_OPERATOR &&
                        (XPathOperatorType)child->number_value ==
@@ -1269,29 +1276,29 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                         struct leptris_xpath_result* step_result =
                             evaluate_step(ctx, step, current);
                         if (!step_result) {
-                            xpath_nodeset_free(current);
+                            xpath_nodeset_free_ctx(ctx, current);
                             return NULL;
                         }
-                        xpath_nodeset_free(current);
+                        xpath_nodeset_free_ctx(ctx, current);
                         current = step_result->value.nodeset_value;
                         step_result->value.nodeset_value = NULL;
-                        xpath_result_free(step_result);
+                        xpath_result_free_ctx(ctx, step_result);
                     }
                 }
                 XPathNodeSet* mapped = xpath_map_fn_over(
                     ctx, current, child->children[1]);
                 if (!mapped) {
-                    xpath_nodeset_free(current);
+                    xpath_nodeset_free_ctx(ctx, current);
                     return NULL;
                 }
-                xpath_nodeset_free(current);
+                xpath_nodeset_free_ctx(ctx, current);
                 current = mapped;
             }
         }
         struct leptris_xpath_result* result =
-            xpath_result_new(XPATH_RESULT_NODESET);
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
         if (result) result->value.nodeset_value = current;
-        else xpath_nodeset_free(current);
+        else xpath_nodeset_free_ctx(ctx, current);
         return result;
     }
 
@@ -1305,7 +1312,7 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                      "XPDY0002");
             snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                      "path '/': no context item");
-            xpath_nodeset_free(current);
+            xpath_nodeset_free_ctx(ctx, current);
             return NULL;
         }
         /* An absolute path roots at the CONTEXT NODE'S document
@@ -1328,9 +1335,9 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
          * here leaked the seed one on every assert-path eval. */
         if (ctx->xquery_assert_root) {
             struct leptris_xpath_result* empty =
-                xpath_result_new(XPATH_RESULT_NODESET);
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
             if (!empty) {
-                xpath_nodeset_free(current);
+                xpath_nodeset_free_ctx(ctx, current);
                 return NULL;
             }
             empty->value.nodeset_value = current;
@@ -1452,13 +1459,13 @@ normal_absolute_path:
                         DEBUG_LOG("    Processing remaining step %zu", j);
                         struct leptris_xpath_result* step_result = evaluate_step(ctx, step, current);
                         if (!step_result) {
-                            xpath_nodeset_free(current);
+                            xpath_nodeset_free_ctx(ctx, current);
                             return NULL;
                         }
-                        xpath_nodeset_free(current);
+                        xpath_nodeset_free_ctx(ctx, current);
                         current = step_result->value.nodeset_value;
                         step_result->value.nodeset_value = NULL;
-                        xpath_result_free(step_result);
+                        xpath_result_free_ctx(ctx, step_result);
                     }
                 }
             } else if (rel_path && rel_path->type == XPATH_AST_STEP &&
@@ -1471,13 +1478,13 @@ normal_absolute_path:
                     struct leptris_xpath_result* step_result =
                         evaluate_step(ctx, step, current);
                     if (!step_result) {
-                        xpath_nodeset_free(current);
+                        xpath_nodeset_free_ctx(ctx, current);
                         return NULL;
                     }
-                    xpath_nodeset_free(current);
+                    xpath_nodeset_free_ctx(ctx, current);
                     current = step_result->value.nodeset_value;
                     step_result->value.nodeset_value = NULL;
-                    xpath_result_free(step_result);
+                    xpath_result_free_ctx(ctx, step_result);
                 }
             }
             /* If rel_path has only 1 child (the step that matched), we're done - just return root */
@@ -1534,16 +1541,16 @@ normal_absolute_path:
                     struct leptris_xpath_result* step_result = evaluate_step(ctx, child, current);
                     if (!step_result) {
                         DEBUG_LOG("    STEP evaluation FAILED");
-                        xpath_nodeset_free(current);
+                        xpath_nodeset_free_ctx(ctx, current);
                         return NULL;
                     }
                     DEBUG_LOG("    STEP result nodeset count: %zu",
                              xpath_nodeset_count(step_result->value.nodeset_value));
 
-                    xpath_nodeset_free(current);
+                    xpath_nodeset_free_ctx(ctx, current);
                     current = step_result->value.nodeset_value;
                     step_result->value.nodeset_value = NULL;
-                    xpath_result_free(step_result);
+                    xpath_result_free_ctx(ctx, step_result);
                 }
                 else if (child->type == XPATH_AST_RELATIVE_PATH) {
                     /* RELATIVE_PATH container - process its step children */
@@ -1553,14 +1560,14 @@ normal_absolute_path:
                         if (step->type == XPATH_AST_STEP) {
                             struct leptris_xpath_result* step_result = evaluate_step(ctx, step, current);
                             if (!step_result) {
-                                xpath_nodeset_free(current);
+                                xpath_nodeset_free_ctx(ctx, current);
                                 return NULL;
                             }
 
-                            xpath_nodeset_free(current);
+                            xpath_nodeset_free_ctx(ctx, current);
                             current = step_result->value.nodeset_value;
                             step_result->value.nodeset_value = NULL;
-                            xpath_result_free(step_result);
+                            xpath_result_free_ctx(ctx, step_result);
                         }
                     }
                 }
@@ -1576,7 +1583,7 @@ normal_absolute_path:
                      "XPDY0002");
             snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                      "relative path: no context item");
-            xpath_nodeset_free(current);
+            xpath_nodeset_free_ctx(ctx, current);
             return NULL;
         }
         /* Relative path - start from context node */
@@ -1590,14 +1597,14 @@ normal_absolute_path:
                 /* Direct step child - process it */
                 struct leptris_xpath_result* step_result = evaluate_step(ctx, child, current);
                 if (!step_result) {
-                    xpath_nodeset_free(current);
+                    xpath_nodeset_free_ctx(ctx, current);
                     return NULL;
                 }
 
-                xpath_nodeset_free(current);
+                xpath_nodeset_free_ctx(ctx, current);
                 current = step_result->value.nodeset_value;
                 step_result->value.nodeset_value = NULL;
-                xpath_result_free(step_result);
+                xpath_result_free_ctx(ctx, step_result);
             }
             else if (child->type == XPATH_AST_RELATIVE_PATH) {
                 /* RELATIVE_PATH container - process its step children */
@@ -1607,14 +1614,14 @@ normal_absolute_path:
                     if (step->type == XPATH_AST_STEP) {
                         struct leptris_xpath_result* step_result = evaluate_step(ctx, step, current);
                         if (!step_result) {
-                            xpath_nodeset_free(current);
+                            xpath_nodeset_free_ctx(ctx, current);
                             return NULL;
                         }
 
-                        xpath_nodeset_free(current);
+                        xpath_nodeset_free_ctx(ctx, current);
                         current = step_result->value.nodeset_value;
                         step_result->value.nodeset_value = NULL;
-                        xpath_result_free(step_result);
+                        xpath_result_free_ctx(ctx, step_result);
                     }
                 }
             }
@@ -1625,7 +1632,7 @@ done_evaluating:
     DEBUG_LOG("  Final nodeset count: %zu", xpath_nodeset_count(current));
     DEBUG_LOG("=== evaluate_location_path END ===");
 
-    struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_NODESET);
+    struct leptris_xpath_result* result = xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
     if (result) result->value.nodeset_value = current;
     return result;
 }

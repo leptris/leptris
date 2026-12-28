@@ -2892,6 +2892,57 @@ TEST(Xslt30, Iterate) {
         "123");
 }
 
+/* #2475: an xsl:iterate that threads a growing sequence param must
+ * carry EVERY item through xsl:next-iteration — the copy-on-write
+ * item array (a deep copy shares the array; the first mutating add
+ * materializes a private one) must not drop or alias members. */
+TEST(Xslt30, IterateThreadsTheWholeSequenceParam) {
+    EXPECT_EQ(body(run30(
+        "<xsl:template match='/'>"
+        "<out><xsl:iterate select='//i'>"
+        "<xsl:param name='labels' as='xs:string*' select='()'/>"
+        "<xsl:on-completion>"
+        "<xsl:value-of select='string-join($labels, &quot;,&quot;)'/>"
+        "|<xsl:value-of select='count($labels)'/>"
+        "</xsl:on-completion>"
+        "<xsl:next-iteration>"
+        "<xsl:with-param name='labels' select='($labels, string(.))'/>"
+        "</xsl:next-iteration>"
+        "</xsl:iterate></out></xsl:template>",
+        "<r><i>a</i><i>b</i><i>c</i></r>")),
+        "<out>a,b,c|3</out>");
+}
+
+/* #2475: the scratch varset mirrors the frame chain incrementally —
+ * a push/pop that shadows or restores a binding must leave later
+ * lookups on the right binding, including when the shadowing value
+ * has a DIFFERENT TYPE (the scratch entry is replaced, then the outer
+ * binding is restored on pop). */
+TEST(Xslt30, VariableShadowingTypeChangeRestoresOuter) {
+    EXPECT_EQ(body(run(
+        "<xsl:template match='/'>"
+        "<xsl:variable name='x' select=\"'outer'\"/>"
+        "<xsl:for-each select='//i'>"
+        "<xsl:variable name='x' select='position()'/>"
+        "<xsl:value-of select='$x'/>"
+        "</xsl:for-each>"
+        "<xsl:value-of select='$x'/></xsl:template>",
+        "<r><i>a</i><i>b</i><i>c</i></r>")),
+        "123outer");
+    /* Node-set shadowing a node set: counts prove which binding the
+     * lookups resolve to. */
+    EXPECT_EQ(body(run(
+        "<xsl:template match='/'>"
+        "<xsl:variable name='n' select='//i'/>"
+        "<xsl:for-each select='//g'>"
+        "<xsl:variable name='n' select='//g'/>"
+        "[<xsl:value-of select='count($n)'/>]"
+        "</xsl:for-each>"
+        "[<xsl:value-of select='count($n)'/>]</xsl:template>",
+        "<r><g/><i/><i/></r>")),
+        "[1][2]");
+}
+
 /* XSLT 3.0 xsl:for-each-group (§14): group-by (string key per item,
  * groups in first-key-appearance order) and group-starting-with
  * (pattern match starts a new group). current-group() and

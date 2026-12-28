@@ -860,6 +860,165 @@ TEST_F(CensusCopyArena, DenseTinyDocStillParsesAfterBoundTightening) {
      * accepts on the strict lane. */
 }
 
+/* ---- #2473: the RECOVER and attribute-bearing sub-KB shapes ---- */
+
+/* The two "config with attributes" rows of #2473's table: 429 B /
+ * 21 elements / 20 attributes (39,447 B on the #2472 build) and
+ * 839 B / 31 / 60 (65,782 B). Both are the bounded lane's own
+ * arithmetic — the reservation depends on the length alone — so the
+ * byte counts are pinned and the tree is verified. */
+static std::string make_config_attrs_429() {
+    std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config v=\"1\">\n"
+        "  <database k=\"v\">\n";
+    for (int i = 0; i < 16; i++)
+        xml += "    <e" + std::to_string(i) + " a=\"v\"/>\n";
+    xml += "    <e16>text</e16>\n    <e17>text</e17>\n  </database>\n"
+           "  <cache c=\"1\" d=\"ppppppp2\"/>\n</config>\n";
+    return xml;
+}
+
+static std::string make_config_attrs_839() {
+    std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config v=\"1\">"
+        "<database k=\"v\">";
+    for (int i = 0; i < 28; i++)
+        xml += "<l" + std::to_string(i) + " a=\"1\" b=\"2\"/>";
+    xml += "</database><cache c=\"w\" d=\"w";
+    xml.append(237, 'p');   /* value padding to the issue's 839 bytes */
+    xml += "\"/></config>";
+    return xml;
+}
+
+static void count_elems_attrs(LeptrisElement e, size_t* elems,
+                              size_t* attrs) {
+    (*elems)++;
+    *attrs += leptris_element_attribute_count(e);
+    for (LeptrisElement c = leptris_element_first_child_any(e); c;
+         c = leptris_element_next_sibling_any(c))
+        count_elems_attrs(c, elems, attrs);
+}
+
+/* Assert one shape: it parses, the span is under the macOS cliff, the
+ * parse stayed inside it, and the span is at most `ceiling` bytes (the
+ * measured reservation plus headroom — the half that fails if a
+ * reservation is widened back). */
+static void expect_pooled_span(const char* xml, size_t len, int recover,
+                               size_t ceiling, size_t want_elems,
+                               size_t want_attrs) {
+    SCOPED_TRACE(std::string("len=") + std::to_string(len) +
+                 (recover ? " recover" : " strict"));
+    LeptrisDocument d = recover
+        ? leptris_parse_string_flags(xml, len, LEPTRIS_PARSE_RECOVER, NULL)
+        : leptris_parse_string(xml, len, NULL);
+    ASSERT_NE(d, nullptr);
+    const size_t cap = leptris_dp_last_arena_cap();
+    ASSERT_GT(cap, 0u) << "the arena hook did not record (LEPTRIS_DEBUG_PARSE)";
+    EXPECT_LT(cap, DP_MACOS_ALLOCATOR_CLIFF)
+        << "a " << len << "-byte document reserved " << cap << " bytes";
+    EXPECT_LE(cap, ceiling) << "the pooled reservation widened";
+    EXPECT_EQ(leptris_dp_last_arena_spilled(), 0)
+        << "the " << cap << "-byte span was exhausted mid-parse";
+    LeptrisElement r = leptris_document_root(d);
+    ASSERT_NE(r, nullptr);
+    size_t elems = 0, attrs = 0;
+    count_elems_attrs(r, &elems, &attrs);
+    EXPECT_EQ(elems, want_elems);
+    EXPECT_EQ(attrs, want_attrs);
+    leptris_document_free(d);
+}
+
+TEST_F(CensusCopyArena, RecoverConfigStaysUnderMacosAllocatorCliff) {
+    /* #2473 row 1: RECOVER keeps len/3 + 16 — a bare 3-byte `<a>`
+     * fragment is a legal RECOVER document, so len/4 is not a bound
+     * there — which put the 281-byte config shape at 35,481 B (8% over
+     * the cliff) on the #2472 build. The pooled sub-KB reservation
+     * keys on the 3-byte RECOVER unit: 18,277 B measured, 20 KB
+     * pinned. */
+    ASSERT_EQ(sizeof(kConfigShapeXml) - 1u, 281u);
+    expect_pooled_span(kConfigShapeXml, sizeof(kConfigShapeXml) - 1u,
+                       1, 20u * 1024u, 10u, 0u);
+}
+
+TEST_F(CensusCopyArena, AttrBearingConfigsStayUnderMacosAllocatorCliff) {
+    /* #2473 rows 2-3: the independent per-kind maxima reserved for
+     * 123 elements AND 123 attributes in a 429-byte document (21/20
+     * real), and for 225 of each in 839 bytes (31/60 real). */
+    const std::string a429 = make_config_attrs_429();
+    ASSERT_EQ(a429.size(), 429u);           /* 39,447 B -> 20,841 B */
+    expect_pooled_span(a429.data(), a429.size(), 0, 24u * 1024u, 21u, 20u);
+
+    const std::string a839 = make_config_attrs_839();
+    ASSERT_EQ(a839.size(), 839u);           /* 65,782 B -> 31,754 B */
+    expect_pooled_span(a839.data(), a839.size(), 0, 31u * 1024u + 900u,
+                       31u, 60u);
+}
+
+/* The pooled reservation replaces five independent per-kind maxima with
+ * one content budget, so every sub-KB shape that sits AT a density
+ * bound must still carve inside its span. `leptris_dp_last_arena_spilled`
+ * is the falsifiable half: a pool that is too tight shows up as a span
+ * the parse outgrew. */
+static void expect_dense_tiny_no_spill(const std::string& xml,
+                                       const char* label) {
+    SCOPED_TRACE(std::string(label) + " len=" + std::to_string(xml.size()));
+    ASSERT_LT(xml.size(), 1024u);
+    LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_dp_last_arena_spilled(), 0)
+        << "the " << leptris_dp_last_arena_cap()
+        << "-byte span was exhausted mid-parse (" << label << ")";
+    char* out = leptris_document_serialize(d, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::string(out), xml) << label;
+    leptris_free_string(out);
+    leptris_document_free(d);
+}
+
+TEST_F(CensusCopyArena, TextDenseTinyDocStaysOffTheGrowthChain) {
+    /* #2473 lever: `<a/>t` is the 5-byte text-node density floor (a
+     * text run needs a markup terminator), so 1,007 bytes hold 200 text
+     * nodes — the shape the est_elems x 64 node_overhead used to
+     * cover. 32-slot refill pages keep every node inside the pool. */
+    std::string xml = "<r>";
+    for (int i = 0; i < 200; i++) xml += "<a/>t";
+    xml += "</r>";
+    ASSERT_EQ(xml.size(), 1007u);
+    expect_dense_tiny_no_spill(xml, "200 text nodes");
+}
+
+TEST_F(CensusCopyArena, CpiAndAttrTextDenseTinyDocsStayOffTheGrowthChain) {
+    /* PI nodes: `<?a?>` is the 5-byte cpi density floor. */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 200; i++) xml += "<?a?>";
+        xml += "</r>";
+        expect_dense_tiny_no_spill(xml, "200 PI nodes");
+    }
+    /* The pool's own density anchor: `<b a=""/>t` spends its bytes on
+     * an element AND an attribute AND a raw-attr entry AND an ns cache
+     * AND a text node at once — the densest legal sub-KB unit (192 B
+     * per 10 input bytes). */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 90; i++) xml += "<b a=\"\"/>t";
+        xml += "</r>";
+        expect_dense_tiny_no_spill(xml, "90 attr+text units");
+    }
+    /* One attribute on the root: the first ns-cache and raw-attr chunk
+     * used to be 4,096 + 3,072 B — 7 KB of chunks for one attribute. */
+    expect_dense_tiny_no_spill(std::string("<r a=\"1\"/>"), "single attribute");
+    /* Namespace activity: every element carries a prefix and an xmlns
+     * declaration (ns cache + raw entry + a namespace struct each). */
+    {
+        std::string xml = "<r>";
+        for (int i = 0; i < 41; i++) xml += "<a xmlns:n=\"u\" n:b=\"c\"/>";
+        xml += "</r>";
+        ASSERT_LT(xml.size(), 1024u);
+        expect_dense_tiny_no_spill(xml, "41 xmlns elements");
+    }
+}
+
 TEST(CopyCensusCrKernel, MatchesScalarAcrossOffsetsAndClasses) {
 
     /* #2352 phase 2: verify leptris_copy_census_cr agrees with its scalar

@@ -1,8 +1,21 @@
 ## [Unreleased]
 
-The XSLT throughput patch: the published "2.8x behind libxslt" row was
-measuring a cache cliff, not the engine, and XSLT 3.0 sequence threading
-was quadratic.
+## [1.10.19] - 2026-12-27
+
+The XSLT + scorecard wave: the published "2.8x behind libxslt" XSLT row was
+a 16-slot cache cliff, not the engine; XSLT 3.0 sequence threading is
+linear; the append row crosses pugixml; the scorecard levers close the last
+sub-2x rows; and absorb retention is bounded.
+
+### Added
+
+- **`leptris_document_unabsorb(src)` — bounded absorb retention
+  (leptris/leptris#2488, leptris-ruby#784).** Releases an absorb link when
+  no node from the source's pool is reachable from the absorber's tree — a
+  document that only ever donated copies is no longer retained for the
+  absorber's life. While a moved node remains the call refuses
+  (`LEPTRIS_ERROR_INVALID_ARG`, nothing changes; the #1548/#1557
+  guarantees, including `absorbed_deferred`, are untouched).
 
 ### Performance
 
@@ -21,6 +34,24 @@ was quadratic.
   the per-call hash + mutex (apply-only on the medium fixture: 0.68 ms
   clean / 7.10 ms pressured before, 0.63 / 0.64 ms now).
   `benchmarks/xslt/bench_xslt_cache_pressure.c` gates it.
+- **XSLT 3.0 `xsl:iterate` sequence threading is linear now: the
+  carried-sequence row costs its own body, 914 → 20 ms on the 10000
+  record fixture (the for-each twin: 14–16 ms); doubling the record
+  count 4.12x → 2.01x (leptris/leptris#2475).** Three per-pass O(n)
+  copies remained after #2460: the pushed param binding, the scratch
+  varset rebuild that every push/pop marked dirty, and the variable
+  lookup — plus one guarded `xpath_nodeset_add` per carried member for
+  `($labels, $label)`. `XPathNodeSet` heap item arrays are now
+  refcounted copy-on-write (a deep copy shares the array in O(1); the
+  first mutating add/filter/sort materializes a private one — the
+  #1548 resource law applied to node sets), an append-only sequence
+  claims the shared block's next tail slot in place (a capacity
+  doubling copies the prefix once), and the scratch varset mirrors the
+  frame chain incrementally on push/pop instead of rebuilding. The
+  shared block is the single owner of its members' references, so the
+  #2460 synthetic-text refcounts stay balanced in every join/leave
+  order. `benchmarks/xslt/bench_xslt_iterate_scaling.c` gates the
+  scaling and the overhead over the body.
 - **XSLT 3.0 `xsl:iterate` sequence threading on the same fixtures:
   large.xml 8800 → 914 ms, medium.xml 89 → 11 ms (leptris/leptris#2460).**
   `xpath_nodeset_deep_copy` cloned every synthetic text member — one
@@ -30,6 +61,74 @@ was quadratic.
   are now shared by the copy and park only when the last holder
   disposes them; `refs == 0` keeps the old clone-on-copy behaviour, so
   the change is purely additive.
+- **String-API XPath eval on a >16-expression working set: 1.133 →
+  0.120 µs per eval at 40 distinct expressions (8.59x → 0.95x vs an
+  8-expression working set) (leptris/leptris#2476).** The string path
+  (`leptris_xpath_eval`, `leptris_xpath_eval_ns`,
+  `leptris_xpath_eval_with_vars_context`) hashed its expression into a
+  fixed 16-slot open-addressed AST cache; any working set with more than
+  16 distinct expressions thrashed every slot, so each eval re-parsed and
+  re-compiled. The cache is now a chained hash table whose buckets grow
+  with its live entry count, capped at 1024 entries with least-recently-
+  used eviction; a pinned eviction parks in the graveyard until its last
+  borrower releases, and every entry carries its bytecode. The ns/vars
+  string entry points share the cache instead of re-parsing through
+  `leptris_xpath_compile` on every call.
+  `benchmarks/xpath/bench_xpath_string_cache_pressure.c` gates it.
+- **Transform predicate fan 0.117 → 0.0236 ms per apply (1.74x → 8.57x
+  ahead of the lxml reference leg on the same machine); dispatch-2000
+  1.51 → 1.25 ms (1.90x → 2.28x) (leptris/leptris#2486).** The
+  `//book[@price > 100]` fold used to stay on the AST interpreter: per
+  candidate element the evaluator walked the attribute axis, built a
+  synthetic attribute node (node + name copy + value copy), wrapped it
+  in a nodeset and a result, compared and disposed the lot. Synthetic
+  attribute nodes now borrow the document's NUL-terminated name/value
+  views (entity-bearing values still decode into owned copies; the
+  publish boundary materializes owned copies so a published result
+  never holds pointers into a freed document), the free-list TLS block
+  is cached in `XPathContext` (no `tlv_get_addr` thunk per alloc/free),
+  a new `XPATH_BC_PRED_ATTR_NUM_CMP` opcode evaluates `[@attr <, <=, >,
+  >= num]` in place, the VM operand stack lives inside `XPathVM` (no
+  heap pair per VM eval), and the XSLT pattern ladder's predicate eval
+  skips the publish pass. dispatch-heavy-120 1.50 → 1.40 ms and
+  dispatch-pred-120 1.45 → 1.34 ms; value-of-50k and subtree-copy
+  unchanged. `benchmarks/xslt/bench_xslt_attr_predicate.c` gates the
+  fused predicate (1.09x pre-fix, 4.6x after; gate 1.5x).
+
+- **XSLT scorecard levers — predicate-fan 1.23x → 1.62x, dispatch-heavy
+  2.18x → 2.35x (leptris/leptris#2463, #2484).** The axis enum is resolved
+  once per step evaluation instead of once per context node (the
+  pre-computed dispatch never fired: `apply_axis` was handed the
+  node-test node whose axis id is the CHILD default); read-only
+  comparisons borrow the string-value instead of materializing it;
+  literal result attributes skip the AVT path at parse time. Includes the
+  #2462 traversal re-baseline: walk-name 0.883x, walk-plain 1.039x
+  libxml2 — the remaining deficit is the element-name int32 decode
+  (#2485).
+- **Append fast path — create-freshness certificate (leptris/leptris#2461,
+  #2478).** A per-document `mut_last_created` slot (written only by
+  `leptris_element_create`) replaces the child_fresh probe chain; the
+  childless/parentless/empty-list probes test their offset fields instead
+  of decoding them. Create + append: 12.33 → 11.47 ns/child (0.95x → 1.02x
+  pugixml); the cold-tail outline and `LEPTRIS_HOT` placements were
+  rejected (the #2306 layout lottery).
+- **Sub-KB arena span under the macOS 32 KB cliff (leptris/leptris#2459,
+  #2472).** The bounded-census lane reserves from legal densities: strict
+  element bound len/4+8 (RECOVER keeps len/3), attribute bound
+  min(quotes/2, len/4)+64, a 4 KB tiny slack floor and tiny first-page
+  clamps. Config shape 61,301 → 29,901 B; `<a/>` 29,658 → 10,330 B; C rows
+  flat. Residual shapes are tracked in #2473.
+
+### Build and CI
+
+- **PGO mutation battery (leptris/leptris#2464, #2480):** `bench_mutate_ops`
+  joins the battery and `pgo_gate.py` gains the mutation rows (`set_text`
+  −4.7% → −14.7%, `remove_child` +0.57% → −0.19%).
+- **CLI links `Threads::Threads` (leptris/leptris#2464, #2482):** the
+  mutation-recycle thread-exit hook's `pthread_key`/`pthread_once` live in
+  libpthread on glibc < 2.34; the bullseye link failed without it.
+- **Tests:** the 8 GiB far-pointer spec skips on ILP32 (#2477, #2481); the
+  RSS-bound specs skip under TSan as they already did under ASan (#2491).
 
 ### Fixed
 

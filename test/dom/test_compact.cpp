@@ -140,6 +140,15 @@ TEST(CompactOverflowRecycle, FreedDocumentEntriesAreReusedNotStranded) {
     static int32_t fields[kCycles][kPerCycle];
     static int32_t pin_field;
 
+    /* #2477: the overflow path is exercised by constructing a pointer
+     * more than int32 away from the field (base + 8 GiB). In a 32-bit
+     * address space that arithmetic wraps modulo 4 GiB and the distance
+     * the encoder sees is 0 — the premise cannot be built on ILP32. */
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+    GTEST_SKIP() << "ILP32: a >int32 pointer distance cannot be built by "
+                    "pointer arithmetic in a 32-bit address space (#2477)";
+#endif
+
     /* Pin: a doc-less registration (no document tag) survives the
      * per-cycle cleanups and keeps the table alive. */
     {

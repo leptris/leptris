@@ -136,6 +136,10 @@ void xpath_context_init(XPathContext* context,
 
     context->document = document;
     context->context_node = context_node;
+    /* #2486: resolve this thread's free-list block once — hot loops
+     * read through context->tls instead of a tlv_get_addr thunk per
+     * alloc/free. */
+    context->tls = xpath_tls_block();
     context->context_position = 1;
     context->context_size = 1;
     context->now_cached = 0;
@@ -200,6 +204,26 @@ void xpath_context_free(XPathContext* context) {
     if (!context) return;
     xpath_context_cleanup(context);
     LEPTRIS_FREE(context);
+}
+
+/* #2486: may a synthetic attribute node BORROW its name/value from the
+ * document owning `owner`? Only when that document OUTLIVES the
+ * evaluation. Documents the eval created or loaded (XQuery
+ * constructors, fn:doc — the ctx->owned_docs set) are freed by
+ * xpath_context_cleanup, and a synthetic node that outlives the
+ * cleanup (an XQuery result is published AFTER it; a binding handed to
+ * the caller) would read freed arena bytes through the borrow — ASAN
+ * heap-use-after-free in leptris_strdup from synth_attr_materialize
+ * (XQueryCtors.CtorFollowedByPathStep). Such attributes get owned
+ * copies; the common case pays nothing (the set is empty). */
+int xpath_attr_borrow_allowed(XPathContext* ctx, LeptrisElement owner) {
+    if (!ctx || ctx->n_owned_docs == 0) return 1;
+    struct leptris_document* d = owner
+        ? leptris_element_get_document(owner) : NULL;
+    if (!d) return 0;   /* unknown owner: owned copies, never a borrow */
+    for (size_t i = 0; i < ctx->n_owned_docs; i++)
+        if (ctx->owned_docs[i] == d) return 0;
+    return 1;
 }
 
 /* Release owned resources without freeing the struct (TODO 163).
@@ -544,9 +568,14 @@ typedef struct ParkedSynth {
 static void synth_node_destroy(void* node, LeptrisNodeType kind) {
     if (kind == LEPTRIS_NODE_ATTRIBUTE) {
         LeptrisAttributeNode* attr = (LeptrisAttributeNode*)node;
-        LEPTRIS_FREE(attr->name);
-        LEPTRIS_FREE(attr->value);
-        LEPTRIS_FREE(attr->namespace_uri);
+        /* #2486: borrowed strings belong to the source document —
+         * never free them (see LEPTRIS_ATTR_STR_BORROWED_*). */
+        if (!(attr->borrow_flags & LEPTRIS_ATTR_STR_BORROWED_NAME))
+            LEPTRIS_FREE(attr->name);
+        if (!(attr->borrow_flags & LEPTRIS_ATTR_STR_BORROWED_VALUE))
+            LEPTRIS_FREE(attr->value);
+        if (!(attr->borrow_flags & LEPTRIS_ATTR_STR_BORROWED_NS))
+            LEPTRIS_FREE(attr->namespace_uri);
         LEPTRIS_FREE(attr);
     } else if (kind == LEPTRIS_NODE_NAMESPACE) {
         LeptrisNamespaceNode* ns = (LeptrisNamespaceNode*)node;
@@ -563,22 +592,17 @@ static void synth_node_destroy(void* node, LeptrisNodeType kind) {
 /* TLS consolidation (#682 lever 2): one thread-local object for
  * all free-list variables. Each separate __thread variable
  * costs its own tlv_get_addr thunk per access; members of a single
- * struct share one hoisted address per function. */
-static LEPTRIS_THREAD_LOCAL struct {
-    XPathNodeSet* nodeset_head;
-    size_t nodeset_count;
-    struct leptris_xpath_result* result_head;
-    size_t result_count;
-    /* #2265: the synthetic graveyard is a bounded RING of disposed
-     * owned nodes — the newest SYNTH_PARK_CAP disposals stay
-     * readable (defined dead); the entry that falls off the ring is
-     * destroyed for real (pre-428 law). The ring array is allocated
-     * on first park — threads that never dispose synth nodes never
-     * pay for it. */
-    ParkedSynth* park_ring;
-    size_t park_head;   /* oldest occupied slot */
-    size_t park_count;
-} g_xpath_tls;
+ * struct share one hoisted address per function.
+ *
+ * #2486: the block's address is now cached in XPathContext (tls)
+ * so hot loops reach it with a plain load instead of paying a
+ * tlv_get_addr thunk on every alloc/free. The struct lives in
+ * leptris_internal.h. */
+static LEPTRIS_THREAD_LOCAL XPathTlsBlock g_xpath_tls;
+
+XPathTlsBlock* xpath_tls_block(void) {
+    return &g_xpath_tls;
+}
 
 
 /* Thread-local free-list for leptris_xpath_result structs (TODO 162).
@@ -597,36 +621,38 @@ XPathNodeSet* xpath_nodeset_new(void) {
  * keep their parked structs forever. leptris_thread_cleanup() calls
  * this from each worker thread before it exits. */
 void leptris_xpath_drain_thread_caches(void) {
-    while (g_xpath_tls.nodeset_head) {
-        XPathNodeSet* next = (XPathNodeSet*)g_xpath_tls.nodeset_head->inline_data[0];
-        LEPTRIS_FREE(g_xpath_tls.nodeset_head);
-        g_xpath_tls.nodeset_head = next;
+    XPathTlsBlock* t = &g_xpath_tls;
+    while (t->nodeset_head) {
+        XPathNodeSet* next = (XPathNodeSet*)t->nodeset_head->inline_data[0];
+        LEPTRIS_FREE(t->nodeset_head);
+        t->nodeset_head = next;
     }
-    g_xpath_tls.nodeset_count = 0;
-    while (g_xpath_tls.result_head) {
+    t->nodeset_count = 0;
+    while (t->result_head) {
         struct leptris_xpath_result* next = (struct leptris_xpath_result*)
-            g_xpath_tls.result_head->value.nodeset_value;
-        LEPTRIS_FREE(g_xpath_tls.result_head);
-        g_xpath_tls.result_head = next;
+            t->result_head->value.nodeset_value;
+        LEPTRIS_FREE(t->result_head);
+        t->result_head = next;
     }
-    g_xpath_tls.result_count = 0;
+    t->result_count = 0;
     /* The parked synthetic nodes (LEPTRIS_NODE_XPATH_PARKED): the
      * thread is exiting — no consumer can still reach them. */
-    if (g_xpath_tls.park_ring) {
-        for (size_t i = 0; i < g_xpath_tls.park_count; i++) {
-            size_t idx =
-                (g_xpath_tls.park_head + i) % SYNTH_PARK_CAP;
-            ParkedSynth* p = &g_xpath_tls.park_ring[idx];
+    if (t->park_ring) {
+        ParkedSynth* ring = (ParkedSynth*)t->park_ring;
+        for (size_t i = 0; i < t->park_count; i++) {
+            size_t idx = (t->park_head + i) % SYNTH_PARK_CAP;
+            ParkedSynth* p = &ring[idx];
             synth_node_destroy(p->node, p->kind);
         }
-        LEPTRIS_FREE(g_xpath_tls.park_ring);
-        g_xpath_tls.park_ring = NULL;
+        LEPTRIS_FREE(t->park_ring);
+        t->park_ring = NULL;
     }
-    g_xpath_tls.park_head = 0;
-    g_xpath_tls.park_count = 0;
+    t->park_head = 0;
+    t->park_count = 0;
 }
 
-XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
+XPathNodeSet* xpath_nodeset_new_with_capacity_tls(XPathTlsBlock* tls,
+                                                  size_t capacity) {
     XPathNodeSet* nodeset = NULL;
 
     /* Fast path: pop from thread-local free-list. The cached structs
@@ -634,10 +660,10 @@ XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
      * work is the spill-array allocation when capacity > inline.
      * The next-pointer is stashed in inline_data[0] (a void* slot
      * that is unused while the struct is on the free-list). */
-    if (g_xpath_tls.nodeset_head) {
-        nodeset = g_xpath_tls.nodeset_head;
-        g_xpath_tls.nodeset_head = (XPathNodeSet*)nodeset->inline_data[0];
-        g_xpath_tls.nodeset_count--;
+    if (tls->nodeset_head) {
+        nodeset = tls->nodeset_head;
+        tls->nodeset_head = (XPathNodeSet*)nodeset->inline_data[0];
+        tls->nodeset_count--;
         nodeset->inline_data[0] = NULL;
     } else {
         nodeset = LEPTRIS_ALLOC(XPathNodeSet);
@@ -650,6 +676,7 @@ XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
     nodeset->owns_synthetic_text = 0;
     nodeset->owns_namespaces = 0;
     nodeset->is_sequence = 0;
+    nodeset->share = NULL;
 
     /* TODO 113 Phase 2: small-buffer optimization. For capacity ≤ the
      * inline buffer size, point `nodes` at the inline array. This
@@ -662,9 +689,9 @@ XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
         nodeset->nodes = LEPTRIS_ALLOC_N(void*, capacity);
         if (!nodeset->nodes) {
             /* On failure, push back to free-list instead of freeing. */
-            nodeset->inline_data[0] = (void*)g_xpath_tls.nodeset_head;
-            g_xpath_tls.nodeset_head = nodeset;
-            g_xpath_tls.nodeset_count++;
+            nodeset->inline_data[0] = (void*)tls->nodeset_head;
+            tls->nodeset_head = nodeset;
+            tls->nodeset_count++;
             return NULL;
         }
         memset(nodeset->nodes, 0, sizeof(void*) * capacity);
@@ -675,6 +702,10 @@ XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
     }
 
     return nodeset;
+}
+
+XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
+    return xpath_nodeset_new_with_capacity_tls(&g_xpath_tls, capacity);
 }
 
 /* Dispose ONE heap-owned synthetic node (attribute/namespace/text).
@@ -695,7 +726,7 @@ XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
  * no-op); when the ring is full the OLDEST parked entry is evicted
  * into synth_node_destroy, the pre-428 real free, sound under the
  * ownership-flag law this shield was never meant to replace. */
-void xpath_nodeset_dispose_node(void* node) {
+void xpath_nodeset_dispose_node_tls(XPathTlsBlock* tls, void* node) {
     if (!node) return;
     int ty = (int)XPATH_NODE_TYPE(node);
     if (ty == (int)LEPTRIS_NODE_XPATH_PARKED) return;
@@ -711,65 +742,261 @@ void xpath_nodeset_dispose_node(void* node) {
         XPathTextNode* tn = (XPathTextNode*)node;
         if (tn->refs > 0 && --tn->refs > 0) return;
     }
-    if (!g_xpath_tls.park_ring) {
-        g_xpath_tls.park_ring =
-            LEPTRIS_ALLOC_N(ParkedSynth, SYNTH_PARK_CAP);
-        if (!g_xpath_tls.park_ring)
+    ParkedSynth* ring = (ParkedSynth*)tls->park_ring;
+    if (!ring) {
+        ring = LEPTRIS_ALLOC_N(ParkedSynth, SYNTH_PARK_CAP);
+        tls->park_ring = ring;
+        if (!ring)
             return;   /* un-parked: the node stays alive, leak over UAF */
-        memset(g_xpath_tls.park_ring, 0,
-               sizeof(ParkedSynth) * SYNTH_PARK_CAP);
+        memset(ring, 0, sizeof(ParkedSynth) * SYNTH_PARK_CAP);
     }
-    if (g_xpath_tls.park_count == SYNTH_PARK_CAP) {
+    if (tls->park_count == SYNTH_PARK_CAP) {
         /* Ring full: the OLDEST parked node leaves the shield (its
          * alias window is long closed) and this node takes its slot
          * as the newest. */
-        ParkedSynth* slot = &g_xpath_tls.park_ring[g_xpath_tls.park_head];
+        ParkedSynth* slot = &ring[tls->park_head];
         synth_node_destroy(slot->node, slot->kind);
         slot->node = node;
         slot->kind = (LeptrisNodeType)ty;
-        g_xpath_tls.park_head =
-            (g_xpath_tls.park_head + 1) % SYNTH_PARK_CAP;
+        tls->park_head = (tls->park_head + 1) % SYNTH_PARK_CAP;
     } else {
-        size_t tail =
-            (g_xpath_tls.park_head + g_xpath_tls.park_count) %
-            SYNTH_PARK_CAP;
-        ParkedSynth* slot = &g_xpath_tls.park_ring[tail];
+        size_t tail = (tls->park_head + tls->park_count) % SYNTH_PARK_CAP;
+        ParkedSynth* slot = &ring[tail];
         slot->node = node;
         slot->kind = (LeptrisNodeType)ty;
-        g_xpath_tls.park_count++;
+        tls->park_count++;
     }
     XPATH_NODE_TYPE(node) = LEPTRIS_NODE_XPATH_PARKED;
 }
 
-void xpath_nodeset_free(XPathNodeSet* nodeset) {
-    if (!nodeset) return;
-
-    /* ONE pass over the nodes, dispatching on kind + ownership —
-     * sequential per-flag loops re-read the TYPE of nodes an earlier
-     * loop already freed (#720: a sequence holding an owned attribute
-     * next to owned synthetic text). */
-    if ((nodeset->owns_attributes || nodeset->owns_namespaces ||
-         nodeset->owns_synthetic_text) && nodeset->nodes) {
+/* #2475: detach a nodeset from a shared (copy-on-write) item array.
+ * With other holders alive the array is copied into a private one and
+ * every owned synthetic-text member gains one reference (this set
+ * becomes an independent owner); the last holder just drops the block
+ * wrapper. Returns 1 on success, 0 on allocation failure. */
+int xpath_nodeset_unshare(XPathNodeSet* nodeset) {
+    if (!nodeset || !nodeset->share) return 1;
+    XPathNodeSetShare* sh = nodeset->share;
+    if (sh->refs <= 1) {
+        /* Sole holder: keep the array, drop the block wrapper. The
+         * block's single ownership claim becomes this set's own. Any
+         * tail slots beyond this set's count belong to nobody else —
+         * release them now or they would leak. */
+        if (sh->owns_synthetic_text && nodeset->count < sh->used) {
+            for (size_t i = nodeset->count; i < sh->used; i++) {
+                void* n = sh->items[i];
+                if (n && XPATH_NODE_TYPE(n) == LEPTRIS_NODE_TEXT)
+                    xpath_nodeset_dispose_node(n);
+            }
+        }
+        nodeset->share = NULL;
+        LEPTRIS_FREE(sh);
+        return 1;
+    }
+    size_t cap = nodeset->capacity;
+    if (cap < nodeset->count) cap = nodeset->count;
+    if (cap == 0) cap = 1;
+    void** priv = LEPTRIS_ALLOC_N(void*, cap);
+    if (!priv) return 0;
+    if (nodeset->count)
+        memcpy(priv, nodeset->nodes, nodeset->count * sizeof(void*));
+    if (nodeset->owns_synthetic_text) {
         for (size_t i = 0; i < nodeset->count; i++) {
-            void* node = nodeset->nodes[i];
-            if (!node) continue;
-            int ty = XPATH_NODE_TYPE(node);
-            if (ty == LEPTRIS_NODE_ATTRIBUTE &&
-                nodeset->owns_attributes) {
-                xpath_nodeset_dispose_node(node);
-            } else if (ty == LEPTRIS_NODE_NAMESPACE &&
-                       nodeset->owns_namespaces) {
-                xpath_nodeset_dispose_node(node);
-            } else if (ty == LEPTRIS_NODE_TEXT &&
-                       nodeset->owns_synthetic_text) {
-                xpath_nodeset_dispose_node(node);
+            void* n = priv[i];
+            if (!n || XPATH_NODE_TYPE(n) != LEPTRIS_NODE_TEXT) continue;
+            XPathTextNode* tn = (XPathTextNode*)n;
+            if (tn->refs == 0) {
+                /* Legacy unrefcounted member: clone it so the split
+                 * cannot double-dispose the one node. */
+                const char* c = tn->content;
+                XPathTextNode* c2 =
+                    xpath_synth_text(c ? c : "", c ? strlen(c) : 0);
+                if (c2) priv[i] = c2;
+            } else {
+                tn->refs++;   /* this private array is a new owner */
             }
         }
     }
+    sh->refs--;
+    nodeset->share = NULL;
+    nodeset->nodes = priv;
+    nodeset->capacity = cap;
+    return 1;
+}
 
-    /* Free the spill array unless it's the inline buffer (TODO 113). */
-    if (nodeset->nodes && nodeset->nodes != nodeset->inline_data) {
-        LEPTRIS_FREE(nodeset->nodes);
+void xpath_nodeset_dispose_node(void* node) {
+    xpath_nodeset_dispose_node_tls(&g_xpath_tls, node);
+}
+
+/* #2475: reserve capacity for a bulk append (sequence concatenation
+ * memcpys whole item arrays instead of calling xpath_nodeset_add per
+ * member). Same 4M capacity guard as xpath_nodeset_add. */
+int xpath_nodeset_reserve(XPathNodeSet* nodeset, size_t need) {
+    if (!nodeset) return 0;
+    if (need > 4000000) return 0;
+    if (nodeset->share && !xpath_nodeset_unshare(nodeset)) return 0;
+    if (need <= nodeset->capacity) return 1;
+    size_t cap = nodeset->capacity ? nodeset->capacity : 4;
+    while (cap < need) cap *= 2;
+    if (cap > 4000000) cap = 4000000;
+    if (nodeset->nodes == nodeset->inline_data) {
+        void** nn = LEPTRIS_ALLOC_N(void*, cap);
+        if (!nn) return 0;
+        if (nodeset->count)
+            memcpy(nn, nodeset->inline_data,
+                   sizeof(void*) * nodeset->count);
+        nodeset->nodes = nn;
+        nodeset->capacity = cap;
+    } else if (!nodeset->nodes) {
+        void** nn = LEPTRIS_ALLOC_N(void*, cap);
+        if (!nn) return 0;
+        nodeset->nodes = nn;
+        nodeset->capacity = cap;
+    } else {
+        void** nn = LEPTRIS_REALLOC_N(nodeset->nodes, void*, cap);
+        if (!nn) return 0;
+        nodeset->nodes = nn;
+        nodeset->capacity = cap;
+    }
+    return 1;
+}
+
+/* #2475: append a member to an append-only sequence without copying
+ * the shared prefix. See XPathNodeSetShare (leptris_internal.h) for
+ * the `used` tail-claim invariant. */
+void xpath_nodeset_append_tail(XPathNodeSet* nodeset, void* node) {
+    if (!nodeset || !node) return;
+    if ((uintptr_t)node < 0x1000) return;
+    if (nodeset->share && nodeset->owns_synthetic_text &&
+        nodeset->share->owns_synthetic_text &&
+        !nodeset->owns_attributes && !nodeset->owns_namespaces &&
+        nodeset->count == nodeset->share->used &&
+        nodeset->count <= nodeset->capacity &&
+        nodeset->capacity <= 4000000) {
+        XPathNodeSetShare* sh = nodeset->share;
+        if (nodeset->count < sh->capacity) {
+            /* Unique unclaimed tail slot — write in place. */
+            nodeset->nodes[nodeset->count++] = node;
+            sh->used = (uint32_t)nodeset->count;
+            return;
+        }
+        /* Capacity full: grow into a fresh block (copies the prefix
+         * once per doubling), bump the prefix for the new block's
+         * ownership claim and release the old block wrapper. */
+        size_t newcap = sh->capacity ? sh->capacity * 2 : 16;
+        if (newcap <= nodeset->count) newcap = nodeset->count + 1;
+        if (newcap > 4000000) newcap = 4000000;
+        if (newcap > nodeset->count) {
+            void** ni = LEPTRIS_ALLOC_N(void*, newcap);
+            if (ni) {
+                if (nodeset->count)
+                    memcpy(ni, nodeset->nodes,
+                           nodeset->count * sizeof(void*));
+                XPathNodeSetShare* nsh =
+                    (XPathNodeSetShare*)LEPTRIS_ALLOC(XPathNodeSetShare);
+                if (nsh) {
+                    for (size_t i = 0; i < nodeset->count; i++) {
+                        void* m = ni[i];
+                        if (!m || XPATH_NODE_TYPE(m) != LEPTRIS_NODE_TEXT)
+                            continue;
+                        XPathTextNode* tn = (XPathTextNode*)m;
+                        if (tn->refs == 0) {
+                            const char* c = tn->content;
+                            XPathTextNode* c2 = xpath_synth_text(
+                                c ? c : "", c ? strlen(c) : 0);
+                            if (c2) ni[i] = c2;
+                        } else {
+                            tn->refs++;   /* the new block's claim */
+                        }
+                    }
+                    nsh->refs = 1;
+                    nsh->used = (uint32_t)(nodeset->count + 1);
+                    nsh->capacity = newcap;
+                    nsh->owns_synthetic_text = sh->owns_synthetic_text;
+                    nsh->items = ni;
+                    ni[nodeset->count] = node;
+                    if (--sh->refs == 0) {
+                        /* Old block had no other holders: release its
+                         * claim over its used slots and its array. */
+                        for (size_t i = 0; i < sh->used; i++) {
+                            void* m = sh->items[i];
+                            if (m && XPATH_NODE_TYPE(m) ==
+                                         LEPTRIS_NODE_TEXT)
+                                xpath_nodeset_dispose_node(m);
+                        }
+                        LEPTRIS_FREE(sh->items);
+                        LEPTRIS_FREE(sh);
+                    }
+                    nodeset->share = nsh;
+                    nodeset->nodes = ni;
+                    nodeset->capacity = newcap;
+                    nodeset->count++;
+                    return;
+                }
+                LEPTRIS_FREE(ni);
+            }
+        }
+    }
+    /* Tail not claimable — normal (unshare + append) path. */
+    xpath_nodeset_add(nodeset, node);
+}
+
+void xpath_nodeset_free_tls(XPathTlsBlock* tls, XPathNodeSet* nodeset) {
+    if (!nodeset) return;
+
+    /* #2475: a shared (copy-on-write) item array is released by its
+     * LAST holder only; until then the block is the single owner of
+     * the members' references in slots [0, used) (see
+     * XPathNodeSetShare). */
+    XPathNodeSetShare* sh = nodeset->share;
+    int last_share = 0;
+    if (sh) {
+        nodeset->share = NULL;
+        if (--sh->refs == 0) last_share = 1;
+    }
+
+    if (sh) {
+        if (last_share) {
+            if (sh->owns_synthetic_text) {
+                for (size_t i = 0; i < sh->used; i++) {
+                    void* node = sh->items[i];
+                    if (node &&
+                        XPATH_NODE_TYPE(node) == LEPTRIS_NODE_TEXT)
+                        xpath_nodeset_dispose_node_tls(tls, node);
+                }
+            }
+            LEPTRIS_FREE(sh->items);
+            LEPTRIS_FREE(sh);
+        }
+        nodeset->nodes = NULL;
+    } else {
+        /* ONE pass over the nodes, dispatching on kind + ownership —
+         * sequential per-flag loops re-read the TYPE of nodes an
+         * earlier loop already freed (#720: a sequence holding an
+         * owned attribute next to owned synthetic text). */
+        if ((nodeset->owns_attributes || nodeset->owns_namespaces ||
+             nodeset->owns_synthetic_text) && nodeset->nodes) {
+            for (size_t i = 0; i < nodeset->count; i++) {
+                void* node = nodeset->nodes[i];
+                if (!node) continue;
+                int ty = XPATH_NODE_TYPE(node);
+                if (ty == LEPTRIS_NODE_ATTRIBUTE &&
+                    nodeset->owns_attributes) {
+                    xpath_nodeset_dispose_node_tls(tls, node);
+                } else if (ty == LEPTRIS_NODE_NAMESPACE &&
+                           nodeset->owns_namespaces) {
+                    xpath_nodeset_dispose_node_tls(tls, node);
+                } else if (ty == LEPTRIS_NODE_TEXT &&
+                           nodeset->owns_synthetic_text) {
+                    xpath_nodeset_dispose_node_tls(tls, node);
+                }
+            }
+        }
+
+        /* Free the spill array unless it's the inline buffer (TODO 113). */
+        if (nodeset->nodes && nodeset->nodes != nodeset->inline_data) {
+            LEPTRIS_FREE(nodeset->nodes);
+        }
     }
 
     /* Push struct onto thread-local free-list (TODO 159 Phase B).
@@ -777,19 +1004,25 @@ void xpath_nodeset_free(XPathNodeSet* nodeset) {
      * next-pointer for the singly-linked free-list; it is reset by
      * xpath_nodeset_new_with_capacity on pop. */
     if (LEPTRIS_XPATH_TLS_CACHE &&
-        g_xpath_tls.nodeset_count < NODESET_FREE_LIST_CAP) {
+        tls->nodeset_count < NODESET_FREE_LIST_CAP) {
         nodeset->count = 0;
         nodeset->capacity = 0;
         nodeset->owns_attributes = 0;
         nodeset->owns_namespaces = 0;
+        nodeset->owns_synthetic_text = 0;
         nodeset->is_sequence = 0;
+        nodeset->share = NULL;
         nodeset->nodes = NULL;
-        nodeset->inline_data[0] = (void*)g_xpath_tls.nodeset_head;
-        g_xpath_tls.nodeset_head = nodeset;
-        g_xpath_tls.nodeset_count++;
+        nodeset->inline_data[0] = (void*)tls->nodeset_head;
+        tls->nodeset_head = nodeset;
+        tls->nodeset_count++;
     } else {
         LEPTRIS_FREE(nodeset);
     }
+}
+
+void xpath_nodeset_free(XPathNodeSet* nodeset) {
+    xpath_nodeset_free_tls(&g_xpath_tls, nodeset);
 }
 
 size_t xpath_nodeset_count(XPathNodeSet* nodeset) {
@@ -817,6 +1050,11 @@ LEPTRIS_CACHELINE_ALIGNED void xpath_nodeset_add(XPathNodeSet* nodeset, void* no
         /* Corrupted structure - skip this addition */
         return;
     }
+
+    /* #2475: the first mutating add on a copy-on-write set
+     * materializes a private item array (a plain copy cannot write
+     * into an array other sets share). */
+    if (nodeset->share && !xpath_nodeset_unshare(nodeset)) return;
 
     /* Grow array if needed */
     if (nodeset->count >= nodeset->capacity) {
@@ -871,6 +1109,7 @@ LEPTRIS_CACHELINE_ALIGNED void xpath_nodeset_add(XPathNodeSet* nodeset, void* no
  * NOT exported — internal use only. Public callers go through
  * xpath_nodeset_add. */
 void xpath_nodeset_add_fast(XPathNodeSet* nodeset, void* node) {
+    if (nodeset->share && !xpath_nodeset_unshare(nodeset)) return;
     if (nodeset->count >= nodeset->capacity) {
         size_t new_capacity = nodeset->capacity ? nodeset->capacity * 2 : 16;
         if (nodeset->nodes == nodeset->inline_data) {
@@ -890,18 +1129,19 @@ void xpath_nodeset_add_fast(XPathNodeSet* nodeset, void* node) {
     nodeset->nodes[nodeset->count++] = node;
 }
 
-struct leptris_xpath_result* xpath_result_new(XPathResultType type) {
+struct leptris_xpath_result* xpath_result_new_tls(XPathTlsBlock* tls,
+                                                  XPathResultType type) {
     struct leptris_xpath_result* result = NULL;
 
     /* Fast path: pop from thread-local free-list (TODO 162). The
      * value union is reused as the next-pointer slot while the
      * struct is on the free-list — its lifetime is finished and
      * no live value occupies the union. */
-    if (g_xpath_tls.result_head) {
-        result = g_xpath_tls.result_head;
-        g_xpath_tls.result_head = (struct leptris_xpath_result*)
+    if (tls->result_head) {
+        result = tls->result_head;
+        tls->result_head = (struct leptris_xpath_result*)
             result->value.nodeset_value;  /* next pointer */
-        g_xpath_tls.result_count--;
+        tls->result_count--;
     } else {
         result = LEPTRIS_ALLOC(struct leptris_xpath_result);
         if (!result) return NULL;
@@ -937,7 +1177,12 @@ struct leptris_xpath_result* xpath_result_new(XPathResultType type) {
     return result;
 }
 
-void xpath_result_free(struct leptris_xpath_result* result) {
+struct leptris_xpath_result* xpath_result_new(XPathResultType type) {
+    return xpath_result_new_tls(&g_xpath_tls, type);
+}
+
+void xpath_result_free_tls(XPathTlsBlock* tls,
+                           struct leptris_xpath_result* result) {
     if (!result) return;
     /* Already parked on the free-list: freeing again must be a
      * no-op, never a second payload release. */
@@ -953,7 +1198,7 @@ void xpath_result_free(struct leptris_xpath_result* result) {
      * died with their document whenever the result outlived it. */
     if (result->owned_nodes) {
         for (size_t i = 0; i < result->owned_count; i++)
-            xpath_nodeset_dispose_node(result->owned_nodes[i]);
+            xpath_nodeset_dispose_node_tls(tls, result->owned_nodes[i]);
         LEPTRIS_FREE(result->owned_nodes);
         result->owned_nodes = NULL;
         result->owned_count = 0;
@@ -970,7 +1215,7 @@ void xpath_result_free(struct leptris_xpath_result* result) {
         }
         case XPATH_RESULT_NODESET: {
             XPathNodeSet* nv = result->value.nodeset_value;
-            if (nv) xpath_nodeset_free(nv);
+            if (nv) xpath_nodeset_free_tls(tls, nv);
             break;
         }
         case XPATH_RESULT_NUMBER:
@@ -985,14 +1230,51 @@ void xpath_result_free(struct leptris_xpath_result* result) {
      * unbounded growth. The CACHED sentinel parked in type makes a
      * repeat free a no-op (double-free spec) — parking stays on
      * even under ASAN for exactly that reason. */
-    if (g_xpath_tls.result_count < XPATH_RESULT_FREE_LIST_CAP) {
-        struct leptris_xpath_result* next = g_xpath_tls.result_head;
+    if (tls->result_count < XPATH_RESULT_FREE_LIST_CAP) {
+        struct leptris_xpath_result* next = tls->result_head;
         result->type = XPATH_RESULT_CACHED;
         result->value.nodeset_value = (XPathNodeSet*)next;
-        g_xpath_tls.result_head = result;
-        g_xpath_tls.result_count++;
+        tls->result_head = result;
+        tls->result_count++;
     } else {
         LEPTRIS_FREE(result);
+    }
+}
+
+void xpath_result_free(struct leptris_xpath_result* result) {
+    xpath_result_free_tls(&g_xpath_tls, result);
+}
+
+/* #2486: replace a synthetic attribute node's document-borrowed
+ * strings with owned copies and clear the borrow bits. Runs at the
+ * publish boundary (the document is alive there) so a published
+ * result never holds pointers into a document the caller may free
+ * before the result (leptris-ruby#702 release order). */
+static void synth_attr_materialize(LeptrisAttributeNode* an) {
+    if (an->borrow_flags & LEPTRIS_ATTR_STR_BORROWED_NAME) {
+        char* copy = an->name ? leptris_strdup(an->name) : NULL;
+        if (copy) {
+            an->name = copy;
+            an->borrow_flags &=
+                (uint8_t)~LEPTRIS_ATTR_STR_BORROWED_NAME;
+        }
+    }
+    if (an->borrow_flags & LEPTRIS_ATTR_STR_BORROWED_VALUE) {
+        char* copy = an->value ? leptris_strdup(an->value) : NULL;
+        if (copy) {
+            an->value = copy;
+            an->borrow_flags &=
+                (uint8_t)~LEPTRIS_ATTR_STR_BORROWED_VALUE;
+        }
+    }
+    if (an->borrow_flags & LEPTRIS_ATTR_STR_BORROWED_NS) {
+        char* copy = an->namespace_uri
+            ? leptris_strdup(an->namespace_uri) : NULL;
+        if (copy) {
+            an->namespace_uri = copy;
+            an->borrow_flags &=
+                (uint8_t)~LEPTRIS_ATTR_STR_BORROWED_NS;
+        }
     }
 }
 
@@ -1016,6 +1298,20 @@ struct leptris_xpath_result* xpath_result_publish(
           ns->owns_synthetic_text))
         return result;
 
+    /* #2486: borrowed attribute strings must not outlive the document
+     * — materialize owned copies before the result leaves the engine.
+     * Runs for pure-synthetic sets too: a published `@attr` result
+     * outlives its document by contract. */
+    if (ns->owns_attributes) {
+        for (size_t i = 0; i < ns->count; i++) {
+            void* node = ns->nodes[i];
+            if (!node) continue;
+            if (XPATH_NODE_TYPE(node) != LEPTRIS_NODE_ATTRIBUTE) continue;
+            LeptrisAttributeNode* an = (LeptrisAttributeNode*)node;
+            if (an->borrow_flags) synth_attr_materialize(an);
+        }
+    }
+
     int carries_document_node = 0;
     size_t owned = 0;
     for (size_t i = 0; i < ns->count; i++) {
@@ -1031,6 +1327,11 @@ struct leptris_xpath_result* xpath_result_publish(
         }
     }
     if (!carries_document_node) return result;
+    /* #2475: publishing clears the nodeset's ownership flags and lists
+     * the owned members on the result — detach from a shared
+     * copy-on-write array first so the other holders keep their own
+     * claim and the member refcounts stay balanced. */
+    if (ns->share && !xpath_nodeset_unshare(ns)) return result;
     if (owned == 0) {
         /* A predicate kept the flag and dropped every owned member:
          * nothing to list, and the release must still read nothing. */
@@ -1431,35 +1732,20 @@ struct leptris_xpath_result* evaluate_expr(XPathContext* ctx, XPathASTNode* ast)
                 case XPATH_VAR_TYPE_NODE_SET: {
                     struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_NODESET);
                     if (!result) return NULL;
-                    /* Reference the variable's nodeset by copying the
-                     * node pointer array. The nodes themselves are
-                     * document-owned (LeptrisElement pointers) so they
-                     * remain valid for the document's lifetime; the
-                     * result owns the new array. Variable storage must
-                     * outlive the result (XPath spec guarantees this
-                     * within a single eval call). */
+                    /* Reference the variable's nodeset. #2475: the
+                     * copy is copy-on-write — xpath_nodeset_deep_copy
+                     * shares a heap item array in O(1) and the first
+                     * mutating add materializes a private one, so the
+                     * result is still an independent snapshot (the
+                     * variable's storage may be replaced or freed
+                     * while the result lives — let/for rebind) at
+                     * constant cost per lookup. */
                     XPathNodeSet* var_ns = xpath_variable_get_nodeset(var);
                     if (var_ns && var_ns->count > 0) {
-                        /* Owned members (synth text / attributes /
-                         * namespaces) must be deep-copied: the
-                         * variable's storage can be replaced or
-                         * freed while the result lives (let/for
-                         * rebind — ASAN UAF when set_nodeset freed
-                         * the prior binding under a shallow copy). */
-                        if (var_ns->owns_synthetic_text ||
-                            var_ns->owns_attributes ||
-                            var_ns->owns_namespaces) {
-                            XPathNodeSet* copy =
-                                xpath_nodeset_deep_copy(var_ns);
-                            if (!copy) return NULL;
-                            result->value.nodeset_value = copy;
-                            return result;
-                        }
-                        result->value.nodeset_value = xpath_nodeset_new_with_capacity(var_ns->count);
-                        if (!result->value.nodeset_value) return NULL;
-                        for (size_t i = 0; i < var_ns->count; i++) {
-                            xpath_nodeset_add(result->value.nodeset_value, var_ns->nodes[i]);
-                        }
+                        XPathNodeSet* copy =
+                            xpath_nodeset_deep_copy(var_ns);
+                        if (!copy) return NULL;
+                        result->value.nodeset_value = copy;
                     } else {
                         result->value.nodeset_value = xpath_nodeset_new();
                     }

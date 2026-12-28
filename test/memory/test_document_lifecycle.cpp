@@ -33,14 +33,16 @@
 
 #include <leptris.h>
 
-// House ASAN detect (test_arena.cpp pattern): ASan's allocator retains
-// every freed chunk in quarantine, so an RSS bound says nothing there.
+// House sanitizer detect (test_arena.cpp pattern): ASan's allocator
+// retains every freed chunk in quarantine, and TSan commits shadow
+// pages for every page the process touches, so an RSS bound says
+// nothing under either.
 #if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define LIFECYCLE_TESTS_ASAN 1
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define LIFECYCLE_TESTS_SANITIZED 1
 #endif
-#elif defined(__SANITIZE_ADDRESS__)
-#define LIFECYCLE_TESTS_ASAN 1
+#elif defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define LIFECYCLE_TESTS_SANITIZED 1
 #endif
 
 #if defined(__APPLE__)
@@ -84,7 +86,7 @@ std::string make_doc() {
 }
 
 const int kBatch = 200;
-#ifdef LIFECYCLE_TESTS_ASAN
+#ifdef LIFECYCLE_TESTS_SANITIZED
 const int kRounds = 3;
 const int kEagerIters = 200;
 #else
@@ -116,18 +118,20 @@ void release_batch(std::vector<LeptrisDocument>& docs) {
     for (int i = 0; i < kBatch; i++) leptris_document_free(docs[static_cast<size_t>(i)]);
 }
 
-// The bound itself. House ASAN handling (test_plan_leak.cpp pattern):
-// ASan's allocator retains every freed chunk in quarantine, so an RSS
-// reading says nothing there — the loops above still run as
-// memory-error exercises, the bound is proven on the normal build
-// (Linux CI's LSan re-proves the release side).
+// The bound itself. House sanitizer handling (test_plan_leak.cpp
+// pattern): ASan's allocator retains every freed chunk in quarantine
+// and TSan's shadow pages stay resident, so an RSS reading says nothing
+// under either — the loops above still run as memory-error exercises,
+// the bound is proven on the normal build (Linux CI's LSan re-proves
+// the release side).
 void expect_bounded_rss(const char* what, long base, long bound) {
-#ifdef LIFECYCLE_TESTS_ASAN
+#ifdef LIFECYCLE_TESTS_SANITIZED
     (void)what;
     (void)base;
     (void)bound;
-    GTEST_SKIP() << "RSS bound skipped under ASan (allocator retention "
-                    "dominates; see the file comment)";
+    GTEST_SKIP() << "RSS bound skipped under a sanitizer (allocator "
+                    "retention / shadow pages dominate; see the file "
+                    "comment)";
 #else
     const long end = rss_bytes();
     ASSERT_GT(base, 0);

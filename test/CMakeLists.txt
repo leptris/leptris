@@ -409,6 +409,20 @@ leptris_add_test(test_base_uri xpath/test_base_uri.cpp)
 leptris_add_test(test_bytecode_vm xpath/test_bytecode_vm.cpp)
 leptris_add_test(test_xpath_synthetic_nodes xpath/test_xpath_synthetic_nodes.cpp)
 leptris_add_test(test_result_release_order xpath/test_result_release_order.cpp)
+# #2476: string-API expression cache — >16-expression working set stays
+# resident with bytecode, LRU eviction honours pins, ns string eval
+# shares the cache.
+leptris_add_test(test_xpath_string_cache xpath/test_xpath_string_cache.cpp)
+target_include_directories(test_xpath_string_cache PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/leptris/xpath)
+# #2475: XPathNodeSet copy-on-write — a deep copy shares the item
+# array (O(1)) and materializes a private one on the first mutating
+# add; shared synthetic members park only when the last holder goes.
+leptris_add_test(test_nodeset_cow xpath/test_nodeset_cow.cpp)
+# #2486: fused [@attr OP number] predicate opcode + borrowed attribute
+# strings (published results materialize owned copies).
+leptris_add_test(test_attr_numeric_predicate xpath/test_attr_numeric_predicate.cpp)
+leptris_add_test(test_attr_borrowed_strings xpath/test_attr_borrowed_strings.cpp)
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 if(LEPTRIS_ENABLE_DUCET)
     target_compile_definitions(test_xslt PRIVATE LEPTRIS_HAS_DUCET=1)

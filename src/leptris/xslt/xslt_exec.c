@@ -88,6 +88,96 @@ struct xslt_rtf_entry {
     struct xslt_rtf_entry* next;
 };
 
+/* ---- Scratch varset (the §11 frame mirror) ----
+ *
+ * The scratch XPathVariableSet handed to every eval mirrors the frame
+ * chain: one entry per name, holding the NEWEST binding's value
+ * (inner scopes shadow outer ones). #2475: it is maintained
+ * INCREMENTALLY on push/pop — a push that shadows nothing adds one
+ * entry, a shadowing push replaces it, a pop restores the next-older
+ * binding of the name (or removes the entry). Rebuilding the whole set
+ * on every push/pop deep-copied every node-set variable on every pass
+ * of an eval-heavy loop (xsl:iterate declares a fresh local per pass),
+ * which kept sequence threading quadratic even with copy-on-write item
+ * arrays. The full rebuild remains the fallback for `vars_dirty` —
+ * anything that reassigns ex->vars directly (the call-template scope
+ * reset, the EXSLT function scope) marks it. */
+
+static void xslt_scratch_bind(XsltExec* ex, const char* name,
+                              const struct leptris_xpath_result* v) {
+    XPathVariableType t;
+    switch (v ? v->type : XPATH_RESULT_STRING) {
+        case XPATH_RESULT_NUMBER:  t = XPATH_VAR_TYPE_NUMBER; break;
+        case XPATH_RESULT_BOOLEAN: t = XPATH_VAR_TYPE_BOOLEAN; break;
+        case XPATH_RESULT_NODESET: t = XPATH_VAR_TYPE_NODE_SET; break;
+        default:                   t = XPATH_VAR_TYPE_STRING; break;
+    }
+    XPathVariable* xv = xpath_variable_set_get(ex->varset, name);
+    if (xv && xpath_variable_type(xv) != t) {
+        /* The name is rebound to a different type (a shadowing push,
+         * or the restored outer value) — replace the entry. */
+        xpath_variable_set_remove(ex->varset, name);
+        xv = NULL;
+    }
+    if (!xv) xv = xpath_variable_set_add(ex->varset, name, t);
+    if (!xv) return;
+    switch (t) {
+        case XPATH_VAR_TYPE_NUMBER:
+            xpath_variable_set_number(xv, v ? v->value.number_value : 0);
+            break;
+        case XPATH_VAR_TYPE_BOOLEAN:
+            xpath_variable_set_boolean(xv, v ? v->value.boolean_value : 0);
+            break;
+        case XPATH_VAR_TYPE_STRING:
+            xpath_variable_set_string(
+                xv, (v && v->value.string_value) ? v->value.string_value
+                                                 : "");
+            break;
+        case XPATH_VAR_TYPE_NODE_SET:
+            /* Avoid leaking the previous value — set_nodeset replaces
+             * without freeing. */
+            if (xv->value.v.nodeset_value) {
+                xpath_nodeset_free(xv->value.v.nodeset_value);
+                xv->value.v.nodeset_value = NULL;
+            }
+            if (v && v->value.nodeset_value) {
+                /* Deep copy (#1066): owned synthetic text members
+                 * must be COPIED with their owns_synthetic_text flag
+                 * — a plain pointer copy drops the flag, so the
+                 * variable-lookup guard skips and sequence consumers
+                 * alias the binding's nodes (xsl:iterate param-
+                 * threaded sequences read freed storage after the
+                 * scope pop). #2475: the copy is copy-on-write — it
+                 * shares the item array in O(1) and materializes a
+                 * private one on the first mutating add. */
+                XPathNodeSet* copy =
+                    xpath_nodeset_deep_copy(v->value.nodeset_value);
+                if (copy) xpath_variable_set_nodeset(xv, copy);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+/* Mirror a pop: the popped frame was the NEWEST binding of its name,
+ * so the entry now reflects the next-older frame — or goes away. */
+static void xslt_scratch_unbind(XsltExec* ex, const char* name) {
+    if (!name) return;
+    XsltVar* found = NULL;
+    for (XsltVar* f = ex->vars; f; f = f->prev) {
+        if (f->name && strcmp(f->name, name) == 0) {
+            found = f;
+            break;
+        }
+    }
+    if (found) {
+        xslt_scratch_bind(ex, name, found->value);
+    } else {
+        xpath_variable_set_remove(ex->varset, name);
+    }
+}
+
 /* ---- Evaluation with the variable frame chain ----
  *
  * Variable-aware path uses leptris_xpath_compiled_eval_vars (the
@@ -134,100 +224,36 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
         ex->varset = xpath_variable_set_new();
         if (!ex->varset) { ex->current_node = saved_cur; return NULL; }
     }
-    /* The scratch varset mirrors the frame chain. Frames only change
-     * through push/pop — both mark vars_dirty — so a clean varset is
-     * a faithful mirror and the (frame-count × type-switch) rebuild
-     * is skipped entirely: eval-heavy loops with stable bindings pay
-     * the materialization once per scope, not per expression. */
+    /* The scratch varset mirrors the frame chain. #2475: push/pop
+     * maintain the mirror incrementally (see xslt_scratch_bind /
+     * xslt_scratch_unbind), so a clean varset is a faithful mirror
+     * and the eval-heavy loops with stable bindings pay nothing per
+     * expression. The full rebuild runs only when a direct ex->vars
+     * reassignment marked vars_dirty. */
     if (ex->vars_dirty) {
-    ex->vars_dirty = 0;
-    while (ex->varset->count > 0) {
-        xpath_variable_set_remove(ex->varset,
-                                  ex->varset->variables[0]->name);
-    }
-    /* Shadowing (§11): the scratch set keeps the FIRST binding of a
-     * name (xpath_variable_set_add returns existing), so materialize
-     * OLDEST→NEWEST — later writes win and inner scopes shadow. */
-    size_t nframes = 0;
-    for (XsltVar* v = ex->vars; v; v = v->prev) nframes++;
-    XsltVar** frames = (XsltVar**)malloc(
-        (nframes ? nframes : 1) * sizeof(XsltVar*));
-    if (frames) {
-        size_t i = nframes;
-        for (XsltVar* v = ex->vars; v; v = v->prev) frames[--i] = v;
-    }
-    for (size_t fi = 0; frames && fi < nframes; fi++) {
-        XsltVar* v = frames[fi];
-        if (!v->name) continue;
-        switch (v->value ? v->value->type : XPATH_RESULT_STRING) {
-            case XPATH_RESULT_NUMBER: {
-                XPathVariable* xv = xpath_variable_set_add(
-                    ex->varset, v->name, XPATH_VAR_TYPE_NUMBER);
-                if (xv && v->value)
-                    xpath_variable_set_number(
-                        xv, v->value->value.number_value);
-                break;
-            }
-            case XPATH_RESULT_BOOLEAN: {
-                XPathVariable* xv = xpath_variable_set_add(
-                    ex->varset, v->name, XPATH_VAR_TYPE_BOOLEAN);
-                if (xv && v->value)
-                    xpath_variable_set_boolean(
-                        xv, v->value->value.boolean_value);
-                break;
-            }
-            case XPATH_RESULT_STRING: {
-                XPathVariable* xv = xpath_variable_set_add(
-                    ex->varset, v->name, XPATH_VAR_TYPE_STRING);
-                if (xv && v->value && v->value->value.string_value)
-                    xpath_variable_set_string(
-                        xv, v->value->value.string_value);
-                break;
-            }
-            case XPATH_RESULT_NODESET: {
-                /* Node-set variables transport as a fresh XPathNodeSet
-                 * so each eval sees a stable snapshot — RTFs may be
-                 * mutated by xsl:variable bodies after the first eval,
-                 * and the evaluator borrows the nodeset until the
-                 * result is read. */
-                XPathVariable* xv = xpath_variable_set_add(
-                    ex->varset, v->name, XPATH_VAR_TYPE_NODE_SET);
-                if (!xv) {
-                    /* Type mismatch from a previous eval — clear and retry. */
-                    xpath_variable_set_remove(ex->varset, v->name);
-                    xv = xpath_variable_set_add(
-                        ex->varset, v->name, XPATH_VAR_TYPE_NODE_SET);
-                }
-                if (xv) {
-                    /* Avoid leaking the previous var's nodeset —
-                     * xpath_variable_set_nodeset replaces without
-                     * freeing. */
-                    if (xv->value.v.nodeset_value)
-                        xpath_nodeset_free(xv->value.v.nodeset_value);
-                    xv->value.v.nodeset_value = NULL;
-                    if (v->value && v->value->value.nodeset_value) {
-                        /* Deep copy (#1066): owned synthetic text
-                         * members must be COPIED with their
-                         * owns_synthetic_text flag — a plain pointer
-                         * copy drops the flag, so the variable-lookup
-                         * guard (which deep-copies only when the
-                         * varset nodeset owns its synthetics) skips
-                         * and sequence consumers alias the binding's
-                         * nodes. xsl:iterate param-threaded sequences
-                         * then read freed storage after the scope
-                         * pop ("alpha,beta,gamma" -> ",,gamma").
-                         * Document nodes are still borrowed. */
-                        XPathNodeSet* copy = xpath_nodeset_deep_copy(
-                            v->value->value.nodeset_value);
-                        if (copy) xpath_variable_set_nodeset(xv, copy);
-                    }
-                }
-                break;
-            }
-            default: break;
+        ex->vars_dirty = 0;
+        while (ex->varset->count > 0) {
+            xpath_variable_set_remove(ex->varset,
+                                      ex->varset->variables[0]->name);
         }
-    }
-    free(frames);
+        /* Shadowing (§11): the scratch set keeps the FIRST binding of
+         * a name (xpath_variable_set_add returns existing), so
+         * materialize OLDEST→NEWEST — later writes win and inner
+         * scopes shadow. */
+        size_t nframes = 0;
+        for (XsltVar* v = ex->vars; v; v = v->prev) nframes++;
+        XsltVar** frames = (XsltVar**)malloc(
+            (nframes ? nframes : 1) * sizeof(XsltVar*));
+        if (frames) {
+            size_t i = nframes;
+            for (XsltVar* v = ex->vars; v; v = v->prev) frames[--i] = v;
+        }
+        for (size_t fi = 0; frames && fi < nframes; fi++) {
+            XsltVar* v = frames[fi];
+            if (!v->name) continue;
+            xslt_scratch_bind(ex, v->name, v->value);
+        }
+        free(frames);
     }   /* vars_dirty rebuild */
 
     struct leptris_xpath_result* r = leptris_xpath_compiled_eval_ctx(
@@ -260,16 +286,30 @@ void xslt_push_var(XsltExec* ex, const char* name,
     fv->value = v;
     fv->prev = ex->vars;
     ex->vars = fv;
-    ex->vars_dirty = 1;   /* the scratch varset is stale */
+    /* #2475: keep a live scratch mirror in step with this binding —
+     * add a new name, or replace the entry when this binding shadows
+     * (possibly with a different type). With no mirror yet, or a
+     * dirty one, the next eval materializes it in one shot. */
+    if (ex->varset && !ex->vars_dirty)
+        xslt_scratch_bind(ex, name, v);
+    else
+        ex->vars_dirty = 1;
 }
 
 void xslt_pop_var(XsltExec* ex, const char* name) {
     if (!ex || !ex->vars) return;
     XsltVar* top = ex->vars;
+    const char* popped_name = top->name;
+    int live_mirror = (ex->varset && !ex->vars_dirty);
     ex->vars = top->prev;
-    ex->vars_dirty = 1;
     if (top->value) leptris_xpath_result_free(top->value);
     free(top);
+    /* #2475: restore the next-older binding of the name (or drop the
+     * entry) instead of marking the whole mirror stale. */
+    if (live_mirror)
+        xslt_scratch_unbind(ex, popped_name);
+    else
+        ex->vars_dirty = 1;
     (void)name;
 }
 
@@ -3553,6 +3593,7 @@ static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
     XsltVar* caller = ex->vars;
     XsltVar* mark = ex->global_vars;
     ex->vars = mark;
+    ex->vars_dirty = 1;   /* #2475: direct chain swap — mirror stale */
     for (size_t i = 0; i < nv; i++)
         xslt_push_var(ex, names[i], vals[i]);
     xslt_bind_param_defaults(ex, t->body, node);
@@ -3560,6 +3601,7 @@ static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
     ex->current_template = saved_t;
     xslt_pop_vars_to(ex, mark);
     ex->vars = caller;
+    ex->vars_dirty = 1;   /* #2475: direct chain restore — mirror stale */
     ex->apply_depth--;
     return rc;
 }

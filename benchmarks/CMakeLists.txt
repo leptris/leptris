@@ -232,6 +232,10 @@ leptris_add_benchmark(bench_serialize        serialization/bench_leptris_seriali
 leptris_add_benchmark(bench_modify_leptris    modification/bench_leptris_modify.c)
 # Lane 18 (#1179 tail): the create/append split behind the gate row.
 leptris_add_benchmark(bench_append_split      modification/bench_append_split.cpp)
+# #2464: the six public mutation ops at volume — the PGO battery's
+# training weight for the modify row (bench_modify_leptris runs each
+# op once over 1000 nodes) and a CPU-time mutation row for its gate.
+leptris_add_benchmark(bench_mutate_ops        modification/bench_mutate_ops.c)
 
 # Lane 18 (#1179): append + attr-parse vs pugixml (the lane bar is
 # <=1x on both shapes). Needs C++ (pugixml.hpp) and the pugixml
@@ -262,6 +266,20 @@ leptris_add_benchmark(bench_xslt_subtree_copy xslt/bench_subtree_copy.c utils.c)
 leptris_add_benchmark(bench_xslt_cache_pressure xslt/bench_xslt_cache_pressure.c utils.c)
 target_compile_definitions(bench_xslt_cache_pressure PRIVATE
     XSLT_PRESSURE_FIXTURE="${CMAKE_SOURCE_DIR}/benchmarks/fixtures/serialbench_users_medium.xml")
+# #2476: string-API XPath eval vs AST-cache pressure — a >16-expression
+# working set must not thrash the expression cache (9.4x cliff at 40).
+leptris_add_benchmark(bench_xpath_string_cache_pressure xpath/bench_xpath_string_cache_pressure.c utils.c)
+# #2475: xsl:iterate param threading — the carried sequence must ride
+# copy-on-write (shared item array, materialized on the first mutating
+# add) and the scratch varset must survive a non-shadowing push/pop.
+# Gates the scaling (2N/N < 3x; the pre-fix quadratic was ~4x) and the
+# overhead over the iteration body (<= 4x; the pre-fix engine measured
+# ~40x on the serialbench large row).
+leptris_add_benchmark(bench_xslt_iterate_scaling xslt/bench_xslt_iterate_scaling.c)
+# #2486: the fused `[@attr OP number]` predicate vs its generic twin
+# (synthetic attribute node + result wrapper per candidate). Same-process
+# ratio gate, like the cache-pressure canary above.
+leptris_add_benchmark(bench_xslt_attr_predicate xslt/bench_xslt_attr_predicate.c utils.c)
 # bench_node_creation.c uses the deprecated _fast node-create variants that
 # TODO 18 collapsed into a single entry point; rewrite before re-enabling.
 

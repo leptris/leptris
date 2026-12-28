@@ -832,3 +832,218 @@ TEST(AbsorbAdoption, InvalidArguments) {
     leptris_document_free(b);
     leptris_document_free(a);
 }
+
+// ---------------------------------------------------------------------------
+// leptris-ruby#784: leptris_document_unabsorb — release an absorb link
+// when NOTHING is borrowed (the source only ever donated copies). The
+// absorbed+borrowed case (#1548) is a hard guarantee: the call refuses
+// and changes nothing.
+// ---------------------------------------------------------------------------
+
+TEST(UnabsorbRelease, NotAbsorbedIsNoOpAndNullRejects) {
+    LeptrisDocument a = Parse("<a/>");
+    ASSERT_NE(a, nullptr);
+    EXPECT_EQ(leptris_document_unabsorb(nullptr), LEPTRIS_ERROR_NULL_ARG);
+    EXPECT_EQ(leptris_document_unabsorb(a), LEPTRIS_OK);
+    leptris_document_free(a);
+}
+
+TEST(UnabsorbRelease, CopyDonorReleasesOnItsOwnFree) {
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument third = Parse("<third/>");
+    ASSERT_NE(third, nullptr);
+    LeptrisDocument src = Parse("<scratch><x/><y/></scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+
+    // The only splice goes to a THIRD document -> deep copy (#1528);
+    // nothing from src's pool is reachable from dst's tree.
+    LeptrisElement x = FirstChildElem(leptris_document_root(src));
+    void* before = (void*)x;
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(third), x),
+              LEPTRIS_OK);
+    EXPECT_NE((void*)leptris_node_last_child(
+                  leptris_element_as_node(
+                      leptris_document_root(third))),
+              before);
+
+    EXPECT_EQ(leptris_document_unabsorb(src), LEPTRIS_OK);
+
+    // After the release the source is an ORDINARY document again:
+    // a splice into the former absorber copies now (the anchor no
+    // longer owns its pool).
+    LeptrisElement y = leptris_element_next_sibling_any(x);
+    ASSERT_NE(y, nullptr);
+    void* y_before = (void*)y;
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(dst), y),
+              LEPTRIS_OK);
+    EXPECT_NE((void*)leptris_node_last_child(
+                  leptris_element_as_node(
+                      leptris_document_root(dst))),
+              y_before);
+
+    // The source's own free is the REAL release now; both trees
+    // stay valid (ASAN/LSan gate the leak).
+    leptris_document_free(src);
+
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<main><y/></main>");
+    leptris_free_string(xml);
+    xml = leptris_document_serialize(third, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<third><x/></third>");
+    leptris_free_string(xml);
+    leptris_document_free(third);
+    leptris_document_free(dst);
+}
+
+TEST(UnabsorbRelease, RootCopyDonorReleasesAndTreeSurvives) {
+    // set_root_ex always deep-copies a foreign root — even from an
+    // absorbed source — so the source only donated a copy.
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument src = Parse("<scratch><x/></scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+
+    LeptrisElement installed = nullptr;
+    ASSERT_EQ(leptris_document_set_root_ex(dst,
+                                           leptris_document_root(src),
+                                           &installed),
+              LEPTRIS_OK);
+    ASSERT_NE(installed, nullptr);
+    EXPECT_NE((void*)installed,
+              (void*)leptris_document_root(src));
+
+    EXPECT_EQ(leptris_document_unabsorb(src), LEPTRIS_OK);
+    leptris_document_free(src);  // real release: nothing borrowed
+
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<scratch><x/></scratch>");
+    leptris_free_string(xml);
+    leptris_document_free(dst);
+}
+
+TEST(UnabsorbRelease, BorrowedNodeRefusesAndKeepsGuarantee) {
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument src = Parse("<scratch><x/></scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+
+    // Absorbed splice moves BY REFERENCE (#1548): now borrowed.
+    LeptrisElement x = FirstChildElem(leptris_document_root(src));
+    void* before = (void*)x;
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(dst), x),
+              LEPTRIS_OK);
+    EXPECT_EQ((void*)x, before);
+
+    // Refused: the pool must stay with the absorber.
+    EXPECT_EQ(leptris_document_unabsorb(src),
+              LEPTRIS_ERROR_INVALID_ARG);
+
+    // State unchanged: the source's free is handle-only, the moved
+    // node lives on, and the absorber's free releases everything.
+    leptris_document_free(src);
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<main><x/></main>");
+    leptris_free_string(xml);
+    leptris_document_free(dst);
+}
+
+TEST(UnabsorbRelease, BorrowedLeafRefuses) {
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument src = Parse("<scratch>text</scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+
+    LeptrisNodeRef leaf = leptris_node_first_child(
+        leptris_element_as_node(leptris_document_root(src)));
+    ASSERT_NE(leaf, nullptr);
+    EXPECT_NE(leptris_node_get_type(leaf), kElem);
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(dst), (LeptrisElement)leaf),
+              LEPTRIS_OK);
+
+    EXPECT_EQ(leptris_document_unabsorb(src),
+              LEPTRIS_ERROR_INVALID_ARG);
+    leptris_document_free(src);
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<main>text</main>");
+    leptris_free_string(xml);
+    leptris_document_free(dst);
+}
+
+TEST(UnabsorbRelease, AdoptMoveBorrowRefuses) {
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument src = Parse("<scratch><sec><p>t</p></sec></scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+
+    LeptrisElement sec = FirstChildElem(leptris_document_root(src));
+    LeptrisElement moved = nullptr;
+    ASSERT_EQ(leptris_document_adopt_move(dst, src, sec, &moved),
+              LEPTRIS_OK);
+    EXPECT_EQ((void*)moved, (void*)sec);  // identity: the pool moved
+
+    // Splice FIRST (the documented order): once the identity-moved
+    // node sits in dst's tree its storage is borrowed from src's
+    // pool and the release must refuse.
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(dst), moved),
+              LEPTRIS_OK);
+    EXPECT_EQ(leptris_document_unabsorb(src),
+              LEPTRIS_ERROR_INVALID_ARG);
+    leptris_document_free(src);
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<main><sec><p>t</p></sec></main>");
+    leptris_free_string(xml);
+    leptris_document_free(dst);
+}
+
+TEST(UnabsorbRelease, AbsorberFreedFirstDefersNoDoubleRelease) {
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument src = Parse("<scratch><x/></scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+    leptris_document_free(dst);  // anchor dies first: deferred release
+
+    // The #1557 deferral already made the holder's free the real one.
+    EXPECT_EQ(leptris_document_unabsorb(src), LEPTRIS_OK);
+    leptris_document_free(src);
+}
+
+TEST(UnabsorbRelease, UnabsorbedSourceMayBeAbsorbedAgain) {
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument src = Parse("<scratch><x/></scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_unabsorb(src), LEPTRIS_OK);
+    // Released -> an ordinary document again, absorbable anew.
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+    LeptrisElement x = FirstChildElem(leptris_document_root(src));
+    void* before = (void*)x;
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(dst), x),
+              LEPTRIS_OK);
+    EXPECT_EQ((void*)x, before);  // zero-copy again
+    leptris_document_free(src);
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<main><x/></main>");
+    leptris_free_string(xml);
+    leptris_document_free(dst);
+}

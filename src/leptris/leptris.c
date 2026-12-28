@@ -969,6 +969,73 @@ LEPTRIS_API LeptrisStatus leptris_document_absorb(LeptrisDocument dst,
     return LEPTRIS_OK;
 }
 
+/* --- leptris_document_unabsorb (leptris-ruby#784) -----------------
+ * Bounded absorb retention: an absorbed source whose pool is not
+ * borrowed by the absorber's tree (it only ever donated copies) is
+ * detached from the absorber's ownership chain so its own free is
+ * the real release. The borrowed case keeps the #1548 guarantee. */
+struct leptris_unabsorb_probe {
+    const LeptrisMemoryPool* pool;
+    int borrowed;
+};
+
+static void unabsorb_probe_visit(void* user, LeptrisNodeRef node,
+                                 int entering, int depth) {
+    struct leptris_unabsorb_probe* probe =
+        (struct leptris_unabsorb_probe*)user;
+    (void)entering;
+    (void)depth;
+    if (probe->borrowed || !node) return;
+    if (leptris_pool_contains(probe->pool, (const void*)node))
+        probe->borrowed = 1;
+}
+
+/* Unlink `src` from `dst`'s adopted-children chain (the #117 chain
+ * leptris_document_adopt_child threads and absorb rides). */
+static void absorb_unlink_adopted_child(struct leptris_document* dst,
+                                        struct leptris_document* src) {
+    struct leptris_document* prev = NULL;
+    for (struct leptris_document* ch = dst->child_docs; ch;
+         prev = ch, ch = ch->next_adopted) {
+        if (ch != src) continue;
+        if (prev)
+            prev->next_adopted = ch->next_adopted;
+        else
+            dst->child_docs = ch->next_adopted;
+        if (dst->child_docs_tail == ch)
+            dst->child_docs_tail = prev;
+        ch->next_adopted = NULL;
+        return;
+    }
+}
+
+LEPTRIS_API LeptrisStatus leptris_document_unabsorb(LeptrisDocument src) {
+    if (!src) return LEPTRIS_ERROR_NULL_ARG;
+    struct leptris_document* dst = src->absorbed_by;
+    if (!dst) return LEPTRIS_OK;
+    /* #1557: the absorber died first and deferred the real release
+     * to this handle — its free already releases; nothing to detach. */
+    if (src->absorbed_deferred) return LEPTRIS_OK;
+
+    struct leptris_unabsorb_probe probe;
+    probe.pool = src->pool;
+    probe.borrowed = 0;
+    LeptrisNodeRef doc_node = leptris_document_node(dst);
+    if (probe.pool && doc_node) {
+        /* Any node reachable from the absorber's tree that lives in
+         * src's pool is a borrowed (moved-by-reference) node: the
+         * pool must stay with the absorber. */
+        leptris_node_visit_entering(doc_node, unabsorb_probe_visit,
+                                    &probe);
+    }
+    if (probe.borrowed) return LEPTRIS_ERROR_INVALID_ARG;
+
+    absorb_unlink_adopted_child(dst, src);
+    src->absorbed_by = NULL;
+    src->absorbed_handle = 0;
+    return LEPTRIS_OK;
+}
+
 LEPTRIS_API void leptris_document_adopt_child(LeptrisDocument parent,
                                            LeptrisDocument child) {
     if (!parent || !child) return;
