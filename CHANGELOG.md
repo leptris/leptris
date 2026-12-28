@@ -2,16 +2,61 @@
 
 ## [1.10.20] - 2026-12-28
 
+The scorecard residual wave plus two portability/XSD fixes: the sub-KB
+arena shapes stay under the macOS 32 KB batched-allocator cliff, the
+create-then-append path drops its call frame, the XSLT/XPath predicate
+rows take three more levers, the AVX2 probe compiles on 32-bit x86, and
+default-xmlns-XSD schemas with unprefixed `anySimpleType`
+substitution-group heads compile.
+
 ### Fixed
 
-- resolve unprefixed builtin type refs in cos-elt-substs (#2470) (#2500) (xsd)
-- the AVX2 canary compiles on 32-bit x86; arena.c defines _BSD_SOURCE for glibc 2.17 (#2489) (port)
+- **XSD: unprefixed builtin type references in `cos-elt-substs`
+  (leptris/leptris#2470).** A schema whose default `xmlns` is the XSD
+  namespace spells its type references bare (`type="anySimpleType"`,
+  `type="integer"`). The substitution-group check classified the bare
+  ur-type names (`anyType`/`anySimpleType`/`anyAtomicType`) as builtin
+  simple types instead of ur-types, and fed bare builtin names to the
+  derivation table, which is keyed on the `xs:` spelling. Bare ur-types
+  now classify as ur-types (matching the `xs:` branch) and bare builtin
+  names are canonicalized to `xs:` for the derivation lookup — only for
+  references already resolved as builtins, so a bare name resolving to a
+  target-namespace user type is untouched. This unblocks the OGC KML 2.2
+  schema (`*SimpleExtensionGroup` heads) and the Google `gx` extension.
+- **Port: the AVX2 probe compiles on 32-bit x86; `arena.c` defines
+  `_BSD_SOURCE` for glibc 2.17 (#2489).** The i686 wheel legs failed
+  two ways: the AVX2 probe's inline asm clobbered `xmm0` in a baseline
+  TU compiled without SSE (the probe opcode now lives in its own
+  `target("avx2")` noinline function inside the SIGILL guard, so the
+  verdict is unchanged), and `MAP_ANONYMOUS` needed the BSD macro on
+  manylinux2014's glibc 2.17.
 
 ### Performance
 
-- #2486 scorecard residual — TLS cache, borrowed attr strings, fused [@attr OP number] predicate (#2496) (xslt/xpath)
-- call-free append fast path — leaf entry, 80→16 B frame (#2479) (#2494) (dom)
-- pooled sub-KB content budget + tiny carve granularity (#2473) (#2493) (direct-parse)
+- **Sub-KB arena content sized from the densest legal markup unit
+  (#2473, PR #2493).** Each markup kind reserved its own `len/4`
+  maximum; an element and an attribute each cost >= 4 input bytes from
+  the same budget, so the maxima cannot both be reached. Three
+  over-cliff shapes: config 281 B 29,901 → 16,897 B; RECOVER config
+  35,481 → 19,774 B; config-with-attributes 429 B 39,447 → 20,841 B
+  and 839 B 65,782 → 31,754 B (the 839 B RECOVER shape sat 8% over the
+  macOS 32 KB batched-allocator cliff). `<a/>` 10,330 → 7,751;
+  declaration 13,575 → 9,643. C rows flat.
+- **Call-free append fast path (#2479, PR #2494).** The create-then-
+  append row's second call carried an 80-byte frame; it is now a
+  16-byte entry whose conditions are inline loads and whose stores come
+  last, tail-calling into the full fresh/general forms before any store
+  lands when the shape needs a call. create+append 13.55 → 9.06 ns per
+  child (pugixml 12.4).
+- **XSLT/XPath scorecard residual — cached TLS block, borrowed attribute
+  strings, fused `[@attr OP number]` predicate, inline VM operand stack
+  (#2486, PR #2496).** transform-predicate-fan 1.74x → 8.57x vs lxml;
+  dispatch-2000 1.90x → 2.28x. The free-list TLS block address is
+  resolved once at context init; synthetic attribute nodes borrow the
+  document's NUL-terminated name/value views (never from an eval-owned
+  document); numeric `@attr OP number` predicates run a fused opcode;
+  the VM operand stack is inline. Gate:
+  `benchmarks/xslt/bench_xslt_attr_predicate.c`.
 
 
 
