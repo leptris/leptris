@@ -618,3 +618,87 @@ TEST(C14nLongNames, LongAttributeCommentAndPI) {
     }
     leptris_document_free(doc);
 }
+
+/* ---- #2498: REC-xml-c14n11 §2.3 — an explicit xmlns="" is not a
+ * namespace node unless it undeclares a NON-EMPTY inherited default
+ * namespace. */
+
+TEST(C14n2498, ExplicitEmptyDefaultOmitted) {
+    const char xml[] = "<r xmlns=\"\"><a/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<r><a></a></r>");
+    leptris_free_string(out);
+    char* plain = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_0, 0);
+    ASSERT_NE(plain, nullptr);
+    EXPECT_STREQ(plain, "<r><a></a></r>");
+    leptris_free_string(plain);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2498, W3c33E6Example) {
+    /* W3C C14N 1.1 §3.3 Start and End Tags example (e6..e9). */
+    const char xml[] =
+        "<doc>"
+        "<e6 xmlns=\"\" xmlns:a=\"http://www.w3.org\">"
+        "<e7 xmlns=\"http://www.ietf.org\">"
+        "<e8 xmlns=\"\" xmlns:a=\"http://www.w3.org\">"
+        "<e9 xmlns=\"\" xmlns:a=\"http://www.ietf.org\"/>"
+        "</e8></e7></e6></doc>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+        "<doc>"
+        "<e6 xmlns:a=\"http://www.w3.org\">"
+        "<e7 xmlns=\"http://www.ietf.org\">"
+        "<e8 xmlns=\"\">"
+        "<e9 xmlns:a=\"http://www.ietf.org\"></e9>"
+        "</e8></e7></e6></doc>")
+        << out;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2498, NestedUndeclarationKept) {
+    const char xml[] =
+        "<root xmlns=\"http://example.com\"><child xmlns=\"\"/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    const char expected[] =
+        "<root xmlns=\"http://example.com\">"
+        "<child xmlns=\"\"></child></root>";
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, expected);
+    leptris_free_string(out);
+    char* plain = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_0, 0);
+    ASSERT_NE(plain, nullptr);
+    EXPECT_STREQ(plain, expected);
+    leptris_free_string(plain);
+    leptris_document_free(doc);
+
+    /* An explicit xmlns="" whose in-scope default is ALREADY empty
+     * (undeclared by the parent) is omitted; the parent's
+     * undeclaration itself still renders. */
+    const char xml2[] =
+        "<a xmlns=\"urn:a\"><b xmlns=\"\"><c xmlns=\"\"/></b></a>";
+    LeptrisDocument doc2 = leptris_parse_string(xml2, std::strlen(xml2), &st);
+    ASSERT_NE(doc2, nullptr);
+    char* out2 = leptris_c14n_canonicalize_ex(
+        doc2, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
+    ASSERT_NE(out2, nullptr);
+    EXPECT_STREQ(out2,
+        "<a xmlns=\"urn:a\"><b xmlns=\"\"><c></c></b></a>") << out2;
+    leptris_free_string(out2);
+    leptris_document_free(doc2);
+}

@@ -357,22 +357,34 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                     ns->uri &&
                     strcmp(ns->uri, "http://www.w3.org/XML/1998/namespace") == 0)
                     continue;
+                const char* ns_uri = ns->uri ? ns->uri : "";
                 /* Redundant redeclaration: an ancestor already binds
                  * this prefix to the same URI — omit (#1096). */
                 const struct c14n_ns_frame* in_scope =
                     c14n_ns_lookup(scope, ns->prefix);
-                if (in_scope && ns->uri && in_scope->uri &&
-                    strcmp(in_scope->uri, ns->uri) == 0)
+                if (in_scope && in_scope->uri &&
+                    strcmp(in_scope->uri, ns_uri) == 0)
                     continue;
+                /* #2498: REC-xml-c14n11 §2.3 — the XPath data model
+                 * has no namespace node for an empty default
+                 * namespace. An explicit xmlns="" renders ONLY to
+                 * undeclare a non-empty inherited default; when the
+                 * in-scope default is already empty or absent the
+                 * declaration is superfluous and omitted. */
+                if ((!ns->prefix || !ns->prefix[0]) && ns_uri[0] == '\0') {
+                    if (!in_scope || !in_scope->uri ||
+                        in_scope->uri[0] == '\0')
+                        continue;
+                }
                 /* Serialize namespace as xmlns:prefix="uri" or xmlns="uri" for default */
                 if (ns->prefix) {
                     if (c14n_appendf(buffer, size, capacity,
                                      " xmlns:%s=\"%s\"", ns->prefix,
-                                     ns->uri) != 0)
+                                     ns_uri) != 0)
                         goto cleanup;
                 } else {
                     if (c14n_appendf(buffer, size, capacity,
-                                     " xmlns=\"%s\"", ns->uri) != 0)
+                                     " xmlns=\"%s\"", ns_uri) != 0)
                         goto cleanup;
                 }
             }
