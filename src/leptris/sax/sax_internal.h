@@ -57,6 +57,15 @@ typedef struct SaxElementFrame {
     int    self_closing;   /* Already emitted start+end (empty element). */
 } SaxElementFrame;
 
+/* One internal-subset general entity declaration (issue #801):
+ * `<!ENTITY name "value">`.  name/value are malloc-owned copies. */
+typedef struct SaxInternalEntity {
+    char*  name;
+    size_t name_len;
+    char*  value;
+    size_t value_len;
+} SaxInternalEntity;
+
 /* Streaming state machine states (TODO 116).  See streaming.c for
  * the transition table and per-state contracts. */
 typedef enum {
@@ -170,6 +179,25 @@ struct LeptrisSAXParser {
      * used to avoid emitting twice across feed() calls. */
     int    start_emitted;
     int    end_emitted;
+
+    /* §2.11 line-end normalization state (issue #801): set when the
+     * last emitted literal character-data byte was a CR, so an LF
+     * opening the next span is the second half of a CRLF pair and
+     * is absorbed (a chunk boundary can split the pair). */
+    int    pending_cr;
+
+    /* Leading UTF-8 BOM skip (issue #801): still at byte 0 of the
+     * document entity. Cleared once the BOM decision is made. */
+    int    at_input_start;
+
+    /* Internal-subset general entity declarations (issue #801):
+     * `<!ENTITY name "value">` captured from a DOCTYPE internal
+     * subset so SAX character data and attribute values can expand
+     * them. Names/values are malloc-owned; freed by
+     * leptris_sax_streaming_reset. */
+    SaxInternalEntity* entities;
+    size_t entity_count;
+    size_t entity_cap;
 };
 
 #endif /* LEPTRIS_SAX_INTERNAL_H */

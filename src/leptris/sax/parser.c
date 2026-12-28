@@ -85,6 +85,11 @@ LEPTRIS_API LeptrisSAXParser* leptris_sax_parser_create(LeptrisSAXHandler* handl
     parser->one_shot = 0;
     parser->start_emitted = 0;
     parser->end_emitted = 0;
+    parser->pending_cr = 0;
+    parser->at_input_start = 1;
+    parser->entities = NULL;
+    parser->entity_count = 0;
+    parser->entity_cap = 0;
 
     return parser;
 }
