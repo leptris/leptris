@@ -379,7 +379,7 @@ TEST(RngRegression, AttributeListBehindRefIsConsumed) {
 }
 
 static void check_bookmarks(const char* schema, const char* prefix,
-                            const char* suffix) {
+                            const char* suffix, bool id_required = true) {
     LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
     ASSERT_NE(rng, nullptr);
     struct {
@@ -388,7 +388,7 @@ static void check_bookmarks(const char* schema, const char* prefix,
         const char* offender;
     } cases[] = {
         {"<bookmark id='i'/>", nullptr, nullptr},
-        {"<bookmark/>", "missing-required-attr", "bookmark"},
+        {"<bookmark/>", id_required ? "missing-required-attr" : nullptr, "bookmark"},
         {"<bookmark id='i' extra='x'/>", "attr-not-allowed", "bookmark"},
         {"<bookmark id='i'>text</bookmark>", "char-content-invalid", "bookmark"},
         {"<bookmark id='i'><bad/></bookmark>", "not-allowed-anywhere", "bad"},
@@ -420,6 +420,65 @@ TEST(Rng2345, RequiredIdBeforeEmpty) {
         "<empty/></element></start>"
         "<define name='RequiredId'><attribute name='id'/></define>"),
         "", "");
+}
+
+TEST(Rng2345, ReferencedIdOrEmptyBeforeEmpty) {
+    check_bookmarks(SCHEMA(
+        "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"
+        "<empty/></element></start>"
+        "<define name='BookmarkAttrs'><choice><ref name='RequiredId'/>"
+        "<empty/></choice></define>"
+        "<define name='RequiredId'><attribute name='id'/></define>"),
+        "", "", false);
+}
+
+TEST(Rng2345, DirectIdOrEmptyInsideReference) {
+    check_bookmarks(SCHEMA(
+        "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"
+        "<empty/></element></start>"
+        "<define name='BookmarkAttrs'><choice><empty/>"
+        "<attribute name='id'/></choice></define>"),
+        "", "", false);
+}
+
+TEST(Rng2345, IndependentGroupedAttributeChoices) {
+    // Exercise both the former search depth (12) and selection map size (16).
+    for (int count : {13, 20}) {
+        std::string schema = "<grammar xmlns='" RNGNS "'>"
+            "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"
+            "<empty/></element></start><define name='BookmarkAttrs'>";
+        std::string xml = "<bookmark";
+        for (int i = 0; i < count; ++i) {
+            std::string n = std::to_string(i);
+            schema += "<choice><group><attribute name='a" + n + "'/>"
+                "<attribute name='b" + n + "'/></group>"
+                "<group><attribute name='c" + n + "'/>"
+                "<attribute name='d" + n + "'/></group></choice>";
+            if (i + 1 < count) xml += " c" + n + "='1' d" + n + "='2'";
+        }
+        schema += "</define></grammar>";
+        LeptrisRelaxNG rng = leptris_rng_parse(schema.c_str(), schema.size(), nullptr);
+        ASSERT_NE(rng, nullptr);
+        std::string last = std::to_string(count - 1);
+        std::string left = " a" + last + "='1' b" + last + "='2'";
+        std::string right = " c" + last + "='1' d" + last + "='2'";
+        struct { std::string attrs; bool valid; } cases[] = {
+            {left, true}, {right, true}, {"", false}, {left + right, false},
+        };
+        for (const auto& c : cases) {
+            std::string input = xml + c.attrs + "/>";
+            SCOPED_TRACE(input);
+            LeptrisDocument doc = leptris_parse_string(input.c_str(), input.size(), nullptr);
+            ASSERT_NE(doc, nullptr);
+            EXPECT_EQ(leptris_rng_validate(rng, doc), c.valid ? 1 : 0);
+            const LeptrisRngErrorRecord* report = nullptr;
+            size_t n = leptris_rng_error_report(rng, &report);
+            EXPECT_EQ(n, c.valid ? 0u : 1u);
+            if (!c.valid && n) EXPECT_STREQ(report[0].offender, "bookmark");
+            leptris_document_free(doc);
+        }
+        leptris_rng_free(rng);
+    }
 }
 
 TEST(Rng2345, OptionalAttributeGroupRequiresBothMembersWhenPresent) {
@@ -1102,6 +1161,17 @@ static int validates(const char* schema_body, const char* doc) {
     leptris_document_free(d);
     leptris_rng_free(rng);
     return ok;
+}
+
+TEST(Rng2345, OptionalSequenceKeepsAttributeChoiceExclusive) {
+    const char* schema =
+        "<start><element name='bookmark'><optional>"
+        "<choice><attribute name='id'/><attribute name='href'/></choice>"
+        "<element name='title'><text/></element>"
+        "</optional></element></start>";
+    EXPECT_EQ(validates(schema, "<bookmark/>"), 1);
+    EXPECT_EQ(validates(schema, "<bookmark id='i'><title/></bookmark>"), 1);
+    EXPECT_EQ(validates(schema, "<bookmark id='i' href='h'><title/></bookmark>"), 0);
 }
 
 TEST(RngValidate, AcceptsAMatchingDocument) {
