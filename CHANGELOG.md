@@ -130,6 +130,10 @@ sub-2x rows; and absorb retention is bounded.
 - **Tests:** the 8 GiB far-pointer spec skips on ILP32 (#2477, #2481); the
   RSS-bound specs skip under TSan as they already did under ASan (#2491).
 
+### Fixed
+
+- **32-bit x86 builds compile the AVX2 canary; glibc 2.17 builds see `MAP_ANONYMOUS` — both from the canon-py wheel matrix.** (1) `leptris_avx2_executable`'s inline asm clobbers `xmm0`, and a 32-bit x86 baseline TU is compiled without SSE (`-march=i686`), where the compiler refuses the clobber outright (`the register 'xmm0' cannot be clobbered in 'asm' for the current target` — the manylinux-i686 and musllinux-i686 legs). The probe opcode now lives in its own `noinline` function under the `target("avx2")` attribute, so the vector register set is on for that function alone; the caller stays baseline and invokes it from inside the SIGILL guard, which keeps the #2039 verdict (Rosetta still answers `sse4.2`). (2) `arena.c` defined only `_DEFAULT_SOURCE` to un-hide `MAP_ANONYMOUS`, which exists from glibc 2.19; on manylinux2014 (glibc 2.17) the constant stays hidden (`MAP_ANONYMOUS undeclared`). The BSD feature macro is defined alongside it — 2.17 exposes the BSD names through `_BSD_SOURCE`, and newer glibc accepts both. This carries the leptris-rs 1.10.19 vendored-snapshot fix into the engine so the next snapshot refresh keeps it.
+
 ## [1.10.18] - 2026-12-27
 
 The small-document and memory patch: the per-document fixed cost — not
