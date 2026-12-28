@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- **C14N 1.1: no superfluous `xmlns=""` for an explicit empty default
+  namespace declaration (#2498).** REC-xml-c14n11 section 2.3 has no
+  namespace node for an empty default namespace: an explicit `xmlns=""`
+  renders only when it undeclares a non-empty inherited default
+  (`<root xmlns="http://example.com"><child xmlns=""/></root>` still
+  emits it), and is omitted when the in-scope default is already empty
+  or absent (`<r xmlns=""><a/></r>` -> `<r><a></a></r>`), matching
+  libxml2 and the W3C C14N 1.1 section 3.3 example.
+
 ## [1.10.20] - 2026-12-28
 
 The scorecard residual wave plus two portability/XSD fixes: the sub-KB
