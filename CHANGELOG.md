@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.21] - 2026-12-28
+
+### Fixed
+
+- omit superfluous xmlns="" for an explicit empty default namespace (#2498) (#2504) (c14n)
+- §2.11 line-end + §3.3.3 attribute normalization, UTF-8 names, internal DTD subsets (#801) (#2505) (sax)
+- grow the output buffer instead of a 4 KB stack scratch (#2501) (#2503) (c14n)
+
+
+
 ### Fixed
 
 - **C14N 1.1: no superfluous `xmlns=""` for an explicit empty default
