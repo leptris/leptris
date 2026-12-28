@@ -1308,6 +1308,30 @@ static size_t fold_list(RngVal* v, RngPattern* p, LeptrisNodeRef* kids,
     return fold_list(v, p->next, kids, n, r);
 }
 
+/* match_attrs has already checked these patterns. A define body is
+ * a sibling list, so an attribute at its head alone is insufficient. */
+static int attributes_only(RngGrammar* g, RngPattern* head, int depth) {
+    if (!head || depth > 32) return 0;
+    for (RngPattern* c = head; c; c = c->next) {
+        switch (c->kind) {
+            case RNG_ATTRIBUTE:
+                break;
+            case RNG_REF: {
+                RngDefine* d = find_define(g, c->name);
+                if (!d || !attributes_only(g, d->body, depth + 1)) return 0;
+                break;
+            }
+            case RNG_GROUP: case RNG_INTERLEAVE: case RNG_CHOICE:
+            case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
+                if (!attributes_only(g, c->first_child, depth + 1)) return 0;
+                break;
+            default:
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
     if (!names_match(p, e)) {
         /* #878/#1137: surface the name mismatch in the diagnose
@@ -1328,6 +1352,10 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
         int saw_leaf = 0;
         for (RngPattern* c = p->first_child; c; c = c->next) {
             if (c->kind == RNG_ATTRIBUTE) continue;
+            if (c->kind == RNG_REF) {
+                RngDefine* d = find_define(v->g, c->name);
+                if (d && attributes_only(v->g, d->body, 0)) continue;
+            }
             saw_leaf = 1;
             if (c->kind == RNG_LIST) {
                 if (!list_ok(v, c, e)) return 0;
@@ -1675,8 +1703,10 @@ static DiagCell* d_state(RngVal* v, DiagCell* s, const char* x, int* ok) {
                     if (sub) { consumed = 1; break; }
                 }
                 break;
+            case RNG_OPTIONAL:
             case RNG_GROUP: {
-                /* Sequence inside an item: try prefix-nullable consume. */
+                /* Once an optional sequence starts, its remaining
+                 * members are required just like a group's (#2345). */
                 DiagCell* inner = NULL;
                 for (RngPattern* ch = d->first_child; ch; ch = ch->next)
                     inner = dcell_new(v, ch, inner);
@@ -1741,16 +1771,13 @@ static DiagCell* d_state(RngVal* v, DiagCell* s, const char* x, int* ok) {
                 }
                 break;
             }
-            case RNG_OPTIONAL:
             case RNG_ZERO_OR_MORE: {
                 DiagCell tmp; tmp.item = d->first_child; tmp.next = NULL;
                 int sub = 0;
                 d_state(v, &tmp, x, &sub);
                 if (sub) {
                     consumed = 1;
-                    if (d->kind == RNG_ZERO_OR_MORE)
-                        repl = item;  /* stays active */
-                    /* OPTIONAL: occurrence used up */
+                    repl = item;  /* stays active */
                 }
                 break;
             }
@@ -2197,6 +2224,11 @@ static void diagnose_text(RngVal* v, RngPattern* p, LeptrisElement e) {
     t = t ? t : "";
     for (RngPattern* c = p->first_child; c; c = c->next) {
         if (c->kind == RNG_ATTRIBUTE) continue;
+        if (c->kind == RNG_EMPTY) {
+            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
+                 "element \"%s\" must be empty", leptris_element_name(e));
+            return;
+        }
         if (c->kind == RNG_LIST) {
             /* Tokenize; the first offending token reports. */
             char buf[512];

@@ -378,6 +378,70 @@ TEST(RngRegression, AttributeListBehindRefIsConsumed) {
     leptris_rng_free(rng);
 }
 
+static void check_bookmarks(const char* schema, const char* prefix,
+                            const char* suffix) {
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    struct {
+        const char* bookmark;
+        const char* kind;
+        const char* offender;
+    } cases[] = {
+        {"<bookmark id='i'/>", nullptr, nullptr},
+        {"<bookmark/>", "missing-required-attr", "bookmark"},
+        {"<bookmark id='i' extra='x'/>", "attr-not-allowed", "bookmark"},
+        {"<bookmark id='i'>text</bookmark>", "char-content-invalid", "bookmark"},
+        {"<bookmark id='i'><bad/></bookmark>", "not-allowed-anywhere", "bad"},
+    };
+    for (const auto& c : cases) {
+        std::string xml = std::string(prefix) + c.bookmark + suffix;
+        SCOPED_TRACE(xml);
+        for (auto flags : {LEPTRIS_PARSE_DEFAULT, LEPTRIS_PARSE_RECOVER}) {
+            LeptrisDocument doc = leptris_parse_string_flags(
+                xml.c_str(), xml.size(), flags, nullptr);
+            ASSERT_NE(doc, nullptr);
+            EXPECT_EQ(leptris_rng_validate(rng, doc), c.kind ? 0 : 1);
+            const LeptrisRngErrorRecord* report = nullptr;
+            size_t n = leptris_rng_error_report(rng, &report);
+            EXPECT_EQ(n, c.kind ? 1u : 0u) << (n ? report[0].message : "");
+            if (c.kind && n) {
+                EXPECT_STREQ(report[0].kind, c.kind);
+                EXPECT_STREQ(report[0].offender, c.offender);
+            }
+            leptris_document_free(doc);
+        }
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(Rng2345, RequiredIdBeforeEmpty) {
+    check_bookmarks(SCHEMA(
+        "<start><element name='bookmark'><ref name='RequiredId'/>"
+        "<empty/></element></start>"
+        "<define name='RequiredId'><attribute name='id'/></define>"),
+        "", "");
+}
+
+TEST(Rng2345, NestedMBxIFBookmarkKeepsListAndClauseInPlace) {
+    // A failed bookmark must not cause recovery to skip the enclosing ul
+    // or the following recursive clause.
+    check_bookmarks(SCHEMA(
+        "<start><element name='sections'><ref name='Clause'/></element></start>"
+        "<define name='Clause'><element name='clause'>"
+        "<optional><group><element name='title'><text/></element>"
+        "<element name='ul'><oneOrMore><element name='li'>"
+        "<element name='p'><mixed><zeroOrMore><ref name='Bookmark'/>"
+        "</zeroOrMore></mixed></element></element></oneOrMore></element>"
+        "<ref name='Clause'/></group></optional></element></define>"
+        "<define name='Bookmark'><element name='bookmark'>"
+        "<ref name='BookmarkAttrs'/><empty/></element></define>"
+        "<define name='BookmarkAttrs'><ref name='RequiredId'/>"
+        "<optional><attribute name='type'/></optional></define>"
+        "<define name='RequiredId'><attribute name='id'/></define>"),
+        "<sections><clause><title>MBx-IF</title><ul><li><p>See ",
+        "</p></li></ul><clause/></clause></sections>");
+}
+
 TEST(RngRegression, RootAttrsBehindDefineElement) {
     /* The metanorma shape: start -> ref -> define -> element, with
      * the element's FIRST content child a ref to an attribute-list
