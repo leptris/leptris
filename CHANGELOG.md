@@ -1,7 +1,45 @@
 ## [Unreleased]
 
+## [1.10.21] - 2026-12-28
+
+Parity and crash fixes found by canon's C14N/SAX streaming-digest work:
+native C14N serializes long names in full (it truncated at 4095 bytes and
+SIGBUSed beyond), the SAX feed applies XML 1.0 input normalization on
+both transports and accepts internal DTD subsets, and C14N 1.1 drops a
+superfluous empty-default `xmlns=""`.
+
 ### Fixed
 
+- **C14N: long element, attribute, PI and comment names no longer
+  truncate at 4 KB or crash (leptris/leptris#2501).** Every tag,
+  namespace, attribute, PI and comment fragment was formatted into a
+  fixed stack scratch (`temp[4096]` / `temp[512]`) with `snprintf`, then
+  appended using `snprintf`'s return value — the WOULD-BE length, not
+  the bytes written. Names past ~4091 bytes truncated, and 20 000-byte
+  names over-read the stack into a SIGBUS. The serializers (inclusive
+  and exclusive) now append directly into the growable output buffer
+  through a varargs `c14n_appendf` (measure with `vsnprintf(NULL, 0, …)`,
+  grow, write at the tail): a 30 000-byte name canonicalizes to
+  `2·len+5` bytes in both modes.
+- **SAX: XML 1.0 input normalization and the streaming-transport gaps
+  (leptris/leptris-ruby#801).** Both feeds (`leptris_sax_parse` and the
+  chunked `leptris_sax_parser_feed`) now:
+  - apply §2.11 line-end normalization (literal CRLF and lone CR become
+    LF) to character data, CDATA, comments and PI data, with a pending-CR
+    state that survives a CRLF split across feeds; `&#13;` still
+    delivers CR;
+  - apply §3.3.3 attribute-value normalization in both lanes — literal
+    tab/LF/CR become a single space, CRLF collapses to one space, and
+    character references (`&#10;`, `&#9;`, `&#13;`) stay literal;
+  - accept UTF-8 multibyte element names on the streaming feed (the
+    byte-class table now treats bytes ≥ 0x80 as name-start/name-char,
+    chunk-safe — `<入力/>` parses on both transports);
+  - parse internal DTD subsets: `<!DOCTYPE name [ … ]>` is skipped
+    structurally (balanced brackets, quotes, comments, PIs), so
+    `ATTLIST`/`ENTITY` declarations no longer error; simple internal
+    general entities (`<!ENTITY e "hello">`) expand in text and
+    attribute values;
+  - skip a leading UTF-8 BOM (both lanes, chunk-safe).
 - **C14N 1.1: no superfluous `xmlns=""` for an explicit empty default
   namespace declaration (#2498).** REC-xml-c14n11 section 2.3 has no
   namespace node for an empty default namespace: an explicit `xmlns=""`
