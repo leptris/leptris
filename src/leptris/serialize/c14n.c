@@ -364,6 +364,16 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 if (in_scope && ns->uri && in_scope->uri &&
                     strcmp(in_scope->uri, ns->uri) == 0)
                     continue;
+                /* #2498: REC-xml-c14n11 section 2.3 — the XPath data
+                 * model has no namespace node for an empty default
+                 * namespace. An explicit xmlns="" renders ONLY to
+                 * undeclare a non-empty inherited default; when the
+                 * in-scope default is already empty or absent the
+                 * declaration is superfluous and omitted. */
+                if ((!ns->prefix || !ns->prefix[0]) && ns->uri && ns->uri[0] == '\0') {
+                    if (!in_scope || !in_scope->uri || in_scope->uri[0] == '\0')
+                        continue;
+                }
                 /* Serialize namespace as xmlns:prefix="uri" or xmlns="uri" for default */
                 if (ns->prefix) {
                     if (c14n_appendf(buffer, size, capacity,
