@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+## [1.10.20] - 2026-12-28
+
+### Fixed
+
+- resolve unprefixed builtin type refs in cos-elt-substs (#2470) (#2500) (xsd)
+- the AVX2 canary compiles on 32-bit x86; arena.c defines _BSD_SOURCE for glibc 2.17 (#2489) (port)
+
+### Performance
+
+- #2486 scorecard residual — TLS cache, borrowed attr strings, fused [@attr OP number] predicate (#2496) (xslt/xpath)
+- call-free append fast path — leaf entry, 80→16 B frame (#2479) (#2494) (dom)
+- pooled sub-KB content budget + tiny carve granularity (#2473) (#2493) (direct-parse)
+
+
+
 ## [1.10.19] - 2026-12-27
 
 The XSLT + scorecard wave: the published "2.8x behind libxslt" XSLT row was
