@@ -18,12 +18,13 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 /* Macro for appending strings to a dynamic buffer.
  * Mirrors the definition in leptris.c — these helpers are local to
  * the document-lifecycle / C14N translation units. */
 #define APPEND_STRING(str, len) do { \
-    if (!buffer) goto cleanup; \
+    if (!buffer || !*buffer) goto cleanup; \
     while (*size + (len) + 1 > *capacity) { \
         size_t new_cap = *capacity * 2; \
         char* new_buf = (char*)realloc(*buffer, new_cap); \
@@ -39,6 +40,48 @@
     *size += len; \
     (*buffer)[*size] = '\0'; \
 } while(0)
+
+/* Append printf-formatted text directly into the growable output buffer.
+ * Measures with vsnprintf(NULL, 0, ...) first, grows like APPEND_STRING,
+ * then formats at *buffer + *size. Never uses a fixed-size scratch:
+ * passing snprintf's would-be length to APPEND_STRING over-read a
+ * shorter stack buffer whenever the formatted text exceeded the scratch,
+ * truncating at the scratch size and crashing on long inputs (#2501).
+ * Returns 0 on success, -1 on allocation failure (after freeing and
+ * NULLing *buffer, mirroring APPEND_STRING's OOM path). */
+static int c14n_appendf(char** buffer, size_t* size, size_t* capacity,
+                        const char* fmt, ...) {
+    if (!buffer || !*buffer || !size || !capacity) return -1;
+
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    int needed = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (needed < 0) {
+        va_end(ap2);
+        return -1;
+    }
+    size_t need = (size_t)needed;
+    while (*size + need + 1 > *capacity) {
+        size_t new_cap = *capacity ? *capacity * 2 : 64;
+        char* new_buf = (char*)realloc(*buffer, new_cap);
+        if (!new_buf) {
+            va_end(ap2);
+            free(*buffer);
+            *buffer = NULL;
+            return -1;
+        }
+        *buffer = new_buf;
+        *capacity = new_cap;
+    }
+    vsnprintf(*buffer + *size, need + 1, fmt, ap2);
+    va_end(ap2);
+    *size += need;
+    (*buffer)[*size] = '\0';
+    return 0;
+}
 
 /* ============================================================================
  * Canonical XML (C14N) Operations
@@ -255,9 +298,6 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     }
 
     /* Append opening tag: <name */
-    char temp[4096];
-    int len;
-
     /* Check if element has content (including text nodes) */
     int has_content = 0;
     int has_children = 0;
@@ -279,12 +319,14 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
 
     /* Start opening tag */
     if (prefix) {
-        len = snprintf(temp, sizeof(temp), "<%s:%s", prefix,
-                       name ? name : "element");
+        if (c14n_appendf(buffer, size, capacity, "<%s:%s", prefix,
+                         name ? name : "element") != 0)
+            goto cleanup;
     } else {
-        len = snprintf(temp, sizeof(temp), "<%s", name ? name : "element");
+        if (c14n_appendf(buffer, size, capacity, "<%s",
+                         name ? name : "element") != 0)
+            goto cleanup;
     }
-    APPEND_STRING(temp, len);
 
     /* Add namespace declarations, sorted by prefix with the default
      * namespace first (REC-xml-c14n section 2.2, issue #881). */
@@ -324,11 +366,15 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                     continue;
                 /* Serialize namespace as xmlns:prefix="uri" or xmlns="uri" for default */
                 if (ns->prefix) {
-                    len = snprintf(temp, sizeof(temp), " xmlns:%s=\"%s\"", ns->prefix, ns->uri);
+                    if (c14n_appendf(buffer, size, capacity,
+                                     " xmlns:%s=\"%s\"", ns->prefix,
+                                     ns->uri) != 0)
+                        goto cleanup;
                 } else {
-                    len = snprintf(temp, sizeof(temp), " xmlns=\"%s\"", ns->uri);
+                    if (c14n_appendf(buffer, size, capacity,
+                                     " xmlns=\"%s\"", ns->uri) != 0)
+                        goto cleanup;
                 }
-                APPEND_STRING(temp, len);
             }
             free(sorted_ns);
         }
@@ -386,9 +432,15 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 /* Escape attribute value for C14N (<, &, and " need escaping) */
                 char* escaped_value = c14n_escape_text(attr_value, 1);
                 if (escaped_value) {
-                    len = snprintf(temp, sizeof(temp), " %.*s=\"%s\"", (int)attr_name_len, attr_name, escaped_value);
-                    APPEND_STRING(temp, len);
+                    int rc = c14n_appendf(buffer, size, capacity,
+                                          " %.*s=\"%s\"",
+                                          (int)attr_name_len, attr_name,
+                                          escaped_value);
                     free(escaped_value);
+                    if (rc != 0) {
+                        if (attr_value_owned) free((void*)attr_value);
+                        goto cleanup;
+                    }
                 }
 
                 /* Free temporary value only if we allocated it */
@@ -403,16 +455,16 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     if (!has_children && !has_content) {
         /* Empty element: <tag></tag> (NOT <tag/>) */
         if (prefix) {
-            len = snprintf(temp, sizeof(temp), "></%s:%s>", prefix,
-                           name ? name : "element");
+            if (c14n_appendf(buffer, size, capacity, "></%s:%s>", prefix,
+                             name ? name : "element") != 0)
+                goto cleanup;
         } else {
-            len = snprintf(temp, sizeof(temp), "></%s>",
-                           name ? name : "element");
+            if (c14n_appendf(buffer, size, capacity, "></%s>",
+                             name ? name : "element") != 0)
+                goto cleanup;
         }
-        APPEND_STRING(temp, len);
     } else {
-        len = snprintf(temp, sizeof(temp), ">");
-        APPEND_STRING(temp, len);
+        APPEND_STRING(">", 1);
 
         /* Add children - traverse ALL children including text nodes */
         LeptrisNode* sub_child = (LeptrisNode*)leptris_node_first_child_internal((LeptrisNode*)elem);
@@ -450,8 +502,9 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 const char* target = leptris_pi_get_target(pi);
                 const char* data = leptris_pi_get_data(pi);
                 if (target) {
-                    len = snprintf(temp, sizeof(temp), "<?%s", target);
-                    APPEND_STRING(temp, len);
+                    if (c14n_appendf(buffer, size, capacity, "<?%s",
+                                     target) != 0)
+                        goto cleanup;
                     if (data && *data) {
                         APPEND_STRING(" ", 1);
                         APPEND_STRING(data, (int)strlen(data));
@@ -465,9 +518,9 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                     const char* text = leptris_comment_get_content(
                         (LeptrisCommentNode*)sub_child);
                     if (text) {
-                        len = snprintf(temp, sizeof(temp),
-                                       "<!--%s-->", text);
-                        APPEND_STRING(temp, len);
+                        if (c14n_appendf(buffer, size, capacity,
+                                         "<!--%s-->", text) != 0)
+                            goto cleanup;
                     }
                 }
                 sub_child = leptris_node_get_next_sibling(sub_child);
@@ -479,13 +532,14 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
 
         /* Closing tag */
         if (prefix) {
-            len = snprintf(temp, sizeof(temp), "</%s:%s>", prefix,
-                           name ? name : "element");
+            if (c14n_appendf(buffer, size, capacity, "</%s:%s>", prefix,
+                             name ? name : "element") != 0)
+                goto cleanup;
         } else {
-            len = snprintf(temp, sizeof(temp), "</%s>",
-                           name ? name : "element");
+            if (c14n_appendf(buffer, size, capacity, "</%s>",
+                             name ? name : "element") != 0)
+                goto cleanup;
         }
-        APPEND_STRING(temp, len);
     }
 
     /* Cleanup: release exactly this element's pushed frames — the
@@ -517,9 +571,8 @@ static void c14n_append_pi(LeptrisPINode* pi, char** buffer, size_t* size,
                            size_t* capacity) {
     if (!pi || !pi->target) return;
 
-    char temp[512];
-    int len = snprintf(temp, sizeof(temp), "<?%s", pi->target);
-    APPEND_STRING(temp, len);
+    if (c14n_appendf(buffer, size, capacity, "<?%s", pi->target) != 0)
+        goto cleanup;
     /* #1117: whitespace-only PI data is NO data (libxml2 ground
      * truth: <?pi-without-data     ?> renders <?pi-without-data?>). */
     const char* probe = pi->data;
@@ -584,10 +637,9 @@ LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc, int ve
                  c14n_include_comments) {
             const char* cc = leptris_comment_get_content(
                 (LeptrisCommentNode*)c);
-            char temp[512];
-            int len = cc ? snprintf(temp, sizeof(temp), "<!--%s-->", cc)
-                         : snprintf(temp, sizeof(temp), "<!---->");
-            c14n_append_raw(temp, len, &buffer, &size, &capacity);
+            if (c14n_appendf(&buffer, &size, &capacity, "<!--%s-->",
+                             cc ? cc : "") != 0)
+                return NULL;
         }
         c14n_append_raw("\n", 1, &buffer, &size, &capacity);
     }
@@ -616,15 +668,15 @@ LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc, int ve
                    c14n_include_comments) {
             const char* cc = leptris_comment_get_content(
                 (LeptrisCommentNode*)c);
-            char temp[512];
-            int len = cc ? snprintf(temp, sizeof(temp), "<!--%s-->", cc)
-                         : snprintf(temp, sizeof(temp), "<!---->");
-            c14n_append_raw(temp, len, &buffer, &size, &capacity);
+            if (c14n_appendf(&buffer, &size, &capacity, "<!--%s-->",
+                             cc ? cc : "") != 0)
+                return NULL;
             if (c != doc_last)
                 c14n_append_raw("\n", 1, &buffer, &size, &capacity);
         }
     }
     buf = buffer;
+    if (!buf) return NULL;
 
     /* Note: Line ending normalization is done during parsing per XML 1.0 spec.
      * Any remaining \r in the document should be escaped as &#xD; by the parser.
@@ -654,6 +706,7 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree(LeptrisElement elem,
      * semantics). */
     char* buffer = buf;
     c14n_serialize_element(elem, &buffer, &size, &capacity);
+    if (!buffer) return NULL;
     buf = buffer;
     buf[size] = '\0';
     return buf;
@@ -755,8 +808,6 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
 
     const char* name = leptris_element_get_name(elem);
     const char* elem_prefix = leptris_element_get_prefix(elem);
-    char temp[4096];
-    int len;
 
     /* Pass 1: collect visibly-used prefixes at this element. */
     int need_elem_prefix = mark_visible_prefix(emitted, elem_prefix);
@@ -806,12 +857,14 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
 
     /* Open tag. */
     if (elem_prefix && elem_prefix[0]) {
-        len = snprintf(temp, sizeof(temp), "<%s:%s", elem_prefix,
-                       name ? name : "element");
+        if (c14n_appendf(buffer, size, capacity, "<%s:%s", elem_prefix,
+                         name ? name : "element") != 0)
+            goto cleanup;
     } else {
-        len = snprintf(temp, sizeof(temp), "<%s", name ? name : "element");
+        if (c14n_appendf(buffer, size, capacity, "<%s",
+                         name ? name : "element") != 0)
+            goto cleanup;
     }
-    APPEND_STRING(temp, len);
 
     /* Emit xmlns:prefix declarations for the newly-visible prefixes,
      * sorted lexicographically. Issue #194: deduplicate — the same
@@ -859,9 +912,9 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
             p = leptris_element_get_parent(p);
         }
         if (uri) {
-            len = snprintf(temp, sizeof(temp),
-                           " xmlns:%s=\"%s\"", to_emit[i], uri);
-            APPEND_STRING(temp, len);
+            if (c14n_appendf(buffer, size, capacity,
+                             " xmlns:%s=\"%s\"", to_emit[i], uri) != 0)
+                goto cleanup;
         }
     }
 
@@ -895,11 +948,15 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
                 if (an && av) {
                     char* escaped = c14n_escape_text(av, 1);
                     if (escaped) {
-                        len = snprintf(temp, sizeof(temp),
-                                       " %.*s=\"%s\"",
-                                       (int)an_len, an, escaped);
-                        APPEND_STRING(temp, len);
+                        int rc = c14n_appendf(buffer, size, capacity,
+                                              " %.*s=\"%s\"",
+                                              (int)an_len, an, escaped);
                         free(escaped);
+                        if (rc != 0) {
+                            if (av_owned) free((void*)av);
+                            free(sorted_attrs);
+                            goto cleanup;
+                        }
                     }
                     if (av_owned) free((void*)av);
                 }
@@ -923,13 +980,15 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
 
     if (!has_children && !has_content) {
         if (elem_prefix && elem_prefix[0]) {
-            len = snprintf(temp, sizeof(temp), "></%s:%s>",
-                           elem_prefix, name ? name : "element");
+            if (c14n_appendf(buffer, size, capacity, "></%s:%s>",
+                             elem_prefix,
+                             name ? name : "element") != 0)
+                goto cleanup;
         } else {
-            len = snprintf(temp, sizeof(temp), "></%s>",
-                           name ? name : "element");
+            if (c14n_appendf(buffer, size, capacity, "></%s>",
+                             name ? name : "element") != 0)
+                goto cleanup;
         }
-        APPEND_STRING(temp, len);
         emitted->count -= pushed_count;
         return;
     }
@@ -965,8 +1024,8 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
             const char* t = leptris_pi_get_target(pi);
             const char* d = leptris_pi_get_data(pi);
             if (t) {
-                len = snprintf(temp, sizeof(temp), "<?%s", t);
-                APPEND_STRING(temp, len);
+                if (c14n_appendf(buffer, size, capacity, "<?%s", t) != 0)
+                    goto cleanup;
                 if (d && *d) { APPEND_STRING(" ", 1); APPEND_STRING(d, (int)strlen(d)); }
                 APPEND_STRING("?>", 2);
             }
@@ -975,8 +1034,9 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
                 const char* text = leptris_comment_get_content(
                     (LeptrisCommentNode*)child);
                 if (text) {
-                    len = snprintf(temp, sizeof(temp), "<!--%s-->", text);
-                    APPEND_STRING(temp, len);
+                    if (c14n_appendf(buffer, size, capacity,
+                                     "<!--%s-->", text) != 0)
+                        goto cleanup;
                 }
             }
         }
@@ -985,12 +1045,14 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
 
     /* Close. */
     if (elem_prefix && elem_prefix[0]) {
-        len = snprintf(temp, sizeof(temp), "</%s:%s>",
-                       elem_prefix, name ? name : "element");
+        if (c14n_appendf(buffer, size, capacity, "</%s:%s>", elem_prefix,
+                         name ? name : "element") != 0)
+            goto cleanup;
     } else {
-        len = snprintf(temp, sizeof(temp), "</%s>", name ? name : "element");
+        if (c14n_appendf(buffer, size, capacity, "</%s>",
+                         name ? name : "element") != 0)
+            goto cleanup;
     }
-    APPEND_STRING(temp, len);
 
     emitted->count -= pushed_count;
 
@@ -1046,12 +1108,17 @@ LEPTRIS_API char* leptris_c14n_canonicalize_ex(
             c14n_include_comments) {
             const char* cc = leptris_comment_get_content(
                 (LeptrisCommentNode*)c);
-            char cbuf[512];
-            int clen = cc ? snprintf(cbuf, sizeof(cbuf), "<!--%s-->", cc)
-                          : snprintf(cbuf, sizeof(cbuf), "<!---->");
-            c14n_append_raw(cbuf, clen, past_root ? &epilog : &prolog,
-                            past_root ? &epi_len : &pro_len,
-                            past_root ? &epi_cap : &pro_cap);
+            char** tgt_buf = past_root ? &epilog : &prolog;
+            size_t* tgt_len = past_root ? &epi_len : &pro_len;
+            size_t* tgt_cap = past_root ? &epi_cap : &pro_cap;
+            if (c14n_appendf(tgt_buf, tgt_len, tgt_cap, "<!--%s-->",
+                             cc ? cc : "") != 0) {
+                free(prolog);
+                free(epilog);
+                free(body);
+                c14n_include_comments = saved_wc;
+                return NULL;
+            }
             LeptrisNode* nn = leptris_node_get_next_sibling(c);
             if (nn)
                 c14n_append_raw("\n", 1,
@@ -1127,10 +1194,18 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree_ex(
         c14n_serialize_element_excl(elem, &buffer, &size, &capacity,
                                      &emitted, inclusive_ns_prefixes);
         buf = buffer;
+        if (!buf) {
+            c14n_include_comments = saved;
+            return NULL;
+        }
     } else {
         char* buffer = buf;
         c14n_serialize_element(elem, &buffer, &size, &capacity);
         buf = buffer;
+        if (!buf) {
+            c14n_include_comments = saved;
+            return NULL;
+        }
         if (!with_comments) {
             c14n_strip_comments(buf, &size);
         }
