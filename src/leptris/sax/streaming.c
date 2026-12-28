@@ -67,6 +67,11 @@
 #define SAX_CT_NAME_CHAR   4
 #define SAX_CT_QUOTE       16
 
+/* Rows 8..F classify every byte >= 0x80 as name-start + name-char:
+ * UTF-8 multibyte sequences are accepted leniently as XML names
+ * (issue #801), mirroring the DOM parser's CT_UTF8 handling in
+ * common/chartype.c — byte-level acceptance keeps a sequence split
+ * across stream chunks scanning without extra state. */
 static const unsigned char sxs_chartype[256] = {
     /*       0  1  2  3  4  5  6  7  8  9  A  B  C  D  E  F */
     /* 0 */  0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
@@ -77,14 +82,14 @@ static const unsigned char sxs_chartype[256] = {
     /* 5 */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 6,
     /* 6 */  0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     /* 7 */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 0,
-    /* 8 */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    /* 9 */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    /* A */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    /* B */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    /* C */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    /* D */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    /* E */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    /* F */  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    /* 8 */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    /* 9 */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    /* A */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    /* B */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    /* C */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    /* D */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    /* E */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    /* F */  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
 };
 
 static inline int sxs_is_ws(char c)        { return (sxs_chartype[(unsigned char)c] & SAX_CT_SPACE)      != 0; }
@@ -350,25 +355,400 @@ static void sxs_emit_end_element(LeptrisSAXParser* p, SaxElementFrame* f) {
     }
 }
 
+/* ============================================================================
+ * Input normalization (XML 1.0 §2.11 line ends, §3.3.3 attribute
+ * values, internal-subset entity declarations) — issue #801.
+ * ============================================================================ */
+
+/* §2.11: collapse literal CRLF and lone CR to LF over [s, s+len).
+ * p->pending_cr carries "the previous literal span ended in CR"
+ * across a streaming chunk boundary, so an LF opening the next span
+ * is absorbed as the second half of the CRLF pair.
+ *
+ * Returns 1 and a malloc'd collapsed copy (stored in out / out_len) when a CR
+ * or pending pair applies; 0 with *out = NULL and *out_len = len
+ * when the span is delivered unchanged (zero-copy); -1 on OOM (the
+ * caller degrades to the raw span, *out = NULL).  Always updates
+ * p->pending_cr to whether the span ENDED on a literal CR. */
+static int sxs_eol_collapse(LeptrisSAXParser* p, const char* s, size_t len,
+                            char** out, size_t* out_len) {
+    int pend = p->pending_cr;
+    *out = NULL;
+    *out_len = len;
+    if (!pend && !memchr(s, '\r', len)) return 0;
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) { p->pending_cr = 0; return -1; }
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '\r') {
+            buf[w++] = '\n';
+            pend = 1;
+        } else if (ch == '\n') {
+            if (pend) pend = 0;         /* CRLF: absorb the LF */
+            else buf[w++] = '\n';
+        } else {
+            pend = 0;
+            buf[w++] = ch;
+        }
+    }
+    buf[w] = '\0';
+    p->pending_cr = pend;
+    *out = buf;
+    *out_len = w;
+    return 1;
+}
+
+/* §3.3.3 attribute-value normalization: literal tab/LF/CR in a CDATA
+ * attribute value become a space; a CRLF pair is ONE line end (§2.11
+ * first) and therefore ONE space.  Character references are ASCII
+ * text at this layer and expand later untouched.  Returns NULL when
+ * the value has no literal whitespace (*out_len = len — zero-copy),
+ * else a malloc'd NUL-terminated copy. */
+static char* sxs_attr_normalize(const char* s, size_t len, size_t* out_len) {
+    *out_len = len;
+    int has_ws = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '\t' || ch == '\n' || ch == '\r') { has_ws = 1; break; }
+    }
+    if (!has_ws) return NULL;
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '\r' && i + 1 < len && s[i + 1] == '\n') i++;
+        buf[w++] = (ch == '\t' || ch == '\n' || ch == '\r') ? ' ' : ch;
+    }
+    buf[w] = '\0';
+    *out_len = w;
+    return buf;
+}
+
+/* §2.11 collapse of a body into the scratch arena (NUL-terminated;
+ * used for comments, CDATA sections and PI data).  Copies verbatim
+ * when CR-free.  NULL on OOM. */
+static const char* sxs_scratch_eol(LeptrisSAXParser* p, const char* s,
+                                   size_t len) {
+    if (!memchr(s, '\r', len)) return sxs_scratch_append(p, s, len);
+    char* tmp = (char*)malloc(len + 1);
+    if (!tmp) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '\r') {
+            tmp[w++] = '\n';
+            if (i + 1 < len && s[i + 1] == '\n') i++;
+        } else {
+            tmp[w++] = s[i];
+        }
+    }
+    const char* out = sxs_scratch_append(p, tmp, w);
+    free(tmp);
+    return out;
+}
+
+/* ---- Internal-subset general entity declarations ---------------------- */
+
+static int sxs_is_predefined_name(const char* n, size_t len) {
+    return (len == 2 && memcmp(n, "lt", 2) == 0) ||
+           (len == 2 && memcmp(n, "gt", 2) == 0) ||
+           (len == 3 && memcmp(n, "amp", 3) == 0) ||
+           (len == 4 && memcmp(n, "apos", 4) == 0) ||
+           (len == 4 && memcmp(n, "quot", 4) == 0);
+}
+
+/* Record one `<!ENTITY name "value">` declaration.  First declaration
+ * of a name wins (XML 1.0 §4.2).  Literal line ends in the value are
+ * §2.11-collapsed at capture; character references stay raw for the
+ * decoder at expansion time. */
+static void sxs_add_entity(LeptrisSAXParser* p, const char* name,
+                           size_t name_len, const char* val, size_t val_len) {
+    if (name_len == 0) return;
+    for (size_t i = 0; i < p->entity_count; i++) {
+        if (p->entities[i].name_len == name_len &&
+            memcmp(p->entities[i].name, name, name_len) == 0)
+            return;
+    }
+    if (p->entity_count == p->entity_cap) {
+        size_t nc = p->entity_cap ? p->entity_cap * 2 : 8;
+        SaxInternalEntity* grown = (SaxInternalEntity*)
+            realloc(p->entities, nc * sizeof(SaxInternalEntity));
+        if (!grown) return;
+        p->entities = grown;
+        p->entity_cap = nc;
+    }
+    char* ncopy = (char*)malloc(name_len + 1);
+    char* vcopy = (char*)malloc(val_len + 1);
+    if (!ncopy || !vcopy) { free(ncopy); free(vcopy); return; }
+    memcpy(ncopy, name, name_len);
+    ncopy[name_len] = '\0';
+    size_t w = 0;
+    for (size_t i = 0; i < val_len; i++) {
+        if (val[i] == '\r') {
+            vcopy[w++] = '\n';
+            if (i + 1 < val_len && val[i + 1] == '\n') i++;
+        } else {
+            vcopy[w++] = val[i];
+        }
+    }
+    vcopy[w] = '\0';
+    SaxInternalEntity* e = &p->entities[p->entity_count++];
+    e->name = ncopy;
+    e->name_len = name_len;
+    e->value = vcopy;
+    e->value_len = w;
+}
+
+/* Capture simple internal general entity declarations from a DOCTYPE
+ * internal subset (issue #801): `<!ENTITY name "value">`.  Parameter
+ * entities and external (SYSTEM/PUBLIC) entities are skipped;
+ * comments and PIs inside the subset are stepped over.  Best-effort:
+ * a declaration this scan cannot parse is ignored. */
+static void sxs_parse_internal_entities(LeptrisSAXParser* p,
+                                        const char* s, size_t len) {
+    const char* end = s + len;
+    while (s < end) {
+        if (*s != '<') { s++; continue; }
+        if (end - s >= 4 && s[1] == '!' && s[2] == '-' && s[3] == '-') {
+            s += 4;
+            while (s + 2 < end &&
+                   !(s[0] == '-' && s[1] == '-' && s[2] == '>')) s++;
+            s = (s + 2 < end) ? s + 3 : end;
+            continue;
+        }
+        if (end - s >= 2 && s[1] == '?') {
+            s += 2;
+            while (s + 1 < end && !(s[0] == '?' && s[1] == '>')) s++;
+            s = (s + 1 < end) ? s + 2 : end;
+            continue;
+        }
+        if (end - s >= 8 && memcmp(s, "<!ENTITY", 8) == 0 &&
+            s + 8 < end && sxs_is_ws(s[8])) {
+            const char* d = s + 8;
+            while (d < end && sxs_is_ws(*d)) d++;
+            if (d < end && *d != '%' && sxs_is_name_start(*d)) {
+                const char* ns = d++;
+                while (d < end && sxs_is_name_char(*d)) d++;
+                size_t nlen = (size_t)(d - ns);
+                while (d < end && sxs_is_ws(*d)) d++;
+                if (d < end && (*d == '"' || *d == '\'')) {
+                    char qc = *d++;
+                    const char* vs = d;
+                    while (d < end && *d != qc) d++;
+                    if (d < end) {
+                        size_t vlen = (size_t)(d - vs);
+                        d++;  /* closing quote */
+                        sxs_add_entity(p, ns, nlen, vs, vlen);
+                    }
+                }
+            }
+            /* Skip the rest of the declaration to '>' (quotes hop). */
+            while (d < end && *d != '>') {
+                if (*d == '"' || *d == '\'') {
+                    char qc = *d++;
+                    while (d < end && *d != qc) d++;
+                    if (d < end) d++;
+                } else {
+                    d++;
+                }
+            }
+            s = (d < end) ? d + 1 : end;
+            continue;
+        }
+        s++;
+    }
+}
+
+static int sxs_lookup_entity(LeptrisSAXParser* p, const char* name,
+                             size_t name_len, const char** val,
+                             size_t* val_len) {
+    for (size_t i = 0; i < p->entity_count; i++) {
+        if (p->entities[i].name_len == name_len &&
+            memcmp(p->entities[i].name, name, name_len) == 0) {
+            *val = p->entities[i].value;
+            *val_len = p->entities[i].value_len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Expand declared internal general entities in [s, s+len) (issue
+ * #801).  Only references named by an internal-subset <!ENTITY> are
+ * substituted; predefined and numeric references are left to the
+ * caller's decoder (a declared name never shadows lt/amp/&#38;).  The
+ * substitution is bounded — 8 passes and a 16 MB output cap — so a
+ * recursive/cyclic declaration stops cleanly (remaining references
+ * stay literal).  Returns NULL when nothing was substituted (*out_len
+ * = len — zero-copy), else a malloc'd copy. */
+static char* sxs_expand_declared(LeptrisSAXParser* p, const char* s,
+                                 size_t len, size_t* out_len) {
+    *out_len = len;
+    if (p->entity_count == 0 || !memchr(s, '&', len)) return NULL;
+    char* cur = NULL;
+    const char* src = s;
+    size_t cur_len = len;
+    int any = 0;
+    for (int pass = 0; pass < 8; pass++) {
+        size_t cap = cur_len + 64;
+        char* out = (char*)malloc(cap);
+        if (!out) { free(cur); *out_len = len; return NULL; }
+        size_t w = 0;
+        int changed = 0;
+        int overflow = 0;
+        size_t i = 0;
+        while (i < cur_len) {
+            if (src[i] == '&') {
+                size_t j = i + 1;
+                while (j < cur_len && j - i <= 129 &&
+                       sxs_is_name_char(src[j])) j++;
+                if (j > i + 1 && j < cur_len && src[j] == ';') {
+                    size_t nlen = j - i - 1;
+                    const char* val = NULL;
+                    size_t vlen = 0;
+                    if (!sxs_is_predefined_name(src + i + 1, nlen) &&
+                        sxs_lookup_entity(p, src + i + 1, nlen,
+                                          &val, &vlen)) {
+                        if (w + vlen > (16u << 20)) { overflow = 1; break; }
+                        if (w + vlen + 1 > cap) {
+                            size_t nc = cap * 2;
+                            while (nc < w + vlen + 1) nc *= 2;
+                            char* g = (char*)realloc(out, nc);
+                            if (!g) { free(out); free(cur);
+                                      *out_len = len; return NULL; }
+                            out = g;
+                            cap = nc;
+                        }
+                        memcpy(out + w, val, vlen);
+                        w += vlen;
+                        i = j + 1;
+                        changed = 1;
+                        continue;
+                    }
+                }
+            }
+            if (w + 1 >= cap) {
+                size_t nc = cap * 2;
+                if (nc > (16u << 20) + 64) { overflow = 1; break; }
+                char* g = (char*)realloc(out, nc);
+                if (!g) { free(out); free(cur); *out_len = len; return NULL; }
+                out = g;
+                cap = nc;
+            }
+            out[w++] = src[i++];
+        }
+        if (overflow) { free(out); break; }
+        if (!changed) { free(out); break; }
+        any = 1;
+        free(cur);
+        cur = out;
+        cur_len = w;
+        src = cur;
+        if (cur_len > (16u << 20)) break;
+    }
+    if (!any) { free(cur); *out_len = len; return NULL; }
+    *out_len = cur_len;
+    return cur;
+}
+
+/* Emit a '&'-free literal text span (§2.11 CR collapse, issue #801).
+ * `saw_cr` is the scanner's flag; a pending CR from the previous span
+ * still forces the collapse pass so its CRLF partner can be absorbed. */
+static void sxs_emit_text_literal(LeptrisSAXParser* p, const char* text,
+                                  size_t len, int saw_cr) {
+    if (!p->handler || !p->handler->characters || len == 0) return;
+    if (!saw_cr && !p->pending_cr) {
+        p->handler->characters(p->user_data, text, len);
+        return;
+    }
+    char* norm = NULL;
+    size_t nlen = len;
+    int rc = sxs_eol_collapse(p, text, len, &norm, &nlen);
+    if (rc > 0) {
+        if (nlen) p->handler->characters(p->user_data, norm, nlen);
+        free(norm);
+    } else if (rc == 0) {
+        if (len) p->handler->characters(p->user_data, text, len);
+    } else {
+        if (len) p->handler->characters(p->user_data, text, len);
+    }
+}
+
 static void sxs_emit_characters(LeptrisSAXParser* p, const char* text, size_t len) {
     if (p->handler && p->handler->characters && len > 0) {
         /* XML 1.0 2.4: character data must reach the application
          * with entity/character references expanded. Spans without
          * '&' (the common case) are delivered zero-copy as before;
-         * spans containing '&' are decoded into a temporary buffer. */
-        if (memchr(text, '&', len)) {
-            LeptrisStringView sv = leptris_sv_from_ptr(text, len);
+         * spans containing '&' are decoded into a temporary buffer.
+         * §2.11 (issue #801): literal CRLF/CR collapse to LF before
+         * references expand — a `&#13;` CR is produced by the decode
+         * and survives. */
+        char* norm = NULL;
+        size_t nlen = len;
+        int rc = sxs_eol_collapse(p, text, len, &norm, &nlen);
+        const char* src = (rc > 0) ? norm : text;
+        size_t slen = (rc > 0) ? nlen : len;
+        if (slen == 0) {
+            /* The whole span was the LF half of a split CRLF pair. */
+            free(norm);
+            return;
+        }
+        if (memchr(src, '&', slen)) {
+            size_t elen = slen;
+            char* expanded = sxs_expand_declared(p, src, slen, &elen);
+            const char* dsrc = expanded ? expanded : src;
+            size_t dlen = expanded ? elen : slen;
+            LeptrisStringView sv = leptris_sv_from_ptr(dsrc, dlen);
             char* decoded = leptris_decode_entities_view(&sv, NULL);
             if (decoded) {
                 p->handler->characters(p->user_data, decoded, strlen(decoded));
                 free(decoded);
+                free(expanded);
+                free(norm);
                 return;
             }
-            /* Undecodable reference: deliver raw (matches the
-             * pre-expansion behavior). */
+            /* Undecodable reference: deliver normalized/raw (matches
+             * the pre-expansion behavior). */
+            free(expanded);
         }
-        p->handler->characters(p->user_data, text, len);
+        p->handler->characters(p->user_data, src, slen);
+        free(norm);
     }
+}
+
+/* §3.3.3-normalize a raw attribute-value span, expand declared
+ * internal entities, and decode predefined/numeric references; the
+ * result is copied into the scratch arena (parser lifetime).  Returns
+ * NULL only on OOM. */
+static const char* sxs_build_attr_value(LeptrisSAXParser* p,
+                                        const char* raw, size_t raw_len) {
+    size_t nlen = raw_len;
+    char* norm = sxs_attr_normalize(raw, raw_len, &nlen);
+    const char* src = norm ? norm : raw;
+    size_t slen = norm ? nlen : raw_len;
+    char* expanded = NULL;
+    if (slen && memchr(src, '&', slen)) {
+        size_t elen = slen;
+        expanded = sxs_expand_declared(p, src, slen, &elen);
+        if (expanded) { src = expanded; slen = elen; }
+    }
+    const char* out;
+    if (slen && memchr(src, '&', slen)) {
+        LeptrisStringView sv = leptris_sv_from_ptr(src, slen);
+        char* decoded = leptris_decode_entities_view(&sv, NULL);
+        if (decoded) {
+            out = sxs_scratch_append(p, decoded, strlen(decoded));
+            free(decoded);
+        } else {
+            out = sxs_scratch_append(p, src, slen);
+        }
+    } else {
+        out = sxs_scratch_append(p, src, slen);
+    }
+    free(expanded);
+    free(norm);
+    return out;
 }
 
 static void sxs_emit_prefix_mappings(LeptrisSAXParser* p, SaxElementFrame* f, int is_start) {
@@ -406,7 +786,96 @@ static int sxs_dispatch(LeptrisSAXParser* p, int is_final);
  * Skip leading whitespace, optional <?xml ?> and <!DOCTYPE>, then expect '<'.
  * ============================================================================ */
 
+/* Scan a DOCTYPE declaration starting at q ("<!DOCTYPE...") within
+ * [q, end).  Returns the pointer just past the closing '>' or NULL
+ * when the input ends before the declaration completes.  Handles
+ * quoted literals (which may contain '>', '[' or ']'), comments and
+ * PIs inside the internal subset, and a balanced [...] subset
+ * (issue #801).  When an internal subset is present, *sub_start /
+ * *sub_len receive its [start, end) bounds (inside the brackets). */
+static const char* sxs_skip_doctype(const char* q, const char* end,
+                                    const char** sub_start,
+                                    size_t* sub_len) {
+    const char* s = q + 9;
+    const char* ss = NULL;
+    size_t sl = 0;
+    int depth = 0;
+    while (s < end) {
+        char c = *s;
+        if (c == '"' || c == '\'') {
+            char qc = c;
+            s++;
+            while (s < end && *s != qc) s++;
+            if (s >= end) return NULL;
+            s++;
+        } else if (c == '<' && end - s >= 4 &&
+                   s[1] == '!' && s[2] == '-' && s[3] == '-') {
+            /* comment inside the subset */
+            s += 4;
+            int closed = 0;
+            while (s + 2 < end) {
+                if (s[0] == '-' && s[1] == '-' && s[2] == '>') {
+                    s += 3;
+                    closed = 1;
+                    break;
+                }
+                s++;
+            }
+            if (!closed) return NULL;
+        } else if (c == '<' && end - s >= 2 && s[1] == '?') {
+            /* processing instruction inside the subset */
+            s += 2;
+            int closed = 0;
+            while (s + 1 < end) {
+                if (s[0] == '?' && s[1] == '>') {
+                    s += 2;
+                    closed = 1;
+                    break;
+                }
+                s++;
+            }
+            if (!closed) return NULL;
+        } else if (c == '[') {
+            if (depth == 0) { ss = s + 1; sl = 0; }
+            depth++;
+            s++;
+        } else if (c == ']' && depth > 0) {
+            depth--;
+            if (depth == 0 && ss) sl = (size_t)(s - ss);
+            s++;
+        } else if (c == '>' && depth == 0) {
+            if (sub_start) *sub_start = ss;
+            if (sub_len) *sub_len = sl;
+            return s + 1;
+        } else {
+            s++;
+        }
+    }
+    return NULL;
+}
+
 static int sxs_step_top(LeptrisSAXParser* p, int is_final) {
+    /* Leading UTF-8 BOM (issue #801): skip EF BB BF at byte 0 of the
+     * document entity.  A partial BOM at a chunk boundary is buffered
+     * via carry until the three bytes are available. */
+    if (p->at_input_start) {
+        size_t avail = (size_t)(p->end - p->pos);
+        if (avail < 3 && !is_final) {
+            if (avail && sxs_carry_append(p, p->pos, avail) < 0) {
+                sxs_set_error(p, "out of memory");
+                return SAX_STEP_ERR;
+            }
+            p->pos = p->end;
+            return SAX_STEP_NEED_MORE;
+        }
+        if (avail >= 3 && (unsigned char)p->pos[0] == 0xEF &&
+            (unsigned char)p->pos[1] == 0xBB &&
+            (unsigned char)p->pos[2] == 0xBF) {
+            p->pos += 3;
+        }
+        p->at_input_start = 0;
+    }
+
     /* Whitespace run. */
     while (p->pos < p->end && sxs_is_ws(*p->pos)) p->pos++;
 
@@ -513,13 +982,9 @@ static int sxs_step_top(LeptrisSAXParser* p, int is_final) {
 
     /* <!DOCTYPE ... > */
     if (avail >= 9 && memcmp(q, "<!DOCTYPE", 9) == 0) {
-        const char* found = NULL;
-        /* Naive scan: DOCTYPE ends at first '>'.  (Internal subset
-         * with nested '>' inside quotes is not handled here; that's
-         * Phase B territory.) */
-        for (const char* s = q + 9; s < p->end; s++) {
-            if (*s == '>') { found = s; break; }
-        }
+        const char* sub_start = NULL;
+        size_t sub_len = 0;
+        const char* found = sxs_skip_doctype(q, p->end, &sub_start, &sub_len);
         if (!found) {
             if (is_final) {
                 sxs_set_error(p, "Unterminated DOCTYPE");
@@ -532,7 +997,11 @@ static int sxs_step_top(LeptrisSAXParser* p, int is_final) {
             p->pos = p->end;
             return SAX_STEP_NEED_MORE;
         }
-        p->pos = found + 1;
+        /* Internal subset: capture simple general entity declarations
+         * so character data / attribute values can expand them. */
+        if (sub_start && sub_len > 0)
+            sxs_parse_internal_entities(p, sub_start, sub_len);
+        p->pos = found;
         sxs_carry_reset(p);
         return SAX_STEP_OK;
     }
@@ -563,7 +1032,7 @@ static int sxs_step_top(LeptrisSAXParser* p, int is_final) {
         }
         size_t len = (size_t)(found - start);
         if (p->handler && p->handler->comment && len > 0) {
-            const char* c = sxs_scratch_append(p, start, len);
+            const char* c = sxs_scratch_eol(p, start, len);
             if (c) p->handler->comment(p->user_data, c);
         }
         p->pos = found + 3;
@@ -599,7 +1068,7 @@ static int sxs_step_top(LeptrisSAXParser* p, int is_final) {
         const char* target = sxs_scratch_append(p, ts, (size_t)(te - ts));
         const char* ds = te;
         while (ds < pi_end && sxs_is_ws(*ds)) ds++;
-        const char* data = sxs_scratch_append(p, ds, (size_t)(pi_end - ds));
+        const char* data = sxs_scratch_eol(p, ds, (size_t)(pi_end - ds));
         if (p->handler && p->handler->processing_instruction) {
             p->handler->processing_instruction(p->user_data, target, data);
         }
@@ -816,17 +1285,21 @@ static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
 
             const char* vb = pos;
             int has_amp = 0;
+            int has_ws = 0;
             if (track_pos) {
                 while (pos < end && *pos != quote) {
                     char vc = *pos;
                     if (vc == '&') has_amp = 1;
+                    else if (vc == '\t' || vc == '\n' || vc == '\r') has_ws = 1;
                     if (vc == '\n') { line++; col = 1; }
                     else col++;
                     pos++;
                 }
             } else {
                 while (pos < end && *pos != quote) {
-                    if (*pos == '&') has_amp = 1;
+                    char vc = *pos;
+                    if (vc == '&') has_amp = 1;
+                    else if (vc == '\t' || vc == '\n' || vc == '\r') has_ws = 1;
                     pos++;
                 }
             }
@@ -845,18 +1318,14 @@ static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
                 sxs_set_error(p, "out of memory");
                 return SAX_STEP_ERR;
             }
+            /* §3.3.3 / declared-entity / reference decode (issue #801):
+             * the fast path skips the extra scans when the value has
+             * neither literal whitespace nor '&'. */
             const char* val;
-            if (has_amp) {
-                LeptrisStringView sv = leptris_sv_from_ptr(vb, vlen);
-                char* decoded = leptris_decode_entities_view(&sv, NULL);
-                if (decoded) {
-                    val = sxs_scratch_append(p, decoded, strlen(decoded));
-                    free(decoded);
-                } else {
-                    val = sxs_scratch_append(p, vb, vlen);
-                }
-            } else {
+            if (!has_amp && !has_ws) {
                 val = sxs_scratch_append(p, vb, vlen);
+            } else {
+                val = sxs_build_attr_value(p, vb, vlen);
             }
             if (!val) {
                 p->pos = pos; p->line = line; p->column = col;
@@ -1132,23 +1601,12 @@ static int sxs_step_attr_value(LeptrisSAXParser* p, int is_final) {
     }
     /* Build value.
      *
-     * XML 1.0 3.3.3: attribute values must be delivered with
-     * entity/character references expanded. Values without '&'
-     * (the common case) copy verbatim; values with '&' decode
-     * through a temporary buffer first. */
-    const char* value;
-    if (raw_len && memchr(raw, '&', raw_len)) {
-        LeptrisStringView sv = leptris_sv_from_ptr(raw, raw_len);
-        char* decoded = leptris_decode_entities_view(&sv, NULL);
-        if (decoded) {
-            value = sxs_scratch_append(p, decoded, strlen(decoded));
-            free(decoded);
-        } else {
-            value = sxs_scratch_append(p, raw, raw_len);
-        }
-    } else {
-        value = sxs_scratch_append(p, raw, raw_len);
-    }
+     * XML 1.0 §3.3.3 / §2.4 (issue #801): literal tab/LF/CR in a
+     * CDATA attribute value collapse to a space (CRLF -> one space),
+     * declared internal entities expand, and predefined/numeric
+     * references decode — character references after the whitespace
+     * normalization, so `&#10;` stays LF. */
+    const char* value = sxs_build_attr_value(p, raw, raw_len);
     if (!value) { sxs_set_error(p, "out of memory"); return SAX_STEP_ERR; }
 
     /* Recoverable well-formedness error (issue #647): a duplicate
@@ -1204,6 +1662,7 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
             }
             if (*pos != '<') {
                 const char* start = pos;
+                int saw_cr = 0;
                 /* Short-span inline scan before dispatched SIMD (saves
                  * indirect-call + vector setup on 2-16 B pretty-ws runs). */
                 const char* lim = (size_t)(end - pos) < 24 ? end : pos + 24;
@@ -1212,7 +1671,10 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
                 while (q < lim) {
                     char ch = *q;
                     if (ch == '<') { hit_lt = 1; break; }
-                    if (ch == '&') {
+                    if (ch == '&' || ch == '\r') {
+                        /* '&' needs entity decode; '\r' needs §2.11
+                         * line-end collapse (issue #801). Both are
+                         * handled by the SAX_ST_TEXT state. */
                         p->pos = pos;
                         p->state = SAX_ST_TEXT;
                         return SAX_STEP_OK;
@@ -1224,18 +1686,19 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
                 } else if (q >= end) {
                     pos = end;
                 } else {
-                    int saw_amp = 0, saw_nul = 0;
+                    int saw_amp = 0;
                     ptrdiff_t lt_off = leptris_text_scan_run(
-                        q, (size_t)(end - q), '<', '&', '\0',
-                        &saw_amp, &saw_nul);
-                    if (saw_amp || p->carry_len != 0) {
+                        q, (size_t)(end - q), '<', '&', '\r',
+                        &saw_amp, &saw_cr);
+                    if (saw_amp || saw_cr || p->carry_len != 0 ||
+                        p->pending_cr) {
                         p->pos = pos;
                         p->state = SAX_ST_TEXT;
                         return SAX_STEP_OK;
                     }
                     pos = (lt_off >= 0) ? (q + lt_off) : end;
                 }
-                if (p->carry_len != 0) {
+                if (p->carry_len != 0 || p->pending_cr) {
                     p->pos = start;
                     p->state = SAX_ST_TEXT;
                     return SAX_STEP_OK;
@@ -1332,6 +1795,9 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
     }
 
     if (*p->pos == '<') {
+        /* A pending CR from the text before this '<' has no LF partner
+         * (the next raw byte is '<'): its LF is already emitted. */
+        p->pending_cr = 0;
         /* Need at least 2 bytes to dispatch ('</', '<!', '<?', '<x'). */
         if (p->end - p->pos < 2) {
             if (!is_final) {
@@ -1420,18 +1886,20 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
 
 static int sxs_step_text(LeptrisSAXParser* p, int is_final) {
     const char* start = p->pos;
-    int saw_amp = 0, saw_nul = 0;
+    int saw_amp = 0, saw_cr = 0;
     ptrdiff_t lt_off = leptris_text_scan_run(
-        p->pos, (size_t)(p->end - p->pos), '<', '&', '\0',
-        &saw_amp, &saw_nul);
+        p->pos, (size_t)(p->end - p->pos), '<', '&', '\r',
+        &saw_amp, &saw_cr);
     p->pos = (lt_off >= 0) ? (p->pos + lt_off) : p->end;
     size_t len = (size_t)(p->pos - start);
 
     if (p->carry_len == 0 && !saw_amp) {
         /* Fast path: one-pass SIMD scan proved no '&' before '<' —
-         * deliver directly without sxs_emit_characters's redundant memchr. */
+         * deliver directly without sxs_emit_characters's redundant
+         * memchr.  §2.11 (issue #801): a run with no CR and no pending
+         * CR-from-the-previous-chunk is zero-copy; otherwise collapse. */
         if (len > 0 && p->handler && p->handler->characters) {
-            p->handler->characters(p->user_data, start, len);
+            sxs_emit_text_literal(p, start, len, saw_cr);
         }
     } else {
         /* Entity references must not be split across chunk
@@ -1486,7 +1954,9 @@ static int sxs_step_text(LeptrisSAXParser* p, int is_final) {
         sxs_emit_characters(p, p->carry, p->carry_len);
         sxs_carry_reset(p);
     }
-    /* p->pos points at '<' — back to content dispatch. */
+    /* p->pos points at '<': a trailing CR's LF is already emitted, and
+     * the next raw byte is '<' (never a CRLF partner). */
+    p->pending_cr = 0;
     p->state = SAX_ST_ELEM_CONTENT;
     return SAX_STEP_OK;
 }
@@ -1606,7 +2076,7 @@ static int sxs_step_comment(LeptrisSAXParser* p, int is_final) {
         p->carry_len -= 2;
         p->pos++;
         if (p->carry_len > 0) {
-            const char* c = sxs_scratch_from_carry(p);
+            const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
             if (c && p->handler && p->handler->comment) {
                 p->handler->comment(p->user_data, c);
             }
@@ -1621,7 +2091,7 @@ static int sxs_step_comment(LeptrisSAXParser* p, int is_final) {
         p->carry_len -= 1;
         p->pos += 2;
         if (p->carry_len > 0) {
-            const char* c = sxs_scratch_from_carry(p);
+            const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
             if (c && p->handler && p->handler->comment) {
                 p->handler->comment(p->user_data, c);
             }
@@ -1634,7 +2104,7 @@ static int sxs_step_comment(LeptrisSAXParser* p, int is_final) {
     while (p->pos + 2 < p->end) {
         if (p->pos[0] == '-' && p->pos[1] == '-' && p->pos[2] == '>') {
             if (p->carry_len > 0) {
-                const char* c = sxs_scratch_from_carry(p);
+                const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
                 if (c && p->handler && p->handler->comment) {
                     p->handler->comment(p->user_data, c);
                 }
@@ -1683,7 +2153,7 @@ static int sxs_step_cdata(LeptrisSAXParser* p, int is_final) {
         p->carry_len -= 2;  /* strip trailing ']]' from body */
         p->pos++;           /* consume '>' */
         if (p->carry_len > 0) {
-            const char* c = sxs_scratch_from_carry(p);
+            const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
             if (c && p->handler && p->handler->cdata) {
                 p->handler->cdata(p->user_data, c);
             }
@@ -1698,7 +2168,7 @@ static int sxs_step_cdata(LeptrisSAXParser* p, int is_final) {
         p->carry_len -= 1;  /* strip trailing ']' from body */
         p->pos += 2;        /* consume ']>' */
         if (p->carry_len > 0) {
-            const char* c = sxs_scratch_from_carry(p);
+            const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
             if (c && p->handler && p->handler->cdata) {
                 p->handler->cdata(p->user_data, c);
             }
@@ -1712,7 +2182,7 @@ static int sxs_step_cdata(LeptrisSAXParser* p, int is_final) {
     while (p->pos + 2 < p->end) {
         if (p->pos[0] == ']' && p->pos[1] == ']' && p->pos[2] == '>') {
             if (p->carry_len > 0) {
-                const char* c = sxs_scratch_from_carry(p);
+                const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
                 if (c && p->handler && p->handler->cdata) {
                     p->handler->cdata(p->user_data, c);
                 }
@@ -1760,7 +2230,7 @@ static int sxs_step_pi(LeptrisSAXParser* p, int is_final) {
         const char* target = sxs_scratch_append(p, ts, (size_t)(te - ts));
         const char* ds = te;
         while (ds < p->carry + p->carry_len && sxs_is_ws(*ds)) ds++;
-        const char* data = sxs_scratch_append(p, ds, (size_t)(p->carry + p->carry_len - ds));
+        const char* data = sxs_scratch_eol(p, ds, (size_t)(p->carry + p->carry_len - ds));
         if (p->handler && p->handler->processing_instruction) {
             p->handler->processing_instruction(p->user_data, target, data);
         }
@@ -1779,7 +2249,7 @@ static int sxs_step_pi(LeptrisSAXParser* p, int is_final) {
             const char* target = sxs_scratch_append(p, ts, (size_t)(te - ts));
             const char* ds = te;
             while (ds < p->carry + p->carry_len && sxs_is_ws(*ds)) ds++;
-            const char* data = sxs_scratch_append(p, ds, (size_t)(p->carry + p->carry_len - ds));
+            const char* data = sxs_scratch_eol(p, ds, (size_t)(p->carry + p->carry_len - ds));
             if (p->handler && p->handler->processing_instruction) {
                 p->handler->processing_instruction(p->user_data, target, data);
             }
@@ -1965,6 +2435,15 @@ void leptris_sax_streaming_reset(LeptrisSAXParser* p) {
     free(p->carry);
     p->carry = NULL;
     p->carry_cap = 0;
+    for (size_t i = 0; i < p->entity_count; i++) {
+        free(p->entities[i].name);
+        free(p->entities[i].value);
+    }
+    free(p->entities);
+    p->entities = NULL;
+    p->entity_count = 0;
+    p->entity_cap = 0;
+    p->pending_cr = 0;
     /* scratch is freed by parser.c's free path. */
 }
 
