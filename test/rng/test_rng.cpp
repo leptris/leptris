@@ -458,6 +458,55 @@ TEST(Rng2345, OptionalAttributeGroupRequiresBothMembersWhenPresent) {
     leptris_rng_free(rng);
 }
 
+static void check_bookmark_choice(const char* schema) {
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    struct { const char* xml; int valid; } cases[] = {
+        {"<bookmark/>", 1},
+        {"<bookmark id='i' type='x'/>", 1},
+        {"<bookmark href='link' title='t'/>", 1},
+        {"<bookmark id='i'/>", 0},
+        {"<bookmark href='link'/>", 0},
+        {"<bookmark id='i' title='t'/>", 0},
+        {"<bookmark id='i' type='x' href='link' title='t'/>", 0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.xml);
+        LeptrisDocument doc = leptris_parse_string(c.xml, strlen(c.xml), nullptr);
+        ASSERT_NE(doc, nullptr);
+        EXPECT_EQ(leptris_rng_validate(rng, doc), c.valid);
+        const LeptrisRngErrorRecord* report = nullptr;
+        size_t n = leptris_rng_error_report(rng, &report);
+        EXPECT_EQ(n, c.valid ? 0u : 1u);
+        if (!c.valid && n) {
+            EXPECT_STREQ(report[0].offender, "bookmark");
+            EXPECT_STREQ(report[0].kind, "attr-not-allowed");
+        }
+        leptris_document_free(doc);
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(Rng2345, OptionalAttributeChoiceSelectsOneWholeGroup) {
+    check_bookmark_choice(SCHEMA(
+        "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"
+        "<empty/></element></start>"
+        "<define name='BookmarkAttrs'><optional><choice>"
+        "<group><attribute name='id'/><attribute name='type'/></group>"
+        "<group><attribute name='href'/><attribute name='title'/></group>"
+        "</choice></optional></define>"));
+}
+
+TEST(Rng2345, OptionalReferenceSelectsOneWholeAttributeBranch) {
+    check_bookmark_choice(SCHEMA(
+        "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"
+        "<empty/></element></start>"
+        "<define name='BookmarkAttrs'><optional><ref name='Target'/></optional></define>"
+        "<define name='Target'><choice><ref name='Local'/><ref name='Link'/></choice></define>"
+        "<define name='Local'><attribute name='id'/><attribute name='type'/></define>"
+        "<define name='Link'><attribute name='href'/><attribute name='title'/></define>"));
+}
+
 TEST(Rng2345, InterleavedRequiredIdBeforeEmpty) {
     check_bookmarks(SCHEMA(
         "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"

@@ -499,7 +499,7 @@ static int check_required_node_sel(RngVal* v, RngPattern* c,
                      alt = alt->next) {
                     v->failed = 0;
                     v->err[0] = 0;
-                    any_ok = check_required_list_sel(v, alt, e, sel);
+                    any_ok = check_required_node_sel(v, alt, e, sel);
                 }
                 if (!any_ok) return 0;
                 break;
@@ -546,19 +546,25 @@ static void collect_attr_choices(RngVal* v, RngPattern* p, int depth,
     if (!p || depth > 24) return;
     CollectSeen seen;
     memset(&seen, 0, sizeof(seen));
-    collect_walk(v, p, depth, out, &seen);
+    collect_walk(v, p->first_child, depth, out, &seen);
 }
 
-static void collect_walk(RngVal* v, RngPattern* p, int depth, AttrSel* out,
+/* A reference expands to the entire define list, including a choice
+ * at its head. Only the current element owns these attributes. */
+static void collect_walk(RngVal* v, RngPattern* head, int depth, AttrSel* out,
                          CollectSeen* seen) {
-    if (!p || depth > 24) return;
-    if (!collect_seen_add(seen, p)) return;
-    for (RngPattern* c = p->first_child; c; c = c->next) {
+    if (depth > 24) return;
+    for (RngPattern* c = head; c; c = c->next) {
+        if (c->kind == RNG_ELEMENT || c->kind == RNG_ATTRIBUTE) continue;
+        if (!collect_seen_add(seen, c)) continue;
         if (c->kind == RNG_CHOICE) {
             int consumes = 0;
             for (RngPattern* b = c->first_child; b && !consumes;
                  b = b->next)
                 if (b->kind == RNG_ATTRIBUTE) consumes = 1;
+            /* Grouped or referenced attribute branches need the same
+             * exclusive selection as direct attribute alternatives. */
+            if (!consumes) consumes = attributes_only(v->g, c->first_child, 0);
             if (consumes && out->n < RNG_ATTR_SEL_MAX) {
                 out->e[out->n].choice = c;
                 out->e[out->n].branch = NULL;
@@ -570,7 +576,7 @@ static void collect_walk(RngVal* v, RngPattern* p, int depth, AttrSel* out,
             if (d && d->body) collect_walk(v, d->body, depth + 1, out, seen);
             continue;
         }
-        collect_walk(v, c, depth + 1, out, seen);
+        collect_walk(v, c->first_child, depth + 1, out, seen);
     }
 }
 
@@ -618,19 +624,24 @@ static int check_required_attrs(RngVal* v, RngPattern* p,
     return check_required_list_sel(v, p->first_child, e, NULL);
 }
 
+/* Keep speculative branch failures quiet even during diagnosis. */
+static int match_attr_choice(RngVal* v, RngPattern* content, LeptrisElement e,
+                             AttrSel* sel) {
+    RngVal probe = *v;
+    probe.quiet = 1;
+    if (attr_sel_search(&probe, content, e, sel, 0)) return 1;
+    diag(v, LEPTRIS_DIAG_ATTR_NOT_ALLOWED, e,
+         "attribute combination matches no branch of the attribute choice");
+    return 0;
+}
+
 static int match_attrs(RngVal* v, RngPattern* content, LeptrisElement e) {
     /* ruby#2079: attr-consuming choices exist → whole-branch
      * selection search. Otherwise the union path is exact. */
     AttrSel sel;
     memset(&sel, 0, sizeof(sel));
     collect_attr_choices(v, content, 0, &sel);
-    if (sel.n > 0) {
-        if (attr_sel_search(v, content, e, &sel, 0)) return 1;
-        diag(v, LEPTRIS_DIAG_ATTR_NOT_ALLOWED,  e,
-             "attribute combination matches no branch of the "
-             "attribute choice", NULL);
-        return 0;
-    }
+    if (sel.n > 0) return match_attr_choice(v, content, e, &sel);
     /* Every instance attribute must be consumed by the content. */
     for (struct leptris_attribute* a = leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
@@ -2144,6 +2155,7 @@ static int req_names(RngVal* v, RngPattern* p, const char* out[8],
 }
 
 static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
+    int before = v->r->diag_count;
     /* Attribute patterns include define bodies behind refs
      * (basicdoc's Root-Attributes) and containers - the verdict
      * path's list_consumes_attr semantics, mirrored here. */
@@ -2234,6 +2246,13 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
         "element \"%s\" missing required attributes %s",
                  p->name, list);
         }
+    }
+    /* Individually allowed attributes can still span incompatible
+     * branches. Prefer the specific messages above when available. */
+    if (n_attr_patterns && v->r->diag_count == before) {
+        AttrSel sel = {0};
+        collect_attr_choices(v, p, 0, &sel);
+        if (sel.n) match_attr_choice(v, p, e, &sel);
     }
 }
 
