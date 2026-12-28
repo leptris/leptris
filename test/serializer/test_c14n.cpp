@@ -537,3 +537,84 @@ TEST(C14n11, DocumentLevelPIsKept) {
     leptris_free_string(out);
     leptris_document_free(doc);
 }
+
+namespace {
+
+/* #2501: C14N serializers formatted tags into fixed 4 KB stack
+ * scratch buffers with snprintf, then copied snprintf's WOULD-BE
+ * length out of the short scratch — truncating at 4095 bytes and
+ * over-reading the stack for longer names (SIGBUS). The canonical
+ * form of <name/> is <name></name> = 2*name_len + 5 bytes. */
+void expect_c14n_long_name(size_t name_len, LeptrisC14NMode mode) {
+    std::string name(name_len, 'a');
+    std::string xml = "<" + name + "/>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.c_str(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr) << "name_len=" << name_len;
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, mode, nullptr, 0);
+    ASSERT_NE(out, nullptr) << "name_len=" << name_len;
+    std::string expected = "<" + name + "></" + name + ">";
+    ASSERT_EQ(std::strlen(out), 2 * name_len + 5)
+        << "name_len=" << name_len << " mode=" << (int)mode;
+    EXPECT_EQ(std::memcmp(out, expected.data(), expected.size()), 0)
+        << "name_len=" << name_len << " mode=" << (int)mode;
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+}  // namespace
+
+TEST(C14nLongNames, OutputLengthMatchesNameLength) {
+    /* The issue's measured table: 4090 ok, 4092/4094 one short each,
+     * 4095 truncated, 10000 truncated to 4095. */
+    const size_t lens[] = {4090, 4092, 4094, 4095, 10000};
+    for (size_t n : lens) {
+        expect_c14n_long_name(n, LEPTRIS_C14N_MODE_CANONICAL);
+        expect_c14n_long_name(n, LEPTRIS_C14N_MODE_EXCLUSIVE);
+    }
+}
+
+TEST(C14nLongNames, HugeNameDoesNotCrash) {
+    /* Pre-fix these two SIGBUSed (stack over-read of the 4 KB
+     * scratch). Separate case so a crash is visible on its own. */
+    const size_t lens[] = {20000, 30000};
+    for (size_t n : lens) {
+        expect_c14n_long_name(n, LEPTRIS_C14N_MODE_CANONICAL);
+        expect_c14n_long_name(n, LEPTRIS_C14N_MODE_EXCLUSIVE);
+    }
+}
+
+TEST(C14nLongNames, LongAttributeCommentAndPI) {
+    /* Same class of bug in the other fixed scratches: 4 KB attribute
+     * values / comments / PI targets, 512-byte document-level comment
+     * and PI buffers. */
+    std::string val(5000, 'v');
+    std::string cmt(5000, 'c');
+    std::string prolog_cmt(1000, 'p');
+    std::string pi_target(600, 't');
+    std::string xml = "<!--" + prolog_cmt + "--><?" + pi_target + " d?>"
+                      "<r a=\"" + val + "\"><!--" + cmt + "-->"
+                      "<?q?></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.c_str(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    for (LeptrisC14NMode mode : {LEPTRIS_C14N_MODE_CANONICAL,
+                                 LEPTRIS_C14N_MODE_EXCLUSIVE}) {
+        char* out = leptris_c14n_canonicalize_ex(
+            doc, LEPTRIS_C14N_1_0, mode, nullptr, 1);
+        ASSERT_NE(out, nullptr);
+        std::string s(out);
+        EXPECT_NE(s.find("<!--" + prolog_cmt + "-->"), std::string::npos)
+            << "prolog comment truncated, mode=" << (int)mode;
+        EXPECT_NE(s.find("<!--" + cmt + "-->"), std::string::npos)
+            << "comment truncated, mode=" << (int)mode;
+        EXPECT_NE(s.find("a=\"" + val + "\""), std::string::npos)
+            << "attribute value truncated, mode=" << (int)mode;
+        EXPECT_NE(s.find("<?" + pi_target + " d?>"), std::string::npos)
+            << "PI target truncated, mode=" << (int)mode;
+        EXPECT_NE(s.find("<?q?>"), std::string::npos);
+        leptris_free_string(out);
+    }
+    leptris_document_free(doc);
+}
