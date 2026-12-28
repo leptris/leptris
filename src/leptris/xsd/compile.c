@@ -5082,7 +5082,11 @@ static int xsd_check_union_circularity(struct leptris_xsd_schema* s) {
  * Unresolved type names stay the ref checks' posture. */
 
 /* Resolution with the #2149 bare-name canon: unprefixed builtin
- * spellings ("string", captured prefix-stripped) resolve to kind 2. */
+ * spellings ("string", captured prefix-stripped) resolve to kind 2.
+ * #2470: the ur-type names classify as kind 1 exactly as
+ * xsd_resolve_type_ref's "xs:" branch does — a default-xmlns=XSD
+ * schema spells them bare ("anySimpleType") and the builtin-table
+ * derivation checks are keyed on the "xs:" spelling. */
 static XsdTypeRef xsd_subst_resolve(struct leptris_xsd_schema* s,
                                     const char* name) {
     XsdTypeRef r = xsd_resolve_type_ref(s, name);
@@ -5090,7 +5094,11 @@ static XsdTypeRef xsd_subst_resolve(struct leptris_xsd_schema* s,
         char buf[128];
         if (snprintf(buf, sizeof(buf), "xs:%s", name) < (int)sizeof(buf) &&
             xsd_builtin_exists(buf))
-            r.kind = 2;
+            r.kind = (strcmp(buf, "xs:anyType") == 0 ||
+                      strcmp(buf, "xs:anySimpleType") == 0 ||
+                      strcmp(buf, "xs:anyAtomicType") == 0)
+                         ? 1
+                         : 2;
     }
     return r;
 }
@@ -5234,6 +5242,18 @@ static int xsd_simple_member_reaches(struct leptris_xsd_schema* s,
     return 0;
 }
 
+/* #2470: the builtin derivation table keys on the "xs:" spelling; an
+ * unprefixed builtin reference (a default-xmlns=XSD schema) is
+ * canonicalized for the table lookups. Returns `name` untouched when
+ * it is already prefixed or not a bare builtin spelling. */
+static const char* xsd_subst_builtin_name(const char* name, char* buf,
+                                          size_t cap) {
+    if (!name || strncmp(name, "xs:", 3) == 0 || strchr(name, ':'))
+        return name;
+    if (snprintf(buf, cap, "xs:%s", name) >= (int)cap) return name;
+    return buf;
+}
+
 /* The two types a member-vs-head (or particle-vs-particle) check
  * compares: substitutable per kind — complex chains walk the cm
  * ladder, simple pairs run the union law, builtin pairs the builtin
@@ -5242,6 +5262,11 @@ static int xsd_subst_types_ok(struct leptris_xsd_schema* s,
                               const char* dname, const XsdTypeRef* d,
                               const char* bname, const XsdTypeRef* b) {
     if (!dname || !bname) return 1;
+    char dbuf[160], bbuf[160];
+    if (d->kind == 2)
+        dname = xsd_subst_builtin_name(dname, dbuf, sizeof(dbuf));
+    if (b->kind == 2)
+        bname = xsd_subst_builtin_name(bname, bbuf, sizeof(bbuf));
     if (strcmp(dname, bname) == 0) return 1;
     if (b->kind == 1) return 1; /* anyType/ur: everything derives */
     if (d->kind == 1) return 0; /* a ur type derives from nothing else */

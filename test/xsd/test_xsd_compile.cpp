@@ -5795,3 +5795,108 @@ TEST(XsdCrossNs, SchG2ImportResolvedNoNsUnitBindsOwnTypes) {
         << leptris_xsd_error(s);
     leptris_xsd_free(s);
 }
+
+// #2470: a schema that binds the XSD namespace as its DEFAULT xmlns
+// spells its type references unprefixed ("anySimpleType", "integer").
+// That spelling is legal (KML 2.2 declares its *SimpleExtensionGroup
+// heads this way), and the member-vs-head cos-elt-substs check must
+// read the bare spellings exactly as the xs:-prefixed ones: the
+// ur-type anySimpleType accepts every simple member, and integer's
+// derivation chain runs through the builtin table.
+TEST(XsdSubst2470, UnprefixedBuiltinSubstitutionGroupCompiles) {
+    const char* unprefixed =
+        "<schema xmlns=\"http://www.w3.org/2001/XMLSchema\""
+        " xmlns:a=\"urn:a\" targetNamespace=\"urn:a\">"
+        "<element name=\"head\" abstract=\"true\""
+        " type=\"anySimpleType\"/>"
+        "<element name=\"member\" type=\"integer\""
+        " substitutionGroup=\"a:head\"/>"
+        "</schema>";
+    const char* prefixed =
+        "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\""
+        " xmlns:a=\"urn:a\" targetNamespace=\"urn:a\">"
+        "<xs:element name=\"head\" abstract=\"true\""
+        " type=\"xs:anySimpleType\"/>"
+        "<xs:element name=\"member\" type=\"xs:integer\""
+        " substitutionGroup=\"a:head\"/>"
+        "</xs:schema>";
+    const char* schemas[] = {unprefixed, prefixed};
+    for (const char* xsd : schemas) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisXsdSchema s = leptris_xsd_compile(xsd, strlen(xsd), &st);
+        ASSERT_NE(s, (LeptrisXsdSchema)0);
+        EXPECT_EQ(st, LEPTRIS_OK)
+            << (leptris_xsd_error(s) ? leptris_xsd_error(s) : "");
+        leptris_xsd_free(s);
+    }
+}
+
+// #2470: the builtin derivation TABLE hop must also fire on the bare
+// spellings — integer derives from decimal, so the same bare default
+// xmlns spelling must not lose the ancestor walk either.
+TEST(XsdSubst2470, UnprefixedBuiltinDerivationChainCompiles) {
+    const char* xsd =
+        "<schema xmlns=\"http://www.w3.org/2001/XMLSchema\""
+        " xmlns:a=\"urn:a\" targetNamespace=\"urn:a\">"
+        "<element name=\"head\" abstract=\"true\" type=\"decimal\"/>"
+        "<element name=\"member\" type=\"integer\""
+        " substitutionGroup=\"a:head\"/>"
+        "</schema>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisXsdSchema s = leptris_xsd_compile(xsd, strlen(xsd), &st);
+    ASSERT_NE(s, (LeptrisXsdSchema)0);
+    EXPECT_EQ(st, LEPTRIS_OK)
+        << (leptris_xsd_error(s) ? leptris_xsd_error(s) : "");
+    leptris_xsd_free(s);
+}
+
+// #2470 negative control: the canon must not weaken cos-elt-substs —
+// a member whose bare-named builtin is genuinely NOT derived from
+// the head still fails the same schema error.
+TEST(XsdSubst2470, NonDerivedUnprefixedMemberStillRejected) {
+    const char* xsd =
+        "<schema xmlns=\"http://www.w3.org/2001/XMLSchema\""
+        " xmlns:a=\"urn:a\" targetNamespace=\"urn:a\">"
+        "<element name=\"head\" abstract=\"true\" type=\"integer\"/>"
+        "<element name=\"member\" type=\"string\""
+        " substitutionGroup=\"a:head\"/>"
+        "</schema>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisXsdSchema s = leptris_xsd_compile(xsd, strlen(xsd), &st);
+    ASSERT_NE(s, (LeptrisXsdSchema)0);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    ASSERT_NE(leptris_xsd_error(s), nullptr);
+    EXPECT_NE(strstr(leptris_xsd_error(s), "cos-elt-substs"), nullptr)
+        << leptris_xsd_error(s);
+    leptris_xsd_free(s);
+}
+
+// #2470 preservation: a bare name that names a user type in the
+// target namespace still resolves to that type — the builtin canon
+// must not hijack a local "string" complexType into xs:string. The
+// member extends the head's local complex type, so the check passes
+// only when both sides resolve as the user types (kind 3, not the
+// builtin kind 2).
+TEST(XsdSubst2470, BareNamePrefersTargetNamespaceUserType) {
+    const char* xsd =
+        "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\""
+        " xmlns:a=\"urn:a\" targetNamespace=\"urn:a\">"
+        "<xs:complexType name=\"string\">"
+        "<xs:sequence><xs:element name=\"x\" type=\"xs:int\"/>"
+        "</xs:sequence></xs:complexType>"
+        "<xs:complexType name=\"string2\">"
+        "<xs:complexContent><xs:extension base=\"a:string\">"
+        "<xs:sequence><xs:element name=\"y\" type=\"xs:int\"/>"
+        "</xs:sequence></xs:extension></xs:complexContent>"
+        "</xs:complexType>"
+        "<xs:element name=\"head\" abstract=\"true\" type=\"a:string\"/>"
+        "<xs:element name=\"member\" type=\"a:string2\""
+        " substitutionGroup=\"a:head\"/>"
+        "</xs:schema>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisXsdSchema s = leptris_xsd_compile(xsd, strlen(xsd), &st);
+    ASSERT_NE(s, (LeptrisXsdSchema)0);
+    EXPECT_EQ(st, LEPTRIS_OK)
+        << (leptris_xsd_error(s) ? leptris_xsd_error(s) : "");
+    leptris_xsd_free(s);
+}
