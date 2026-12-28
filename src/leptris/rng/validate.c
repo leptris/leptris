@@ -435,6 +435,20 @@ static int node_consumes_attr_sel(RngVal* v, RngPattern* c,
     return 0;
 }
 
+static int attributes_only(RngGrammar* g, RngPattern* head, int depth);
+
+/* An optional attribute group can be omitted as a whole. Once one
+ * member is present, check the body's requirements in both passes. */
+static int optional_attrs_present(RngVal* v, RngPattern* body,
+                                  LeptrisElement e, const AttrSel* sel) {
+    if (!e || !attributes_only(v->g, body, 0)) return 0;
+    for (struct leptris_attribute* a = leptris_element_get_first_attribute(e);
+         a; a = leptris_attr_next(a)) {
+        if (list_consumes_attr_sel(v, body, e, attr_cname(a), sel)) return 1;
+    }
+    return 0;
+}
+
 static int check_required_node_sel(RngVal* v, RngPattern* c,
                                    LeptrisElement e, const AttrSel* sel);
 static int check_required_list_sel(RngVal* v, RngPattern* head,
@@ -460,6 +474,9 @@ static int check_required_node_sel(RngVal* v, RngPattern* c,
                 }
                 break;
             }
+            case RNG_OPTIONAL:
+                if (!optional_attrs_present(v, c->first_child, e, sel)) break;
+                /* fall through */
             case RNG_GROUP: case RNG_INTERLEAVE: case RNG_ONE_OR_MORE:
                 if (!check_required_list_sel(v, c->first_child, e, sel))
                     return 0;
@@ -1863,7 +1880,7 @@ static RngPattern* find_element_pattern(RngVal* v, RngPattern* p,
     return NULL;
 }
 
-static int collect_attr_patterns(RngVal* v, RngPattern* head,
+static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
                                  RngPattern** out, int* optional,
                                  int n, int cap, int opt,
                                  RngPattern** seen, int* nseen);
@@ -1893,7 +1910,7 @@ static int attrs_named_in(RngVal* v, RngPattern* el, LeptrisElement e) {
     int cand_opt[64];
     RngPattern* seen[128];
     int nseen = 0;
-    int nc = collect_attr_patterns(v, el->first_child, cands, cand_opt,
+    int nc = collect_attr_patterns(v, el->first_child, e, cands, cand_opt,
                                    0, 64, 0, seen, &nseen);
     for (struct leptris_attribute* a =
              leptris_element_get_first_attribute(e);
@@ -1952,10 +1969,10 @@ static void diagnose_child(RngVal* v, RngPattern* content,
 /* Collect attribute patterns reachable from `p`'s content list —
  * direct children plus define bodies behind refs (Root-Attributes)
  * and containers. `optional[i]` marks candidates reached through
- * optional/zeroOrMore/choice wrappers — they are never required.
+ * inactive optional, zeroOrMore or choice wrappers.
  * Bounds: candidate list capped at 64; cycles cut by the
  * seen-set. */
-static int collect_attr_patterns(RngVal* v, RngPattern* head,
+static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
                                  RngPattern** out, int* optional,
                                  int n, int cap, int opt,
                                  RngPattern** seen, int* nseen) {
@@ -1972,16 +1989,19 @@ static int collect_attr_patterns(RngVal* v, RngPattern* head,
         } else if (c->kind == RNG_OPTIONAL ||
                    c->kind == RNG_ZERO_OR_MORE ||
                    c->kind == RNG_GROUP ||
+                   c->kind == RNG_ONE_OR_MORE ||
                    c->kind == RNG_INTERLEAVE ||
                    c->kind == RNG_CHOICE) {
-            n = collect_attr_patterns(v, c->first_child, out,
-                                      optional, n, cap,
-                                      opt || c->kind != RNG_GROUP,
-                                      seen, nseen);
+            int child_opt = opt || c->kind == RNG_ZERO_OR_MORE ||
+                            c->kind == RNG_CHOICE ||
+                            (c->kind == RNG_OPTIONAL &&
+                             !optional_attrs_present(v, c->first_child, e, NULL));
+            n = collect_attr_patterns(v, c->first_child, e, out,
+                                      optional, n, cap, child_opt, seen, nseen);
         } else if (c->kind == RNG_REF) {
             RngDefine* d = find_define(v->g, c->name);
             if (d && d->body)
-                n = collect_attr_patterns(v, d->body, out, optional,
+                n = collect_attr_patterns(v, d->body, e, out, optional,
                                           n, cap, opt, seen, nseen);
         }
     }
@@ -2132,7 +2152,7 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
     RngPattern* seen[128];
     int nseen = 0;
     int n_attr_patterns = collect_attr_patterns(
-        v, p->first_child, cands, cand_opt, 0, 64, 0, seen, &nseen);
+        v, p->first_child, e, cands, cand_opt, 0, 64, 0, seen, &nseen);
     /* Extra attributes. */
     for (struct leptris_attribute* a = leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
@@ -2192,8 +2212,7 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
         "attribute \"%s\" not allowed", name, NULL);
         }
     }
-    /* Missing required attributes. Optional wrappers (also choice
-     * branches) never require presence. One Jing message:
+    /* Missing required attributes. One Jing message:
      * singular, or the plural and-joined list. */
     {
         const char* missing[24];

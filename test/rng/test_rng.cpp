@@ -422,6 +422,51 @@ TEST(Rng2345, RequiredIdBeforeEmpty) {
         "", "");
 }
 
+TEST(Rng2345, OptionalAttributeGroupRequiresBothMembersWhenPresent) {
+    const char schema[] = SCHEMA(
+        "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"
+        "<empty/></element></start>"
+        "<define name='BookmarkAttrs'><optional><group>"
+        "<attribute name='id'/><attribute name='type'/>"
+        "</group></optional></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, sizeof(schema) - 1, nullptr);
+    ASSERT_NE(rng, nullptr);
+    struct {
+        const char* xml;
+        const char* missing;
+    } cases[] = {
+        {"<bookmark/>", nullptr},
+        {"<bookmark id='i'/>", "type"},
+        {"<bookmark type='x'/>", "id"},
+        {"<bookmark type='x' id='i'/>", nullptr},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.xml);
+        LeptrisDocument doc = leptris_parse_string(c.xml, strlen(c.xml), nullptr);
+        ASSERT_NE(doc, nullptr);
+        EXPECT_EQ(leptris_rng_validate(rng, doc), c.missing ? 0 : 1);
+        const LeptrisRngErrorRecord* report = nullptr;
+        size_t n = leptris_rng_error_report(rng, &report);
+        EXPECT_EQ(n, c.missing ? 1u : 0u);
+        if (c.missing && n) {
+            EXPECT_STREQ(report[0].kind, "missing-required-attr");
+            EXPECT_STREQ(report[0].offender, "bookmark");
+            EXPECT_NE(strstr(report[0].message, c.missing), nullptr);
+        }
+        leptris_document_free(doc);
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(Rng2345, InterleavedRequiredIdBeforeEmpty) {
+    check_bookmarks(SCHEMA(
+        "<start><element name='bookmark'><ref name='BookmarkAttrs'/>"
+        "<empty/></element></start>"
+        "<define name='BookmarkAttrs'><interleave><attribute name='id'/>"
+        "<optional><attribute name='type'/></optional></interleave></define>"),
+        "", "");
+}
+
 TEST(Rng2345, NestedMBxIFBookmarkKeepsListAndClauseInPlace) {
     // A failed bookmark must not cause recovery to skip the enclosing ul
     // or the following recursive clause.
