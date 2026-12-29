@@ -38,6 +38,9 @@ typedef enum {
     RNG_GRAMMAR,
     RNG_DEFINE,
     RNG_REF,
+    RNG_NAME,
+    RNG_NS_NAME,
+    RNG_ANY_NAME,
 } RngPatternKind;
 
 typedef struct RngPattern RngPattern;
@@ -55,9 +58,10 @@ struct RngPattern {
     char* value;         /* VALUE text, PARAM value; EXTERNAL_REF:
                           * href pinned to its own file's dir */
     RngDefine* define;   /* resolved target for REF (phase 2 link) */
-    int any_name;        /* ELEMENT/ATTRIBUTE with an <anyName> name
-                          * class - matches any name (RELAX NG 4.14,
-                          * biblio.rng's recursive AnyElement). */
+    /* Exact names use name/ns above. Other element and attribute
+     * name classes have their own tree, separate from content.
+     * CHOICE children are alternatives, wildcard children exclusions. */
+    RngPattern* name_class;
 };
 
 /* A named <define>. combine="choice|interleave" merges bodies at

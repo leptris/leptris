@@ -1,0 +1,4 @@
+<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+  <include href="units.rng"/>
+  <start><element name="r"><ref name="UnitsML"/></element></start>
+</grammar>

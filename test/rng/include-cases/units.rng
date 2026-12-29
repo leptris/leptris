@@ -1,0 +1,10 @@
+<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+  <define name="UnitsML">
+    <element>
+      <nsName ns="https://schema.unitsml.org/unitsml/1.0">
+        <except><name>reserved</name></except>
+      </nsName>
+      <empty/>
+    </element>
+  </define>
+</grammar>
