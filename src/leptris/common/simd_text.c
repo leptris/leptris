@@ -178,17 +178,19 @@ static void (*g_copy_census_cr_fn)(char*, const char*, size_t,
                                    int*, int*, int*, int*) = NULL;
 static int (*g_utf8_fn)(const char*, size_t) = NULL;
 static ptrdiff_t (*g_scan_run_fn)(const char*, size_t, char, char, char,
-                                  int*, int*) = NULL;
+                                  int*, int*, int*) = NULL;
 static ptrdiff_t (*g_pristine_fn)(const char*, size_t, char,
-                                  int*, int*) = NULL;
+                                  int*, int*, int*) = NULL;
 
 /* #1842: one pass, three byte classes — the direct parser's text path
  * (find '<', flag '&'/CR) drops its 48-byte inline loop and up to
- * three per-run memchr calls for this. */
+ * three per-run memchr calls for this. #2545: the same pass reports
+ * whether ']' occurs before the term (saw_rb), the ']]>' WFC probe's
+ * presence gate. */
 static ptrdiff_t scan_run_scalar(const char* s, size_t len, char term,
                                  char f1, char f2,
-                                 int* saw_f1, int* saw_f2) {
-    int a = 0, b = 0;
+                                 int* saw_f1, int* saw_f2, int* saw_rb) {
+    int a = 0, b = 0, c = 0;
     const char* p = s;
     const char* end = s + len;
     while (p < end) {
@@ -196,10 +198,12 @@ static ptrdiff_t scan_run_scalar(const char* s, size_t len, char term,
         if (ch == term) break;
         a |= (ch == f1);
         b |= (ch == f2);
+        c |= (ch == ']');
         p++;
     }
     *saw_f1 = a;
     *saw_f2 = b;
+    if (saw_rb) *saw_rb = c;
     return (p < end) ? (ptrdiff_t)(p - s) : -1;
 }
 
@@ -235,7 +239,7 @@ static void count3_high_scalar(const char* s, size_t len,
                                int* saw_high, size_t* amp_count,
                                size_t* valws_count);
 static ptrdiff_t pristine_scalar(const char* s, size_t len, char term,
-                                 int* saw_f1, int* saw_f2);
+                                 int* saw_f1, int* saw_f2, int* saw_rb);
 
 #if defined(_MSC_VER)
 #  pragma section(".CRT$XCU", read)
@@ -409,9 +413,9 @@ void leptris_copy_census_cr(char* dst, const char* src, size_t len,
 
 ptrdiff_t leptris_text_scan_run(const char* s, size_t len, char term,
                                 char f1, char f2,
-                                int* saw_f1, int* saw_f2) {
+                                int* saw_f1, int* saw_f2, int* saw_rb) {
     if (!g_scan_run_fn) dispatch_init();
-    return g_scan_run_fn(s, len, term, f1, f2, saw_f1, saw_f2);
+    return g_scan_run_fn(s, len, term, f1, f2, saw_f1, saw_f2, saw_rb);
 }
 
 /* leptris#2033 round 2: the census-gated term-only scan. For
@@ -420,21 +424,27 @@ ptrdiff_t leptris_text_scan_run(const char* s, size_t len, char term,
  * flags are constant 0 by census, so the vector loop carries ONLY
  * the term compare and the no-term tail returns immediately (the
  * round-1 rescan penalty cannot occur: the census answered the
- * flags). Arch kernels live in their own TUs. */
+ * flags). Arch kernels live in their own TUs. #2545: the ']'
+ * presence gate (saw_rb) rides the same loop — one branch-free
+ * compare against the term compare, no per-run memchr. */
 static ptrdiff_t pristine_scalar(const char* s, size_t len, char term,
-                                 int* saw_f1, int* saw_f2) {
+                                 int* saw_f1, int* saw_f2, int* saw_rb) {
     const char* p = s;
     const char* end = s + len;
+    int c = 0;
     while (p < end) {
         if (*p == term) {
             *saw_f1 = 0;
             *saw_f2 = 0;
+            if (saw_rb) *saw_rb = c;
             return (ptrdiff_t)(p - s);
         }
+        c |= (*p == ']');
         p++;
     }
     *saw_f1 = 0;
     *saw_f2 = 0;
+    if (saw_rb) *saw_rb = c;
     return -1;
 }
 
@@ -446,10 +456,11 @@ static ptrdiff_t pristine_scalar(const char* s, size_t len, char term,
  * cpu.c. */
 ptrdiff_t leptris_text_scan_run_pristine(const char* s, size_t len,
                                          char term,
-                                         int* saw_f1, int* saw_f2) {
+                                         int* saw_f1, int* saw_f2,
+                                         int* saw_rb) {
     if (!g_pristine_fn) dispatch_init();
     if (!g_pristine_fn) g_pristine_fn = pristine_scalar;
-    return g_pristine_fn(s, len, term, saw_f1, saw_f2);
+    return g_pristine_fn(s, len, term, saw_f1, saw_f2, saw_rb);
 }
 
 /* ---- Structural span scan (TODO 193 Phase 1) ---- */

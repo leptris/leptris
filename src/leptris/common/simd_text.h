@@ -123,29 +123,37 @@ void leptris_copy_count3(char* dst, const char* src, size_t len,
 /* One-pass text-run scan (#1842): find the first `term` byte in
  * [s, s+len) and report whether f1/f2 occur strictly before it.
  * Returns the term offset, or -1 when absent (flags then cover the
- * whole span). saw_f1/saw_f2 are always written (0 or 1). Replaces
- * the direct parser's 48-byte inline loop plus up to three per-run
- * memchr calls with a single memory pass. term/f1/f2 must be
- * distinct. */
+ * whole span). saw_f1/saw_f2 are always written (0 or 1). saw_rb
+ * (#2545), when non-NULL, receives whether a literal ']' occurs
+ * strictly before the term — the presence gate for the ']]>' WFC
+ * probe: the caller only walks the run for the sequence when set,
+ * so the common run pays one branch-free compare per vector, never
+ * a per-run memchr. Replaces the direct parser's 48-byte inline
+ * loop plus up to three per-run memchr calls with a single memory
+ * pass. term/f1/f2 must be distinct. */
 ptrdiff_t leptris_text_scan_run(const char* s, size_t len, char term,
                                 char f1, char f2,
-                                int* saw_f1, int* saw_f2);
+                                int* saw_f1, int* saw_f2, int* saw_rb);
 
 /* The census-gated variant (leptris#2033 round 2): identical
  * contract, for documents whose pre-scan census proved ZERO '&' and
  * zero tab/LF/CR bytes anywhere — the flags are constant 0 and the
  * accumulator chains drop out of the loop. saw_f1/saw_f2 are
- * WRITTEN as 0 (callers read them unconditionally). */
+ * WRITTEN as 0 (callers read them unconditionally). saw_rb (#2545)
+ * is reported exactly as in leptris_text_scan_run. */
 ptrdiff_t leptris_text_scan_run_pristine(const char* s, size_t len,
                                          char term,
-                                         int* saw_f1, int* saw_f2);
+                                         int* saw_f1, int* saw_f2,
+                                         int* saw_rb);
 
 ptrdiff_t leptris_text_scan_run_pristine_neon(const char* s, size_t len,
                                               char term,
-                                              int* saw_f1, int* saw_f2);
+                                              int* saw_f1, int* saw_f2,
+                                              int* saw_rb);
 ptrdiff_t leptris_text_scan_run_pristine_avx2(const char* s, size_t len,
                                               char term,
-                                              int* saw_f1, int* saw_f2);
+                                              int* saw_f1, int* saw_f2,
+                                              int* saw_rb);
 
 /* ---- Structural span scan (TODO 193 Phase 1: parser v3) ----
  *
@@ -220,10 +228,10 @@ size_t leptris_text_scan_events_neon(const char* buf, size_t len,
                                      LeptrisScanEvent* events, size_t max);
 ptrdiff_t leptris_text_scan_run_avx2(const char* s, size_t len, char term,
                                      char f1, char f2,
-                                     int* saw_f1, int* saw_f2);
+                                     int* saw_f1, int* saw_f2, int* saw_rb);
 ptrdiff_t leptris_text_scan_run_neon(const char* s, size_t len, char term,
                                      char f1, char f2,
-                                     int* saw_f1, int* saw_f2);
+                                     int* saw_f1, int* saw_f2, int* saw_rb);
 
 /* Append events for every structural byte to out (capacity max).
  * Returns the number of events written; returns max unchanged as

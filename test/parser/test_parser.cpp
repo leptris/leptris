@@ -658,11 +658,14 @@ TEST(FreshDocumentContract, TruncatedLengthIsACleanParseError) {
 TEST(ParseDiag, DuplicateAttributeKeepsFirstAndReports) {
     /* libxml2/SAX-lane parity: recover-class diagnostic on the DOM
      * parse instead of silence. First definition wins (the digest's
-     * first-wins semantics made official). */
+     * first-wins semantics made official). #2545: this is the RECOVER
+     * contract — the strict lane now rejects the duplicate as a
+     * Unique Att Spec violation (WfcStrict2545.*). */
     const char xml[] =
         "<body lang=\"en\" xml:lang=\"en\" xml:lang=\"fr\"><div/></body>";
     LeptrisStatus st = LEPTRIS_OK;
-    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), NULL);
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
     ASSERT_NE(doc, nullptr);
 
     EXPECT_EQ(leptris_document_parse_diag_count(doc), 1u);
@@ -791,9 +794,11 @@ TEST(AttrShapeFallback, XmlnsBetweenPlainAttrsStillWires) {
 TEST(AttrShapeFallback, DuplicateAmongFastAttrsKeepsFirstWithDiag) {
     /* the dup table must see fast-path attrs exactly as it sees
      * general-path ones: first wins, the dup never enters the
-     * chain, the RECOVER diag names it. */
+     * chain, the RECOVER diag names it. (#2545: RECOVER lane — the
+     * strict lane rejects the duplicate instead.) */
     const char xml[] = "<e a=\"1\" a=\"2\" b=\"3\"/>";
-    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), NULL);
+    LeptrisDocument d = leptris_parse_string_flags(
+        xml, strlen(xml), LEPTRIS_PARSE_RECOVER, NULL);
     ASSERT_NE(d, nullptr);
     LeptrisElement root = leptris_document_root(d);
     ASSERT_NE(root, nullptr);
@@ -944,16 +949,28 @@ TEST(ParseNulTextRun, NulLeadingRunSerializesVerbatim) {
  * (document_free owns the diags). */
 TEST(ParseDiagTeardown, DuplicateAttrDiagBeforeFailureAndRecovery) {
     LeptrisStatus st = LEPTRIS_OK;
-    /* duplicate attribute (RECOVER diag) then malformed tail */
+    /* RECOVER: duplicate attribute (RECOVER diag) then malformed tag
+     * tail — the eventual failure still frees the diag array it
+     * allocated (the nightly-fuzz leak). */
     const char bad[] = "<r a=\"1\" a=\"2\"<<<<";
-    EXPECT_EQ(leptris_parse_string(bad, strlen(bad), &st), nullptr);
+    EXPECT_EQ(leptris_parse_string_flags(bad, strlen(bad),
+                                         LEPTRIS_PARSE_RECOVER, &st),
+              nullptr);
     EXPECT_NE(st, LEPTRIS_OK);
 
-    /* duplicate attribute, well-formed rest: the doc owns the diag */
+    /* RECOVER: duplicate attribute, well-formed rest: the doc owns
+     * the diag. */
     const char ok[] = "<r a=\"1\" a=\"2\"/>";
-    LeptrisDocument d = leptris_parse_string(ok, strlen(ok), &st);
+    LeptrisDocument d = leptris_parse_string_flags(
+        ok, strlen(ok), LEPTRIS_PARSE_RECOVER, &st);
     ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_document_parse_diag_count(d), 1u);
     leptris_document_free(d);
+
+    /* #2545: strict rejects the duplicate attribute outright. */
+    LeptrisDocument s = leptris_parse_string(ok, strlen(ok), &st);
+    EXPECT_EQ(s, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
 }
 
 /* Nightly-fuzz crash-aac3c9bb: the fast-path "<?xml" probe bounded
@@ -2221,4 +2238,325 @@ TEST(Declaration, ParsedMetadataSurvivesTheSettersAndTheClear) {
     EXPECT_EQ(leptris_document_version(d), nullptr);
     EXPECT_EQ(leptris_document_standalone(d), -1);
     leptris_document_free(d);
+}
+
+/* ---- #2545: strict WFC — ']]>' in CharData, duplicate attributes ----
+ *
+ * XML 1.0 §2.4 CharData excludes the literal ']]>' sequence and §3.1
+ * WFC Unique Att Spec forbids a repeated attribute name on one start
+ * tag (namespace declarations included). Both were accepted on the
+ * strict lane; libxml2 is the oracle for the message and position
+ * ("Sequence ']]>' not allowed in content" at the first ']',
+ * "Attribute NAME redefined" at the closing '>' / '/' of the start
+ * tag). RECOVER keeps its documented best-effort behavior: literal
+ * text for ']]>', first definition wins + RECOVER diagnostic for
+ * duplicates.
+ */
+
+namespace {
+
+struct WfcStrictFail {
+    const char* xml;
+    const char* msg;
+    size_t byte_off;
+    int line;
+    int col;
+};
+
+void expect_strict_failure(const WfcStrictFail& c) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d =
+        leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+    ASSERT_EQ(d, nullptr) << c.xml;
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << c.xml;
+    const char* err = leptris_last_error();
+    ASSERT_NE(err, nullptr) << c.xml;
+    EXPECT_NE(std::strstr(err, c.msg), nullptr) << c.xml << ": " << err;
+    std::string loc = "at byte " + std::to_string(c.byte_off) + ":";
+    EXPECT_NE(std::string(err).find(loc), std::string::npos)
+        << c.xml << ": " << err;
+    int line = -1, col = -1;
+    leptris_last_error_position(&line, &col);
+    EXPECT_EQ(line, c.line) << c.xml;
+    EXPECT_EQ(col, c.col) << c.xml;
+}
+
+}  // namespace
+
+TEST(WfcStrict2545, CdataEndInContentStrictFails) {
+    const char* kMsg = "Sequence ']]>' not allowed in content";
+    /* Short runs (pristine SWAR probe), long runs (dispatched SIMD
+     * pristine scan), '&' documents (scan_run), LF documents (the
+     * dp_text_probe32 fallback), CR documents (guarded page loop),
+     * and a literal ']]>' after a closed CDATA section (libxml2
+     * rejects it the same way: the first ']]>' closed the CDATA, the
+     * second is CharData). */
+    std::string long_plain = "<r>";
+    long_plain.append(100, 'x');
+    long_plain += "]]> tail</r>";
+    std::string long_amp = "<r>";
+    long_amp.append(100, 'x');
+    long_amp += "]]>&amp;</r>";
+    std::string long_lf = "<r>";
+    long_lf.append(100, 'x');
+    long_lf += "]]>\n</r>";
+    const WfcStrictFail cases[] = {
+        {"<r>a ]]> b</r>", kMsg, 5, 1, 6},
+        {"<r>]]></r>", kMsg, 3, 1, 4},
+        {"<r><b>hello ]]> world</b></r>", kMsg, 12, 1, 13},
+        {"<r><![CDATA[a ]]> b]]></r>", kMsg, 19, 1, 20},
+        {"<r>a ]]> b&amp;</r>", kMsg, 5, 1, 6},
+        {"<r>a ]]> b\n</r>", kMsg, 5, 1, 6},
+        {"<r>a ]]> b\r\n</r>", kMsg, 5, 1, 6},
+        {"<r>\n  <b>a ]]> b</b>\n</r>", kMsg, 11, 2, 8},
+        {long_plain.c_str(), kMsg, 103, 1, 104},
+        {long_amp.c_str(), kMsg, 103, 1, 104},
+        {long_lf.c_str(), kMsg, 103, 1, 104},
+    };
+    for (const WfcStrictFail& c : cases) expect_strict_failure(c);
+}
+
+TEST(WfcStrict2545, CdataEndViaReferencesAndCdataStayValid) {
+    const char* const ok[] = {
+        /* formed through a predefined entity or character references:
+         * not literal CharData, stays allowed */
+        "<r>]]&gt;</r>",
+        "<r>&#93;&#93;&gt;</r>",
+        "<r>&#x5D;&#x5D;&gt;</r>",
+        /* literal ']' / ']]' without '>' is ordinary CharData */
+        "<r>a]b</r>",
+        "<r>a]b]]c</r>",
+        /* CDATA terminators and ']]' inside CDATA are not CharData */
+        "<r><![CDATA[a ]]> b</r>",
+        "<r><![CDATA[a ]] b]]></r>",
+        "<r><![CDATA[a]]]]><![CDATA[> b]]></r>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d =
+            leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << ": "
+                              << (leptris_last_error()
+                                      ? leptris_last_error() : "");
+        EXPECT_EQ(st, LEPTRIS_OK) << xml;
+        leptris_document_free(d);
+    }
+    /* The reference forms decode to the literal characters. */
+    const char* ref = "<r>]]&gt;</r>";
+    LeptrisDocument d = leptris_parse_string(ref, std::strlen(ref), nullptr);
+    ASSERT_NE(d, nullptr);
+    EXPECT_STREQ(leptris_element_text(leptris_document_root(d)), "]]>");
+    leptris_document_free(d);
+    const char* lit = "<r>a]b]]c</r>";
+    d = leptris_parse_string(lit, std::strlen(lit), nullptr);
+    ASSERT_NE(d, nullptr);
+    EXPECT_STREQ(leptris_element_text(leptris_document_root(d)), "a]b]]c");
+    leptris_document_free(d);
+}
+
+TEST(WfcStrict2545, CdataEndRecoverKeepsLiteralText) {
+    /* Dispositioned recover divergence: libxml2's recover collapses
+     * the run to ']> b'; leptris keeps the literal text. */
+    const char xml[] = "<r>a ]]> b</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d = leptris_parse_string_flags(
+        xml, std::strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(d, nullptr) << (leptris_last_error()
+                                  ? leptris_last_error() : "");
+    EXPECT_EQ(st, LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_text(leptris_document_root(d)),
+                 "a ]]> b");
+    leptris_document_free(d);
+
+    /* Long run through the SIMD prism of the same lane. */
+    std::string big = "<r>";
+    big.append(100, 'x');
+    big += "]]> tail</r>";
+    d = leptris_parse_string_flags(big.data(), big.size(),
+                                   LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(d, nullptr);
+    std::string want = std::string(100, 'x') + "]]> tail";
+    EXPECT_STREQ(leptris_element_text(leptris_document_root(d)),
+                 want.c_str());
+    leptris_document_free(d);
+}
+
+TEST(WfcStrict2545, StrictRejectsDuplicateAttribute) {
+    const char* kA = "Attribute a redefined";
+    const char* kX = "Attribute x redefined";
+    const char* kLang = "Attribute xml:lang redefined";
+    /* Position = the start tag's closing '>' / '/' byte (libxml2's
+     * point; verified against libxml2 2.14). */
+    const WfcStrictFail cases[] = {
+        {"<r a=\"1\" a=\"2\"/>", kA, 14, 1, 15},
+        {"<r a=\"1\" a=\"2\"></r>", kA, 14, 1, 15},
+        {"<e a=\"1\" a=\"2\" b=\"3\"/>", kA, 20, 1, 21},
+        {"<e a=\"1\" a=\"2\" b=\"3\" ></e>", kA, 21, 1, 22},
+        {"<r><b x=\"1\" y=\"2\" x=\"3\"/></r>", kX, 23, 1, 24},
+        {"<r xml:lang=\"en\" xml:lang=\"fr\"/>", kLang, 30, 1, 31},
+        {"<r>\n  <b x=\"1\" x=\"2\" y=\"2\"/>\n</r>", kX, 26, 2, 23},
+        {"<r a=\"1\" a=\"2\" b=\"1\" b=\"2\"/>", kA, 26, 1, 27},
+    };
+    for (const WfcStrictFail& c : cases) expect_strict_failure(c);
+
+    /* Valid attributes stay unaffected — including the same name on
+     * different elements. */
+    const char* const ok[] = {
+        "<r a=\"1\" b=\"2\"/>",
+        "<r a=\"1\"><b a=\"2\"/></r>",
+        "<r><b a=\"1\"/><b a=\"2\"/></r>",
+    };
+    for (const char* xml : ok) {
+        LeptrisDocument d =
+            leptris_parse_string(xml, std::strlen(xml), nullptr);
+        ASSERT_NE(d, nullptr) << xml;
+        leptris_document_free(d);
+    }
+}
+
+TEST(WfcStrict2545, StrictRejectsDuplicateNamespaceDeclaration) {
+    const char* kP = "Attribute xmlns:p redefined";
+    const char* kDef = "Attribute xmlns redefined";
+    const WfcStrictFail cases[] = {
+        {"<r xmlns:p=\"urn:a\" xmlns:p=\"urn:b\"/>", kP, 34, 1, 35},
+        {"<r xmlns:p=\"urn:a\" xmlns:p=\"urn:b\" q=\"1\"/>", kP, 40, 1, 41},
+        {"<r xmlns=\"urn:a\" xmlns=\"urn:b\"/>", kDef, 30, 1, 31},
+        {"<r xmlns:p=\"urn:a\"><p:x xmlns:p=\"urn:b\" "
+         "xmlns:p=\"urn:c\"/></r>", kP, 55, 1, 56},
+    };
+    for (const WfcStrictFail& c : cases) expect_strict_failure(c);
+
+    /* Re-declaring a prefix on a DIFFERENT element is legal (the
+     * differential corpus's 12-dup-xmlns shape), as are distinct
+     * prefixes and a default namespace on a child. */
+    const char* const ok[] = {
+        "<root xmlns:x=\"urn:1\"><a xmlns:x=\"urn:1\"><b x:k=\"in\"/>"
+        "</a><c xmlns:x=\"urn:2\"><b x:k=\"out\"/></c></root>",
+        "<r xmlns:p=\"urn:a\" xmlns:q=\"urn:b\"/>",
+        "<r xmlns=\"urn:a\"><b xmlns=\"urn:b\"/></r>",
+    };
+    for (const char* xml : ok) {
+        LeptrisDocument d =
+            leptris_parse_string(xml, std::strlen(xml), nullptr);
+        ASSERT_NE(d, nullptr) << xml << ": "
+                              << (leptris_last_error()
+                                      ? leptris_last_error() : "");
+        leptris_document_free(d);
+    }
+}
+
+TEST(WfcStrict2545, RecoverKeepsFirstDuplicateAndDiagnostic) {
+    /* Regular attribute: first definition wins, duplicate dropped,
+     * one RECOVER diagnostic. Fast-loop and general-loop shapes. */
+    const char* reg[] = {
+        "<e a=\"1\" a=\"2\" b=\"3\"/>",
+        "<r><b x=\"1\" y=\"2\" x=\"3\"/></r>",
+        "<r xml:lang=\"en\" xml:lang=\"fr\"/>",
+    };
+    const char* names[] = {
+        "Attribute a redefined",
+        "Attribute x redefined",
+        "Attribute xml:lang redefined",
+    };
+    for (int i = 0; i < 3; i++) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string_flags(
+            reg[i], std::strlen(reg[i]), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(d, nullptr) << reg[i];
+        EXPECT_EQ(st, LEPTRIS_OK);
+        EXPECT_EQ(leptris_document_parse_diag_count(d), 1u) << reg[i];
+        LeptrisDiagKind kind = (LeptrisDiagKind)-1;
+        char msg[192] = {0};
+        ASSERT_EQ(leptris_document_parse_diag(d, 0, &kind, msg,
+                                              sizeof(msg)), 1);
+        EXPECT_EQ(kind, LEPTRIS_DIAG_RECOVER);
+        EXPECT_STREQ(msg, names[i]);
+        leptris_document_free(d);
+    }
+    const char xml[] = "<e a=\"1\" a=\"2\" b=\"3\"/>";
+    LeptrisDocument d = leptris_parse_string_flags(
+        xml, std::strlen(xml), LEPTRIS_PARSE_RECOVER, nullptr);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    EXPECT_EQ(leptris_element_attribute_count(root), 2u);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "1");
+    EXPECT_STREQ(leptris_element_attribute(root, "b"), "3");
+    EXPECT_EQ(leptris_element_attributes_raw(root, nullptr, nullptr, 0),
+              2u);
+    leptris_document_free(d);
+
+    /* Namespace declarations: first declaration wins, duplicate
+     * dropped from both the declaration and raw-attribute surfaces. */
+    const char ns[] =
+        "<r xmlns:p=\"urn:a\" xmlns:p=\"urn:b\"><p:x/></r>";
+    d = leptris_parse_string_flags(ns, std::strlen(ns),
+                                   LEPTRIS_PARSE_RECOVER, nullptr);
+    ASSERT_NE(d, nullptr);
+    root = leptris_document_root(d);
+    EXPECT_EQ(leptris_document_parse_diag_count(d), 1u);
+    char nmsg[192] = {0};
+    LeptrisDiagKind nkind = (LeptrisDiagKind)-1;
+    ASSERT_EQ(leptris_document_parse_diag(d, 0, &nkind, nmsg,
+                                          sizeof(nmsg)), 1);
+    EXPECT_EQ(nkind, LEPTRIS_DIAG_RECOVER);
+    EXPECT_STREQ(nmsg, "Attribute xmlns:p redefined");
+    EXPECT_EQ(leptris_element_namespace_count(root), 1u);
+    EXPECT_STREQ(leptris_element_namespace_for_prefix(root, "p"),
+                 "urn:a");
+    EXPECT_EQ(leptris_element_attributes_raw(root, nullptr, nullptr, 0),
+              1u);
+    char* ser = leptris_document_serialize(d, nullptr);
+    ASSERT_NE(ser, nullptr);
+    EXPECT_NE(std::strstr(ser, "xmlns:p=\"urn:a\""), nullptr) << ser;
+    EXPECT_EQ(std::strstr(ser, "urn:b"), nullptr) << ser;
+    leptris_free_string(ser);
+    leptris_document_free(d);
+
+    /* Default namespace duplicate, same recover contract. */
+    const char defns[] = "<r xmlns=\"urn:a\" xmlns=\"urn:b\"/>";
+    d = leptris_parse_string_flags(defns, std::strlen(defns),
+                                   LEPTRIS_PARSE_RECOVER, nullptr);
+    ASSERT_NE(d, nullptr);
+    root = leptris_document_root(d);
+    EXPECT_EQ(leptris_document_parse_diag_count(d), 1u);
+    EXPECT_EQ(leptris_element_namespace_count(root), 1u);
+    EXPECT_STREQ(leptris_element_namespace_for_prefix(root, nullptr),
+                 "urn:a");
+    leptris_document_free(d);
+}
+
+TEST(WfcStrict2545, InplaceAndEncodingLanesRejectTheSameWay) {
+    /* The other strict entry lanes share the direct parser — the
+     * in-place lane runs without probe slack (classic scalar probe
+     * path), the encoding lane is the CLI's entry point. */
+    const char* const cases[] = {
+        "<r>a ]]> b</r>",
+        "<r a=\"1\" a=\"2\"/>",
+        "<r xmlns:p=\"u1\" xmlns:p=\"u2\"/>",
+    };
+    const char* const msgs[] = {
+        "Sequence ']]>' not allowed in content",
+        "Attribute a redefined",
+        "Attribute xmlns:p redefined",
+    };
+    for (int i = 0; i < 3; i++) {
+        size_t n = std::strlen(cases[i]);
+        char buf[64];
+        ASSERT_LT(n, sizeof(buf));
+        std::memcpy(buf, cases[i], n + 1);
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string_inplace(buf, n, &st), nullptr)
+            << cases[i];
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << cases[i];
+        const char* ie = leptris_last_error();
+        EXPECT_NE(std::strstr(ie ? ie : "", msgs[i]), nullptr) << cases[i];
+
+        st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string_with_encoding(cases[i], n, &st),
+                  nullptr)
+            << cases[i];
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << cases[i];
+        const char* ee = leptris_last_error();
+        EXPECT_NE(std::strstr(ee ? ee : "", msgs[i]), nullptr) << cases[i];
+    }
 }

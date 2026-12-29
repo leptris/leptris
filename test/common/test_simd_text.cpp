@@ -346,7 +346,8 @@ TEST(SimdText, ScanRunFindsTermEveryPosition) {
             t[pos] = '<';
             int saw_amp = -1, saw_cr = -1;
             ptrdiff_t off = leptris_text_scan_run(
-                t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr);
+                t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr,
+                nullptr);
             EXPECT_EQ(off, (ptrdiff_t)pos)
                 << "len=" << len << " pos=" << pos;
             EXPECT_EQ(saw_amp, 0) << "len=" << len << " pos=" << pos;
@@ -363,7 +364,7 @@ TEST(SimdText, ScanRunFlagsCountPrefixOnly) {
         std::string t = "ab&cd<ef&gh";
         int saw_amp = -1, saw_cr = -1;
         ptrdiff_t off = leptris_text_scan_run(
-            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr);
+            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr, nullptr);
         EXPECT_EQ(off, 5);
         EXPECT_EQ(saw_amp, 1);
         EXPECT_EQ(saw_cr, 0);
@@ -372,7 +373,7 @@ TEST(SimdText, ScanRunFlagsCountPrefixOnly) {
         std::string t = "ab<cd&";  /* flag byte after the term is skipped */
         int saw_amp = -1, saw_cr = -1;
         ptrdiff_t off = leptris_text_scan_run(
-            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr);
+            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr, nullptr);
         EXPECT_EQ(off, 2);
         EXPECT_EQ(saw_amp, 0);
         EXPECT_EQ(saw_cr, 0);
@@ -381,7 +382,7 @@ TEST(SimdText, ScanRunFlagsCountPrefixOnly) {
         std::string t = "a\r\rb<c\r";
         int saw_amp = -1, saw_cr = -1;
         ptrdiff_t off = leptris_text_scan_run(
-            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr);
+            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr, nullptr);
         EXPECT_EQ(off, 4);
         EXPECT_EQ(saw_amp, 0);
         EXPECT_EQ(saw_cr, 1);
@@ -390,7 +391,7 @@ TEST(SimdText, ScanRunFlagsCountPrefixOnly) {
         std::string t = "&x\ry<z";
         int saw_amp = -1, saw_cr = -1;
         ptrdiff_t off = leptris_text_scan_run(
-            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr);
+            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr, nullptr);
         EXPECT_EQ(off, 4);
         EXPECT_EQ(saw_amp, 1);
         EXPECT_EQ(saw_cr, 1);
@@ -404,7 +405,8 @@ TEST(SimdText, ScanRunNoTermFlagsWholeSpan) {
         for (size_t i = 0; i < len; i++) s += base[i % base.size()];
         int saw_amp = -1, saw_cr = -1;
         ptrdiff_t off = leptris_text_scan_run(
-            s.data(), s.size(), '<', '&', '\r', &saw_amp, &saw_cr);
+            s.data(), s.size(), '<', '&', '\r', &saw_amp, &saw_cr,
+            nullptr);
         EXPECT_EQ(off, -1) << "len=" << len;
         EXPECT_EQ(saw_amp, 0) << "len=" << len;
         EXPECT_EQ(saw_cr, 0) << "len=" << len;
@@ -417,7 +419,7 @@ TEST(SimdText, ScanRunNoTermFlagsWholeSpan) {
     t.append(40, 'x');
     int saw_amp = -1, saw_cr = -1;
     EXPECT_EQ(leptris_text_scan_run(t.data(), t.size(), '<', '&', '\r',
-                                    &saw_amp, &saw_cr),
+                                    &saw_amp, &saw_cr, nullptr),
               -1);
     EXPECT_EQ(saw_amp, 1);
     EXPECT_EQ(saw_cr, 1);
@@ -428,7 +430,7 @@ TEST(SimdText, ScanRunTermAtVeryEnd) {
     t += '<';
     int saw_amp = -1, saw_cr = -1;
     EXPECT_EQ(leptris_text_scan_run(t.data(), t.size(), '<', '&', '\r',
-                                    &saw_amp, &saw_cr),
+                                    &saw_amp, &saw_cr, nullptr),
               40);
     EXPECT_EQ(saw_amp, 0);
     EXPECT_EQ(saw_cr, 0);
@@ -437,7 +439,7 @@ TEST(SimdText, ScanRunTermAtVeryEnd) {
 TEST(SimdText, ScanRunEmptySpan) {
     int saw_amp = -1, saw_cr = -1;
     EXPECT_EQ(leptris_text_scan_run("", 0, '<', '&', '\r', &saw_amp,
-                                    &saw_cr),
+                                    &saw_cr, nullptr),
               -1);
     EXPECT_EQ(saw_amp, 0);
     EXPECT_EQ(saw_cr, 0);
@@ -460,10 +462,134 @@ TEST(SimdText, ScanRunLongBodyEveryPosition) {
         }
         int saw_amp = -1, saw_cr = -1;
         ptrdiff_t off = leptris_text_scan_run(
-            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr);
+            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr, nullptr);
         ASSERT_EQ(off, (ptrdiff_t)pos) << "pos=" << pos;
         EXPECT_EQ(saw_amp, e_amp) << "pos=" << pos;
         EXPECT_EQ(saw_cr, e_cr) << "pos=" << pos;
+    }
+}
+
+/* #2545: the scan_run family's ']' presence gate (saw_rb) — reported
+ * only for bytes strictly before the term; optional (NULL) out-param
+ * stays supported for non-parser callers. */
+TEST(SimdText, ScanRunReportsBracketBeforeTermOnly) {
+    {
+        std::string t = "ab]cd<ef]gh";
+        int saw_amp = -1, saw_cr = -1, saw_rb = -1;
+        ptrdiff_t off = leptris_text_scan_run(
+            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr,
+            &saw_rb);
+        EXPECT_EQ(off, 5);
+        EXPECT_EQ(saw_amp, 0);
+        EXPECT_EQ(saw_cr, 0);
+        EXPECT_EQ(saw_rb, 1);
+    }
+    {
+        /* ']' after the term is not part of the run */
+        std::string t = "ab<cd]";
+        int saw_amp = -1, saw_cr = -1, saw_rb = -1;
+        ptrdiff_t off = leptris_text_scan_run(
+            t.data(), t.size(), '<', '&', '\r', &saw_amp, &saw_cr,
+            &saw_rb);
+        EXPECT_EQ(off, 2);
+        EXPECT_EQ(saw_rb, 0);
+    }
+    {
+        std::string t = "no brackets here";
+        int saw_amp = -1, saw_cr = -1, saw_rb = -1;
+        EXPECT_EQ(leptris_text_scan_run(t.data(), t.size(), '<', '&', '\r',
+                                        &saw_amp, &saw_cr, &saw_rb),
+                  -1);
+        EXPECT_EQ(saw_rb, 0);
+    }
+    {
+        /* no term: the flag covers the whole span */
+        std::string t(40, 'x');
+        t += "]";
+        int saw_amp = -1, saw_cr = -1, saw_rb = -1;
+        EXPECT_EQ(leptris_text_scan_run(t.data(), t.size(), '<', '&', '\r',
+                                        &saw_amp, &saw_cr, &saw_rb),
+                  -1);
+        EXPECT_EQ(saw_rb, 1);
+    }
+    {
+        /* NULL saw_rb stays optional */
+        int a = -1, b = -1;
+        EXPECT_EQ(leptris_text_scan_run("a]b<c", 5, '<', '&', '\r', &a,
+                                        &b, nullptr),
+                  3);
+    }
+}
+
+TEST(SimdText, ScanRunBracketEveryPosition) {
+    std::string body(300, 'x');
+    for (size_t pos = 0; pos < body.size(); pos += 17) {
+        for (int seed = 0; seed < 2; seed++) {
+            std::string t = body;
+            if (seed == 0 && pos > 0) t[pos - 1] = ']';
+            if (seed == 1) t[(pos + 100 < body.size()) ? pos + 100 : pos] = ']';
+            t[pos] = '<';
+            int e_rb = 0;
+            for (size_t i = 0; i < pos; i++) e_rb |= (t[i] == ']');
+            int a = -1, b = -1, rb = -1;
+            ptrdiff_t off = leptris_text_scan_run(
+                t.data(), t.size(), '<', '&', '\r', &a, &b, &rb);
+            ASSERT_EQ(off, (ptrdiff_t)pos);
+            EXPECT_EQ(rb, e_rb) << "pos=" << pos << " seed=" << seed;
+        }
+    }
+}
+
+TEST(SimdText, ScanRunPristineReportsBracket) {
+    {
+        std::string t = "ab]cd<ef]gh";
+        int a = -1, b = -1, rb = -1;
+        ptrdiff_t off = leptris_text_scan_run_pristine(
+            t.data(), t.size(), '<', &a, &b, &rb);
+        EXPECT_EQ(off, 5);
+        EXPECT_EQ(a, 0);
+        EXPECT_EQ(b, 0);
+        EXPECT_EQ(rb, 1);
+    }
+    {
+        std::string t = "ab<cd]";
+        int a = -1, b = -1, rb = -1;
+        EXPECT_EQ(leptris_text_scan_run_pristine(t.data(), t.size(), '<',
+                                                 &a, &b, &rb),
+                  2);
+        EXPECT_EQ(rb, 0);
+    }
+    {
+        std::string t(300, 'x');
+        t[200] = ']';
+        t[250] = '<';
+        t[280] = ']';
+        int a = -1, b = -1, rb = -1;
+        EXPECT_EQ(leptris_text_scan_run_pristine(t.data(), t.size(), '<',
+                                                 &a, &b, &rb),
+                  250);
+        EXPECT_EQ(rb, 1);
+    }
+    {
+        /* bracket after the term only: not flagged */
+        std::string t(300, 'x');
+        t[250] = '<';
+        t[280] = ']';
+        int a = -1, b = -1, rb = -1;
+        EXPECT_EQ(leptris_text_scan_run_pristine(t.data(), t.size(), '<',
+                                                 &a, &b, &rb),
+                  250);
+        EXPECT_EQ(rb, 0);
+    }
+    {
+        /* no term: whole-span flag */
+        std::string t(200, 'y');
+        t[150] = ']';
+        int a = -1, b = -1, rb = -1;
+        EXPECT_EQ(leptris_text_scan_run_pristine(t.data(), t.size(), '<',
+                                                 &a, &b, &rb),
+                  -1);
+        EXPECT_EQ(rb, 1);
     }
 }
 

@@ -1689,7 +1689,7 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
                     int saw_amp = 0;
                     ptrdiff_t lt_off = leptris_text_scan_run(
                         q, (size_t)(end - q), '<', '&', '\r',
-                        &saw_amp, &saw_cr);
+                        &saw_amp, &saw_cr, NULL);
                     if (saw_amp || saw_cr || p->carry_len != 0 ||
                         p->pending_cr) {
                         p->pos = pos;
@@ -1889,7 +1889,7 @@ static int sxs_step_text(LeptrisSAXParser* p, int is_final) {
     int saw_amp = 0, saw_cr = 0;
     ptrdiff_t lt_off = leptris_text_scan_run(
         p->pos, (size_t)(p->end - p->pos), '<', '&', '\r',
-        &saw_amp, &saw_cr);
+        &saw_amp, &saw_cr, NULL);
     p->pos = (lt_off >= 0) ? (p->pos + lt_off) : p->end;
     size_t len = (size_t)(p->pos - start);
 
