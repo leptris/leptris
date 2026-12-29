@@ -120,19 +120,31 @@ static struct leptris_attribute* mut_attr_carve(struct leptris_document* doc) {
     return doc->mut_attr_cursor++;
 }
 
+/* The mut_str_slot stride (leptris-ts#154): [8B unused header]
+ * [string][NUL], rounded up to the 8-byte word store
+ * mut_str_carve_word8 writes at slot+8. Round to the WORD size, not
+ * sizeof(void*): on ILP32 (wasm32, i686, armv7) a 4-byte round-up
+ * left only 12 bytes for len <= 3, and the store at +8 ran 4 bytes
+ * past the slot — past the end of the 4 KB name block whenever that
+ * slot was its last carve, corrupting the malloc chunk header.
+ * Exposed for the layout gate
+ * (MutationNameSlot.ShortStringStrideReservesTheWord8Window). */
+size_t leptris_mut_str_slot_need(size_t len) {
+    size_t need = 8 + len + 1;
+    return (need + sizeof(uint64_t) - 1) & ~(sizeof(uint64_t) - 1);
+}
+
 /* Round 22: short string carve for attr names/values — reuses the
  * name block (its 8-byte doc header is unused here; harmless).
  * Returns NULL for long strings — caller falls back to the pool. */
 static char* mut_str_slot(struct leptris_document* doc, size_t len) {
     if (len + 1 > MUT_NAME_BLOCK_BYTES / 4) return NULL;
-    size_t need = 8 + len + 1;
-    /* Round the stride like mut_name_carve: this carve shares the
-     * name block's cursor, and an unrounded advance here misaligns
-     * every later namebp slot (doc backpointer stores). The rounding
-     * also guarantees the slot's payload is >= 8 bytes for every
-     * len <= 8 (16 at len <= 7, 24 at len 8) — the word-store form
-     * below writes the whole 8-byte window. */
-    need = (need + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    /* The stride is a multiple of the word-store window (see
+     * leptris_mut_str_slot_need): this carve shares the name block's
+     * cursor with mut_name_carve, and the slot's payload is >= 8
+     * bytes for every len <= 8 (16 at len <= 7, 24 at len 8) — the
+     * word-store form below writes the whole 8-byte window. */
+    size_t need = leptris_mut_str_slot_need(len);
     if (!doc->mut_name_cursor ||
         doc->mut_name_cursor + need > doc->mut_name_end) {
         struct leptris_mut_name_block* blk = leptris_mut_recycle_pop_name();
