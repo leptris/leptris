@@ -279,6 +279,36 @@ static int ex_put(EntityExpansionState* st, const char* src, size_t n) {
 }
 
 /**
+ * Append one Unicode scalar value as UTF-8 (numeric character
+ * reference decoding, #2514). Returns 0 on a limit breach or
+ * allocation failure.
+ */
+static int ex_put_codepoint(EntityExpansionState* st, unsigned long cp) {
+    char buf[4];
+    size_t n;
+    if (cp <= 0x7Ful) {
+        buf[0] = (char)cp;
+        n = 1;
+    } else if (cp <= 0x7FFul) {
+        buf[0] = (char)(0xC0u | (cp >> 6));
+        buf[1] = (char)(0x80u | (cp & 0x3Fu));
+        n = 2;
+    } else if (cp <= 0xFFFFul) {
+        buf[0] = (char)(0xE0u | (cp >> 12));
+        buf[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        buf[2] = (char)(0x80u | (cp & 0x3Fu));
+        n = 3;
+    } else {
+        buf[0] = (char)(0xF0u | (cp >> 18));
+        buf[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        buf[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        buf[3] = (char)(0x80u | (cp & 0x3Fu));
+        n = 4;
+    }
+    return ex_put(st, buf, n);
+}
+
+/**
  * Charge one general-entity reference: the fixed cost (which is the
  * reference-count bound — see LeptrisEntityLimits) against the
  * budget, and the nesting depth. Returns 0 on a breach (recorded).
@@ -332,9 +362,46 @@ static int expand_into(EntityExpansionState* st, LeptrisDTD* dtd,
     const char* run = p;   /* start of the pending literal run */
 
     while (*p) {
+        if (*p == '&' && p[1] == '#') {
+            /* #2514: numeric character reference (&#65; / &#x42;).
+             * These used to stay byte-exact "for the downstream
+             * decoder", but no downstream decoder runs: a document
+             * with a DOCTYPE kept "&#38;" literal in text, attribute
+             * values and namespace URIs. Decode here in a single
+             * pass (the produced character is never re-scanned). */
+            const char* q = p + 2;
+            int hex = (*q == 'x' || *q == 'X');
+            if (hex) q++;
+            const char* digits = q;
+            unsigned long cp = 0;
+            while (*q) {
+                char c = *q;
+                unsigned v;
+                if (c >= '0' && c <= '9') {
+                    v = (unsigned)(c - '0');
+                } else if (hex && c >= 'a' && c <= 'f') {
+                    v = (unsigned)(c - 'a' + 10);
+                } else if (hex && c >= 'A' && c <= 'F') {
+                    v = (unsigned)(c - 'A' + 10);
+                } else {
+                    break;
+                }
+                cp = cp <= 0x10FFFFul ? cp * (hex ? 16ul : 10ul) + v
+                                      : 0x110000ul;
+                q++;
+            }
+            if (q > digits && *q == ';' && cp > 0 && cp <= 0x10FFFFul) {
+                if (p > run && !ex_put(st, run, (size_t)(p - run))) return 0;
+                if (!ex_put_codepoint(st, cp)) return 0;
+                p = q + 1;
+                run = p;
+                continue;
+            }
+            /* Malformed character reference: leave byte-exact (the
+             * strict-lane validation reports it upstream). */
+        }
         if (*p == '&' && p[1] != '#') {
-            /* Entity reference (numeric refs are not entities here —
-             * they stay byte-exact for the downstream decoder). */
+            /* Entity reference (numeric refs handled above) */
             const char* end = strchr(p, ';');
             if (end) {
                 /* Flush the literal run ahead of the reference. */
