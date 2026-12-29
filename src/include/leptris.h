@@ -3189,7 +3189,9 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree(LeptrisElement elem,
  * @param version LEPTRIS_C14N_1_0 or LEPTRIS_C14N_1_1
  * @param mode LEPTRIS_C14N_MODE_CANONICAL or LEPTRIS_C14N_MODE_EXCLUSIVE
  * @param inclusive_ns_prefixes NULL or NULL-terminated array of
- *        namespace prefixes to include even under EXCLUSIVE mode.
+ *        namespace prefixes to include even under EXCLUSIVE mode
+ *        (the W3C InclusiveNamespaces PrefixList). The token
+ *        "#default" (or "") names the default namespace.
  *        Pass NULL when not needed.
  * @param with_comments 0 to strip comments, 1 to preserve
  * @return Canonicalized XML string (caller frees with
@@ -3216,6 +3218,51 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree_ex(
     LeptrisC14NMode mode,
     const char** inclusive_ns_prefixes,
     int with_comments);
+
+/**
+ * Canonicalize an XPath-selected node-set (issue #2499).
+ *
+ * Exclusive C14N of the node-set selected by evaluating
+ * @p xpath_expression against @p doc (an XPath 1.0 node-set result —
+ * the W3C Exc-C14N suite's
+ * `(//. | //@* | //namespace::*)[predicate]` idiom). Elements, text,
+ * attributes, comments/PIs and namespace nodes are emitted only when
+ * the node-set selects them; an element outside the node-set still
+ * processes its namespace axis per the REC (its selected namespace
+ * nodes render). @p inclusive_ns_prefixes is the InclusiveNamespaces
+ * PrefixList ("#default" names the default namespace) as in
+ * leptris_c14n_canonicalize_ex.
+ *
+ * Only LEPTRIS_C14N_MODE_EXCLUSIVE is implemented (returns NULL for
+ * other modes). A NULL or empty @p xpath_expression canonicalizes
+ * the whole document.
+ *
+ * @param doc Document
+ * @param version LEPTRIS_C14N_1_0 or LEPTRIS_C14N_1_1
+ * @param mode Must be LEPTRIS_C14N_MODE_EXCLUSIVE
+ * @param inclusive_ns_prefixes NULL or NULL-terminated prefix list
+ * @param with_comments 0 to strip comments, 1 to preserve
+ * @param xpath_expression Node-set selecting XPath expression (NULL
+ *        or "" for the whole document)
+ * @param xpath_ns_flat Namespace bindings for the expression as a
+ *        flat array of alternating prefix/URI strings (the
+ *        leptris_xpath_ns_set_new_from_pairs layout); NULL when no
+ *        prefix binding is needed
+ * @param xpath_ns_pair_count Number of (prefix, URI) pairs
+ * @return Canonicalized XML string (caller frees with
+ *         leptris_free_string), or NULL on error
+  *
+ * Memory: Caller must free the returned string (free() or leptris_free_string).
+ */
+LEPTRIS_API char* leptris_c14n_canonicalize_nodeset(
+    struct leptris_document* doc,
+    int version,
+    LeptrisC14NMode mode,
+    const char** inclusive_ns_prefixes,
+    int with_comments,
+    const char* xpath_expression,
+    const char* const* xpath_ns_flat,
+    size_t xpath_ns_pair_count);
 
 /* ============================================================================
  * Namespace Operations

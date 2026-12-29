@@ -109,9 +109,12 @@ TEST(XPathSyntheticNodes, PerNodeReadsOnEverySyntheticKind) {
 
     /* The parent of every synthetic kind is the owning element. */
     EXPECT_EQ(eval_string(doc, "name(//child/@plain/..)"), "child");
-    /* A namespace node's parent is the element that DECLARES it (p
-     * is declared on root) — the engine's standing model. */
-    EXPECT_EQ(eval_string(doc, "name(//child/namespace::p/..)"), "root");
+    /* XPath 1.0 §5.4: the element is the parent of each of its
+     * namespace nodes — elements never share namespace nodes, so
+     * `..` from `//child/namespace::p` is `child` (the element whose
+     * namespace axis it came from), not the ancestor that declared p
+     * (#2499). */
+    EXPECT_EQ(eval_string(doc, "name(//child/namespace::p/..)"), "child");
     EXPECT_EQ(eval_string(doc, "count(//child/@p:k/..)"), "1");
 
     leptris_document_free(doc);
@@ -166,9 +169,9 @@ TEST(XPathSyntheticNodes, ResultNodeOwnerAnswersOwnerElement) {
     EXPECT_EQ(leptris_xpath_result_node_owner(mr, 0), child);
     leptris_xpath_result_free(mr);
 
-    /* Namespace nodes: the owner is the element whose scope the
-     * node reports (p is declared on root, per the standing model
-     * above). */
+    /* Namespace nodes: XPath 1.0 §5.4 — the owner is the element
+     * whose namespace axis the node came from (//child), not the
+     * ancestor that declared p (#2499). */
     LeptrisXPathResult nr = leptris_xpath_eval(doc, nullptr, "//child/namespace::p");
     ASSERT_NE(nr, nullptr);
     ASSERT_EQ(leptris_xpath_result_count(nr), 1u);
@@ -176,7 +179,8 @@ TEST(XPathSyntheticNodes, ResultNodeOwnerAnswersOwnerElement) {
     ASSERT_NE(rr, nullptr);
     ASSERT_EQ(leptris_xpath_result_count(rr), 1u);
     LeptrisElement root = leptris_xpath_result_get(rr, 0);
-    EXPECT_EQ(leptris_xpath_result_node_owner(nr, 0), root);
+    ASSERT_NE(root, child);
+    EXPECT_EQ(leptris_xpath_result_node_owner(nr, 0), child);
     leptris_xpath_result_free(nr);
     leptris_xpath_result_free(rr);
 
@@ -200,6 +204,29 @@ TEST(XPathSyntheticNodes, ResultNodeOwnerAnswersOwnerElement) {
     EXPECT_EQ(leptris_xpath_result_node_owner(s, 0), nullptr);
     leptris_xpath_result_free(s);
 
+    leptris_document_free(doc);
+}
+
+/* XPath 1.0 node identity: a node-set is a set, and a namespace node
+ * belongs to the element whose axis it came from — the union of two
+ * axis evaluations yields the node once. The W3C Exc-C14N suite's
+ * `count(parent::node()/namespace::* | self::node())` idiom relies on
+ * it (#2499). */
+TEST(XPathSyntheticNodes, SyntheticNodeUnionIdentity) {
+    churn_heap();
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = parse(kXml, &st);
+    ASSERT_NE(doc, nullptr);
+    /* child's in-scope namespaces: p (inherited from root) + xml. */
+    EXPECT_EQ(eval_string(doc, "count(//child/namespace::*)"), "2");
+    EXPECT_EQ(eval_string(doc,
+                         "count(//child/namespace::p | //child/namespace::p)"),
+              "1");
+    EXPECT_EQ(eval_string(doc,
+                         "count(//child/namespace::* | //child/namespace::*)"),
+              "2");
+    /* An attribute node is the same node across two evaluations. */
+    EXPECT_EQ(eval_string(doc, "count(//child/@p:k | //child/@p:k)"), "1");
     leptris_document_free(doc);
 }
 

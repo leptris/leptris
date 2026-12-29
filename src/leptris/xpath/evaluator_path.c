@@ -670,6 +670,62 @@ int xpath_doc_order_offset_key(void* node, uint64_t* out) {
     return 1;
 }
 
+/* XPath 1.0 node identity: a node-set is a SET. Pointer equality is
+ * not enough for the synthetic attribute/namespace nodes — each axis
+ * evaluation allocates fresh copies — so the same logical node (an
+ * attribute of an element, a namespace node of an element's axis)
+ * has a distinct pointer per evaluation. libxml2 compares namespace
+ * nodes by (owner, prefix) and attribute nodes by their shared DOM
+ * pointer; our attributes match by (owner, QName). Used by the
+ * union / document-order compaction (#2499: the Exc-C14N suite's
+ * `count(parent::node()/namespace::* | self::node())` idiom). */
+static int xpath_nodes_same_node(void* a, void* b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    int ta = (int)XPATH_NODE_TYPE(a);
+    int tb = (int)XPATH_NODE_TYPE(b);
+    if (ta != tb) return 0;
+    if (ta == LEPTRIS_NODE_NAMESPACE) {
+        LeptrisNamespaceNode* na = (LeptrisNamespaceNode*)a;
+        LeptrisNamespaceNode* nb = (LeptrisNamespaceNode*)b;
+        if (!na->owner || na->owner != nb->owner) return 0;
+        const char* pa = na->prefix ? na->prefix : "";
+        const char* pb = nb->prefix ? nb->prefix : "";
+        return strcmp(pa, pb) == 0;
+    }
+    if (ta == LEPTRIS_NODE_ATTRIBUTE) {
+        LeptrisAttributeNode* aa = (LeptrisAttributeNode*)a;
+        LeptrisAttributeNode* ab = (LeptrisAttributeNode*)b;
+        if (!aa->owner || aa->owner != ab->owner) return 0;
+        const char* na = aa->name ? aa->name : "";
+        const char* nb = ab->name ? ab->name : "";
+        return strcmp(na, nb) == 0;
+    }
+    return 0;
+}
+
+/* Deterministic tie-break for equal document-order ranks: the
+ * synthetic namespace/attribute nodes of one owner share a rank, so
+ * order them by prefix / QName — identical nodes (per
+ * xpath_nodes_same_node) then become adjacent for the compaction
+ * pass. Returns 1 when a should sort before b. */
+static int xpath_nodes_tiebreak_le(void* a, void* b) {
+    int ta = (int)XPATH_NODE_TYPE(a);
+    int tb = (int)XPATH_NODE_TYPE(b);
+    if (ta != tb) return ta < tb;
+    if (ta == LEPTRIS_NODE_NAMESPACE) {
+        const char* pa = ((LeptrisNamespaceNode*)a)->prefix;
+        const char* pb = ((LeptrisNamespaceNode*)b)->prefix;
+        return strcmp(pa ? pa : "", pb ? pb : "") <= 0;
+    }
+    if (ta == LEPTRIS_NODE_ATTRIBUTE) {
+        const char* na = ((LeptrisAttributeNode*)a)->name;
+        const char* nb = ((LeptrisAttributeNode*)b)->name;
+        return strcmp(na ? na : "", nb ? nb : "") <= 0;
+    }
+    return 1;   /* stable */
+}
+
 int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                                  int reverse) {
     if (!ns || ns->count < 2) return 0;
@@ -709,11 +765,16 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                                                       : n;
                             size_t a = lo, b = mid;
                             for (size_t k = lo; k < hi; k++) {
-                                tmp[k] =
-                                    (a < mid && (b >= hi ||
-                                     keys[idx[a]] <= keys[idx[b]]))
-                                        ? idx[a++]
-                                        : idx[b++];
+                                int take_a;
+                                if (a >= mid) take_a = 0;
+                                else if (b >= hi) take_a = 1;
+                                else if (keys[idx[a]] != keys[idx[b]])
+                                    take_a = keys[idx[a]] < keys[idx[b]];
+                                else
+                                    take_a = xpath_nodes_tiebreak_le(
+                                        ns->nodes[idx[a]],
+                                        ns->nodes[idx[b]]);
+                                tmp[k] = take_a ? idx[a++] : idx[b++];
                             }
                         }
                         memcpy(idx, tmp, n * sizeof(size_t));
@@ -738,7 +799,8 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                         size_t w = 0;
                         for (size_t i = 0; i < n; i++) {
                             if (i == 0 ||
-                                ns->nodes[i] != ns->nodes[i - 1]) {
+                                !xpath_nodes_same_node(ns->nodes[i],
+                                                       ns->nodes[i - 1])) {
                                 ns->nodes[w++] = ns->nodes[i];
                             }
                         }
@@ -850,8 +912,15 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                 size_t mid = lo + width < n ? lo + width : n;
                 size_t hi = lo + (width << 1) < n ? lo + (width << 1) : n;
                 size_t a = lo, b = mid, k = lo;
-                while (a < mid && b < hi)
-                    tmp[k++] = (rank[idx[a]] <= rank[idx[b]]) ? idx[a++] : idx[b++];
+                while (a < mid && b < hi) {
+                    int take_a;
+                    if (rank[idx[a]] != rank[idx[b]])
+                        take_a = rank[idx[a]] < rank[idx[b]];
+                    else
+                        take_a = xpath_nodes_tiebreak_le(
+                            ns->nodes[idx[a]], ns->nodes[idx[b]]);
+                    tmp[k++] = take_a ? idx[a++] : idx[b++];
+                }
                 while (a < mid) tmp[k++] = idx[a++];
                 while (b < hi) tmp[k++] = idx[b++];
             }
@@ -878,7 +947,8 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
      * duplicate scan the union operator used to run per merge. */
     size_t w = 0;
     for (size_t i = 0; i < n; i++) {
-        if (i == 0 || ns->nodes[i] != ns->nodes[i - 1]) {
+        if (i == 0 || !xpath_nodes_same_node(ns->nodes[i],
+                                             ns->nodes[i - 1])) {
             ns->nodes[w++] = ns->nodes[i];
         }
     }

@@ -701,9 +701,15 @@ static XPathNodeSet* axis_namespace(XPathContext* ctx, LeptrisElement node,
         for (struct leptris_namespace* decl =
                  leptris_elem_namespaces(current);
              decl; decl = decl->next)
+            /* XPath 1.0 §5.4: the element whose namespace axis is
+             * being traversed is the parent of each of its namespace
+             * nodes — elements never share namespace nodes, so the
+             * owner is the context element here, NOT the ancestor
+             * that spelled the declaration (#2499: predicates such
+             * as `parent::x` address the context element). */
             ns_axis_push(result, &seen_prefixes, &seen_count,
                          &seen_capacity, decl->prefix, decl->uri,
-                         current, test);
+                         node, test);
     }
     ns_axis_push(result, &seen_prefixes, &seen_count, &seen_capacity,
                  "xml", "http://www.w3.org/XML/1998/namespace", node,

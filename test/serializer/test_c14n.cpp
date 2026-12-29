@@ -783,3 +783,293 @@ TEST(C14n2507, ExclusiveDefaultNamespaceRendering) {
         leptris_document_free(doc);
     }
 }
+
+// ---- #2499: exclusive C14N — InclusiveNamespaces PrefixList ----
+// libxml2's xmlExcC14NProcessNamespacesAxis is the oracle for every
+// expectation below.
+
+TEST(C14n2499, InclusiveDefaultNamespacePrefixList) {
+    /* The issue's example: "#default" means the default namespace node
+     * is handled as in Canonical XML — the binding renders on foo:Root
+     * even though foo:Root is prefixed and never visibly utilizes it. */
+    const char xml[] =
+        "<foo:Root xmlns:foo=\"http://example.org/foo\""
+        " xmlns=\"http://example.org/\"><foo:Bar/></foo:Root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    /* Without a PrefixList the default namespace stays dropped. */
+    char* plain = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(plain, nullptr);
+    EXPECT_STREQ(plain,
+        "<foo:Root xmlns:foo=\"http://example.org/foo\">"
+        "<foo:Bar></foo:Bar></foo:Root>");
+    leptris_free_string(plain);
+
+    const char* prefixes[] = {"#default", nullptr};
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+        "<foo:Root xmlns=\"http://example.org/\""
+        " xmlns:foo=\"http://example.org/foo\">"
+        "<foo:Bar></foo:Bar></foo:Root>");
+    leptris_free_string(out);
+
+    /* The empty-string token names the default namespace too. */
+    const char* empty_token[] = {"", nullptr};
+    out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, empty_token, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+        "<foo:Root xmlns=\"http://example.org/\""
+        " xmlns:foo=\"http://example.org/foo\">"
+        "<foo:Bar></foo:Bar></foo:Root>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499, InclusivePrefixedToken) {
+    /* A prefixed InclusiveNamespaces token keeps that prefix's binding
+     * on the output element even when nothing utilizes it. */
+    const char xml[] =
+        "<root xmlns:a=\"urn:a\" xmlns:b=\"urn:b\"><child/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    const char* prefixes[] = {"a", nullptr};
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<root xmlns:a=\"urn:a\"><child></child></root>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+
+    /* Attribute-utilized prefix: without the list the declaration lands
+     * on the child that utilizes it; with the list the root renders it
+     * and the child inherits it. */
+    const char xml2[] =
+        "<root xmlns:a=\"urn:a\" xmlns:b=\"urn:b\"><child a:x=\"1\"/></root>";
+    doc = leptris_parse_string(xml2, std::strlen(xml2), &st);
+    ASSERT_NE(doc, nullptr);
+    out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+        "<root><child xmlns:a=\"urn:a\" a:x=\"1\"></child></root>");
+    leptris_free_string(out);
+    out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<root xmlns:a=\"urn:a\"><child a:x=\"1\"></child></root>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499, InclusiveTokenUnboundPrefixIgnored) {
+    const char xml[] = "<r><c/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    const char* prefixes[] = {"nope", nullptr};
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<r><c></c></r>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499, InclusiveDefaultWithEmptyDefaultDeclaration) {
+    /* With #default in the list a child that undeclares the default
+     * renders xmlns="" — the empty default binding is the selected
+     * namespace node; libxml2 ground truth. */
+    const char xml[] =
+        "<root xmlns=\"urn:d\" xmlns:a=\"urn:a\"><a:child xmlns=\"\"/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* plain = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(plain, nullptr);
+    EXPECT_STREQ(plain,
+        "<root xmlns=\"urn:d\"><a:child xmlns:a=\"urn:a\"></a:child></root>");
+    leptris_free_string(plain);
+    const char* prefixes[] = {"#default", nullptr};
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+        "<root xmlns=\"urn:d\">"
+        "<a:child xmlns=\"\" xmlns:a=\"urn:a\"></a:child></root>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499, ExclusivePrefixRebindingEmitsNewUri) {
+    /* A child re-binding an emitted prefix to a different URI visibly
+     * utilizes it — the new URI must render (the rendered-binding
+     * stack is URI-aware, not just a prefix list). */
+    const char xml[] =
+        "<a:root xmlns:a=\"urn:one\"><a:child xmlns:a=\"urn:two\"/></a:root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+        "<a:root xmlns:a=\"urn:one\">"
+        "<a:child xmlns:a=\"urn:two\"></a:child></a:root>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+// ---- #2499: node-set selection (XPath-selected C14N) ----
+
+TEST(C14n2499, NodesetNullExpressionEqualsWholeDocument) {
+    const char xml[] =
+        "<a:r xmlns:a=\"urn:a\" xmlns:b=\"urn:b\">"
+        "<a:c b:x=\"1\"><t/></a:c></a:r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* whole = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(whole, nullptr);
+    char* via_null = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0,
+        NULL, NULL, 0);
+    ASSERT_NE(via_null, nullptr);
+    EXPECT_STREQ(via_null, whole);
+    leptris_free_string(via_null);
+    char* via_empty = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0,
+        "", NULL, 0);
+    ASSERT_NE(via_empty, nullptr);
+    EXPECT_STREQ(via_empty, whole);
+    leptris_free_string(via_empty);
+    leptris_free_string(whole);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499, NodesetRejectsWrongModeAndBadExpressions) {
+    const char xml[] = "<r><a/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    /* Only exclusive mode is implemented. */
+    EXPECT_EQ(leptris_c14n_canonicalize_nodeset(
+                  doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0,
+                  "//a", NULL, 0),
+              nullptr);
+    EXPECT_EQ(leptris_c14n_canonicalize_nodeset(
+                  nullptr, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL,
+                  0, "//a", NULL, 0),
+              nullptr);
+    /* A non-node-set result is not a selection. */
+    EXPECT_EQ(leptris_c14n_canonicalize_nodeset(
+                  doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0,
+                  "count(//a)", NULL, 0),
+              nullptr);
+    /* A syntactically invalid expression fails the evaluation. */
+    EXPECT_EQ(leptris_c14n_canonicalize_nodeset(
+                  doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0,
+                  "//a[", NULL, 0),
+              nullptr);
+    /* A selected element subset: just <a>. */
+    char* sub = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0,
+        "(//. | //@* | //namespace::*)[self::a]", NULL, 0);
+    ASSERT_NE(sub, nullptr);
+    EXPECT_STREQ(sub, "<a></a>");
+    leptris_free_string(sub);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499, NodesetCommentsToggle) {
+    const char xml[] = "<r><a><!-- c --><b/><!-- d --></a></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    const char* expr = "(//. | //@* | //namespace::*)[ancestor-or-self::a]";
+    char* with_c = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 1, expr,
+        NULL, 0);
+    ASSERT_NE(with_c, nullptr);
+    EXPECT_STREQ(with_c, "<a><!-- c --><b></b><!-- d --></a>");
+    leptris_free_string(with_c);
+    char* no_c = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0, expr,
+        NULL, 0);
+    ASSERT_NE(no_c, nullptr);
+    EXPECT_STREQ(no_c, "<a><b></b></a>");
+    leptris_free_string(no_c);
+    leptris_document_free(doc);
+}
+
+/* The W3C Exc-C14N corpus data (21 cases, libxml2 expected outputs). */
+#include "exc_c14n_cases.inc"
+
+TEST(C14n2499, W3cExcC14nMerlinSuite) {
+    static const char* const kNsFlat[] = {
+        "bar", "http://example.org/bar",
+        "baz", "http://example.org/baz",
+        "foo", "http://example.org/foo",
+    };
+    for (const MerlinExcCase& c : kMerlinExcCases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(
+            kMerlinExcDoc, std::strlen(kMerlinExcDoc), &st);
+        ASSERT_NE(doc, nullptr) << c.name;
+        const char* incl[2] = {c.inclusive, nullptr};
+        char* out = leptris_c14n_canonicalize_nodeset(
+            doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE,
+            c.inclusive ? incl : nullptr, 0,
+            kMerlinExcXpath[c.xpath_index], kNsFlat, 3);
+        ASSERT_NE(out, nullptr) << c.name;
+        EXPECT_STREQ(out, kMerlinExcExpected[c.expected_index]) << c.name;
+        leptris_free_string(out);
+        leptris_document_free(doc);
+    }
+}
+
+TEST(C14n2499, W3cExcC14nTestCases) {
+    /* test-0/test-1 carry `attr="default"` from the DTD ATTLIST, so the
+     * parse takes LEPTRIS_PARSE_DTDATTR (libxml2 XML_PARSE_DTDATTR,
+     * the oracle harness's option). test-1's PrefixList is [a]. */
+    struct Case {
+        const char* name;
+        const char* xml;
+        const char* xpath;
+        const char* inclusive;
+        bool dtd_attr;
+        const char* expected;
+    };
+    const Case cases[] = {
+        {"test-0", kTest0Xml, kTest0Xpath, nullptr, true, kTest0Expected},
+        {"test-1", kTest1Xml, kTest1Xpath, "a", true, kTest1Expected},
+        {"test-2", kTest2Xml, kTest2Xpath, nullptr, false, kTest2Expected},
+    };
+    static const char* const kNsFlat[] = {
+        "ds", "http://www.w3.org/2000/09/xmldsig#",
+    };
+    for (const Case& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            c.dtd_attr
+                ? leptris_parse_string_flags(c.xml, std::strlen(c.xml),
+                                             LEPTRIS_PARSE_DTDATTR, &st)
+                : leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        ASSERT_NE(doc, nullptr) << c.name;
+        const char* incl[2] = {c.inclusive, nullptr};
+        char* out = leptris_c14n_canonicalize_nodeset(
+            doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE,
+            c.inclusive ? incl : nullptr, 0, c.xpath, kNsFlat, 1);
+        ASSERT_NE(out, nullptr) << c.name;
+        EXPECT_STREQ(out, c.expected) << c.name;
+        leptris_free_string(out);
+        leptris_document_free(doc);
+    }
+}
