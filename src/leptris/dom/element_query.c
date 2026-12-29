@@ -63,8 +63,20 @@ LEPTRIS_API const char* leptris_element_name(LeptrisElement elem) {
      * extra call boundary on every walk step. */
     LeptrisNode* node = (LeptrisNode*)elem;
     if (node->type != LEPTRIS_NODE_TYPE_ELEMENT) return "";
-    const char* name = elem_name(elem);
-    return name ? name : "";
+    /* #2485: resolve the nameless (0) and overflow-sentinel cases in
+     * one cold branch instead of decoding to NULL and re-testing the
+     * result. A nameless element has name_off == 0; an in-range offset
+     * decodes a stored non-NULL name pointer exactly, so the hot path
+     * is load / test / sign-extend / add and the pointer it returns
+     * cannot be NULL. */
+    int32_t off = elem->name_off;
+    if (((uint32_t)off << 1) == 0) {
+        if (off == 0) return "";
+        const char* name = (const char*)leptris_compact_int32_decode(
+            (void*)elem, off, &elem->name_off);
+        return name ? name : "";
+    }
+    return (const char*)elem + off;
 }
 
 /* Locate the owning document by walking up the parent chain.
