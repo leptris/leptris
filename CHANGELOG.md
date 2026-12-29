@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.26] - 2026-12-29
+
+### Performance
+
+- pin the traversal harness loop and cut the edge decode to one test (#2485) (#2543) (dom)
+
+
+
 ## [1.10.25] - 2026-12-29
 
 ### Fixed
