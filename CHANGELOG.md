@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.22] - 2026-12-29
+
+### Fixed
+
+- xpath predicate order, noblanks mixed content, namespace href char refs, imported substitution-group locals (#2512, #2511, #2510, #2509) (#2517)
+- inclusive C14N 1.1 keeps explicit xmlns=""; exclusive applies the empty-default rule (#2507, #2514) (#2516) (c14n)
+- unabsorb borrow probe must see mutation-block memory (#807) (#2515) (document)
+
+
+
 ### Fixed
 
 - **C14N: the inclusive C14N 1.1 canonical form keeps an explicit
