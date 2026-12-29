@@ -375,6 +375,12 @@ static int attr_present(RngPattern* attr, LeptrisElement e) {
     return leptris_element_attribute(e, attr->name) != NULL;
 }
 
+static int branch_attrs_ok(RngVal* v, RngPattern* choice, RngPattern* branch,
+                           LeptrisElement e, AttrRequirement req) {
+    return check_required_node(v, branch, e, req) &&
+           branch_covers_attrs(v, choice, branch, e);
+}
+
 /* Choice alternatives are speculative. Leave reporting to diagnose_attrs
  * so a failed alternative cannot poison a successful one. */
 static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
@@ -395,8 +401,7 @@ static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
         }
         case RNG_CHOICE:
             for (RngPattern* alt = c->first_child; alt; alt = alt->next) {
-                if (check_required_node(v, alt, e, req) &&
-                    branch_covers_attrs(v, c, alt, e)) return 1;
+                if (branch_attrs_ok(v, c, alt, e, req)) return 1;
             }
             return 0;
         default:
@@ -575,35 +580,6 @@ static int leaf_matches(RngVal* v, RngPattern* p, LeptrisNodeRef node) {
     switch (p->kind) {
         case RNG_ELEMENT:
             return element_ok(v, p, e);
-        default:
-            return 0;
-    }
-}
-
-/* A text choice can mix literals with references to datatype patterns.
- * Follow each alternative independently, including the singleton groups
- * introduced by combine, without consuming its siblings. */
-static int text_leaf_ok(RngPattern* p, const char* t, int depth) {
-    if (!p || depth > 32) return 0;
-    switch (p->kind) {
-        case RNG_REF: {
-            RngDefine* d = p->define;
-            return d && d->body && !d->body->next &&
-                   text_leaf_ok(d->body, t, depth + 1);
-        }
-        case RNG_GROUP:
-            return p->first_child && !p->first_child->next &&
-                   text_leaf_ok(p->first_child, t, depth + 1);
-        case RNG_CHOICE:
-            for (RngPattern* c = p->first_child; c; c = c->next)
-                if (text_leaf_ok(c, t, depth + 1)) return 1;
-            return 0;
-        case RNG_TEXT:
-            return 1;
-        case RNG_VALUE:
-            return strcmp(t, p->value ? p->value : "") == 0;
-        case RNG_DATA:
-            return data_matches(p, t);
         default:
             return 0;
     }
@@ -840,6 +816,45 @@ static int attributes_only(RngGrammar* g, RngPattern* head, int depth) {
     return 1;
 }
 
+/* match_attrs establishes that some branch accepts the attributes.
+ * The branch accepting the text must also satisfy those same constraints.
+ * Walk sibling lists inside a group or define, never across alternatives. */
+static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
+                           const char* t, int depth) {
+    if (!p || depth > 32) return 0;
+    switch (p->kind) {
+        case RNG_REF: case RNG_GROUP: case RNG_INTERLEAVE: {
+            RngPattern* body = p->first_child;
+            if (p->kind == RNG_REF) {
+                if (!p->define || !p->define->body) return 0;
+                body = p->define->body;
+            }
+            int saw_text = 0;
+            for (RngPattern* c = body; c; c = c->next) {
+                if (node_attributes_only(v->g, c, depth + 1)) continue;
+                if (!text_pattern_ok(v, c, e, t, depth + 1)) return 0;
+                saw_text = 1;
+            }
+            return saw_text || ws_only(t);
+        }
+        case RNG_CHOICE:
+            for (RngPattern* c = p->first_child; c; c = c->next)
+                if (branch_attrs_ok(v, p, c, e, ATTR_REQUIRED) &&
+                    text_pattern_ok(v, c, e, t, depth + 1)) return 1;
+            return 0;
+        case RNG_EMPTY: case RNG_ATTRIBUTE:
+            return ws_only(t);
+        case RNG_TEXT:
+            return 1;
+        case RNG_VALUE:
+            return strcmp(t, p->value ? p->value : "") == 0;
+        case RNG_DATA:
+            return data_matches(p, t);
+        default:
+            return 0;
+    }
+}
+
 /* Does the content model contain ELEMENT patterns anywhere? The
  * wrapper kinds must not answer this by themselves: an
  * <optional> around an ATTRIBUTE beside a <data> leaf is still a
@@ -850,7 +865,7 @@ static int attributes_only(RngGrammar* g, RngPattern* head, int depth) {
  * refs; unknown content (external refs, depth cap) answers
  * permissively so the element branch keeps handling it. */
 static int has_element_patterns_deep(RngGrammar* g, RngPattern* content,
-                                     int depth, int* saw_leaf) {
+                                     int depth, int through_ref, int* saw_leaf) {
     if (depth > 32) return 1;
     for (RngPattern* c = content; c; c = c->next) {
         switch (c->kind) {
@@ -863,41 +878,36 @@ static int has_element_patterns_deep(RngGrammar* g, RngPattern* content,
                  * see the text (#2080's beside-attribute shape lexed
                  * garbage-valid when a wrapper routed it to the
                  * element branch instead). */
-                *saw_leaf = 1;
+                if (!through_ref) *saw_leaf = 1;
                 continue;
             case RNG_ATTRIBUTE: case RNG_NOT_ALLOWED:
                 continue;
             case RNG_REF: {
-                /* A reference may expand to a sibling list. Keep such
-                 * models on the sequence path unless a visible leaf
-                 * selects text matching, as in (date | "--"). */
-                int sub_leaf = 0;
                 RngDefine* d = c->define;
                 if (d && d->body &&
-                    has_element_patterns_deep(g, d->body, depth + 1,
-                                              &sub_leaf))
+                    has_element_patterns_deep(g, d->body, depth + 1, 1,
+                                              saw_leaf))
                     return 1;
                 continue;
             }
             case RNG_CHOICE: {
-                /* match_attrs already resolved purely attribute choices.
-                 * Leave a sibling <empty/> or datatype in charge of text.
-                 * Mixed attribute/content choices still use match_seq. */
+                /* match_attrs already resolved purely attribute choices. */
                 if (attributes_only(g, c->first_child, depth + 1)) continue;
-                for (RngPattern* b = c->first_child; b; b = b->next)
-                    if (b->kind == RNG_ATTRIBUTE) return 1;
                 if (c->first_child &&
-                    has_element_patterns_deep(g, c->first_child,
-                                              depth + 1, saw_leaf))
+                    has_element_patterns_deep(g, c->first_child, depth + 1,
+                                              through_ref, saw_leaf))
                     return 1;
+                /* A text choice must check the same alternative's
+                 * attributes, even through refs to combined definitions. */
+                *saw_leaf = 1;
                 continue;
             }
             case RNG_EXTERNAL_REF:
                 return 1;
             default:
                 if (c->first_child &&
-                    has_element_patterns_deep(g, c->first_child,
-                                              depth + 1, saw_leaf))
+                    has_element_patterns_deep(g, c->first_child, depth + 1,
+                                              through_ref, saw_leaf))
                     return 1;
                 continue;
         }
@@ -907,7 +917,7 @@ static int has_element_patterns_deep(RngGrammar* g, RngPattern* content,
 
 static int has_element_patterns(RngVal* v, RngPattern* content) {
     int saw_leaf = 0;
-    if (has_element_patterns_deep(v->g, content, 0, &saw_leaf))
+    if (has_element_patterns_deep(v->g, content, 0, 0, &saw_leaf))
         return 1;
     /* A ref can hide the entire empty group. Use the same empty-content
      * checks and diagnostics as for an inline group. Other refs without
@@ -1058,13 +1068,13 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
             }
             const char* text = leptris_element_text(e);
             if (!text) text = "";
-            if (!text_leaf_ok(c, text, 0)) {
+            if (!text_pattern_ok(v, c, e, text, 0)) {
                 /* oneOrMore/optional wrappers of text leaves */
                 if (c->kind == RNG_ONE_OR_MORE || c->kind == RNG_OPTIONAL ||
                     c->kind == RNG_ZERO_OR_MORE) {
                     RngPattern* inner = c->first_child;
                     if (c->kind == RNG_ONE_OR_MORE) {
-                        if (!text_leaf_ok(inner, text, 0)) {
+                        if (!text_pattern_ok(v, inner, e, text, 0)) {
                             diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
         "element \"%s\": content mismatch",
                                  p->name, NULL);
@@ -1934,7 +1944,9 @@ static void diagnose_text(RngVal* v, RngPattern* p, LeptrisElement e) {
     t = t ? t : "";
     for (RngPattern* c = p->first_child; c; c = c->next) {
         if (node_attributes_only(v->g, c, 0)) continue;
-        if (c->kind == RNG_CHOICE && !text_leaf_ok(c, t, 0)) {
+        if ((c->kind == RNG_CHOICE || c->kind == RNG_REF ||
+             c->kind == RNG_GROUP || c->kind == RNG_INTERLEAVE) &&
+            !text_pattern_ok(v, c, e, t, 0)) {
             diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
                  "character content of element \"%s\" invalid",
                  leptris_element_name(e));

@@ -2864,6 +2864,44 @@ TEST(RngMetanorma, DateChoiceChecksReferencedDatatypeAndLiterals) {
     leptris_rng_free(rng);
 }
 
+TEST(RngMetanorma, DateAndUnknownMarkerMustMatchTheSameAlternative) {
+    const char* models[] = {
+        "<choice><ref name='date'/><group><attribute name='unknown'/>"
+        "<value>--</value></group></choice>",
+        "<ref name='combined'/>",
+        "<ref name='alias'/>",
+    };
+    for (const char* model : models) {
+        SCOPED_TRACE(model);
+        std::string schema = "<grammar xmlns='" RNGNS "'>"
+            "<start><element name='on'><optional><attribute name='source'/>"
+            "</optional>";
+        schema += model;
+        schema += "</element></start>"
+            "<define name='date'><data type='string'>"
+            "<param name='pattern'>[0-9]{4}-[0-9]{2}-[0-9]{2}</param>"
+            "</data></define>"
+            "<define name='alias'><ref name='combined'/></define>"
+            "<define name='combined'><ref name='date'/></define>"
+            "<define name='combined' combine='choice'>"
+            "<attribute name='unknown'/><value>--</value></define></grammar>";
+        LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+        ASSERT_NE(rng, nullptr);
+        std::string msgs;
+        for (const char* doc : {"<on>2024-09-17</on>",
+                                "<on source='iso'>2024-09-17</on>",
+                                "<on unknown='yes'>--</on>"}) {
+            EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+        }
+        for (const char* doc : {"<on unknown='yes'>2024-09-17</on>",
+                                "<on>--</on>", "<on unknown='yes'>bad</on>"}) {
+            EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+            EXPECT_NE(msgs.find("character content"), std::string::npos) << doc;
+        }
+        leptris_rng_free(rng);
+    }
+}
+
 TEST(RngMetanorma, InterleavedExtensionsCanInterruptTheBaseSequence) {
     std::string schema = "<grammar xmlns='" RNGNS "'>"
         "<start><element name='ext'><ref name='base'/></element></start>"
