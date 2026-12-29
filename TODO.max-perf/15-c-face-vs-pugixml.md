@@ -536,3 +536,39 @@ gap to pugixml is the kernel's per-byte throughput itself — and the
 accumulator chain that binds it was measured at addendum 11. Next
 text-row work, if any, is a kernel redesign (Track A scanner class),
 not call-structure rearrangement.
+
+## Track D addendum 13 — #2536 memory scorecard + cold-parse footprint cut
+
+The published scoreboard now carries per-row memory rows: `bench_matrix`
+measures each row in a fresh child process (`--mem-probe <lib> <row> <out>`,
+median of three; baseline after a tiny code-warm parse + fixture build)
+and reports the isolated-process peak-RSS delta (`memory_peak_kb`) plus
+absolute high-water / baseline in the YAML, the stdout memory table after
+a blank line (so `ab_compare.py` stays latency-only), and the HTML
+resource table. The CI Benchmark job uploads `bench-matrix/*.yaml` and
+`bench_matrix.txt`.
+
+Footprint audit (measured, not assumed): the arena reservation terms are
+untouched address space. Zeroing `text_room` / `node_overhead` (up to
+~30 MB reserved on a 13 MB document) moved peak RSS by 0 KiB on every
+fixture — RSS counts faulted pages only, so reservation-size changes
+trade address space / retain-cache eligibility, not peak RSS. A3d already
+skipped the pristine carve for newline-free documents; a census-time
+clobbered-newline recorder to skip it for newline-bearing documents was
+already measured at +7.2% (#2279 wave 11, reverted) and
+`doc->xml_buffer` byte-identity is pinned — do not re-attempt either.
+
+The shipped cut targets TOUCHED bytes: a plain attribute-bearing element
+(no prefix, no xmlns declaration) allocated a 64-byte `leptris_ns_cache`
+solely to hold its raw-attribute journal head (#1431 eager journal).
+The journal head now rides `ns_cache_off` with bit 0 tagged (both pool
+targets are 8-byte aligned, elements sit on a 4-byte grid, `head + 1`
+stays inside the raw_attr allocation); a full cache is allocated only
+where namespace state exists (xmlns, prefix, child-cache
+materialization) and migrates the tagged chain. The #1431 single-field
+stale-element accessor shape is unchanged. Measured (standalone probe,
+bench_parse_ab shapes): attr 13 MB 91248 -> 78816 KiB (-13.6%, now
+ahead of pugixml 84864), attr 5 MB 35984 -> 31120 (-13.5%); text/pretty
+unchanged (no attributes). bench_matrix rows: attr-heavy-5k 4336 -> 4016
+KiB, catalog-5000 2432 -> 2112 KiB. Interleaved A/B: attr-heavy parse
+-9.8%, catalog -13.7%, pretty -8.4%, 0 regressions beyond the 10% gate.

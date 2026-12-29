@@ -972,10 +972,13 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
 
     /* The ns-cache invalidation's inline decode (element.h's
      * leptris_element_invalidate_child_cache): 0 = no cache, the
-     * sentinel = the full form's overflow-table decode. */
+     * sentinel = the full form's overflow-table decode. #2536: a
+     * bit0-tagged offset is a raw-journal head (no ns_cache, no child
+     * cache to invalidate) — only an untagged offset is a cache. */
     int32_t nsoff = parent->ns_cache_off;
     if (nsoff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
         return leptris_element_append_child_fresh_full(doc, parent, child);
+    const int parent_has_nsc = (nsoff != 0) && ((nsoff & 1) == 0);
 
     /* The three edge encodes, range-checked with no call. The bounds are
      * leptris_compact_int32_encode_inline's own (INT32_MIN is the
@@ -998,7 +1001,7 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
     parent->base.aux++;
     s->parent = parent;
     s->child = (LeptrisNode*)child;
-    if (nsoff != 0) {
+    if (parent_has_nsc) {
         struct leptris_ns_cache* nsc =
             (struct leptris_ns_cache*)((char*)parent + nsoff);
         nsc->child_gen++;
