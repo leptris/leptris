@@ -619,29 +619,63 @@ TEST(C14nLongNames, LongAttributeCommentAndPI) {
     leptris_document_free(doc);
 }
 
-/* ---- #2498: REC-xml-c14n11 §2.3 — an explicit xmlns="" is not a
- * namespace node unless it undeclares a NON-EMPTY inherited default
- * namespace. */
+/* ---- #2507: the inclusive C14N 1.1 canonical form renders an
+ * explicit xmlns="" verbatim (canon 0.3.146:
+ *   Canon::Xml::C14n.canonicalize('<root><e xmlns=""/></root>')
+ *   => "<root><e xmlns=\"\"></e></root>"
+ * moxml/canon#412 confined the empty-default rule to the exclusive
+ * lane). The exclusive serializer omits a superfluous empty default
+ * (the XPath data model has no namespace node for an empty default,
+ * XPath 1.0 §5.4) and renders xmlns="" only to undeclare a non-empty
+ * binding an output ancestor rendered. */
 
-TEST(C14n2498, ExplicitEmptyDefaultOmitted) {
+TEST(C14n2507, ExplicitEmptyDefaultKeptInclusiveOmittedExclusive) {
     const char xml[] = "<r xmlns=\"\"><a/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    const char inclusive_expected[] = "<r xmlns=\"\"><a></a></r>";
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, inclusive_expected);
+    leptris_free_string(out);
+    char* plain = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_0, 0);
+    ASSERT_NE(plain, nullptr);
+    EXPECT_STREQ(plain, inclusive_expected);
+    leptris_free_string(plain);
+    char* excl = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(excl, nullptr);
+    EXPECT_STREQ(excl, "<r><a></a></r>");
+    leptris_free_string(excl);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2507, CanonInclusiveExample) {
+    /* The exact canon 0.3.146 example quoted in #2507. */
+    const char xml[] = "<root><e xmlns=\"\"/></root>";
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
     ASSERT_NE(doc, nullptr);
     char* out = leptris_c14n_canonicalize_ex(
         doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
     ASSERT_NE(out, nullptr);
-    EXPECT_STREQ(out, "<r><a></a></r>");
+    EXPECT_STREQ(out, "<root><e xmlns=\"\"></e></root>");
     leptris_free_string(out);
-    char* plain = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_0, 0);
-    ASSERT_NE(plain, nullptr);
-    EXPECT_STREQ(plain, "<r><a></a></r>");
-    leptris_free_string(plain);
+    char* excl = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(excl, nullptr);
+    EXPECT_STREQ(excl, "<root><e></e></root>");
+    leptris_free_string(excl);
     leptris_document_free(doc);
 }
 
-TEST(C14n2498, W3c33E6Example) {
-    /* W3C C14N 1.1 §3.3 Start and End Tags example (e6..e9). */
+TEST(C14n2507, W3c33E6Example) {
+    /* W3C C14N 1.1 §3.3 Start and End Tags example (e6..e9): e6's
+     * explicit xmlns="" is in-scope-empty yet the canonical form
+     * keeps it; e8's undeclares the ietf default and is kept; e9's is
+     * a redundant redeclaration and stays omitted. */
     const char xml[] =
         "<doc>"
         "<e6 xmlns=\"\" xmlns:a=\"http://www.w3.org\">"
@@ -657,7 +691,7 @@ TEST(C14n2498, W3c33E6Example) {
     ASSERT_NE(out, nullptr);
     EXPECT_STREQ(out,
         "<doc>"
-        "<e6 xmlns:a=\"http://www.w3.org\">"
+        "<e6 xmlns=\"\" xmlns:a=\"http://www.w3.org\">"
         "<e7 xmlns=\"http://www.ietf.org\">"
         "<e8 xmlns=\"\">"
         "<e9 xmlns:a=\"http://www.ietf.org\"></e9>"
@@ -667,7 +701,7 @@ TEST(C14n2498, W3c33E6Example) {
     leptris_document_free(doc);
 }
 
-TEST(C14n2498, NestedUndeclarationKept) {
+TEST(C14n2507, NestedUndeclarationKept) {
     const char xml[] =
         "<root xmlns=\"http://example.com\"><child xmlns=\"\"/></root>";
     LeptrisStatus st = LEPTRIS_OK;
@@ -685,11 +719,19 @@ TEST(C14n2498, NestedUndeclarationKept) {
     ASSERT_NE(plain, nullptr);
     EXPECT_STREQ(plain, expected);
     leptris_free_string(plain);
+    /* Exclusive: the undeclaration still renders (it drops a non-empty
+     * binding an output ancestor rendered). */
+    char* excl = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(excl, nullptr);
+    EXPECT_STREQ(excl, expected);
+    leptris_free_string(excl);
     leptris_document_free(doc);
 
     /* An explicit xmlns="" whose in-scope default is ALREADY empty
-     * (undeclared by the parent) is omitted; the parent's
-     * undeclaration itself still renders. */
+     * (undeclared by the parent) is a redundant redeclaration and
+     * stays omitted in the inclusive lane; the parent's undeclaration
+     * itself still renders. */
     const char xml2[] =
         "<a xmlns=\"urn:a\"><b xmlns=\"\"><c xmlns=\"\"/></b></a>";
     LeptrisDocument doc2 = leptris_parse_string(xml2, std::strlen(xml2), &st);
@@ -701,4 +743,43 @@ TEST(C14n2498, NestedUndeclarationKept) {
         "<a xmlns=\"urn:a\"><b xmlns=\"\"><c></c></b></a>") << out2;
     leptris_free_string(out2);
     leptris_document_free(doc2);
+}
+
+TEST(C14n2507, ExclusiveDefaultNamespaceRendering) {
+    /* The canon 0.3.146 exclusive lane's namespace law (exc-c14n
+     * §3.3/§3.4) on the examples from its spec. */
+    struct Case {
+        const char* xml;
+        const char* expected;
+    };
+    const Case cases[] = {
+        /* An unprefixed element visibly utilizes the default ns. */
+        {"<r xmlns=\"urn:d\"><c/></r>",
+         "<r xmlns=\"urn:d\"><c></c></r>"},
+        /* A prefixed element does not visibly utilize it. */
+        {"<a:r xmlns:a=\"urn:a\" xmlns=\"urn:d\"><a:c/></a:r>",
+         "<a:r xmlns:a=\"urn:a\"><a:c></a:c></a:r>"},
+        /* Undeclaring a non-empty rendered default renders xmlns="";
+         * re-declaring below renders the new binding. */
+        {"<r xmlns=\"urn:d\"><c xmlns=\"\"><d xmlns=\"urn:d\"/></c></r>",
+         "<r xmlns=\"urn:d\"><c xmlns=\"\"><d xmlns=\"urn:d\"></d>"
+         "</c></r>"},
+        /* A superfluous empty default (in-scope already empty) is
+         * omitted. */
+        {"<r xmlns=\"urn:d\"><c xmlns=\"\"><d/></c></r>",
+         "<r xmlns=\"urn:d\"><c xmlns=\"\"><d></d></c></r>"},
+        {"<root><e xmlns=\"\"/></root>", "<root><e></e></root>"},
+    };
+    for (const Case& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        ASSERT_NE(doc, nullptr) << c.xml;
+        char* excl = leptris_c14n_canonicalize_ex(
+            doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+        ASSERT_NE(excl, nullptr) << c.xml;
+        EXPECT_STREQ(excl, c.expected) << c.xml;
+        leptris_free_string(excl);
+        leptris_document_free(doc);
+    }
 }

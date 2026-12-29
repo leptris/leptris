@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Fixed
+
+- **C14N: the inclusive C14N 1.1 canonical form keeps an explicit
+  `xmlns=""` again (leptris/leptris#2507).** #2504's empty-default
+  omission diverged from canon's inclusive canonical form
+  (`<root><e xmlns=""/></root>` -> `<root><e xmlns=""></e></root>`) and
+  broke canon-rs's golden fixtures and the W3C C14N 1.1 section 3.3
+  example. The inclusive serializer renders the declaration verbatim
+  again. The empty-default rule now lives only in the exclusive
+  serializer (exc-c14n sections 3.3/3.4), which renders the default
+  namespace binding for unprefixed elements and emits `xmlns=""` only
+  to undeclare a non-empty rendered default.
+- **DTD: numeric character references decode in documents with a
+  DOCTYPE (leptris/leptris#2514).** Text, attribute values and
+  namespace-URI declarations of a DTD-bearing document went through
+  the DTD-aware entity expansion, which left `&#38;`-style references
+  byte-exact (no downstream decoder ran): `xmlns="foo:x&#38;x"` parsed
+  as `foo:x&#38;x` instead of `foo:x&x` (libxml2/Nokogiri agree). The
+  expansion now decodes numeric references in the same pass.
+
 ## [1.10.21] - 2026-12-28
 
 Parity and crash fixes found by canon's C14N/SAX streaming-digest work:

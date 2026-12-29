@@ -364,16 +364,10 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 if (in_scope && ns->uri && in_scope->uri &&
                     strcmp(in_scope->uri, ns->uri) == 0)
                     continue;
-                /* #2498: REC-xml-c14n11 section 2.3 — the XPath data
-                 * model has no namespace node for an empty default
-                 * namespace. An explicit xmlns="" renders ONLY to
-                 * undeclare a non-empty inherited default; when the
-                 * in-scope default is already empty or absent the
-                 * declaration is superfluous and omitted. */
-                if ((!ns->prefix || !ns->prefix[0]) && ns->uri && ns->uri[0] == '\0') {
-                    if (!in_scope || !in_scope->uri || in_scope->uri[0] == '\0')
-                        continue;
-                }
+                /* #2507: the inclusive C14N 1.1 canonical form renders
+                 * an explicit xmlns="" verbatim. The empty-default
+                 * omission rule (#2498/#2504) belongs to the exclusive
+                 * serializer only (see c14n_serialize_element_excl). */
                 /* Serialize namespace as xmlns:prefix="uri" or xmlns="uri" for default */
                 if (ns->prefix) {
                     if (c14n_appendf(buffer, size, capacity,
@@ -784,6 +778,13 @@ static void c14n_strip_comments(char* buf, size_t* size) {
 typedef struct {
     const char* prefixes[C14N_EXCL_STACK_SIZE];
     int count;
+    /* #2507: rendered default-namespace bindings, one per rendered
+     * unprefixed element (the exclusive default-namespace law: only
+     * an unprefixed element visibly utilizes the default namespace).
+     * The top entry is the binding an output ancestor rendered; the
+     * base state is the empty binding. */
+    const char* default_uris[C14N_EXCL_STACK_SIZE];
+    int default_count;
 } C14nPrefixStack;
 
 static int prefix_stack_find(const C14nPrefixStack* s, const char* p) {
@@ -818,6 +819,7 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
 
     const char* name = leptris_element_get_name(elem);
     const char* elem_prefix = leptris_element_get_prefix(elem);
+    int pushed_default = 0;
 
     /* Pass 1: collect visibly-used prefixes at this element. */
     int need_elem_prefix = mark_visible_prefix(emitted, elem_prefix);
@@ -874,6 +876,32 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
         if (c14n_appendf(buffer, size, capacity, "<%s",
                          name ? name : "element") != 0)
             goto cleanup;
+    }
+
+    /* #2507: the exclusive default-namespace law (exc-c14n §3.3/§3.4).
+     * An unprefixed element visibly utilizes the default namespace; a
+     * prefixed one does not. An explicit xmlns="" is the XML
+     * Namespaces undeclaration — the XPath data model has no namespace
+     * node for an empty default (XPath 1.0 §5.4) — so the empty
+     * default is omitted whenever the in-scope default is already
+     * empty, and renders ONLY as `xmlns=""` to undeclare a non-empty
+     * binding an output ancestor rendered. The inclusive serializer
+     * keeps its C14N 1.1 canonical form unchanged (an explicit xmlns=""
+     * is rendered verbatim); this rule lives in the exclusive lane. */
+    if (!elem_prefix || !elem_prefix[0]) {
+        const char* cur = leptris_element_get_namespace_uri(elem);
+        if (!cur) cur = "";
+        const char* rendered = emitted->default_count > 0
+            ? emitted->default_uris[emitted->default_count - 1] : "";
+        if (strcmp(cur, rendered) != 0) {
+            if (c14n_appendf(buffer, size, capacity,
+                             " xmlns=\"%s\"", cur) != 0)
+                goto cleanup;
+        }
+        if (emitted->default_count < C14N_EXCL_STACK_SIZE) {
+            emitted->default_uris[emitted->default_count++] = cur;
+            pushed_default = 1;
+        }
     }
 
     /* Emit xmlns:prefix declarations for the newly-visible prefixes,
@@ -1000,6 +1028,7 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
                 goto cleanup;
         }
         emitted->count -= pushed_count;
+        if (pushed_default) { emitted->default_count--; pushed_default = 0; }
         return;
     }
 
@@ -1065,8 +1094,10 @@ static void c14n_serialize_element_excl(LeptrisElement elem,
     }
 
     emitted->count -= pushed_count;
+    if (pushed_default) { emitted->default_count--; pushed_default = 0; }
 
 cleanup:
+    if (pushed_default) emitted->default_count--;
     return;
 }
 
