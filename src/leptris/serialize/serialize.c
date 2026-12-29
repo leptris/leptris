@@ -1657,7 +1657,9 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
         const char* epfx = NULL;
         size_t epl = 0;
         struct leptris_namespace* ns_decls = NULL;
-        if (e->ns_cache_off != 0) {
+        {
+            /* #2536: elem_get_ns_cache decodes the one offset field
+             * and reports NULL for a raw-journal-only element. */
             struct leptris_ns_cache* nc = elem_get_ns_cache(e);
             if (nc) {
                 epfx = nc->prefix;

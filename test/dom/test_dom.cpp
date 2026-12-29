@@ -2673,6 +2673,56 @@ TEST(DomBasics, RawAttributesBackfillWhenXmlnsArrivesLate) {
     leptris_document_free(doc);
 }
 
+/* #2536: a plain attribute-bearing element carries its raw-attribute
+ * journal head in the bit0-tagged ns_cache_off — no 64-byte ns_cache
+ * is allocated for it. Every path that later needs a real ns_cache
+ * must migrate the chain: indexed child access materializes the
+ * child-iteration cache, a namespace definition allocates one, and a
+ * prefixed element name attaches its prefix after the attrs parse.
+ * Each must leave the raw view byte-identical. */
+TEST(DomBasics, RawAttributesSurviveNamespaceUpgradePaths) {
+    const char xml[] = "<r><e a='1' b='2'><c/><d/><f/></e></r>";
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), nullptr);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement r = leptris_document_root(doc);
+    LeptrisElement e = leptris_element_first_child_any(r);
+    ASSERT_NE(e, nullptr);
+    const char* q[4]; const char* v[4];
+    ASSERT_EQ(leptris_element_attributes_raw(e, q, v, 4), 2u);
+    EXPECT_STREQ(q[0], "a"); EXPECT_STREQ(v[0], "1");
+    EXPECT_STREQ(q[1], "b"); EXPECT_STREQ(v[1], "2");
+
+    /* Indexed child access on a journal-only element materializes the
+     * child-iteration cache; the journal must migrate into it. */
+    LeptrisElement d = leptris_element_child(e, 1);
+    ASSERT_NE(d, nullptr);
+    ASSERT_EQ(leptris_element_attributes_raw(e, q, v, 4), 2u);
+    EXPECT_STREQ(q[0], "a"); EXPECT_STREQ(v[0], "1");
+    EXPECT_STREQ(q[1], "b"); EXPECT_STREQ(v[1], "2");
+
+    /* Adding an xmlns definition allocates a full ns_cache. */
+    ASSERT_EQ(leptris_element_add_namespace_definition(e, "p", "urn:p"),
+              LEPTRIS_OK);
+    ASSERT_EQ(leptris_element_attributes_raw(e, q, v, 4), 2u);
+    EXPECT_STREQ(q[0], "a"); EXPECT_STREQ(v[0], "1");
+    EXPECT_STREQ(q[1], "b"); EXPECT_STREQ(v[1], "2");
+    leptris_document_free(doc);
+
+    /* Prefixed element with attributes: the prefix attaches AFTER the
+     * attribute parse and upgrades the tagged journal. */
+    const char pxml[] = "<r><p:e a='1' x='y'/></r>";
+    doc = leptris_parse_string(pxml, std::strlen(pxml), nullptr);
+    ASSERT_NE(doc, nullptr);
+    r = leptris_document_root(doc);
+    e = leptris_element_first_child_any(r);
+    ASSERT_NE(e, nullptr);
+    ASSERT_EQ(leptris_element_attributes_raw(e, q, v, 4), 2u);
+    EXPECT_STREQ(q[0], "a"); EXPECT_STREQ(v[0], "1");
+    EXPECT_STREQ(q[1], "x"); EXPECT_STREQ(v[1], "y");
+    EXPECT_STREQ(leptris_element_prefix(e), "p");
+    leptris_document_free(doc);
+}
+
 /* Lane-18 round 18 (leptris#1436 Door A): the SKIP_ parse flags let
  * performance-critical callers drop diagnostics features pugixml
  * does not carry. Defaults keep every feature ON — zero-initialized

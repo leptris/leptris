@@ -53,6 +53,99 @@ that drives it (`BENCH_HOT`, in `matrix/bench_matrix.cpp`).
   address bits from 14 up, so page-level pins move the row from run to
   run (measured: 370 µs in some rounds, ~390 µs in others).
 
+== The Memory Scorecard (#2536)
+
+`bench_matrix` publishes a memory row per benchmark shape next to the
+latency rows. The metric is the *isolated-process peak-RSS delta* (KiB):
+the growth of the process resident-set high-water over the baseline
+taken immediately before the row's first call.
+
+* RSS high-water (`ru_maxrss` / `PeakWorkingSetSize`, via
+  `common/bench_time.h`) is monotonic and process-wide, so an in-process
+  sample after other rows reports their high-water (the old
+  `memory_peak_kb` read 0 on most rows). Each row is therefore measured
+  in its own fresh child process (`bench_matrix --mem-probe <lib> <row>
+  <out>`), three times, median reported.
+* The child faults the library's code pages with a tiny parse and builds
+  the fixtures before the baseline, so the delta is the row's working set
+  (document arena, output buffer, result set), not binary paging or
+  fixture memory. Probe children are spawned before the timing phases,
+  from a still-small parent: macOS carries the parent's RSS high-water
+  across `exec`, and probing after the latency rows seeded every
+  baseline with the harness's own footprint.
+* The YAML carries `memory_peak_kb` (delta, the scorecard number),
+  `memory_rss_peak_kb` (absolute high-water), `memory_baseline_kb`, and
+  `memory_measured`. `--no-mem-probe` skips the children; the latency
+  summary table stays blank-line separated from the memory table so
+  `scripts/ab_compare.py` keeps gating latency only.
+* The CI `Benchmark` workflow runs `bench_matrix` on every leg and
+  uploads `bench-matrix/*.yaml` plus `bench_matrix.txt` in the
+  `benchmark-results-<os>` artifact; refresh the tables below from those
+  artifacts rather than from a single dev machine.
+
+Local Apple M1 Max measurement (2026-12-30, Release, no LTO; median of
+three isolated children; local pugixml is 1.16 while CI pins 1.14 —
+competitor rows also carry allocator/pool variance of ±30% on the
+parse shapes). KiB; lower is better; `—` = not supported:
+
+[cols="3,1,1,1",options="header"]
+|===
+| benchmark | leptris | pugixml | libxml2
+| dom_parse_text-heavy-2MB      | 2096  | 2096  | 4384
+| dom_parse_attr-heavy-5k       | 4016  | 2912  | 17680
+| dom_parse_pretty-ws-1MB       | 13840 | 25184 | 43408
+| dom_parse_catalog-5000        | 2112  | 3536  | 10064
+| sax_parse_text-heavy-2MB      | 80    | —     | 4368
+| sax_parse_attr-heavy-5k       | 96    | —     | 2080
+| sax_parse_pretty-ws-1MB       | 96    | —     | 2544
+| sax_parse_catalog-5000        | 144   | —     | 576
+| serialize_attr                | 624   | 1632  | 624
+| serialize_text                | 2112  | 4176  | 2128
+| serialize_escape              | 848   | 1168  | 336
+| serialize_ns                  | 1120  | 2112  | 1152
+| serialize_pretty              | 416   | 912   | 432
+| mutation_append_10k           | 576   | 784   | 1440
+| mutation_append_10k_twocall   | 592   | —     | —
+| mutation_set_attr_2k          | 288   | 208   | 544
+| xpath_q0                      | 528   | 320   | 448
+| xpath_q1                      | 656   | 320   | 64
+| xpath_q2                      | 528   | 352   | 448
+|===
+
+=== Large-document footprint audit and cut
+
+The parse arena's reservation terms are *untouched* address space:
+zeroing `text_room`/`node_overhead` (up to ~30 MB on a 13 MB document)
+moved peak RSS by 0 KiB, because RSS counts only faulted pages. The
+A3d pristine skip for newline-free documents already shipped; a
+census-time clobbered-newline recorder that would drop the pristine
+copy for newline-bearing documents was measured at +7.2% parse cost
+(#2279 wave 11, reverted) and `doc->xml_buffer` byte-identity is pinned.
+
+The shipped cut targets *touched* bytes: a plain attribute-bearing
+element (no prefix, no xmlns declaration) used to allocate a 64-byte
+`leptris_ns_cache` solely to hold the raw-attribute journal head. The
+head now rides the bit0-tagged `ns_cache_off` offset (see `element.h`);
+a full cache is allocated only where namespace state exists, migrating
+the tagged chain when it arrives. Attribute-heavy shapes lose one
+64-byte cache per attr-bearing element; text/pretty shapes (no
+attributes) are unchanged.
+
+Standalone peak-RSS probe on the `bench_parse_ab` shapes (fresh process,
+3 parse+free iterations; KiB):
+
+[cols="3,1,1,1,1",options="header"]
+|===
+| shape | input | before | after | delta
+| attr 13 MB | 13.3 MB | 91248 | 78816 | -12432 (-13.6%)
+| attr 5 MB  | 5.1 MB  | 35984 | 31120 | -4864 (-13.5%)
+| text 13 MB | 13.3 MB | 31328 | 31328 | 0 (no attributes)
+| text 5 MB  | 5.1 MB  | 12272 | 12336 | noise (no attributes)
+|===
+
+(The `bench_matrix` rows mirror it: `dom_parse_attr-heavy-5k`
+4336 -> 4016 KiB, `dom_parse_catalog-5000` 2432 -> 2112 KiB.)
+
 == Building Benchmarks
 
 [source,bash]

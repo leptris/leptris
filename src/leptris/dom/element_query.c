@@ -712,14 +712,12 @@ LEPTRIS_API LeptrisElement leptris_element_child(LeptrisElement elem, size_t ind
          * walk. */
         LeptrisMemoryPool* pool = leptris_element_get_pool(elem);
         if (pool) {
-            struct leptris_ns_cache* nc = (struct leptris_ns_cache*)
-                leptris_pool_alloc(pool, sizeof(*nc));
-            if (nc) {
-                memset(nc, 0, sizeof(*nc));
-                elem_set_ns_cache_doc((struct leptris_element*)elem, nc,
-                                      leptris_element_get_document(elem));
-                cc = nc;
-            }
+            /* #2536: ensure migrates a tagged raw-journal chain into
+             * the materialized cache, so the element's raw-attribute
+             * view survives the child-cache upgrade. */
+            cc = leptris_elem_cache_ensure_doc(
+                (struct leptris_element*)elem, pool,
+                leptris_element_get_document(elem));
         }
     }
     LeptrisNode* cur;
@@ -1981,21 +1979,24 @@ LEPTRIS_API size_t leptris_element_attributes_raw(
      * (round 17a) dereferenced freed documents after the binding's
      * GC released them — six CI platforms segfaulted. The journal
      * is eager; this function stays single-field on journal-less
-     * elements by contract. */
-    struct leptris_ns_cache* nsc = elem_get_ns_cache(elem);
-    if (!nsc || !nsc->raw_attrs) return 0;
+     * elements by contract. #2536: the same field carries a
+     * journal-only head (bit0-tagged) for plain elements with no
+     * ns_cache; elem_get_raw_journal decodes it from that one field. */
+    struct leptris_raw_attr* raw_head =
+        elem_get_raw_journal((struct leptris_element*)elem);
+    if (!raw_head) return 0;
 
     /* Journaled element (#635 interleave / dirty source bytes). */
     if (!out_qnames && !out_values) {
         size_t n = 0;
-        for (struct leptris_raw_attr* r = nsc->raw_attrs; r;
+        for (struct leptris_raw_attr* r = raw_head; r;
              r = r->next)
             n++;
         return n;
     }
 
     size_t written = 0;
-    for (struct leptris_raw_attr* r = nsc->raw_attrs; r;
+    for (struct leptris_raw_attr* r = raw_head; r;
          r = r->next) {
         if (written >= max_count) break;
         if (out_qnames) out_qnames[written] = r->qname;

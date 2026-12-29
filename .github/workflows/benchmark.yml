@@ -160,6 +160,29 @@ jobs:
             run_bin "$bin"
           done
 
+          # Full feature matrix incl. the memory scorecard (#2536):
+          # bench_matrix writes one YAML per library (latency, CPU, peak
+          # RSS) and prints the latency + memory tables. Both the YAMLs
+          # and the text summary ride the benchmark-results artifact.
+          mkdir -p results/bench-matrix
+          if [ -x ../build/benchmarks/bench_matrix ]; then
+            echo "::group::Running bench_matrix"
+            ( cd ../build/benchmarks && \
+              ./bench_matrix --iterations 20 \
+                ../../benchmarks/results/bench-matrix \
+                > ../../benchmarks/results/bench_matrix.txt 2>&1 ) || \
+              echo "(bench_matrix failed — see results/bench_matrix.txt)"
+            echo "::endgroup::"
+            {
+              echo "## bench_matrix (latency + memory scorecard)"
+              echo
+              echo '```'
+              cat results/bench_matrix.txt
+              echo '```'
+              echo
+            } >> results/summary.md
+          fi
+
       - name: Upload benchmark results
         if: always()
         uses: actions/upload-artifact@v4

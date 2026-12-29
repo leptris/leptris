@@ -640,12 +640,40 @@ struct leptris_document* leptris_element_get_document(LeptrisElement elem);
  * fallback for >2GB spans) — the attrs' round-19 pattern. The -doc
  * forms carry the owning document for the >2GB spill (the #1320
  * doc-tagged encode — mutation carves run outside parse context);
- * NULL falls back to the TLS-tagged inline encode. */
+ * NULL falls back to the TLS-tagged inline encode.
+ *
+ * #2536: `ns_cache_off` carries one of three states:
+ *   0                        no namespace side state and no raw journal
+ *   untagged 8-aligned ptr   struct leptris_ns_cache* (full cache)
+ *   bit0-tagged ptr          struct leptris_raw_attr* raw-journal head
+ * A parse of a plain attribute-bearing element (no prefix, no xmlns
+ * declaration) used to allocate a 64-byte ns_cache solely to hold the
+ * raw-attribute journal pointer (#1431 eager-journal contract). The
+ * journal head is now stored directly in ns_cache_off with bit 0 set:
+ * every pool target is 8-byte aligned and elements sit on a 4-byte
+ * grid (36-byte stride), so the tag bit is free in both the inline
+ * delta and the overflow-table pointer; `head + 1` is inside the
+ * raw_attr allocation, so no invalid pointer is formed. The accessors
+ * below decode that single field and report NULL for a tagged journal
+ * (a journal-only element has no prefix, URI, declarations or child
+ * cache); elem_get_raw_journal reads the head from either state.
+ * Paths that need a full cache (namespace mutation, child-cache
+ * materialization, xmlns arriving after plain attributes) go through
+ * leptris_elem_cache_ensure_doc, which migrates the tagged chain into
+ * the fresh cache. The #1431 stale-element contract is byte-identical:
+ * one field is read, stale-zero ns_cache_off returns NULL early. */
+#define LEPTRIS_RAW_JOURNAL_TAG ((uintptr_t)1u)
+
+static inline void* elem_ns_cache_off_target(struct leptris_element* e) {
+    return leptris_compact_int32_decode_inline(
+        e, e->ns_cache_off, &e->ns_cache_off);
+}
 static inline struct leptris_ns_cache* elem_get_ns_cache_doc(
     struct leptris_element* e, struct leptris_document* doc) {
     (void)doc;
-    return (struct leptris_ns_cache*)leptris_compact_int32_decode_inline(
-        e, e->ns_cache_off, &e->ns_cache_off);
+    void* t = elem_ns_cache_off_target(e);
+    if (!t || ((uintptr_t)t & LEPTRIS_RAW_JOURNAL_TAG)) return NULL;
+    return (struct leptris_ns_cache*)t;
 }
 static inline void elem_set_ns_cache_doc(struct leptris_element* e,
                                          struct leptris_ns_cache* ns,
@@ -660,8 +688,61 @@ static inline void elem_set_ns_cache_doc(struct leptris_element* e,
 }
 static inline struct leptris_ns_cache* elem_get_ns_cache(
     struct leptris_element* e) {
-    return (struct leptris_ns_cache*)leptris_compact_int32_decode_inline(
-        e, e->ns_cache_off, &e->ns_cache_off);
+    return elem_get_ns_cache_doc(e, NULL);
+}
+
+/* Raw-attribute journal (#635): the head entry for this element, from a
+ * full ns_cache (cache->raw_attrs) or a tagged journal-only element. */
+static inline struct leptris_raw_attr* elem_get_raw_journal(
+    struct leptris_element* e) {
+    void* t = elem_ns_cache_off_target(e);
+    if (!t) return NULL;
+    if ((uintptr_t)t & LEPTRIS_RAW_JOURNAL_TAG)
+        return (struct leptris_raw_attr*)((char*)t - 1);
+    return ((struct leptris_ns_cache*)t)->raw_attrs;
+}
+/* Store a journal head for an element that has no full ns_cache yet
+ * (parse lanes, plain elements). If a cache is later needed,
+ * leptris_elem_cache_ensure_doc migrates the chain into it. */
+static inline void elem_set_raw_journal_doc(struct leptris_element* e,
+                                            struct leptris_raw_attr* head,
+                                            struct leptris_document* doc) {
+    void* tagged = (void*)((uintptr_t)head | LEPTRIS_RAW_JOURNAL_TAG);
+    if (!doc) {
+        e->ns_cache_off = leptris_compact_int32_encode_inline(
+            e, tagged, &e->ns_cache_off);
+        return;
+    }
+    e->ns_cache_off = leptris_compact_int32_encode_doc_inline(
+        e, tagged, &e->ns_cache_off, doc);
+}
+
+/* Ensure a full ns_cache exists (allocating if needed) and return it.
+ * A tagged raw-journal chain is migrated into the fresh cache's
+ * raw_attrs first, so namespace mutation / child-cache materialization
+ * on a plain parsed element keeps its raw-attribute view. */
+static inline struct leptris_ns_cache* leptris_elem_cache_ensure_doc(
+    LeptrisElement e, LeptrisMemoryPool* pool,
+    struct leptris_document* doc) {
+    if (!e) return NULL;
+    void* t = elem_ns_cache_off_target(e);
+    if (t && !((uintptr_t)t & LEPTRIS_RAW_JOURNAL_TAG))
+        return (struct leptris_ns_cache*)t;
+    if (!pool) return NULL;
+    struct leptris_ns_cache* nc = (struct leptris_ns_cache*)
+        leptris_pool_alloc(pool, sizeof(struct leptris_ns_cache));
+    if (!nc) return NULL;
+    memset(nc, 0, sizeof(*nc));
+    if (t)   /* tagged journal head: migrate the chain into the cache */
+        nc->raw_attrs = (struct leptris_raw_attr*)((char*)t - 1);
+    elem_set_ns_cache_doc(e, nc, doc);
+    return nc;
+}
+static inline struct leptris_ns_cache* leptris_elem_cache_ensure(
+    LeptrisElement e, LeptrisMemoryPool* pool) {
+    if (!e) return NULL;
+    return leptris_elem_cache_ensure_doc(
+        e, pool, leptris_element_get_document(e));
 }
 
 /* child_count rides base.aux (#2279): the uint16 slot that was
@@ -794,15 +875,9 @@ static inline void leptris_elem_set_prefix_doc(LeptrisElement e,
                                                LeptrisMemoryPool* pool,
                                                struct leptris_document* doc) {
     if (!e) return;
-    struct leptris_ns_cache* nc = elem_get_ns_cache_doc(e, doc);
-    if (!nc) {
-        if (!pool) return;
-        nc = (struct leptris_ns_cache*)
-            leptris_pool_alloc(pool, sizeof(struct leptris_ns_cache));
-        if (!nc) return;
-        memset(nc, 0, sizeof(*nc));
-        elem_set_ns_cache_doc(e, nc, doc);
-    }
+    struct leptris_ns_cache* nc =
+        leptris_elem_cache_ensure_doc(e, pool, doc);
+    if (!nc) return;
     nc->prefix = prefix;
 }
 static inline void leptris_elem_set_prefix(LeptrisElement e, char* prefix,
@@ -817,15 +892,9 @@ static inline void leptris_elem_set_ns_uri_doc(LeptrisElement e, char* uri,
                                                LeptrisMemoryPool* pool,
                                                struct leptris_document* doc) {
     if (!e) return;
-    struct leptris_ns_cache* nc = elem_get_ns_cache_doc(e, doc);
-    if (!nc) {
-        if (!pool) return;
-        nc = (struct leptris_ns_cache*)
-            leptris_pool_alloc(pool, sizeof(struct leptris_ns_cache));
-        if (!nc) return;
-        memset(nc, 0, sizeof(*nc));
-        elem_set_ns_cache_doc(e, nc, doc);
-    }
+    struct leptris_ns_cache* nc =
+        leptris_elem_cache_ensure_doc(e, pool, doc);
+    if (!nc) return;
     nc->namespace_uri = uri;
 }
 static inline void leptris_elem_set_ns_uri(LeptrisElement e, char* uri,
@@ -921,29 +990,6 @@ static inline struct leptris_namespace* leptris_elem_namespaces(const LeptrisEle
     if (!e) return NULL;
     struct leptris_ns_cache* nc = elem_get_ns_cache(e);
     return nc ? nc->declarations : NULL;
-}
-
-/* Ensure ns_cache exists (allocating if needed) and return it.
- * Used by mutation paths that append xmlns:* declarations. */
-static inline struct leptris_ns_cache* leptris_elem_cache_ensure_doc(
-    LeptrisElement e, LeptrisMemoryPool* pool,
-    struct leptris_document* doc) {
-    if (!e) return NULL;
-    struct leptris_ns_cache* nc = elem_get_ns_cache_doc(e, doc);
-    if (nc) return nc;
-    if (!pool) return NULL;
-    nc = (struct leptris_ns_cache*)
-        leptris_pool_alloc(pool, sizeof(struct leptris_ns_cache));
-    if (!nc) return NULL;
-    memset(nc, 0, sizeof(*nc));
-    elem_set_ns_cache_doc(e, nc, doc);
-    return nc;
-}
-static inline struct leptris_ns_cache* leptris_elem_cache_ensure(
-    LeptrisElement e, LeptrisMemoryPool* pool) {
-    if (!e) return NULL;
-    return leptris_elem_cache_ensure_doc(
-        e, pool, leptris_element_get_document(e));
 }
 
 static inline struct leptris_namespace** leptris_elem_namespaces_ptr_doc(

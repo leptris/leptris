@@ -85,6 +85,49 @@ refreshed, leptris.github.io#231), attr-heavy 0.99x and M1 traversal
 0.70x); leptris-py#424 fixed (#426/#427); leptris-ruby#722 closed
 (adapter layer; Ox traversal spot-check ahead).
 
+### Memory scorecard (#2536)
+
+`bench_matrix` publishes a memory row per shape next to the latency
+rows. The metric is the **isolated-process peak-RSS delta** (KiB): the
+growth of the process RSS high-water over the baseline taken just before
+the row's first call, measured in a fresh child process per row (three
+runs, median). The Benchmark workflow runs it on every leg and uploads
+`benchmarks/results/bench-matrix/*.yaml` plus `bench_matrix.txt` in the
+`benchmark-results-<os>` artifact — **refresh this table from those
+artifacts**. Local Apple M1 Max measurement (2026-12-30, Release, no
+LTO; local pugixml 1.16 vs CI-pinned 1.14; competitor parse rows carry
+±30% allocator/pool variance). KiB; lower is better:
+
+| Row | leptris | pugixml | libxml2 |
+|---|---|---|---|
+| DOM parse text-heavy-2MB | **2096** | 2096 | 4384 |
+| DOM parse attr-heavy-5k | **4016** | 2912 | 17680 |
+| DOM parse pretty-ws-1MB | **13840** | 25184 | 43408 |
+| DOM parse catalog-5000 | **2112** | 3536 | 10064 |
+| SAX parse (4 shapes) | **80–144** | — | 576–4368 |
+| serialize attr / text / escape / ns / pretty | **624 / 2112 / 848 / 1120 / 416** | 1632 / 4176 / 1168 / 2112 / 912 | 624 / 2128 / 336 / 1152 / 432 |
+| mutation append-10k / set-attr-2k | **576 / 288** | 784 / 208 | 1440 / 544 |
+| XPath q0 / q1 / q2 | **528 / 656 / 528** | 320 / 320 / 352 | 448 / 64 / 448 |
+
+Cold-parse footprint audit and cut (#2536): the arena reservation terms
+(`text_room` / `node_overhead`, up to ~30 MB on a 13 MB document) are
+untouched address space — zeroing them moved peak RSS by 0 KiB, since
+RSS counts only faulted pages. A3d (pristine skip for newline-free
+docs) already shipped; a census-time clobbered-newline recorder to drop
+the pristine copy for newline docs measured +7.2% (#2279 wave 11,
+reverted) and `doc->xml_buffer` byte-identity is pinned. The shipped
+cut removes the 64-byte `ns_cache` that a plain attribute-bearing
+element allocated solely for its raw-attribute journal head (the head
+now rides the bit0-tagged `ns_cache_off`; a full cache is allocated
+only where namespace state exists and migrates the chain). On the
+`bench_parse_ab` shapes: attr 13 MB **91248 → 78816 KiB (−13.6%, now
+ahead of pugixml 84864)**, attr 5 MB **35984 → 31120 KiB (−13.5%)**;
+text/pretty shapes unchanged (no attributes). `bench_matrix` mirrors
+it: `dom_parse_attr-heavy-5k` 4336 → 4016 KiB,
+`dom_parse_catalog-5000` 2432 → 2112 KiB. Interleaved same-machine
+latency A/B (5 rounds each side): attr-heavy parse −9.8%, catalog
+−13.7%, pretty −8.4%, 0 regressions beyond the 10% gate.
+
 **Working rules:** algorithms before struct bytes (the attr-parse and
 append rounds proved it); measure deltas, not absolutes (spill and
 extension-block effects are invisible in means — count events);
@@ -156,7 +199,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | fuzz | `.github/workflows/fuzz.yml` | 2026-12-18 | **green** |
 | Nightly Fuzzing | `.github/workflows/fuzz-nightly.yml` | 2026-12-18 | **green** |
 | differential | `.github/workflows/differential.yml` | 2026-12-17 | **green** — byte-identical across ruby/python/wasm/rust |
-| Benchmark | `.github/workflows/benchmark.yml` | 2026-12-17 | **green** — CI artifacts; table above |
+| Benchmark | `.github/workflows/benchmark.yml` | 2026-12-17 | **green** — CI artifacts; latency table above + memory scorecard rows (`bench-matrix/*.yaml`) |
 | Performance Gate | `.github/workflows/perf-gate.yml` | 2026-12-17 | **green** |
 | XSD 1.1 manifest | `test_xsd11_conformance` | 2026-12-17 | **green — 2211/2211** |
 | WHATWG | `test_html5lib` corpus (tree + verdict) | 2026-12-17 | **green — 1555/1555 both** |
