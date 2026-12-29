@@ -1211,6 +1211,125 @@ static int validates(const char* schema_body, const char* doc) {
     return ok;
 }
 
+TEST(RngNameClass, ChoiceOfNamesIsSeparateFromContentChoice) {
+    const char* schema =
+        "<start ns='urn:a'><element xmlns:b='urn:b'>"
+        "<note xmlns='urn:annotation'/>"
+        "<choice><name> one </name><choice><name>b:two</name>"
+        "<name ns=''>three</name></choice></choice>"
+        "<choice><empty/><element name='child'><empty/></element></choice>"
+        "</element></start>";
+    EXPECT_EQ(validates(schema, "<one xmlns='urn:a'><child/></one>"), 1);
+    EXPECT_EQ(validates(schema, "<q:two xmlns:q='urn:b'/>"), 1);
+    EXPECT_EQ(validates(schema, "<three/>"), 1);
+    EXPECT_EQ(validates(schema, "<one/>"), 0);
+    EXPECT_EQ(validates(schema, "<two xmlns='urn:a'/>"), 0);
+    EXPECT_EQ(validates(schema, "<three><bad/></three>"), 0);
+}
+
+TEST(RngNameClass, AnyNameSubtractsNamesAndNamespaces) {
+    const char* schema =
+        "<start><element><anyName><except><name>blocked</name>"
+        "<nsName ns='urn:x'><except><name>allowed</name></except></nsName>"
+        "</except></anyName><empty/></element></start>";
+    EXPECT_EQ(validates(schema, "<blocked/>"), 0);
+    EXPECT_EQ(validates(schema, "<blocked xmlns='urn:y'/>"), 1);
+    EXPECT_EQ(validates(schema, "<other xmlns='urn:x'/>"), 0);
+    EXPECT_EQ(validates(schema, "<allowed xmlns='urn:x'/>"), 1);
+}
+
+TEST(RngNameClass, EmptyNamespaceWildcardAndExactNameInOneChoice) {
+    const char* schema =
+        "<start ns='urn:x'><element><choice><nsName ns=''/>"
+        "<name>item</name></choice><empty/></element></start>";
+    EXPECT_EQ(validates(schema, "<other/>"), 1);
+    EXPECT_EQ(validates(schema, "<item xmlns='urn:x'/>"), 1);
+    EXPECT_EQ(validates(schema, "<other xmlns='urn:x'/>"), 0);
+}
+
+TEST(RngNameClass, AttributeNamesUseExpandedNamesAndCheckValues) {
+    const char* schema =
+        "<start><element ns='urn:a' xmlns:s='urn:a'><name>r</name>"
+        "<attribute name='plain'/><attribute><choice><name>id</name>"
+        "<name ns=''>code</name></choice>"
+        "<choice><value>yes</value><value>no</value></choice></attribute>"
+        "<attribute name='s:flag'/></element></start>";
+    const std::string prefix =
+        "<r xmlns='urn:a' xmlns:p='urn:a' xmlns:q='urn:b' plain='x' p:flag='1' ";
+    EXPECT_EQ(validates(schema, (prefix + "p:id='yes'/>").c_str()), 1);
+    EXPECT_EQ(validates(schema, (prefix + "code='no'/>").c_str()), 1);
+    EXPECT_EQ(validates(schema, (prefix + "/>").c_str()), 0);
+    EXPECT_EQ(validates(schema, (prefix + "id='yes'/>").c_str()), 0);
+    EXPECT_EQ(validates(schema, (prefix + "q:id='yes'/>").c_str()), 0);
+    EXPECT_EQ(validates(schema, (prefix + "p:id='bad'/>").c_str()), 0);
+    EXPECT_EQ(validates(schema, (prefix + "p:id='yes' code='no'/>").c_str()), 0);
+}
+
+TEST(RngNameClass, RepeatedAttributeWildcardsRequireAnAllowedName) {
+    const char* schema =
+        "<start><element name='r'><oneOrMore><attribute>"
+        "<nsName ns='urn:x'><except><choice><name>id</name><name>flag</name>"
+        "</choice></except></nsName></attribute></oneOrMore>"
+        "<zeroOrMore><attribute><anyName><except><nsName ns='urn:x'/>"
+        "</except></anyName></attribute></zeroOrMore></element></start>";
+    EXPECT_EQ(validates(schema, "<r xmlns:p='urn:x' p:a='1' p:b='2' id='i'/>"), 1);
+    EXPECT_EQ(validates(schema, "<r xmlns:p='urn:x' p:a='1' p:id='i'/>"), 0);
+    EXPECT_EQ(validates(schema, "<r xmlns:p='urn:x' p:flag='1'/>"), 0);
+    EXPECT_EQ(validates(schema, "<r xmlns:p='urn:y' p:a='1'/>"), 0);
+    EXPECT_EQ(validates(schema, "<r/>"), 0);
+}
+
+TEST(RngNameClass, ExplicitAttributeNamesDistinguishIdenticalLocalNames) {
+    const char* schema =
+        "<start><element name='r'><attribute><name>id</name>"
+        "<value>plain</value></attribute><attribute><name ns='urn:x'>id</name>"
+        "<value>qualified</value></attribute></element></start>";
+    EXPECT_EQ(validates(schema,
+        "<r xmlns:p='urn:x' id='plain' p:id='qualified'/>"), 1);
+    EXPECT_EQ(validates(schema,
+        "<r xmlns:p='urn:x' id='qualified' p:id='plain'/>"), 0);
+    EXPECT_EQ(validates(schema, "<r id='plain'/>"), 0);
+}
+
+TEST(RngNameClass, ReportsTheMatchingRootBranchAndMissingAttribute) {
+    const char* schema = SCHEMA(
+        "<start><choice><element name='item'><empty/></element>"
+        "<element><nsName ns='urn:x'/><attribute><choice><name>id</name>"
+        "<name>code</name></choice></attribute></element></choice></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    const char* xml = "<item xmlns='urn:x'/>";
+    LeptrisDocument doc = leptris_parse_string(xml, strlen(xml), nullptr);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, doc), 0);
+    const LeptrisRngErrorRecord* report = nullptr;
+    ASSERT_EQ(leptris_rng_error_report(rng, &report), 1u);
+    EXPECT_STREQ(report[0].kind, "missing-required-attr");
+    EXPECT_STREQ(report[0].offender, "item");
+    EXPECT_STREQ(report[0].message,
+                 "element \"item\" missing required attribute \"code\" or \"id\"");
+    leptris_document_free(doc);
+    leptris_rng_free(rng);
+}
+
+TEST(RngNameClass, RejectsMalformedClassesEvenInBareElementSchemas) {
+    for (const char* body : {"<choice/>", "<choice><empty/></choice>",
+                             "<name/>", "<name>unknown:r</name>",
+                             "<nsName><except/></nsName>",
+                             "<nsName><except><nsName/></except></nsName>",
+                             "<name>r</name><except/>",
+                             "<anyName><except><anyName/></except></anyName>",
+                             "<name>r</name><attribute><choice/></attribute>"}) {
+        const std::string schema = std::string("<element xmlns='" RNGNS "'>") +
+                                   body + "<empty/></element>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisRelaxNG rng = leptris_rng_parse(schema.c_str(), schema.size(), &st);
+        EXPECT_EQ(rng, nullptr) << schema;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << schema;
+        leptris_rng_free(rng);
+    }
+}
+
 TEST(Rng2345, OptionalSequenceKeepsAttributeChoiceExclusive) {
     const char* schema =
         "<start><element name='bookmark'><optional>"
@@ -1465,6 +1584,27 @@ static LeptrisRelaxNG parse_file(const char* name) {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", LEPTRIS_RNG_INCLUDE_DIR, name);
     return leptris_rng_parse_file(path, &st);
+}
+
+TEST(RngNameClass, UnitsMLNamespaceInIncludedDefine) {
+    LeptrisRelaxNG rng = parse_file("units-main.rng");
+    ASSERT_NE(rng, nullptr);
+    struct { const char* xml; int valid; } cases[] = {
+        {"<r><unit xmlns='https://schema.unitsml.org/unitsml/1.0'/></r>", 1},
+        {"<r xmlns:u='https://schema.unitsml.org/unitsml/1.0'><u:other/></r>", 1},
+        {"<r><unit/></r>", 0},
+        {"<r><unit xmlns='urn:wrong'/></r>", 0},
+        {"<r><reserved xmlns='https://schema.unitsml.org/unitsml/1.0'/></r>", 0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.xml);
+        LeptrisDocument doc = leptris_parse_string(c.xml, strlen(c.xml), nullptr);
+        ASSERT_NE(doc, nullptr);
+        EXPECT_EQ(leptris_rng_validate(rng, doc), c.valid);
+        if (!c.valid) EXPECT_NE(leptris_rng_error(rng), nullptr);
+        leptris_document_free(doc);
+    }
+    leptris_rng_free(rng);
 }
 
 static int file_validates(const char* schema_name, const char* doc) {

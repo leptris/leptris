@@ -8,6 +8,7 @@
  */
 #include "rng_internal.h"
 #include "../dom/element.h"
+#include "../xsd/xsd_internal.h"
 #include "../leptris_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -78,27 +79,171 @@ static char* slurp_file(const char* path, size_t* out_len);
 static struct leptris_relaxng* rng_parse_doc(LeptrisDocument doc,
                                              const char* base_dir);
 
-/* Parse the children of `e` as a pattern list into fresh `wrap`. */
+/* RELAX NG 4.8-4.10. An explicit name class inherits the closest
+ * ns, including on a choice or except. The grammar supplies the
+ * fallback for a fragment parsed in a separate include document. */
+static const char* inherited_ns(RngGrammar* g, LeptrisElement e) {
+    for (; e; e = leptris_element_get_parent(e)) {
+        const char* ns = leptris_element_attribute(e, "ns");
+        if (ns) return ns;
+    }
+    return g->default_ns ? g->default_ns : "";
+}
+
+static int set_name_ns(RngPattern* p, const char* ns, int attribute,
+                       char* err, size_t errsz) {
+    if (attribute && ((!*ns && p->name && strcmp(p->name, "xmlns") == 0) ||
+                      strcmp(ns, "http://www.w3.org/2000/xmlns/") == 0)) {
+        snprintf(err, errsz, "invalid namespace declaration attribute");
+        return 0;
+    }
+    p->ns = leptris_strdup(ns);
+    if (!p->ns) snprintf(err, errsz, "out of memory");
+    return p->ns != NULL;
+}
+
+static int set_exact_name(RngGrammar* g, RngPattern* p, LeptrisElement e,
+                          const char* text, int attribute,
+                          char* err, size_t errsz) {
+    const char* ns = NULL;
+    text = text ? text + strspn(text, " \t\r\n") : "";
+    char* name = leptris_strdup(text);
+    if (!name) {
+        snprintf(err, errsz, "out of memory");
+        return 0;
+    }
+    size_t len = strlen(name);
+    while (len && strchr(" \t\r\n", name[len - 1])) name[--len] = 0;
+    if (xsd_builtin_valid("xs:QName", name) != 1) {
+        snprintf(err, errsz, "invalid name: %s", name);
+        free(name);
+        return 0;
+    }
+    char* colon = strchr(name, ':');
+    if (colon) {
+        *colon = 0;
+        ns = leptris_element_lookup_namespace(e, name);
+        if (!ns) {
+            snprintf(err, errsz, "undeclared name prefix: %s", name);
+            free(name);
+            return 0;
+        }
+        memmove(name, colon + 1, strlen(colon + 1) + 1);
+    } else if (is_rng(e, "attribute")) {
+        /* Only the attribute shorthand gets an implicit ns="". */
+        ns = leptris_element_attribute(e, "ns");
+        if (!ns) ns = "";
+    } else {
+        ns = inherited_ns(g, e);
+    }
+    p->name = name;
+    return set_name_ns(p, ns, attribute, err, errsz);
+}
+
+/* Ignore foreign annotations before deciding which child is the
+ * name class. A later choice is a content pattern. */
+static LeptrisElement next_rng(LeptrisNodeRef c) {
+    for (; c; c = leptris_node_next_sibling(c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        const char* ns = leptris_element_get_namespace_uri((LeptrisElement)c);
+        if (ns && strcmp(ns, RNG_NS) == 0) return (LeptrisElement)c;
+    }
+    return NULL;
+}
+
+/* Carry the enclosing wildcard through nested choices. Section 4.16
+ * forbids anyName in an except and nsName under an nsName except. */
+static RngPattern* parse_name_class(RngGrammar* g, LeptrisElement e,
+                                    int attribute, const RngPattern* wildcard,
+                                    char* err, size_t errsz) {
+    RngPatternKind kind;
+    if (is_rng(e, "name")) kind = RNG_NAME;
+    else if (is_rng(e, "choice")) kind = RNG_CHOICE;
+    else if (is_rng(e, "anyName") && !wildcard)
+        kind = RNG_ANY_NAME;
+    else if (is_rng(e, "nsName") && (!wildcard || wildcard->kind != RNG_NS_NAME))
+        kind = RNG_NS_NAME;
+    else {
+        snprintf(err, errsz, "invalid name class: %s", leptris_element_name(e));
+        return NULL;
+    }
+
+    RngPattern* nc = pat_new(kind);
+    if (!nc) {
+        snprintf(err, errsz, "out of memory");
+        return NULL;
+    }
+    LeptrisElement child = next_rng(leptris_node_first_child((LeptrisNodeRef)e));
+    if (kind == RNG_NAME) {
+        if (child) {
+            snprintf(err, errsz, "name: expected a QName");
+            goto fail;
+        }
+        if (!set_exact_name(g, nc, e, leptris_element_text(e), attribute,
+                            err, errsz)) goto fail;
+        return nc;
+    }
+    if (kind == RNG_NS_NAME &&
+        !set_name_ns(nc, inherited_ns(g, e), attribute, err, errsz))
+        goto fail;
+    if (kind != RNG_CHOICE) {
+        if (!child) return nc;
+        if (!is_rng(child, "except") ||
+            next_rng(leptris_node_next_sibling((LeptrisNodeRef)child))) {
+            snprintf(err, errsz, "%s: expected a single except",
+                     leptris_element_name(e));
+            goto fail;
+        }
+        wildcard = nc;
+        child = next_rng(leptris_node_first_child((LeptrisNodeRef)child));
+    }
+    if (!child) {
+        snprintf(err, errsz, "empty name class choice or except");
+        goto fail;
+    }
+    RngPattern** tail = &nc->first_child;
+    while (child) {
+        *tail = parse_name_class(g, child, attribute, wildcard, err, errsz);
+        if (!*tail) goto fail;
+        tail = &(*tail)->next;
+        child = next_rng(leptris_node_next_sibling((LeptrisNodeRef)child));
+    }
+    return nc;
+
+fail:
+    rng_pattern_free(nc);
+    return NULL;
+}
+
+/* Parse the children of e as a pattern list into fresh wrap. */
 static void parse_children_into(RngGrammar* g, LeptrisElement e,
                                 RngPattern* wrap, char* err, size_t errsz) {
-    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)e); c;
-         c = leptris_node_next_sibling(c)) {
-        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
-        /* Foreign-namespace children are annotations and other
-         * non-pattern content (RELAX NG §4.6: the DTD-compatibility
-         * a:documentation/a:summary elements, or any foreign
-         * namespace) — ignored, never patterns. Production schemas
-         * (metanorma isodoc-compile.rng) are saturated with them. */
-        const char* cns = leptris_element_get_namespace_uri((LeptrisElement)c);
-        if (!cns || strcmp(cns, RNG_NS) != 0) continue;
-        /* Name-class children of element/attribute patterns are
-         * consumed by the parent's name handling (anyName checked
-         * above), not content patterns. */
-        if (is_rng((LeptrisElement)c, "anyName") ||
-            is_rng((LeptrisElement)c, "nsName") ||
-            is_rng((LeptrisElement)c, "name"))
-            continue;
-        RngPattern* p = parse_pattern(g, (LeptrisElement)c, err, errsz);
+    LeptrisElement c = next_rng(leptris_node_first_child((LeptrisNodeRef)e));
+    if (wrap->kind == RNG_ELEMENT || wrap->kind == RNG_ATTRIBUTE) {
+        int attribute = wrap->kind == RNG_ATTRIBUTE;
+        const char* name = leptris_element_attribute(e, "name");
+        if (name) {
+            if (!set_exact_name(g, wrap, e, name, attribute, err, errsz)) return;
+        } else {
+            if (!c) {
+                snprintf(err, errsz, "%s: missing name class",
+                         leptris_element_name(e));
+                return;
+            }
+            RngPattern* nc = parse_name_class(g, c, attribute, NULL, err, errsz);
+            if (!nc) return;
+            if (nc->kind == RNG_NAME) {
+                wrap->name = nc->name;
+                wrap->ns = nc->ns;
+                free(nc);
+            } else {
+                wrap->name_class = nc;
+            }
+            c = next_rng(leptris_node_next_sibling((LeptrisNodeRef)c));
+        }
+    }
+    for (; c; c = next_rng(leptris_node_next_sibling((LeptrisNodeRef)c))) {
+        RngPattern* p = parse_pattern(g, c, err, errsz);
         if (!p) return;
         pat_append(wrap, p);
     }
@@ -111,56 +256,8 @@ static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
 
     if (is_rng(e, "element")) {
         p = pat_new(RNG_ELEMENT);
-        p->name = dup_attr(e, "name");
-        p->ns = dup_attr(e, "ns");
-        if (!p->name) {
-            /* Child name class: <anyName/> is the wildcard (4.14).
-             * <name>/<nsName> name classes stay unsupported — named
-             * schemas use the @name attribute for those. */
-            int any = 0;
-            for (LeptrisNodeRef c =
-                     leptris_node_first_child((LeptrisNodeRef)e);
-                 c; c = leptris_node_next_sibling(c)) {
-                if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT)
-                    continue;
-                if (is_rng((LeptrisElement)c, "anyName")) { any = 1; break; }
-            }
-            if (!any) {
-                snprintf(err, errsz, "element: missing @name");
-                free(p);
-                return NULL;
-            }
-            p->any_name = 1;
-        } else if (!p->ns) {
-            /* RNG 4.1: a named element name class without its own ns
-             * inherits the nearest ancestor grammar's ns; with none
-             * anywhere, the namespace is none — it matches only
-             * namespace-less instances. Leaving it unresolved made
-             * namespace-less documents validate against namespaced
-             * schemas (#2117: the OpenMath standard's own examples). */
-            p->ns = g->default_ns ? leptris_strdup(g->default_ns)
-                                  : leptris_strdup("");
-        }
     } else if (is_rng(e, "attribute")) {
         p = pat_new(RNG_ATTRIBUTE);
-        p->name = dup_attr(e, "name");
-        p->ns = dup_attr(e, "ns");
-        if (!p->name) {
-            int any = 0;
-            for (LeptrisNodeRef c =
-                     leptris_node_first_child((LeptrisNodeRef)e);
-                 c; c = leptris_node_next_sibling(c)) {
-                if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT)
-                    continue;
-                if (is_rng((LeptrisElement)c, "anyName")) { any = 1; break; }
-            }
-            if (!any) {
-                snprintf(err, errsz, "attribute: missing @name");
-                free(p);
-                return NULL;
-            }
-            p->any_name = 1;
-        }
     } else if (is_rng(e, "choice") || is_rng(e, "interleave") ||
                is_rng(e, "group")) {
         p = pat_new(is_rng(e, "choice") ? RNG_CHOICE
@@ -182,7 +279,7 @@ static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
         p->datatype_lib = dup_attr(e, "datatypeLibrary");
         if (!p->datatype) p->datatype = leptris_strdup("string");
         parse_children_into(g, e, p, err, errsz);
-        if (err[0] && !p) return NULL;
+        if (err[0]) { rng_pattern_free(p); return NULL; }
         for (RngPattern* c = p->first_child; c; c = c->next) {
             if (c->kind != RNG_PARAM) continue;
             if (!c->name) {
@@ -222,7 +319,8 @@ static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
         p = pat_new(RNG_PARAM);
         p->name = dup_attr(e, "name");
         p->value = leptris_strdup(leptris_element_text(e));
-    } else if (is_rng(e, "except")) {
+    } else if (is_rng(e, "except") &&
+               is_rng(leptris_element_get_parent(e), "data")) {
         p = pat_new(RNG_EXCEPT);
     } else if (is_rng(e, "empty")) {
         return pat_new(RNG_EMPTY);
@@ -260,7 +358,7 @@ static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
     }
 
     parse_children_into(g, e, p, err, errsz);
-    if (err[0] && !p) return NULL;
+    if (err[0]) { rng_pattern_free(p); return NULL; }
     return p;
 }
 
@@ -304,7 +402,7 @@ static RngPattern* rng_pattern_deep_copy(const RngPattern* p) {
      * copied subtree must not share the source grammar's (freed)
      * define entries. */
     c->define = NULL;
-    c->any_name = p->any_name;
+    c->name_class = rng_pattern_deep_copy(p->name_class);
     return c;
 }
 
@@ -485,8 +583,7 @@ static int handle_include(RngGrammar* g, LeptrisElement inc,
      * no namespace and could not match the including grammar's
      * namespace — metanorma's standoc-compile rejected even the
      * root element). */
-    ig->default_ns = g->default_ns ? leptris_strdup(g->default_ns)
-                                   : NULL;
+    ig->default_ns = leptris_strdup(inherited_ns(g, inc));
     char nbase[1024];
     snprintf(nbase, sizeof(nbase), "%s", path);
     if (!rng_dir_of(nbase)) snprintf(nbase, sizeof(nbase), ".");
@@ -529,7 +626,7 @@ static int handle_include(RngGrammar* g, LeptrisElement inc,
             }
             RngPattern* body = pat_new(RNG_GROUP);
             parse_children_into(g, ce, body, err, errsz);
-            if (err[0] && !body->first_child) {
+            if (err[0]) {
                 rng_pattern_free(body);
                 rng_grammar_free(ig);
                 return 0;
@@ -558,7 +655,7 @@ static int handle_include(RngGrammar* g, LeptrisElement inc,
             free(name);
             RngPattern* body = pat_new(RNG_GROUP);
             parse_children_into(g, ce, body, err, errsz);
-            if (err[0] && !body->first_child) {
+            if (err[0]) {
                 rng_pattern_free(body);
                 rng_grammar_free(ig);
                 return 0;
@@ -914,6 +1011,7 @@ void rng_pattern_free(RngPattern* p) {
     while (p) {
         RngPattern* next = p->next;
         rng_pattern_free(p->first_child);
+        rng_pattern_free(p->name_class);
         free(p->name);
         free(p->ns);
         free(p->datatype);
