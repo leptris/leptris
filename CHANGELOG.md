@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.25] - 2026-12-29
+
+### Fixed
+
+- spinlock mutex on Windows without MSVC (mingw/gnullvm cross) (#2531) (port)
+- pgo_battery resolves multi-config generator binaries and fails loud in train mode (#2483) (#2530) (pgo)
+- the inclusive C14N 1.1 canonical form omits a superfluous xmlns="" again (#2507) (#2528) (c14n)
+
+
+
 ### Fixed
 
 - **C14N: the inclusive C14N 1.1 canonical form omits a superfluous
