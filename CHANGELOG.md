@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+## [1.10.24] - 2026-12-29
+
+### Fixed
+
+- **Parse: the namespace-URI scratch pointer stays non-const — clears
+  the wasm32 emcc warning (#2510 follow-up).** `#2517`'s `#2510`
+  namespace-URI normalization declared `const char* ns_raw` and assigned
+  it into `char* ns->uri` (the borrowed scratch bytes), which emcc flags
+  on the wasm32 build (`incompatible-pointer-types-discards-qualifiers`).
+  The leptris-ts CI gate is zero-tolerance on emcc warnings, so the ts
+  rides since engine 1.10.22 were red; the pointer is genuinely
+  non-const (the URI borrows the scratch buffer).
+- **Port: mingw cross builds get the `strndup` shim
+  (leptris-rs#164).** A Linux→mingw cross build defines
+  `_WIN32`/`__MINGW32__` but not `_MSC_VER`, so `common/port.h`'s
+  `strndup` shim fell through to a libc symbol the older mingw-w64
+  runtime (xpack gcc 12.4.0 cross toolchain) does not export. Keep
+  `leptris_strndup` available on every platform, map `strndup` to it on
+  every Windows toolchain, and call `leptris_strndup` directly in
+  `xsd/compile.c`; POSIX libc supplies `strndup`.
+
 ## [1.10.23] - 2026-12-29
 
 The unabsorb borrow-probe follow-up (walk the whole absorb chain), the

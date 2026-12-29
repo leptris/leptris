@@ -10,7 +10,7 @@
 #include <string.h>
 
 #include "../../include/leptris.h"
-#include "../common/port.h" /* strndup shim for MSVC's CRT */
+#include "../common/port.h" /* leptris_strndup (strndup shim for MSVC/mingw CRTs) */
 #include "../common/uri_base.h" /* #2278: schema document URIs */
 #include "xsd_internal.h"
 #include "xsd_internal.h"
@@ -9095,7 +9095,7 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                 char* sub_dir = NULL;
                 const char* lslash = strrchr(canon, '/');
                 if (lslash) {
-                    sub_dir = strndup(canon, lslash - canon);
+                    sub_dir = leptris_strndup(canon, lslash - canon);
                     if (sub_dir) s->base_dir = sub_dir;
                 }
                 size_t flen = 0;
