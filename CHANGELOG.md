@@ -2,11 +2,69 @@
 
 ## [1.10.26] - 2026-12-29
 
+### Added
+
+- **RELAX NG: child name classes on `<element>` and `<attribute>`
+  patterns (leptris/leptris#1256, #2539).** `<name>`, `<nsName>`,
+  `<choice>` and `<except>` name classes are parsed and matched
+  (name-class tree on `RngPattern`, inherited namespace for `nsName`,
+  expanded-name attribute matching) instead of `<anyName/>` only.
+- **RELAX NG validator: unified-grammar fixes (#2540).** Repeated
+  choices may split attributes and content across alternatives
+  (`zeroOrMore`/`oneOrMore` pick an alternative per iteration),
+  optional values in referenced text choices and Rice date choices
+  validate, repeated interleave searches are avoided, and referenced
+  defines are linked (`link_refs`).
+
+### Fixed
+
+- **XInclude: §4.5.5 base URI fixup and catalog system mappings
+  (leptris/leptris#2538, #2542).** Included roots and `xpointer()`
+  fragments get `xml:base` add/replace/keep fixup; nested includes
+  resolve base after catalog lookup; `parse_file` falls back to the
+  document URI; catalog `<system systemId uri>` exact mappings with
+  catalog-relative targets and entity decoding; `file://` local policy
+  and remote refusal under `no_network`; entity expansion in xinclude
+  attribute reads; RFC 3986 §5.3 authority-only base merge. 19 new specs.
+- **XSD: copy the error component at push time (leptris/leptris#2541,
+  #2546).** `verr_push_full` copies the component string so an error
+  report outlives the validated document (use-after-free fix; regression
+  test `XsdErrorReport.ComponentOutlivesTheValidatedDocument`).
+
 ### Performance
 
-- pin the traversal harness loop and cut the edge decode to one test (#2485) (#2543) (dom)
-
-
+- **Traversal: pin the bench loop and cut the edge decode to one test
+  (leptris/leptris#2485, #2543).** 64-byte aligned bench traversal loops,
+  a one-test reserved-encoding check in the compact int32 decode, and an
+  element-name fast path. Interleaved M1 CPU-time: 0.930x -> 1.026x
+  median vs libxml2.
+- **Serialization: class-table emitters and pretty walker
+  (leptris/leptris#2534, #2549).** Attribute values and text ride
+  class-table encoders with 4/8-wide clean-run probes and inline short
+  copies (no per-byte branch or libc call on the hot path); pretty mode
+  gets a dedicated stack-frame walker. New `bench_matrix` rows
+  `serialize_escape`, `serialize_ns`, `serialize_pretty`. On M1:
+  serialize_attr 1.92-1.94x vs pugixml, serialize_pretty 0.76x ->
+  1.67-1.74x; byte-identical output over 1,989 fixtures x {compact,
+  indent 2, indent 4}.
+- **Mutation: parse-root doc backpointer and set-attribute fast lane
+  (leptris/leptris#2535, #2551).** Parse-built root elements carry a
+  pool-carved namebp with the document pointer (no TLS root-map lookup
+  per create/append/set_attribute); `leptris_element_set_attribute` is a
+  frame-less fast lane for the builder shape; the `mutation_set_attr_2k`
+  row now times the mutation rather than the harness's `snprintf`.
+  Same-runner M1: mutation_append_10k 1.156x vs pugixml (base 0.980x),
+  mutation_set_attr_2k 2.059x (base 0.993x), mutcycle 1.34x.
+- **Memory: isolated-process peak-RSS scorecard and cold-parse footprint
+  cut (leptris/leptris#2536, #2550).** `bench_matrix` measures every row
+  in a fresh child process (median of three; `memory_peak_kb` delta,
+  `memory_rss_peak_kb`, `memory_baseline_kb`, `memory_measured` in YAML,
+  stdout, `bench2html` and the Benchmark workflow artifact). Plain
+  attribute-bearing elements no longer allocate a 64-byte `ns_cache`
+  (the raw-attribute journal head rides `ns_cache_off` bit-0 tagged and
+  migrates when a full cache is needed): attr-heavy 13 MB peak RSS
+  91,248 -> 78,816 KiB (-13.6%), attr 5 MB -13.5%; no throughput
+  regression beyond the 10% gate across 14 A/B rows.
 
 ## [1.10.25] - 2026-12-29
 
