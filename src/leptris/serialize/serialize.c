@@ -256,6 +256,165 @@ static const unsigned char leptris_escape_table[256] = {
     ['"'] = 2, ['\''] = 2,
 };
 
+/* Attribute-value escape encoder (#2534). The compact attr emitter's
+ * per-byte switch compiled to a jump-table dispatch whose indirect
+ * branch mispredicted on every value byte (58% of the attr-heavy
+ * profile). Class table: 0 = plain byte; 1..7 index the fixed-width
+ * replacement strings below. Every replacement is <= 6 bytes and
+ * zero-padded to 6, so the escape path is one 6-byte copy plus a
+ * table-loaded length — no jump table, no branch on WHICH escape. */
+static const unsigned char leptris_attr_escape_class[256] = {
+    ['&'] = 1, ['<'] = 2, ['>'] = 3, ['"'] = 4,
+    ['\t'] = 5, ['\n'] = 6, ['\r'] = 7,
+};
+
+static const char leptris_attr_escape_repl[8][6] = {
+    { 0, 0, 0, 0, 0, 0 },
+    { '&', 'a', 'm', 'p', ';', 0 },
+    { '&', 'l', 't', ';', 0, 0 },
+    { '&', 'g', 't', ';', 0, 0 },
+    { '&', 'q', 'u', 'o', 't', ';' },
+    { '&', '#', '9', ';', 0, 0 },
+    { '&', '#', '1', '0', ';', 0 },
+    { '&', '#', '1', '3', ';', 0 },
+};
+
+static const unsigned char leptris_attr_escape_len[8] = {
+    1, 5, 4, 4, 6, 4, 5, 5
+};
+
+/* Text-content escape encoder (#2534): the same class-table shape for
+ * text mode — & < > and literal \r (&#13;) escaped, every other byte
+ * raw (quotes and apostrophes ordinary, matching serialize_text_
+ * internal). Replacements are <= 5 bytes, zero-padded to 6. */
+static const unsigned char leptris_text_escape_class[256] = {
+    ['&'] = 1, ['<'] = 2, ['>'] = 3, ['\r'] = 4,
+};
+
+static const char leptris_text_escape_repl[5][6] = {
+    { 0, 0, 0, 0, 0, 0 },
+    { '&', 'a', 'm', 'p', ';', 0 },
+    { '&', 'l', 't', ';', 0, 0 },
+    { '&', 'g', 't', ';', 0, 0 },
+    { '&', '#', '1', '3', ';', 0 },
+};
+
+static const unsigned char leptris_text_escape_len[5] = {
+    1, 5, 4, 4, 5
+};
+
+/* Inline short-string copy (n bytes, overlapping loads/stores for the
+ * 2..16 byte range the serializer's names and values live in; one
+ * memcpy past that). A variable-length memcpy here compiled to a libc
+ * call that was 26% of the attr-heavy profile (#2534). */
+static LEPTRIS_ALWAYS_INLINE char* ser_copy_short(char* out, const char* s,
+                                                  size_t n) {
+    if (n <= 16) {
+        if (n >= 8) {
+            uint64_t a, b;
+            memcpy(&a, s, 8);
+            memcpy(&b, s + n - 8, 8);
+            memcpy(out, &a, 8);
+            memcpy(out + n - 8, &b, 8);
+            return out + n;
+        }
+        if (n >= 4) {
+            uint32_t a, b;
+            memcpy(&a, s, 4);
+            memcpy(&b, s + n - 4, 4);
+            memcpy(out, &a, 4);
+            memcpy(out + n - 4, &b, 4);
+            return out + n;
+        }
+        if (n >= 2) {
+            out[0] = s[0];
+            out[1] = s[1];
+            if (n == 3) out[2] = s[2];
+            return out + n;
+        }
+        if (n == 1) out[0] = s[0];
+        return out + n;
+    }
+    memcpy(out, s, n);
+    return out + n;
+}
+
+/* Byte-equal prefix check for short (1..15 byte) namespace prefixes:
+ * a variable-length libc memcmp call cost 5% of the namespace-laden
+ * profile (#2534). */
+static LEPTRIS_ALWAYS_INLINE int ser_prefix_eq(const char* s,
+                                               const char* pfx, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (s[i] != pfx[i]) return 0;
+    return 1;
+}
+
+/* Inline space fill for pretty-print indentation: a libc memset call
+ * for the 2-8 byte lead was 3% of the pretty profile (#2534). The
+ * stores use integer constants and overlap for short spans — a byte
+ * loop or a repeated-space memcpy is loop-idiom-recognized by clang
+ * into a memset CALL, which is exactly the cost being removed. */
+static LEPTRIS_ALWAYS_INLINE char* ser_fill_spaces(char* q, int n) {
+    if (n <= 0) return q;
+    const uint64_t sp64 = 0x2020202020202020ULL;
+    const uint32_t sp32 = 0x20202020u;
+    if (n >= 8) {
+        int i = 0;
+        do {
+            memcpy(q + i, &sp64, 8);
+            i += 8;
+        } while (i + 8 <= n);
+        memcpy(q + n - 8, &sp64, 8);   /* overlapping tail store */
+        return q + n;
+    }
+    if (n >= 4) {
+        memcpy(q, &sp32, 4);
+        memcpy(q + n - 4, &sp32, 4);
+        return q + n;
+    }
+    if (n >= 2) {
+        q[0] = ' ';
+        q[1] = ' ';
+        if (n == 3) q[2] = ' ';
+        return q + n;
+    }
+    q[0] = ' ';
+    return q + n;
+}
+
+/* Emit an attribute value (live entity flags resolved by the caller).
+ * A 4-wide unrolled class-table scan finds the end of the plain run,
+ * which is then bulk-copied; escapes take the fixed-6-byte table
+ * emission. Byte-identical to the former per-byte switch: & < > "
+ * \t \n \r escaped, apostrophe raw (libxml2 parity). */
+static inline char* ser_emit_attr_value(char* out, const char* vp,
+                                        size_t vlen) {
+    const unsigned char* s = (const unsigned char*)vp;
+    size_t i = 0;
+    while (i + 4 <= vlen) {
+        if (leptris_attr_escape_class[s[i]] |
+            leptris_attr_escape_class[s[i + 1]] |
+            leptris_attr_escape_class[s[i + 2]] |
+            leptris_attr_escape_class[s[i + 3]])
+            break;
+        i += 4;
+    }
+    while (i < vlen && leptris_attr_escape_class[s[i]] == 0) i++;
+    if (i == vlen) return ser_copy_short(out, vp, vlen);
+    if (i) out = ser_copy_short(out, vp, i);
+    while (i < vlen) {
+        unsigned c = s[i++];
+        unsigned cls = leptris_attr_escape_class[c];
+        if (!cls) {
+            *out++ = (char)c;
+            continue;
+        }
+        memcpy(out, leptris_attr_escape_repl[cls], 6);
+        out += leptris_attr_escape_len[cls];
+    }
+    return out;
+}
+
 /* Long-run threshold (round 20): three SIMD finds cost ~60ns of
  * dispatch; the per-byte table scan reaches that around 256 bytes
  * of run. Text-heavy documents (one multi-hundred-KB text node,
@@ -1082,18 +1241,20 @@ typedef struct { LeptrisElement e; size_t nl; int mixed; int cd_open;
 /* XSLT-result variant: WHITESPACE-ONLY text children count —
  * libxslt's serializer stops formatting below any text node
  * (bug-98: the copied source whitespace is the visible indent). */
-static int ser_children_have_any_text(LeptrisNode* fc) {
-    for (LeptrisNode* c = fc; c; c = leptris_node_get_next_sibling(c)) {
+static LEPTRIS_ALWAYS_INLINE int ser_children_have_any_text(LeptrisNode* fc) {
+    for (LeptrisNode* c = fc; c; c = leptris_tree_node_next_sibling(c)) {
         if (c->type == LEPTRIS_NODE_TYPE_CDATA) return 1;
         if (c->type == LEPTRIS_NODE_TYPE_TEXT) return 1;
     }
     return 0;
 }
 
-static int ser_children_have_text(LeptrisNode* fc) {
-    for (LeptrisNode* c = fc; c; c = leptris_node_get_next_sibling(c)) {
-        if (c->type == LEPTRIS_NODE_TYPE_CDATA) return 1;
-        if (c->type == LEPTRIS_NODE_TYPE_TEXT) {
+static LEPTRIS_ALWAYS_INLINE int ser_children_have_text(LeptrisNode* fc) {
+    for (LeptrisNode* c = fc; c; c = leptris_tree_node_next_sibling(c)) {
+        unsigned t = c->type;
+        if (t == LEPTRIS_NODE_TYPE_ELEMENT) continue;   /* dominant */
+        if (t == LEPTRIS_NODE_TYPE_CDATA) return 1;
+        if (t == LEPTRIS_NODE_TYPE_TEXT) {
             /* #1285 slice 4: content is always NUL-terminated and
              * entity-decoded at parse time — length-bounded read,
              * no serve-mode branch. */
@@ -1152,13 +1313,18 @@ static void ser_frames_free(SerFrame* st, int sp) {
  * namespace under a non-empty default must reset with xmlns=""
  * (Namespaces in XML 1.0 §6.2: the empty URI unsets the default),
  * or it silently inherits the ancestor's namespace. */
-static inline int ser_inherited_default_ns_nonempty(
-        LeptrisElement e, const SerFrame* st, int sp) {
+static inline int ser_inherited_default_ns_defns(LeptrisElement e,
+                                                 int parent_defns) {
     for (struct leptris_namespace* ns = leptris_elem_namespaces(e);
          ns; ns = ns->next)
         if (!ns->prefix || !ns->prefix[0])
             return ns->uri && ns->uri[0];
-    return sp > 0 ? st[sp - 1].defns : 0;
+    return parent_defns;
+}
+
+static inline int ser_inherited_default_ns_nonempty(
+        LeptrisElement e, const SerFrame* st, int sp) {
+    return ser_inherited_default_ns_defns(e, sp > 0 ? st[sp - 1].defns : 0);
 }
 
 /* #2294: whether an unprefixed element needs the xmlns="" reset the
@@ -1175,11 +1341,11 @@ static inline int ser_inherited_default_ns_nonempty(
  * still define the scope — consulted only for a flagged element
  * (fragment output must keep the undeclaration the attached tree
  * would carry). */
-static inline int ser_needs_default_ns_reset(LeptrisElement e,
-                                             const SerFrame* st, int sp) {
+static inline int ser_needs_default_ns_reset_defns(LeptrisElement e,
+                                                   int parent_defns, int sp) {
     int defns;
     if (sp > 0) {
-        defns = st[sp - 1].defns;
+        defns = parent_defns;
     } else {
         if (!leptris_elem_ns_cleared(e)) return 0;
         defns = 0;
@@ -1205,6 +1371,12 @@ static inline int ser_needs_default_ns_reset(LeptrisElement e,
     return !ens || !ens[0];
 }
 
+static inline int ser_needs_default_ns_reset(LeptrisElement e,
+                                             const SerFrame* st, int sp) {
+    return ser_needs_default_ns_reset_defns(e, sp > 0 ? st[sp - 1].defns : 0,
+                                            sp);
+}
+
 /* #2294 fused-path guard: the fused emission cannot carry xmlns="",
  * so a flagged (explicitly detached) leaf must take the general
  * path. Only the flag is consulted — the historical bug-130 rule for
@@ -1227,63 +1399,28 @@ static LEPTRIS_ALWAYS_INLINE LeptrisNode* ser_next_sibling(LeptrisNode* n) {
     return leptris_node_next_sibling_inline(n);
 }
 
-/* #2352 compact-XML serializer fast path: dedicated register-promoted
- * walker for the default compact XML mode (no indent, no HTML/XHTML, no
- * cdata-section-elements, no expand-empty). Uses a stack-local frame
- * array (depth <= 64), register output pointers, inline short-name
- * copies, 8-byte SWAR escape-free text emission, and unified +12 sibling
- * hops. Output is byte-identical to serialize_element_internal. */
-static LEPTRIS_ALWAYS_INLINE char* ser_copy_short(char* out, const char* s,
-                                                  size_t n) {
-    if (n <= 16) {
-        if (n >= 8) {
-            uint64_t a, b;
-            memcpy(&a, s, 8);
-            memcpy(&b, s + n - 8, 8);
-            memcpy(out, &a, 8);
-            memcpy(out + n - 8, &b, 8);
-            return out + n;
-        }
-        if (n >= 4) {
-            uint32_t a, b;
-            memcpy(&a, s, 4);
-            memcpy(&b, s + n - 4, 4);
-            memcpy(out, &a, 4);
-            memcpy(out + n - 4, &b, 4);
-            return out + n;
-        }
-        if (n >= 2) {
-            out[0] = s[0];
-            out[1] = s[1];
-            if (n == 3) out[2] = s[2];
-            return out + n;
-        }
-        if (n == 1) out[0] = s[0];
-        return out + n;
-    }
-    memcpy(out, s, n);
-    return out + n;
-}
-
+/* Text emission for the compact fast path. Contract = serialize_text_
+ * internal: & < > escaped, literal \r escaped as &#13;, every other
+ * byte raw. Long spans (>= ESCAPE_SIMD_RUN) delegate to
+ * emit_escaped_inline — its vector probe + single memcpy beats
+ * byte-wise scanning ~3.4x at multi-KB sizes (the serialize_text matrix
+ * row measured 192 -> 647 us before this delegation). Below the
+ * threshold: 8-byte SWAR clean-run probes (one load + four has-byte
+ * tests — the users-fixture short spans measured 7% faster than a
+ * 4-wide table scan) with class-table escape bursts (fixed-6-byte
+ * table emission — no jump table, no libc call), shared with the
+ * pretty walker's fused leaf. */
 static LEPTRIS_ALWAYS_INLINE uint64_t ser_has_byte8(uint64_t w, uint64_t rep) {
     uint64_t x = w ^ rep;
     return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
 }
 
-/* Text emission for the compact fast path. Contract = serialize_text_
- * internal: & < > escaped, literal \r escaped as &#13;, every other
- * byte raw. Long spans (>= ESCAPE_SIMD_RUN) delegate to
- * emit_escaped_inline — its vector probe + single memcpy beats
- * byte-wise SWAR ~3.4x at multi-KB sizes (the serialize_text matrix
- * row measured 192 -> 647 us before this delegation). Below the
- * threshold the 8-byte SWAR loop wins (no per-span probe setup on the
- * 2-20 byte runs that dominate mixed documents). */
 static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
                                                          const char* s,
                                                          size_t n) {
     if (n >= ESCAPE_SIMD_RUN) return emit_escaped_inline(out, s, n, 0);
-    const char* p = s;
-    const char* end = s + n;
+    const unsigned char* p = (const unsigned char*)s;
+    const unsigned char* end = p + n;
     while ((size_t)(end - p) >= 8) {
         uint64_t w;
         memcpy(&w, p, 8);
@@ -1298,40 +1435,35 @@ static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
             continue;
         }
         for (int k = 0; k < 8; k++) {
-            char c = p[k];
-            if (c == '\r') {
-                memcpy(out, "&#13;", 5); out += 5;
-            } else if (!(leptris_escape_table[(unsigned char)c] & 1)) {
-                *out++ = c;
-            } else if (c == '&') {
-                memcpy(out, "&amp;", 5); out += 5;
-            } else if (c == '<') {
-                memcpy(out, "&lt;", 4); out += 4;
+            unsigned c = p[k];
+            unsigned cls = leptris_text_escape_class[c];
+            if (!cls) {
+                *out++ = (char)c;
             } else {
-                memcpy(out, "&gt;", 4); out += 4;
+                memcpy(out, leptris_text_escape_repl[cls], 6);
+                out += leptris_text_escape_len[cls];
             }
         }
         p += 8;
     }
     while (p < end) {
-        char c = *p++;
-        if (c == '\r') {
-            memcpy(out, "&#13;", 5); out += 5;
-        } else if (!(leptris_escape_table[(unsigned char)c] & 1)) {
-            *out++ = c;
-        } else if (c == '&') {
-            memcpy(out, "&amp;", 5); out += 5;
-        } else if (c == '<') {
-            memcpy(out, "&lt;", 4); out += 4;
+        unsigned c = *p++;
+        unsigned cls = leptris_text_escape_class[c];
+        if (!cls) {
+            *out++ = (char)c;
         } else {
-            memcpy(out, "&gt;", 4); out += 4;
+            memcpy(out, leptris_text_escape_repl[cls], 6);
+            out += leptris_text_escape_len[cls];
         }
     }
     return out;
 }
 
 /* Single-pass probe + reservation sizing for a text span:
- * - Short (< ESCAPE_SIMD_RUN): 5*n+1, clean=0 -> 8-byte SWAR emitter.
+ * - Short (< ESCAPE_SIMD_RUN): 5*n+8, clean=0 -> SWAR/class-table
+ *   emitter. The +8 covers the fixed 6-byte padded replacement store
+ *   at the last byte (worst case output 5*n + 1) and the callers'
+ *   NUL/tag.
  * - Long (>= ESCAPE_SIMD_RUN): ONE vector probe; if escape-free, sets
  *   *clean=1 and returns n+1 so the caller emits via plain memcpy with
  *   no second scan and no 5x over-reservation realloc. */
@@ -1339,7 +1471,7 @@ static LEPTRIS_ALWAYS_INLINE size_t ser_text_probe_need(const char* s,
                                                         size_t n,
                                                         int* clean) {
     *clean = 0;
-    if (n < ESCAPE_SIMD_RUN) return 5 * n + 1;
+    if (n < ESCAPE_SIMD_RUN) return 5 * n + 8;
     int saw_lt = 0, saw_gt = 0;
     ptrdiff_t amp = leptris_text_scan_run(s, n, '&', '<', '>',
                                           &saw_lt, &saw_gt);
@@ -1348,7 +1480,7 @@ static LEPTRIS_ALWAYS_INLINE size_t ser_text_probe_need(const char* s,
         *clean = 1;
         return n + 1;
     }
-    return 5 * n + 1;
+    return 5 * n + 8;
 }
 
 static LEPTRIS_ALWAYS_INLINE const char* ser_text_content_fast(
@@ -1372,6 +1504,75 @@ static LEPTRIS_NOINLINE char* ser_compact_grow(SerializeBuffer* buf,
     return buf->data + buf->size;
 }
 
+/* XML attribute emission shared by the compact and pretty fast walkers
+ * (#2534): ' name="value"' per attribute with the qualified-name
+ * single-copy path (name_view already carries "pfx:local") and the
+ * class-table value encoder. Advances *pout / *pend; returns 0 on
+ * allocation failure (buf->alloc_failed set). */
+static LEPTRIS_ALWAYS_INLINE int ser_append_attrs_xml(LeptrisElement e,
+                                                      SerializeBuffer* buf,
+                                                      char** pout,
+                                                      char** pend) {
+    if (e->first_attribute_off == 0) return 1;
+    char* out = *pout;
+    char* out_end = *pend;
+#define SER_ATTR_NEED(n) do {                                              \
+        size_t _n = (n);                                                   \
+        if ((size_t)(out_end - out) < _n) {                                \
+            out = ser_compact_grow(buf, out, _n, &out_end);                \
+            if (!out) return 0;                                            \
+        }                                                                  \
+    } while (0)
+    for (struct leptris_attribute* attr = leptris_elem_first_attribute(e);
+         attr; attr = leptris_attr_next(attr)) {
+        if (attr_has_entities(attr)) {
+            struct leptris_document* d = leptris_element_get_document(e);
+            LeptrisMemoryPool* pool = d ? d->pool : NULL;
+            LeptrisStringView av = leptris_attr_value_sv(attr);
+            char* resolved = pool
+                ? leptris_decode_entities_view(&av, pool) : NULL;
+            if (resolved) {
+                leptris_attr_value_set_heap(attr, leptris_sv_from_cstr(resolved));
+                attr_set_entities(attr, 0);
+            }
+        }
+        LeptrisStringView vsv = leptris_attr_value_sv(attr);
+        const char* val = vsv.data ? vsv.data : "";
+        size_t vlen = vsv.length;
+        const char* name_c = attr_cname(attr);
+        size_t anl = attr->name_view.length;
+        const char* apfx = attr->ns_cache_off ? attr_get_prefix(attr) : NULL;
+        size_t apl = (apfx && apfx[0]) ? leptris_cstr_len16(apfx) + 1 : 0;
+        if (apl && anl > apl && ser_prefix_eq(name_c, apfx, apl - 1) &&
+            name_c[apl - 1] == ':') {
+            /* name_view carries the qualified name: one copy, no split. */
+            SER_ATTR_NEED(1 + anl + 2 + 6 * vlen + 4);
+            *out++ = ' ';
+            out = ser_copy_short(out, name_c, anl);
+            *out++ = '=';
+            *out++ = '"';
+            out = ser_emit_attr_value(out, val, vlen);
+            *out++ = '"';
+        } else {
+            SER_ATTR_NEED(1 + apl + anl + 2 + 6 * vlen + 4);
+            *out++ = ' ';
+            if (apl) {
+                out = ser_copy_short(out, apfx, apl - 1);
+                *out++ = ':';
+            }
+            out = ser_copy_short(out, name_c, anl);
+            *out++ = '=';
+            *out++ = '"';
+            out = ser_emit_attr_value(out, val, vlen);
+            *out++ = '"';
+        }
+    }
+#undef SER_ATTR_NEED
+    *pout = out;
+    *pend = out_end;
+    return 1;
+}
+
 typedef struct {
     LeptrisElement e;
     const char* name;
@@ -1393,6 +1594,12 @@ static int ser_compact_anc_defns(LeptrisElement e) {
     return 0;
 }
 
+/* #2352 compact-XML serializer fast path: dedicated register-promoted
+ * walker for the default compact XML mode (no indent, no HTML/XHTML, no
+ * cdata-section-elements, no expand-empty). Uses a stack-local frame
+ * array (depth <= 64), register output pointers, inline short-name
+ * copies, class-table escape emission, and unified +12 sibling hops.
+ * Output is byte-identical to serialize_element_internal. */
 static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                                                   SerializeBuffer* buf) {
     SerCompactFrame stack_buf[64];
@@ -1454,7 +1661,7 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
             struct leptris_ns_cache* nc = elem_get_ns_cache(e);
             if (nc) {
                 epfx = nc->prefix;
-                if (epfx && epfx[0]) epl = strlen(epfx) + 1;
+                if (epfx && epfx[0]) epl = leptris_cstr_len16(epfx) + 1;
                 ns_decls = nc->declarations;
             }
         }
@@ -1564,76 +1771,9 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
 
         /* Attributes. */
         if (e->first_attribute_off != 0) {
-            for (struct leptris_attribute* attr = leptris_elem_first_attribute(e);
-                 attr; attr = leptris_attr_next(attr)) {
-                if (attr_has_entities(attr)) {
-                    struct leptris_document* d = leptris_element_get_document(e);
-                    LeptrisMemoryPool* pool = d ? d->pool : NULL;
-                    LeptrisStringView av = leptris_attr_value_sv(attr);
-                    char* resolved = pool
-                        ? leptris_decode_entities_view(&av, pool) : NULL;
-                    if (resolved) {
-                        leptris_attr_value_set_heap(
-                            attr, leptris_sv_from_cstr(resolved));
-                        attr_set_entities(attr, 0);
-                    }
-                }
-                LeptrisStringView vsv = leptris_attr_value_sv(attr);
-                const char* val = vsv.data ? vsv.data : "";
-                size_t vlen = vsv.length;
-                const char* name_c = attr_cname(attr);
-                size_t anl = attr->name_view.length;
-                const char* apfx = attr->ns_cache_off ? attr_get_prefix(attr) : NULL;
-                size_t apl = (apfx && apfx[0]) ? strlen(apfx) + 1 : 0;
-                if (apl && anl > apl &&
-                    memcmp(name_c, apfx, apl - 1) == 0 &&
-                    name_c[apl - 1] == ':') {
-                    name_c += apl;
-                    anl -= apl;
-                }
-                SER_RESERVE(1 + apl + anl + 2 + 6 * vlen + 2);
-                *out++ = ' ';
-                if (apl) {
-                    out = ser_copy_short(out, apfx, apl - 1);
-                    *out++ = ':';
-                }
-                out = ser_copy_short(out, name_c, anl);
-                *out++ = '=';
-                *out++ = '"';
-                const char* vp = val;
-                const char* vend = val + vlen;
-                while ((size_t)(vend - vp) >= 8) {
-                    uint64_t w;
-                    memcpy(&w, vp, 8);
-                    uint64_t m = ser_has_byte8(w, 0x2626262626262626ULL) |
-                                 ser_has_byte8(w, 0x3C3C3C3C3C3C3C3CULL) |
-                                 ser_has_byte8(w, 0x3E3E3E3E3E3E3E3EULL) |
-                                 ser_has_byte8(w, 0x2222222222222222ULL) |
-                                 ser_has_byte8(w, 0x0909090909090909ULL) |
-                                 ser_has_byte8(w, 0x0A0A0A0A0A0A0A0AULL) |
-                                 ser_has_byte8(w, 0x0D0D0D0D0D0D0D0DULL);
-                    if (m == 0) {
-                        memcpy(out, &w, 8);
-                        out += 8;
-                        vp += 8;
-                        continue;
-                    }
-                    break;
-                }
-                while (vp < vend) {
-                    char c = *vp++;
-                    switch (c) {
-                        case '<':  memcpy(out, "&lt;", 4);   out += 4; break;
-                        case '>':  memcpy(out, "&gt;", 4);   out += 4; break;
-                        case '&':  memcpy(out, "&amp;", 5);  out += 5; break;
-                        case '"':  memcpy(out, "&quot;", 6); out += 6; break;
-                        case '\t': memcpy(out, "&#9;", 4);   out += 4; break;
-                        case '\n': memcpy(out, "&#10;", 5);  out += 5; break;
-                        case '\r': memcpy(out, "&#13;", 5);  out += 5; break;
-                        default:   *out++ = c; break;
-                    }
-                }
-                *out++ = '"';
+            if (!ser_append_attrs_xml(e, buf, &out, &out_end)) {
+                out = NULL;
+                goto done;
             }
         }
 
@@ -1712,7 +1852,7 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
     advance:
         if (sp == 0 && cur == (LeptrisNode*)root_elem) goto done;
         for (;;) {
-            LeptrisNode* nsib = leptris_node_next_sibling_inline(cur);
+            LeptrisNode* nsib = leptris_tree_node_next_sibling(cur);
             if (nsib) {
                 cur = nsib;
                 break;
@@ -1744,12 +1884,346 @@ done:
     if (st != stack_buf) free(st);
 }
 
+typedef struct {
+    LeptrisElement e;
+    const char* name;
+    size_t nl;
+    const char* epfx;
+    size_t epl;
+    int mixed;
+    int defns;
+} SerPrettyFrame;
+
+/* #2534 pretty/indent serializer fast path: the XML default-pretty mode
+ * (indent_spaces > 0, no HTML/XHTML, no cdata-section-elements, no
+ * expand-empty, no indent_text, no ws_mixed, no indent unit). Same
+ * register-promoted walk shape as serialize_element_compact — stack
+ * frames, inline short copies, class-table text/attribute emission,
+ * one capacity check per element/leaf — reproducing the #534
+ * mixed-content layout rules of serialize_element_internal byte for
+ * byte:
+ *   - an element with any non-whitespace text or CDATA child (or under
+ *     a mixed ancestor, bug-98) is MIXED: children emit inline with no
+ *     formatter whitespace, whitespace-only text is kept;
+ *   - a non-mixed element's children each start on a new indented line
+ *     (the text-only leaf fast path fuses lead + open + text + close +
+ *     newline);
+ *   - an element's close tag is indented at its own depth unless the
+ *     element is mixed, and followed by a newline unless the element
+ *     is the root of a root-level serialization (is_root) or its
+ *     parent is mixed. */
+static LEPTRIS_HOT void serialize_element_pretty(LeptrisElement root_elem,
+                                                 SerializeBuffer* buf,
+                                                 int is_root) {
+    SerPrettyFrame stack_buf[64];
+    SerPrettyFrame* st = stack_buf;
+    size_t st_cap = 64;
+    int sp = 0;
+    int depth = buf->indent;
+    int is_root_cur = is_root;
+    const int spaces = buf->indent_spaces;
+
+    char* out = buf->data + buf->size;
+    char* out_end = buf->data + buf->capacity;
+    LeptrisNode* cur = (LeptrisNode*)root_elem;
+
+#define SER_P_RESERVE(need_expr) do {                                      \
+        size_t _need = (need_expr);                                        \
+        if ((size_t)(out_end - out) < _need) {                             \
+            out = ser_compact_grow(buf, out, _need, &out_end);             \
+            if (!out) goto done;                                           \
+        }                                                                  \
+    } while (0)
+
+    for (;;) {
+        if (cur->type != LEPTRIS_NODE_TYPE_ELEMENT) {
+            int parent_mixed = sp > 0 && st[sp - 1].mixed;
+            if (cur->type == LEPTRIS_NODE_TYPE_TEXT) {
+                if (!parent_mixed) {
+                    /* #534: ws-only text in a non-mixed parent is
+                     * formatter whitespace — dropped. */
+                    LeptrisTextNode* wsn = (LeptrisTextNode*)cur;
+                    const char* wsc = leptris_textnode_content(wsn);
+                    size_t wsl = wsc ? wsn->content_len : 0;
+                    int ws_only = 1;
+                    for (size_t i = 0; i < wsl; i++) {
+                        if (wsc[i] != ' ' && wsc[i] != '\t' &&
+                            wsc[i] != '\n' && wsc[i] != '\r') {
+                            ws_only = 0;
+                            break;
+                        }
+                    }
+                    if (ws_only) goto advance;
+                }
+                buf->size = (size_t)(out - buf->data);
+                buf->data[buf->size] = '\0';
+                serialize_node_internal(cur, buf);
+                out = buf->data + buf->size;
+                out_end = buf->data + buf->capacity;
+                goto advance;
+            }
+            /* libxml2 xmlIndentTreeOutput (#633): comments and PIs
+             * under a NON-mixed parent get their own indented line;
+             * mixed parents keep them inline. */
+            int indent_node = (!parent_mixed && sp > 0 &&
+                               (cur->type == LEPTRIS_NODE_TYPE_COMMENT ||
+                                cur->type == LEPTRIS_NODE_TYPE_PI));
+            if (indent_node) {
+                int il = depth * spaces;
+                SER_P_RESERVE((size_t)il + 2);
+                out = ser_fill_spaces(out, il);
+            }
+            buf->size = (size_t)(out - buf->data);
+            buf->data[buf->size] = '\0';
+            serialize_node_internal(cur, buf);
+            out = buf->data + buf->size;
+            out_end = buf->data + buf->capacity;
+            if (indent_node) {
+                SER_P_RESERVE(1);
+                *out++ = '\n';
+            }
+            goto advance;
+        }
+
+        LeptrisElement e = (LeptrisElement)cur;
+        const char* name = elem_name(e);
+        size_t nl = (e->name_len != 0xFF) ? (size_t)e->name_len : strlen(name);
+        const char* epfx = NULL;
+        size_t epl = 0;
+        struct leptris_namespace* ns_decls = NULL;
+        if (e->ns_cache_off != 0) {
+            struct leptris_ns_cache* nc = elem_get_ns_cache(e);
+            if (nc) {
+                epfx = nc->prefix;
+                if (epfx && epfx[0]) epl = leptris_cstr_len16(epfx) + 1;
+                ns_decls = nc->declarations;
+            }
+        }
+        int parent_mixed = sp > 0 && st[sp - 1].mixed;
+        int parent_defns = sp > 0 ? st[sp - 1].defns : 0;
+        int pretty = !parent_mixed;
+        int lead = (pretty && !is_root_cur) ? depth * spaces : 0;
+        LeptrisNode* fc = leptris_elem_first_child(e);
+
+        /* Fused single-text leaf fast path (general-walker parity):
+         * no attributes, no own namespace declarations, no
+         * xmlns="" reset, single text child. */
+        if (e->first_attribute_off == 0 && !ns_decls && fc &&
+            fc->type == LEPTRIS_NODE_TYPE_TEXT &&
+            ((const LeptrisTreeNodeHdr*)fc)->next_sibling_off == 0 &&
+            !(!epl && leptris_elem_ns_cleared(e) &&
+              (sp > 0 ? parent_defns
+                      : ser_needs_default_ns_reset_defns(e, 0, 0)))) {
+            LeptrisTextNode* tn0 = (LeptrisTextNode*)fc;
+            const char* tc0 = leptris_textnode_content(tn0);
+            size_t tl0 = tc0 ? tn0->content_len : 0;
+            int trail = pretty && !is_root_cur;
+            SER_P_RESERVE((size_t)lead + 2 * (epl + nl) + 5 * tl0 + 16);
+            char* q = out;
+            if (lead) q = ser_fill_spaces(q, lead);
+            *q++ = '<';
+            if (epl) {
+                q = ser_copy_short(q, epfx, epl - 1);
+                *q++ = ':';
+            }
+            q = ser_copy_short(q, name, nl);
+            *q++ = '>';
+            if (tc0 && tl0) q = ser_emit_text_cr_fast(q, tc0, tl0);
+            *q++ = '<';
+            *q++ = '/';
+            if (epl) {
+                q = ser_copy_short(q, epfx, epl - 1);
+                *q++ = ':';
+            }
+            q = ser_copy_short(q, name, nl);
+            *q++ = '>';
+            if (trail) *q++ = '\n';
+            out = q;
+            goto advance;
+        }
+
+        /* Open tag: lead indent, '<' [prefix ':'] name. */
+        SER_P_RESERVE((size_t)lead + 1 + epl + nl + 2);
+        if (lead) out = ser_fill_spaces(out, lead);
+        *out++ = '<';
+        if (epl) {
+            out = ser_copy_short(out, epfx, epl - 1);
+            *out++ = ':';
+        }
+        out = ser_copy_short(out, name, nl);
+
+        /* Namespace declarations in chain order (libxml2 parity). */
+        for (struct leptris_namespace* ns = ns_decls; ns; ns = ns->next) {
+            const char* prefix = ns->prefix ? ns->prefix : "";
+            size_t pnl = ns->prefix ? leptris_cstr_len16(ns->prefix) : 0;
+            const char* uri = ns->uri ? ns->uri : "";
+            size_t ul = ns->uri ? strlen(ns->uri) : 0;
+            SER_P_RESERVE(7 + pnl + 2 + 6 * ul + 2);
+            *out++ = ' ';
+            memcpy(out, "xmlns", 5);
+            out += 5;
+            if (pnl) {
+                *out++ = ':';
+                out = ser_copy_short(out, prefix, pnl);
+            }
+            *out++ = '=';
+            *out++ = '"';
+            for (size_t i = 0; i < ul; i++) {
+                switch (uri[i]) {
+                    case '<':  memcpy(out, "&lt;", 4);   out += 4; break;
+                    case '>':  memcpy(out, "&gt;", 4);   out += 4; break;
+                    case '&':  memcpy(out, "&amp;", 5);  out += 5; break;
+                    case '"':  memcpy(out, "&quot;", 6); out += 6; break;
+                    default:   *out++ = uri[i]; break;
+                }
+            }
+            *out++ = '"';
+        }
+
+        /* Default namespace undeclaration (bug-130 / #2294). */
+        if (!epl && ser_needs_default_ns_reset_defns(e, parent_defns, sp)) {
+            SER_P_RESERVE(10);
+            memcpy(out, " xmlns=\"\"", 9);
+            out += 9;
+        }
+
+        /* Attributes. */
+        if (e->first_attribute_off != 0) {
+            if (!ser_append_attrs_xml(e, buf, &out, &out_end)) {
+                out = NULL;
+                goto done;
+            }
+        }
+
+        if (!fc) {
+            /* Empty element. */
+            SER_P_RESERVE(3);
+            *out++ = '/';
+            *out++ = '>';
+            if (pretty && !is_root_cur) *out++ = '\n';
+            goto advance;
+        }
+
+        if (fc->type == LEPTRIS_NODE_TYPE_TEXT &&
+            ((const LeptrisTreeNodeHdr*)fc)->next_sibling_off == 0) {
+            /* Text-only element: text stays inline between the tags;
+             * the shared text serializer owns its escaping/raw rules. */
+            SER_P_RESERVE(2);
+            *out++ = '>';
+            buf->size = (size_t)(out - buf->data);
+            buf->data[buf->size] = '\0';
+            serialize_node_internal(fc, buf);
+            out = buf->data + buf->size;
+            out_end = buf->data + buf->capacity;
+            SER_P_RESERVE(4 + epl + nl + 1);
+            *out++ = '<';
+            *out++ = '/';
+            if (epl) {
+                out = ser_copy_short(out, epfx, epl - 1);
+                *out++ = ':';
+            }
+            out = ser_copy_short(out, name, nl);
+            *out++ = '>';
+            if (!is_root_cur && !parent_mixed) *out++ = '\n';
+            goto advance;
+        }
+
+        /* Complex children: descend. */
+        if ((size_t)sp == st_cap) {
+            size_t nc = st_cap * 2;
+            SerPrettyFrame* grown = (st == stack_buf)
+                ? (SerPrettyFrame*)malloc(nc * sizeof(SerPrettyFrame))
+                : (SerPrettyFrame*)realloc(st, nc * sizeof(SerPrettyFrame));
+            if (!grown) {
+                SER_P_RESERVE(4 + epl + nl);
+                *out++ = '>';
+                *out++ = '<';
+                *out++ = '/';
+                if (epl) {
+                    out = ser_copy_short(out, epfx, epl - 1);
+                    *out++ = ':';
+                }
+                out = ser_copy_short(out, name, nl);
+                *out++ = '>';
+                goto done;
+            }
+            if (st == stack_buf)
+                memcpy(grown, stack_buf, st_cap * sizeof(SerPrettyFrame));
+            st = grown;
+            st_cap = nc;
+        }
+        SER_P_RESERVE(2);
+        *out++ = '>';
+        int mixed = parent_mixed ? 1 : ser_children_have_text(fc);
+        if (!mixed) *out++ = '\n';
+        st[sp].e = e;
+        st[sp].name = name;
+        st[sp].nl = nl;
+        st[sp].epfx = epfx;
+        st[sp].epl = epl;
+        st[sp].mixed = mixed;
+        st[sp].defns = ser_inherited_default_ns_defns(e, parent_defns);
+        sp++;
+        depth++;
+        cur = fc;
+        is_root_cur = 0;
+        continue;
+
+    advance:
+        if (sp == 0 && cur == (LeptrisNode*)root_elem) goto done;
+        for (;;) {
+            LeptrisNode* nsib = leptris_tree_node_next_sibling(cur);
+            if (nsib) {
+                cur = nsib;
+                break;
+            }
+            if (sp == 0) goto done;
+            sp--;
+            depth--;
+            SerPrettyFrame* fr = &st[sp];
+            int il = !fr->mixed ? depth * spaces : 0;
+            SER_P_RESERVE((size_t)il + 4 + fr->epl + fr->nl + 2);
+            if (il) out = ser_fill_spaces(out, il);
+            *out++ = '<';
+            *out++ = '/';
+            if (fr->epl) {
+                out = ser_copy_short(out, fr->epfx, fr->epl - 1);
+                *out++ = ':';
+            }
+            if (fr->name) out = ser_copy_short(out, fr->name, fr->nl);
+            *out++ = '>';
+            if (!(sp == 0 && (LeptrisNode*)fr->e == (LeptrisNode*)root_elem &&
+                  is_root)) {
+                int pmixed = sp > 0 && st[sp - 1].mixed;
+                if (!pmixed) *out++ = '\n';
+            }
+            if (sp == 0 && (LeptrisNode*)fr->e == (LeptrisNode*)root_elem)
+                goto done;
+            cur = (LeptrisNode*)fr->e;
+        }
+    }
+
+done:
+#undef SER_P_RESERVE
+    if (out) {
+        buf->size = (size_t)(out - buf->data);
+        buf->data[buf->size] = '\0';
+    }
+    if (st != stack_buf) free(st);
+}
+
 void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, int is_root) {
     if (!root_elem || !elem_name(root_elem)) return;
 
     if (buf->indent_spaces == 0 && !buf->html_method && !buf->xhtml &&
         buf->cdata_count == 0 && !buf->expand_empty && !buf->indent_text) {
         serialize_element_compact(root_elem, buf);
+        return;
+    }
+    if (buf->indent_spaces > 0 && !buf->html_method && !buf->xhtml &&
+        buf->cdata_count == 0 && !buf->expand_empty && !buf->indent_text &&
+        !buf->ws_mixed && !(buf->indent_unit && buf->indent_unit[0])) {
+        serialize_element_pretty(root_elem, buf, is_root);
         return;
     }
 
@@ -1916,7 +2390,7 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
          * the fast path the public faces wrap; the out-of-line calls
          * were 6% of the users serialize profile. */
         const char* epfx = leptris_elem_prefix(e);
-        size_t epl = (epfx && epfx[0]) ? strlen(epfx) + 1 : 0;
+        size_t epl = (epfx && epfx[0]) ? leptris_cstr_len16(epfx) + 1 : 0;
 
         /* libxml2 addmeta: a head directly under the root html
          * element injects the Content-Type meta at serialization
@@ -2015,24 +2489,23 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                             q += iul;
                         }
                     } else {
-                        memset(q, ' ', (size_t)lead);
-                        q += lead;
+                        q = ser_fill_spaces(q, lead);
                     }
                 }
                 *q++ = '<';
                 if (epl) {
-                    memcpy(q, epfx, epl - 1); q += epl - 1;
+                    q = ser_copy_short(q, epfx, epl - 1);
                     *q++ = ':';
                 }
-                memcpy(q, name, nl); q += nl;
+                q = ser_copy_short(q, name, nl);
                 *q++ = '>';
-                if (tc0 && tl0) q = emit_escaped_inline(q, tc0, tl0, 0);
+                if (tc0 && tl0) q = ser_emit_text_cr_fast(q, tc0, tl0);
                 *q++ = '<'; *q++ = '/';
                 if (epl) {
-                    memcpy(q, epfx, epl - 1); q += epl - 1;
+                    q = ser_copy_short(q, epfx, epl - 1);
                     *q++ = ':';
                 }
-                memcpy(q, name, nl); q += nl;
+                q = ser_copy_short(q, name, nl);
                 *q++ = '>';
                 if (trail) *q++ = '\n';
                 buf->size = (size_t)(q - buf->data);
@@ -2048,12 +2521,10 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
         char* ot = buf->data + buf->size;
         *ot++ = '<';
         if (epl) {
-            memcpy(ot, epfx, epl - 1);
-            ot += epl - 1;
+            ot = ser_copy_short(ot, epfx, epl - 1);
             *ot++ = ':';
         }
-        memcpy(ot, name, nl);
-        ot += nl;
+        ot = ser_copy_short(ot, name, nl);
         buf->size = (size_t)(ot - buf->data);
         buf->data[buf->size] = '\0';
 
@@ -2130,12 +2601,12 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
             const char* name_c = attr_cname(attr);
             size_t anl = attr->name_view.length;
             const char* apfx = attr_get_prefix(attr);
-            size_t apl = (apfx && apfx[0]) ? strlen(apfx) + 1 : 0;
+            size_t apl = (apfx && apfx[0]) ? leptris_cstr_len16(apfx) + 1 : 0;
             /* Issue #542: name_view carries the QUALIFIED name —
              * when the prefix is emitted separately, skip its bytes
              * so the prefix is not doubled (ns:ns:attr). */
             if (apl && anl > apl &&
-                memcmp(name_c, apfx, apl - 1) == 0 && name_c[apl - 1] == ':') {
+                ser_prefix_eq(name_c, apfx, apl - 1) && name_c[apl - 1] == ':') {
                 name_c += apl;
                 anl -= apl;
             }
@@ -2199,35 +2670,32 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
             char* out = buf->data + buf->size;
             *out++ = ' ';
             if (apl) {
-                memcpy(out, apfx, apl - 1);
-                out += apl - 1;
+                out = ser_copy_short(out, apfx, apl - 1);
                 *out++ = ':';
             }
-            memcpy(out, name_c, anl);
-            out += anl;
+            out = ser_copy_short(out, name_c, anl);
             *out++ = '=';
             *out++ = '"';
-            for (size_t i = 0; i < vlen; i++) {
-                switch (val[i]) {
-                    case '<':  memcpy(out, "&lt;", 4);   out += 4; break;
-                    case '>':  memcpy(out, "&gt;", 4);   out += 4; break;
-                    case '&':  memcpy(out, "&amp;", 5);  out += 5; break;
-                    case '"':  memcpy(out, "&quot;", 6); out += 6; break;
-                    case '\'':
-                        /* Apostrophes stay raw in double-quoted
-                         * attribute values (libxml2, bug-86). */
-                        *out++ = '\''; break;
-                    case '\t':
-                    case '\n':
-                        /* libxml2's HTML serializer leaves tabs and
-                         * newlines RAW in attribute values (bug-5-:
-                         * <tr class="\nPROD\n">). XML keeps the
-                         * char-ref escapes for round-trip fidelity. */
-                        if (buf->html_method) { *out++ = val[i]; break; }
-                        out += sprintf(out, val[i] == '\t' ? "&#9;" : "&#10;");
-                        break;
-                    case '\r': out += sprintf(out, "&#13;"); break;
-                    default:   *out++ = val[i]; break;
+            if (!buf->html_method) {
+                /* XML method: class-table emitter (#2534) — & < > "
+                 * \t \n \r escaped, apostrophe raw (libxml2, bug-86). */
+                out = ser_emit_attr_value(out, val, vlen);
+            } else {
+                /* libxml2's HTML serializer leaves tabs and newlines
+                 * RAW in attribute values (bug-5-: <tr class="\nPROD\n">)
+                 * and apostrophes raw in double-quoted values. */
+                for (size_t i = 0; i < vlen; i++) {
+                    switch (val[i]) {
+                        case '<':  memcpy(out, "&lt;", 4);   out += 4; break;
+                        case '>':  memcpy(out, "&gt;", 4);   out += 4; break;
+                        case '&':  memcpy(out, "&amp;", 5);  out += 5; break;
+                        case '"':  memcpy(out, "&quot;", 6); out += 6; break;
+                        case '\'': *out++ = '\''; break;
+                        case '\t':
+                        case '\n': *out++ = val[i]; break;
+                        case '\r': memcpy(out, "&#13;", 5); out += 5; break;
+                        default:   *out++ = val[i]; break;
+                    }
                 }
             }
             *out++ = '"';
@@ -2327,13 +2795,13 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                 buffer_ensure_capacity(buf, 2 + epl + nl + 6 * tlen + 2 + 1);
                 char* te = buf->data + buf->size;
                 *te++ = '>';
-                if (tc && tlen) te = emit_escaped_inline(te, tc, tlen, 0);
+                if (tc && tlen) te = ser_emit_text_cr_fast(te, tc, tlen);
                 *te++ = '<'; *te++ = '/';
                 if (epl) {
-                    memcpy(te, epfx, epl - 1); te += epl - 1;
+                    te = ser_copy_short(te, epfx, epl - 1);
                     *te++ = ':';
                 }
-                memcpy(te, name, nl); te += nl;
+                te = ser_copy_short(te, name, nl);
                 *te++ = '>';
                 buf->size = (size_t)(te - buf->data);
                 buf->data[buf->size] = '\0';
@@ -2428,14 +2896,17 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
         } else {
             /* #129 indent_text: the formatter owns ALL whitespace —
              * no element is "mixed" for layout purposes. */
-            if (buf->indent_spaces > 0 && !buf->indent_text)
-                mixed = buf->ws_mixed
-                    ? ser_children_have_any_text(fc)
-                    : ser_children_have_text(fc);
-            /* libxslt: once an element is mixed, formatting stops
-             * for the whole subtree below it (bug-98) — mixed
-             * inherits down the frame stack. */
-            if (!mixed && sp > 0 && st[sp - 1].mixed) mixed = 1;
+            if (buf->indent_spaces > 0 && !buf->indent_text) {
+                /* libxslt: once an element is mixed, formatting stops
+                 * for the whole subtree below it (bug-98) — inherit
+                 * before paying for a child scan. */
+                if (sp > 0 && st[sp - 1].mixed)
+                    mixed = 1;
+                else
+                    mixed = buf->ws_mixed
+                        ? ser_children_have_any_text(fc)
+                        : ser_children_have_text(fc);
+            }
             if (buf->indent_spaces > 0 && !mixed)
                 buffer_append_newline(buf);
         }
@@ -2525,20 +2996,18 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
              * as "</" + [prefix ":"] name + ">" — and the trailing '>'
              * leaves at_line_start clear, as buffer_append_char did. */
             {
-                size_t pl2 = (pfx2 && pfx2[0]) ? strlen(pfx2) + 1 : 0;
+                size_t pl2 = (pfx2 && pfx2[0]) ? leptris_cstr_len16(pfx2) + 1 : 0;
                 buffer_ensure_capacity(buf, 3 + pl2 + pnl2 + 1);
                 if (!buf->alloc_failed) {
                     char* ct = buf->data + buf->size;
                     *ct++ = '<';
                     *ct++ = '/';
                     if (pl2) {
-                        memcpy(ct, pfx2, pl2 - 1);
-                        ct += pl2 - 1;
+                        ct = ser_copy_short(ct, pfx2, pl2 - 1);
                         *ct++ = ':';
                     }
                     if (pn) {
-                        memcpy(ct, pn, pnl2);
-                        ct += pnl2;
+                        ct = ser_copy_short(ct, pn, pnl2);
                     }
                     *ct++ = '>';
                     buf->size = (size_t)(ct - buf->data);
@@ -2840,6 +3309,13 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
     size_t seed = (doc->xml_buffer_len > INITIAL_BUFFER_CAPACITY)
         ? (doc->xml_buffer_len + DOCUMENT_SEED_SLACK)
         : INITIAL_BUFFER_CAPACITY;
+    /* #2534: pretty output grows with depth (newline + indent per
+     * line), so the input-sized seed forced a realloc + full-buffer
+     * memcpy mid-document on the pretty-tree shape. Grow the seed by
+     * half in indent mode; compact output stays within a few bytes of
+     * the input and keeps the tight seed. */
+    if (indent_spaces > 0 && seed <= SIZE_MAX - seed / 2)
+        seed += seed / 2;
     /* #2459: the control struct lives on this frame — only the data
      * buffer is heap, and it IS the returned string after detach (one
      * malloc/free pair less per serialization on small documents). */
