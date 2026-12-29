@@ -310,7 +310,7 @@ static int node_consumes_attr(RngVal* v, RngPattern* c, LeptrisElement e,
             return attr_content_satisfied(v, c, got ? got : "");
         }
         case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
-        case RNG_GROUP: case RNG_INTERLEAVE: case RNG_CHOICE:
+        case RNG_GROUP: case RNG_INTERLEAVE: case RNG_CHOICE: case RNG_MIXED:
             return list_consumes_attr(v, c->first_child, e, name);
         case RNG_REF: {
             RngDefine* d = c->define;
@@ -393,7 +393,7 @@ static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
         case RNG_OPTIONAL:
             if (!optional_attrs_present(v, c->first_child, e)) return 1;
             /* fall through */
-        case RNG_GROUP: case RNG_INTERLEAVE:
+        case RNG_GROUP: case RNG_INTERLEAVE: case RNG_MIXED:
             return check_required_list(v, c->first_child, e, req);
         case RNG_REF: {
             RngDefine* d = c->define;
@@ -816,6 +816,13 @@ static int attributes_only(RngGrammar* g, RngPattern* head, int depth) {
     return 1;
 }
 
+typedef struct {
+    RngPattern* leaf;
+    char token[128];
+} ListFailure;
+
+static int list_ok(RngPattern* p, const char* t, ListFailure* failure);
+
 /* match_attrs establishes that some branch accepts the attributes.
  * The branch accepting the text must also satisfy those same constraints.
  * Walk sibling lists inside a group or define, never across alternatives. */
@@ -823,14 +830,14 @@ static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
                            const char* t, int depth) {
     if (!p || depth > 32) return 0;
     switch (p->kind) {
-        case RNG_OPTIONAL:
-            /* optional is a choice between empty and the whole body.
-             * Either text or an attribute can select the body. */
+        case RNG_OPTIONAL: case RNG_ZERO_OR_MORE:
+            /* Either text or an attribute can select the whole body. */
             if (ws_only(t) && !optional_attrs_present(v, p->first_child, e))
                 return 1;
             if (!check_required_list(v, p->first_child, e, ATTR_REQUIRED))
                 return 0;
             /* fall through */
+        case RNG_ONE_OR_MORE:
         case RNG_REF: case RNG_GROUP: case RNG_INTERLEAVE: {
             RngPattern* body = p->first_child;
             if (p->kind == RNG_REF) {
@@ -852,85 +859,49 @@ static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
             return 0;
         case RNG_EMPTY: case RNG_ATTRIBUTE:
             return ws_only(t);
+        case RNG_LIST:
+            return list_ok(p, t, NULL);
+        case RNG_MIXED:
+            return check_required_list(v, p->first_child, e, ATTR_REQUIRED);
         case RNG_TEXT:
             return 1;
         case RNG_VALUE:
             return strcmp(t, p->value ? p->value : "") == 0;
         case RNG_DATA:
             return data_matches(p, t);
-        default:
+        case RNG_NOT_ALLOWED:
+        case RNG_ELEMENT: case RNG_EXTERNAL_REF:  /* matched by match_seq */
+        case RNG_PARAM: case RNG_EXCEPT:         /* datatype constraints */
+        case RNG_GRAMMAR: case RNG_DEFINE:       /* grammar declarations */
             return 0;
-    }
-}
-
-/* Does the content model contain ELEMENT patterns anywhere? The
- * wrapper kinds must not answer this by themselves: an
- * <optional> around an ATTRIBUTE beside a <data> leaf is still a
- * TEXT-content model, and treating the wrapper as element-ish
- * routed such shapes to the element-content branch where the data
- * leaf never saw the text - every datatype lexed garbage-valid
- * (#2080's beside-attribute shape). Descend through wrappers and
- * refs; unknown content (external refs, depth cap) answers
- * permissively so the element branch keeps handling it. */
-static int has_element_patterns_deep(RngGrammar* g, RngPattern* content,
-                                     int depth, int through_ref, int* saw_leaf) {
-    if (depth > 32) return 1;
-    for (RngPattern* c = content; c; c = c->next) {
-        switch (c->kind) {
-            case RNG_ELEMENT:
-                return 1;
-            case RNG_TEXT: case RNG_DATA: case RNG_VALUE:
-            case RNG_LIST: case RNG_EMPTY:
-                /* A non-attribute leaf pattern: the shape is a
-                 * TEXT-content model — the data leaf must actually
-                 * see the text (#2080's beside-attribute shape lexed
-                 * garbage-valid when a wrapper routed it to the
-                 * element branch instead). */
-                if (!through_ref) *saw_leaf = 1;
-                continue;
-            case RNG_ATTRIBUTE: case RNG_NOT_ALLOWED:
-                continue;
-            case RNG_REF: {
-                RngDefine* d = c->define;
-                if (d && d->body &&
-                    has_element_patterns_deep(g, d->body, depth + 1, 1,
-                                              saw_leaf))
-                    return 1;
-                continue;
-            }
-            case RNG_CHOICE: {
-                /* match_attrs already resolved purely attribute choices. */
-                if (attributes_only(g, c->first_child, depth + 1)) continue;
-                if (c->first_child &&
-                    has_element_patterns_deep(g, c->first_child, depth + 1,
-                                              through_ref, saw_leaf))
-                    return 1;
-                /* A text choice must check the same alternative's
-                 * attributes, even through refs to combined definitions. */
-                *saw_leaf = 1;
-                continue;
-            }
-            case RNG_EXTERNAL_REF:
-                return 1;
-            default:
-                if (c->first_child &&
-                    has_element_patterns_deep(g, c->first_child, depth + 1,
-                                              through_ref, saw_leaf))
-                    return 1;
-                continue;
-        }
     }
     return 0;
 }
 
-static int has_element_patterns(RngVal* v, RngPattern* content) {
-    int saw_leaf = 0;
-    if (has_element_patterns_deep(v->g, content, 0, 0, &saw_leaf))
-        return 1;
-    /* A ref can hide the entire empty group. Use the same empty-content
-     * checks and diagnostics as for an inline group. Other refs without
-     * a visible text leaf still need match_seq's expansion (#1709). */
-    return !saw_leaf && !attributes_only(v->g, content, 0);
+/* References and wrappers do not by themselves require a child sequence.
+ * Stop at element and attribute boundaries. Unknown or cyclic content
+ * stays on the sequence path with its reference guard. */
+static int has_element_patterns(RngPattern* content, int depth) {
+    if (depth > 32) return 1;
+    for (RngPattern* c = content; c; c = c->next) {
+        switch (c->kind) {
+            case RNG_ELEMENT: case RNG_EXTERNAL_REF:
+                return 1;
+            case RNG_REF:
+                if (!c->define || !c->define->body ||
+                    has_element_patterns(c->define->body, depth + 1))
+                    return 1;
+                break;
+            case RNG_CHOICE: case RNG_GROUP: case RNG_INTERLEAVE:
+            case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
+            case RNG_MIXED:
+                if (has_element_patterns(c->first_child, depth + 1)) return 1;
+                break;
+            default:
+                break;
+        }
+    }
+    return 0;
 }
 
 /* <list>: the element text tokenizes on whitespace; every token
@@ -946,84 +917,53 @@ static int token_matches_leaf(const char* tok, RngPattern* leaf) {
     return 0;
 }
 
-/* <list>: tokens (whitespace-split) match the child leaves
- * POSITIONALLY - RELAX NG list is a sequence, order matters.
- * Repeat wrappers consume greedily. */
-static int list_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
-    const char* t = leptris_element_text(e);
-    if (!t) return 0;
-
-    RngPattern* leaves[32];
-    size_t nl = 0;
-    for (RngPattern* c = p->first_child; c && nl < 32; c = c->next)
-        leaves[nl++] = c;
-
-    const char* q = t;
-    size_t li = 0;
-    size_t tokens = 0;
-    int consumed_any[32] = {0};
+/* List trials are side-effect free: a later choice alternative can still
+ * succeed. Only the diagnostic pass asks for the offending leaf/token. */
+static int list_ok(RngPattern* p, const char* t, ListFailure* failure) {
+    RngPattern* item = p->first_child;
+    int repeated = 0;
     for (;;) {
-        while (*q && isspace((unsigned char)*q)) q++;
-        if (!*q) break;
-        const char* start = q;
-        while (*q && !isspace((unsigned char)*q)) q++;
-        size_t len = (size_t)(q - start);
+        while (*t && isspace((unsigned char)*t)) t++;
+        if (!*t) break;
+        const char* start = t;
+        while (*t && !isspace((unsigned char)*t)) t++;
+        size_t len = (size_t)(t - start);
         char tok[128];
         if (len >= sizeof(tok)) len = sizeof(tok) - 1;
         memcpy(tok, start, len);
         tok[len] = 0;
-        tokens++;
 
-        /* Close repeat wrappers that cannot consume this token. */
-        while (li < nl) {
-            RngPattern* w = leaves[li];
-            if ((w->kind == RNG_ONE_OR_MORE || w->kind == RNG_ZERO_OR_MORE ||
-                 w->kind == RNG_OPTIONAL) &&
-                !token_matches_leaf(tok, w->first_child)) {
-                li++;
-            } else {
+        for (;;) {
+            if (!item) return 0;
+            int repeat = item->kind == RNG_ONE_OR_MORE ||
+                         item->kind == RNG_ZERO_OR_MORE;
+            int optional = item->kind == RNG_OPTIONAL;
+            RngPattern* leaf = repeat || optional ? item->first_child : item;
+            if (token_matches_leaf(tok, leaf)) {
+                repeated = repeat;
+                if (!repeat) item = item->next;
                 break;
             }
-        }
-
-        if (li >= nl) {
-            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "list token \"%s\" not allowed", tok, NULL);
-            return 0;
-        }
-        RngPattern* c = leaves[li];
-        RngPattern* leaf =
-            (c->kind == RNG_ONE_OR_MORE || c->kind == RNG_ZERO_OR_MORE ||
-             c->kind == RNG_OPTIONAL)
-                ? c->first_child : c;
-        if (!token_matches_leaf(tok, leaf)) {
-            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "list token \"%s\" does not match", tok, NULL);
-            return 0;
-        }
-        consumed_any[li] = 1;
-        /* Plain/optional leaf consumed one token -> advance. */
-        if (c->kind != RNG_ONE_OR_MORE && c->kind != RNG_ZERO_OR_MORE)
-            li++;
-    }
-    /* Trailing required leaves (non-optional) must not remain. */
-    for (size_t k = 0; k < nl; k++) {
-        RngPattern* c = leaves[k];
-        if (c->kind == RNG_ONE_OR_MORE && !consumed_any[k]) {
-            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "list: a oneOrMore leaf requires at least one token",
-                 NULL, NULL);
-            return 0;
-        }
-        /* Plain leaves past the consumed point are missing tokens. */
-        if (c->kind != RNG_ONE_OR_MORE && c->kind != RNG_ZERO_OR_MORE &&
-            c->kind != RNG_OPTIONAL && !consumed_any[k]) {
-            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "list: missing token for a required leaf", NULL, NULL);
-            return 0;
+            /* Only advance past a skippable item if another item can
+             * consume this token. Keep the final leaf for diagnostics. */
+            if (!item->next ||
+                (!optional && item->kind != RNG_ZERO_OR_MORE && !repeated)) {
+                if (failure) {
+                    failure->leaf = leaf;
+                    memcpy(failure->token, tok, len + 1);
+                }
+                return 0;
+            }
+            item = item->next;
+            repeated = 0;
         }
     }
-    return tokens > 0;
+    for (; item; item = item->next) {
+        if (!repeated && item->kind != RNG_OPTIONAL &&
+            item->kind != RNG_ZERO_OR_MORE) return 0;
+        repeated = 0;
+    }
+    return 1;
 }
 
 /* Backtracking fold over the sibling pattern list: a CHOICE whose
@@ -1061,7 +1001,7 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
     }
     if (!match_attrs(v, p, e)) return 0;
 
-    if (!has_element_patterns(v, p->first_child)) {
+    if (!has_element_patterns(p->first_child, 0)) {
         /* Text-level content: each non-attribute child is a leaf.
          * No leaf at all means empty content — wildcard elements
          * consumed their name class at parse, so non-ws text must
@@ -1070,31 +1010,8 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
         for (RngPattern* c = p->first_child; c; c = c->next) {
             if (node_attributes_only(v->g, c, 0)) continue;
             saw_leaf = 1;
-            if (c->kind == RNG_LIST) {
-                if (!list_ok(v, c, e)) return 0;
-                continue;
-            }
             const char* text = leptris_element_text(e);
-            if (!text) text = "";
-            if (!text_pattern_ok(v, c, e, text, 0)) {
-                /* oneOrMore/optional wrappers of text leaves */
-                if (c->kind == RNG_ONE_OR_MORE || c->kind == RNG_OPTIONAL ||
-                    c->kind == RNG_ZERO_OR_MORE) {
-                    RngPattern* inner = c->first_child;
-                    if (c->kind == RNG_ONE_OR_MORE) {
-                        if (!text_pattern_ok(v, inner, e, text, 0)) {
-                            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "element \"%s\": content mismatch",
-                                 p->name, NULL);
-                            return 0;
-                        }
-                    }
-                    continue;
-                }
-                diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "element \"%s\": content mismatch", p->name, NULL);
-                return 0;
-            }
+            if (!text_pattern_ok(v, c, e, text ? text : "", 0)) return 0;
         }
         {
             LeptrisNodeRef sub[64];
@@ -1675,6 +1592,7 @@ static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
         } else if (c->kind == RNG_OPTIONAL ||
                    c->kind == RNG_ZERO_OR_MORE ||
                    c->kind == RNG_GROUP ||
+                   c->kind == RNG_MIXED ||
                    c->kind == RNG_ONE_OR_MORE ||
                    c->kind == RNG_INTERLEAVE ||
                    c->kind == RNG_CHOICE) {
@@ -1941,84 +1859,38 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
              "attribute combination matches no branch of the attribute choice");
 }
 
-/* Text/data/value/list diagnosis with Jing wording. */
+/* Report only after the same test used by the verdict has failed. */
 static void diagnose_text(RngVal* v, RngPattern* p, LeptrisElement e) {
+    const char* name = leptris_element_name(e);
     if (attributes_only(v->g, p->first_child, 0)) {
-        diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
-             "element \"%s\" must be empty", leptris_element_name(e));
+        if (!all_text_ws(e))
+            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
+                 "element \"%s\" must be empty", name);
         return;
     }
     const char* t = leptris_element_text(e);
-    t = t ? t : "";
+    if (!t) t = "";
     for (RngPattern* c = p->first_child; c; c = c->next) {
-        if (node_attributes_only(v->g, c, 0)) continue;
-        if ((c->kind == RNG_CHOICE || c->kind == RNG_REF ||
-             c->kind == RNG_GROUP || c->kind == RNG_INTERLEAVE) &&
-            !text_pattern_ok(v, c, e, t, 0)) {
+        if (node_attributes_only(v->g, c, 0) || text_pattern_ok(v, c, e, t, 0))
+            continue;
+        ListFailure failure = {0};
+        if (c->kind == RNG_LIST) list_ok(c, t, &failure);
+        RngPattern* leaf = failure.leaf ? failure.leaf : c;
+        char detail[256] = "";
+        if (leaf->kind == RNG_VALUE)
+            snprintf(detail, sizeof(detail), "; must be equal to \"%s\"",
+                     leaf->value ? leaf->value : "");
+        else if (leaf->kind == RNG_DATA)
+            snprintf(detail, sizeof(detail), "; must be %s %s",
+                     art(leaf->datatype), leaf->datatype ? leaf->datatype : "string");
+        if (failure.leaf)
             diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
-                 "character content of element \"%s\" invalid",
-                 leptris_element_name(e));
-            return;
-        }
-        if (c->kind == RNG_LIST) {
-            /* Tokenize; the first offending token reports. */
-            char buf[512];
-            snprintf(buf, sizeof(buf), "%s", t);
-            /* The leaf tokens must match (homogeneous in the core
-             * subset): unwrap repeats to the first data/value. */
-            RngPattern* leaf = c->first_child;
-            while (leaf &&
-                   (leaf->kind == RNG_ONE_OR_MORE ||
-                    leaf->kind == RNG_ZERO_OR_MORE ||
-                    leaf->kind == RNG_OPTIONAL))
-                leaf = leaf->first_child;
-            for (char* tok = strtok(buf, " \t\r\n"); tok;
-                 tok = strtok(NULL, " \t\r\n")) {
-                if (leaf && token_matches_leaf(tok, leaf)) continue;
-                if (leaf && leaf->kind == RNG_VALUE && leaf->value)
-                    diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "character content of element \"%s\" invalid; "
-                          "token \"%s\" invalid; must be equal to \"%s\"",
-                          p->name, tok, leaf->value);
-                else if (leaf && leaf->kind == RNG_DATA) {
-                    char dtb[64];
-                    snprintf(dtb, sizeof(dtb), "%s %s", art(leaf->datatype),
-                             leaf->datatype ? leaf->datatype : "string");
-                    diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "character content of element \"%s\" invalid; "
-                          "token \"%s\" invalid; must be %s",
-                          p->name, tok, dtb);
-                }
-                else
-                    diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "character content of element \"%s\" invalid; "
-                         "token \"%s\" invalid", p->name, tok);
-                return;
-            }
-            continue;
-        }
-        if (c->kind == RNG_VALUE) {
-            if (strcmp(t, c->value ? c->value : "") != 0) {
-                diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "character content of element \"%s\" invalid; "
-                     "must be equal to \"%s\"", p->name,
-                     c->value ? c->value : "");
-                return;
-            }
-            continue;
-        }
-        if (c->kind == RNG_DATA) {
-            if (!data_matches(c, t)) {
-                char dtb[64];
-                snprintf(dtb, sizeof(dtb), "%s %s", art(c->datatype),
-                         c->datatype ? c->datatype : "string");
-                diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID,  e,
-        "character content of element \"%s\" invalid; "
-                      "must be %s", p->name, dtb, NULL);
-                return;
-            }
-            continue;
-        }
+                 "character content of element \"%s\" invalid; "
+                 "token \"%s\" invalid%s", name, failure.token, detail);
+        else
+            diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
+                 "character content of element \"%s\" invalid%s", name, detail);
+        return;
     }
 }
 
@@ -2050,9 +1922,10 @@ static DiagCell* cell_push(RngVal* v, RngPattern* item, DiagCell* state,
 
 static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
     if (!p || !e) return;
+    int before = v->r->diag_count;
     diagnose_attrs(v, p, e);
 
-    if (!has_element_patterns(v, p->first_child)) {
+    if (!has_element_patterns(p->first_child, 0)) {
         /* Text-level content. */
         LeptrisNodeRef sub[64];
         size_t sn = elem_children(e, sub, 64);
@@ -2063,7 +1936,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
                  leptris_element_name((LeptrisElement)sub[0]), NULL);
             return;
         }
-        if (!all_text_ws(e)) diagnose_text(v, p, e);
+        if (v->r->diag_count == before) diagnose_text(v, p, e);
         return;
     }
 

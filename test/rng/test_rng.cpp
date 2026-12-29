@@ -2847,6 +2847,80 @@ TEST(RngMetanorma, TermExpressionDoesNotRequireBilingualAttributes) {
     leptris_rng_free(rng);
 }
 
+TEST(RngMetanorma, TextPatternsMatchAsWholeChoiceAlternatives) {
+    struct Row {
+        const char* pattern;
+        const char* valid;
+        const char* invalid;
+    };
+    const Row rows[] = {
+        {"<value>yes</value>", "<on>yes</on>", "<on>maybe</on>"},
+        {"<data type='integer'/>", "<on>42</on>", "<on>bad</on>"},
+        {"<list><value>a</value><value>b</value></list>",
+         "<on>a b</on>", "<on>a c</on>"},
+        {"<list><value>a</value><value>b</value></list>",
+         "<on>a b</on>", "<on>a</on>"},
+        {"<oneOrMore><attribute name='unit'/><value>kg</value></oneOrMore>",
+         "<on unit='1'>kg</on>", "<on unit='1'>lb</on>"},
+        {"<oneOrMore><value>yes</value></oneOrMore>", "<on>yes</on>", "<on/>"},
+        {"<zeroOrMore><value>yes</value></zeroOrMore>", "<on>yes</on>", "<on>bad</on>"},
+        {"<zeroOrMore><attribute name='mark'/><value>yes</value></zeroOrMore>",
+         "<on/>", "<on mark='1'/>"},
+        {"<optional><value>yes</value></optional>", "<on>yes</on>", "<on>bad</on>"},
+        {"<mixed><empty/></mixed>", "<on>free</on>", "<on><stray/></on>"},
+        {"<mixed><attribute name='lang'/></mixed>",
+         "<on lang='en'>free</on>", "<on>free</on>"},
+        {"<text/>", "<on>free</on>", "<on><stray/></on>"},
+        {"<notAllowed/>", nullptr, "<on/>"},
+    };
+    for (const auto& row : rows) {
+        const std::string pattern = row.pattern;
+        const std::string choice = "<choice>" + pattern +
+            "<value>none</value><group><attribute name='unknown'/>"
+            "<value>--</value></group></choice>";
+        struct Model {
+            std::string content, definitions;
+            bool choice;
+        };
+        const Model models[] = {
+            {pattern, "", false},
+            {"<ref name='body'/>", "<define name='body'>" + pattern + "</define>", false},
+            {choice, "", true},
+            {"<ref name='body'/>", "<define name='body'>" + choice + "</define>", true},
+            {"<ref name='body'/>", "<define name='body'>" + pattern + "</define>"
+             "<define name='body' combine='choice'><value>none</value></define>"
+             "<define name='body' combine='choice'><attribute name='unknown'/>"
+             "<value>--</value></define>", true},
+        };
+        for (const auto& model : models) {
+            std::string schema = "<grammar xmlns='" RNGNS "' "
+                "datatypeLibrary='http://www.w3.org/2001/XMLSchema-datatypes'>"
+                "<start><element name='on'>" + model.content +
+                "</element></start>" + model.definitions + "</grammar>";
+            SCOPED_TRACE(schema);
+            LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+            ASSERT_NE(rng, nullptr);
+            auto check = [&](const char* xml, int expected) {
+                SCOPED_TRACE(xml);
+                std::string messages;
+                EXPECT_EQ(rng2093_check(rng, xml, &messages), expected) << messages;
+                EXPECT_EQ(leptris_rng_error_count(rng), expected ? 0u : 1u) << messages;
+                EXPECT_EQ(messages.empty(), expected != 0) << messages;
+                EXPECT_EQ(leptris_rng_error(rng) == nullptr, expected != 0);
+            };
+            if (row.valid) check(row.valid, 1);
+            check(row.invalid, 0);
+            if (model.choice) {
+                // A failed list trial must leave the next alternative clean.
+                check("<on>none</on>", 1);
+                check("<on unknown='yes'>--</on>", 1);
+                check("<on unknown='yes'>none</on>", 0);
+            }
+            leptris_rng_free(rng);
+        }
+    }
+}
+
 TEST(RngMetanorma, DateChoiceChecksReferencedDatatypeAndLiterals) {
     const char schema[] = SCHEMA(
         "<start><element name='on'><choice><ref name='date'/>"
