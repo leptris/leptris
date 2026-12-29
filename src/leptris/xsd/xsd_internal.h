@@ -411,6 +411,14 @@ typedef struct xsd_element_decl {
      * first head for the legacy chain walks. */
     char** sub_heads;
     size_t sub_head_count;
+    /* #2509: the head QName's RESOLVED namespace — parallel to
+     * sub_head / sub_heads (NULL when the QName names no resolvable
+     * namespace: unprefixed with no default xmlns, or an undeclared
+     * prefix — the legacy name-only match stays). Lets the
+     * substitution-member lookup tell an imported unit's
+     * same-local-name member/head apart from a local one. */
+    char* sub_head_ns;
+    char** sub_heads_ns;
     /* #2256: the type-resolution cache for the declaration's own
      * type ref (the root walk and the wildcard-resolved route) —
      * the same lazy per-schema entry list the particles carry. */
@@ -430,6 +438,17 @@ int xsd_is_substitute(struct leptris_xsd_schema* s,
  * never the head particle's. */
 const XsdElementDecl* xsd_substitute_member(
     struct leptris_xsd_schema* s, const char* name, const char* head);
+
+/* #2509: namespace-qualified substitution-member lookup — the
+ * member declaration is selected by (name, uri) when `uri` is
+ * non-NULL (the instance child's namespace), and the head chain
+ * compares head namespaces when both the target `head_uri` and the
+ * captured head namespace are known. NULL uri/head_uri = no
+ * namespace constraint (the legacy name-only match; also the
+ * fallback when no declaration carries the requested namespace). */
+const XsdElementDecl* xsd_substitute_member_ns(
+    struct leptris_xsd_schema* s, const char* name, const char* uri,
+    const char* head, const char* head_uri);
 
 typedef struct xsd_attr_decl {
     char* name;  /* attribute local name */

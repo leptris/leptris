@@ -50,8 +50,12 @@ typedef struct IlCtx {
      * touch these directly. */
     uint32_t open_buf[LEPTRIS_IL_MAX_DEPTH];
     uint32_t last_child_buf[LEPTRIS_IL_MAX_DEPTH];
+    /* #2511: per-depth DROP_WS_TEXT mixed-content flag (1 once
+     * non-blank character data was appended to the open element). */
+    unsigned char mixed_buf[LEPTRIS_IL_MAX_DEPTH];
     uint32_t* open;
     uint32_t* last_child;
+    unsigned char* mixed;
     void* stack_heap;
     int depth;
 } IlCtx;

@@ -8759,6 +8759,66 @@ static void xsd_cm_rebind_group_refs(XsdCm* m, const char* from,
     }
 }
 
+/* #2509: capture an element declaration's substitutionGroup heads.
+ * The legacy fields stay local names; the parallel *_ns arrays carry
+ * each head QName's RESOLVED namespace (the prefix resolves in the
+ * schema element's scope), NULL when the head QName names no
+ * resolvable namespace (unprefixed with no default xmlns, an
+ * undeclared prefix, or the XSD namespace an unprefixed token lands
+ * in under a default xmlns="...XMLSchema" schema) so the lookup
+ * falls back to the legacy name-only match. The namespace is what
+ * keeps an imported unit's same-local-name member/head from being
+ * conflated with a local one. */
+static void xsd_capture_subst_heads(XsdElementDecl* d, LeptrisElement e,
+                                    const char* sg) {
+    if (!sg) return;
+    const char* colon = strchr(sg, ':');
+    d->sub_head = xsd_strdup(colon ? colon + 1 : sg);
+    /* #2184 §3.3.6: the multi-head form — every whitespace-separated
+     * head registers */
+    for (const char* hp = sg; *hp;) {
+        while (*hp == ' ' || *hp == '\t' || *hp == '\n' || *hp == '\r')
+            hp++;
+        if (!*hp) break;
+        const char* hs = hp;
+        while (*hp && *hp != ' ' && *hp != '\t' && *hp != '\n' &&
+               *hp != '\r')
+            hp++;
+        const char* hc = hs;
+        for (; hc < hp; hc++)
+            if (*hc == ':') break;
+        const char* hlocal = hc < hp ? hc + 1 : hs;
+        size_t hll = (size_t)(hp - hlocal);
+        char** grown = (char**)realloc(
+            d->sub_heads, (d->sub_head_count + 1) * sizeof(char*));
+        if (!grown) break;
+        d->sub_heads = grown;
+        char** ngrown = (char**)realloc(
+            d->sub_heads_ns, (d->sub_head_count + 1) * sizeof(char*));
+        if (!ngrown) {
+            d->sub_heads[d->sub_head_count] = NULL;
+            break;
+        }
+        d->sub_heads_ns = ngrown;
+        d->sub_heads[d->sub_head_count] = xsd_strndup(hlocal, hll);
+        /* resolve the head QName's namespace in the schema element's
+         * scope (xsd_resolve_qname needs a NUL-terminated token) */
+        char tok[256];
+        size_t tlen = (size_t)(hp - hs);
+        if (tlen >= sizeof(tok)) tlen = sizeof(tok) - 1;
+        memcpy(tok, hs, tlen);
+        tok[tlen] = '\0';
+        char huri[256], hloc[256];
+        xsd_resolve_qname(e, tok, huri, sizeof(huri), hloc, sizeof(hloc));
+        const int ns_ok = huri[0] && strcmp(huri, XSD_NS) != 0;
+        d->sub_heads_ns[d->sub_head_count] =
+            ns_ok ? xsd_strdup(huri) : NULL;
+        if (d->sub_head_count == 0)
+            d->sub_head_ns = ns_ok ? xsd_strdup(huri) : NULL;
+        d->sub_head_count++;
+    }
+}
+
 static void xsd_capture_root(struct leptris_xsd_schema* s,
                              LeptrisElement root) {
     /* #2184 §4.2.2: prune the vc:-gated components (and validate
@@ -9427,39 +9487,10 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                     d->abstract =
                         (unsigned char)xsd_bool_attr(
                             (LeptrisElement)n, "abstract", 0);
-                    const char* sg = leptris_element_attribute(
-                        (LeptrisElement)n, "substitutionGroup");
-                    if (sg) {
-                        const char* colon = strchr(sg, ':');
-                        d->sub_head = xsd_strdup(
-                            colon ? colon + 1 : sg);
-                        /* #2184 §3.3.6: the multi-head form — every
-                         * whitespace-separated head registers */
-                        for (const char* hp = sg; *hp;) {
-                            while (*hp == ' ' || *hp == '\t' ||
-                                   *hp == '\n' || *hp == '\r')
-                                hp++;
-                            if (!*hp) break;
-                            const char* hs = hp;
-                            while (*hp && *hp != ' ' && *hp != '\t' &&
-                                   *hp != '\n' && *hp != '\r')
-                                hp++;
-                            const char* hc = hs;
-                            for (; hc < hp; hc++)
-                                if (*hc == ':') break;
-                            char** grown = (char**)realloc(
-                                d->sub_heads,
-                                (d->sub_head_count + 1) *
-                                    sizeof(char*));
-                            if (!grown) break;
-                            d->sub_heads = grown;
-                            d->sub_heads[d->sub_head_count++] =
-                                xsd_strndup(hc < hp ? hc + 1 : hs,
-                                            (size_t)(hp - (hc < hp
-                                                               ? hc + 1
-                                                               : hs)));
-                        }
-                    }
+                    xsd_capture_subst_heads(
+                        d, (LeptrisElement)n,
+                        leptris_element_attribute((LeptrisElement)n,
+                                                  "substitutionGroup"));
                     d->next = s->elements;
                     s->elements = d;
                 }
@@ -9499,39 +9530,10 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                     d->abstract =
                         (unsigned char)xsd_bool_attr(
                             (LeptrisElement)n, "abstract", 0);
-                    const char* sg = leptris_element_attribute(
-                        (LeptrisElement)n, "substitutionGroup");
-                    if (sg) {
-                        const char* colon = strchr(sg, ':');
-                        d->sub_head = xsd_strdup(
-                            colon ? colon + 1 : sg);
-                        /* #2184 §3.3.6: the multi-head form — every
-                         * whitespace-separated head registers */
-                        for (const char* hp = sg; *hp;) {
-                            while (*hp == ' ' || *hp == '\t' ||
-                                   *hp == '\n' || *hp == '\r')
-                                hp++;
-                            if (!*hp) break;
-                            const char* hs = hp;
-                            while (*hp && *hp != ' ' && *hp != '\t' &&
-                                   *hp != '\n' && *hp != '\r')
-                                hp++;
-                            const char* hc = hs;
-                            for (; hc < hp; hc++)
-                                if (*hc == ':') break;
-                            char** grown = (char**)realloc(
-                                d->sub_heads,
-                                (d->sub_head_count + 1) *
-                                    sizeof(char*));
-                            if (!grown) break;
-                            d->sub_heads = grown;
-                            d->sub_heads[d->sub_head_count++] =
-                                xsd_strndup(hc < hp ? hc + 1 : hs,
-                                            (size_t)(hp - (hc < hp
-                                                               ? hc + 1
-                                                               : hs)));
-                        }
-                    }
+                    xsd_capture_subst_heads(
+                        d, (LeptrisElement)n,
+                        leptris_element_attribute((LeptrisElement)n,
+                                                  "substitutionGroup"));
                     d->next = s->elements;
                     s->elements = d;
                 }
@@ -9825,9 +9827,13 @@ LEPTRIS_API void leptris_xsd_free(LeptrisXsdSchema schema) {
         free(d->fixed);
         free(d->default_value);
         free(d->sub_head);
-        for (size_t h = 0; h < d->sub_head_count; h++)
+        free(d->sub_head_ns);
+        for (size_t h = 0; h < d->sub_head_count; h++) {
             free(d->sub_heads[h]);
+            if (d->sub_heads_ns) free(d->sub_heads_ns[h]);
+        }
         free(d->sub_heads);
+        free(d->sub_heads_ns);
         /* #2256: the declaration's type-resolution cache entries */
         {
             XsdTypeRes* tc = d->type_cache;
@@ -11523,6 +11529,74 @@ const XsdElementDecl* xsd_substitute_member(
 int xsd_is_substitute(struct leptris_xsd_schema* s,
                       const char* name, const char* head) {
     return xsd_substitute_member(s, name, head) != NULL;
+}
+
+/* #2509: push every declaration a substitution walk may bind to
+ * (name, ns) onto stack. When `ns` is non-NULL the exact-namespace
+ * declarations win; if none exists the name-only candidates ride
+ * (the legacy lenient fold for schemas whose QNames carry no
+ * resolvable namespace). */
+static int xsd_push_decl_candidates(struct leptris_xsd_schema* s,
+                                    const char* name, const char* ns,
+                                    const XsdElementDecl** stack, int sp,
+                                    int cap) {
+    int exact = 0;
+    for (XsdElementDecl* d = s->elements; d && sp < cap; d = d->next) {
+        if (!d->name || strcmp(d->name, name) != 0) continue;
+        if (ns && strcmp(d->ns ? d->ns : "", ns) != 0) continue;
+        stack[sp++] = d;
+        exact++;
+    }
+    if (exact || !ns) return sp;
+    for (XsdElementDecl* d = s->elements; d && sp < cap; d = d->next)
+        if (d->name && strcmp(d->name, name) == 0)
+            stack[sp++] = d;
+    return sp;
+}
+
+const XsdElementDecl* xsd_substitute_member_ns(
+    struct leptris_xsd_schema* s, const char* name, const char* uri,
+    const char* head, const char* head_uri) {
+    if (!s || !name || !head) return NULL;
+    /* uri == NULL: no namespace constraint (legacy); "" = the
+     * no-namespace child. */
+    const char* want_ns = uri;
+    const char* target_ns = (head_uri && head_uri[0]) ? head_uri : NULL;
+    const XsdElementDecl* stack[32];
+    int sp = xsd_push_decl_candidates(s, name, want_ns, stack, 0, 32);
+    int hops = 0;
+    while (sp > 0 && hops < 64) {
+        const XsdElementDecl* e = stack[--sp];
+        for (size_t i = 0; i < e->sub_head_count; i++) {
+            const char* h = e->sub_heads[i];
+            if (!h) continue;
+            const char* hns =
+                e->sub_heads_ns ? e->sub_heads_ns[i] : NULL;
+            if (strcmp(h, head) == 0) {
+                if (!(hns && target_ns) ||
+                    strcmp(hns, target_ns) == 0)
+                    return e;
+                /* same local name, other namespace: not this head */
+                continue;
+            }
+            sp = xsd_push_decl_candidates(
+                s, h, (hns && hns[0]) ? hns : NULL, stack, sp, 32);
+        }
+        if (!e->sub_head_count && e->sub_head) {
+            const char* h = e->sub_head;
+            const char* hns = e->sub_head_ns;
+            if (strcmp(h, head) == 0) {
+                if (!(hns && target_ns) ||
+                    strcmp(hns, target_ns) == 0)
+                    return e;
+            } else {
+                sp = xsd_push_decl_candidates(
+                    s, h, (hns && hns[0]) ? hns : NULL, stack, sp, 32);
+            }
+        }
+        hops++;
+    }
+    return NULL;
 }
 
 int xsd_schema_version_11(struct leptris_xsd_schema* s) {

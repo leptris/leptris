@@ -150,10 +150,16 @@ leptris_add_test(test_adopt_move dom/test_adopt_move.cpp)
 leptris_add_test(test_element_children dom/test_element_children.cpp)
 leptris_add_test(test_entity_refs dom/test_entity_refs.cpp)
 leptris_add_test(test_namespace_cache dom/test_namespace_cache.cpp)
+# #2510: the DOM namespace-declaration face decodes character
+# references in xmlns/xmlns:* values (foo&#38;bar -> foo&bar).
+leptris_add_test(test_ns_decl_entity_value dom/test_ns_decl_entity_value.cpp)
 leptris_add_test(test_map_lifecycle dom/test_map_lifecycle.cpp)
 leptris_add_test(test_simd_count parser/test_simd_count.cpp)
 leptris_add_test(test_census_copy parser/test_census_copy.cpp)
 leptris_add_test(test_ws_shape    parser/test_whitespace_shape.cpp)
+# #2511: DROP_WS_TEXT / noblanks keeps whitespace-only text nodes in
+# mixed content (libxml2/Nokogiri blank classification).
+leptris_add_test(test_noblanks_mixed_content parser/test_noblanks_mixed_content.cpp)
 leptris_add_test(test_descriptor abi/test_descriptor.cpp)
 leptris_add_test(test_capabilities abi/test_capabilities.cpp)
 # The capability descriptor's build-conditional bits follow the
@@ -224,6 +230,11 @@ leptris_add_test(test_xsd_2344_unit_growth xsd/test_xsd_2344_unit_growth.cpp)
 leptris_add_test(test_rs716_group_cycle xsd/test_rs716_group_cycle.cpp)
 target_compile_definitions(test_rs716_group_cycle PRIVATE
     LEPTRIS_RS716_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/rs716")
+# #2509: an imported substitution-group member sharing a local name
+# with a local member is selected by namespace, not local name only.
+leptris_add_test(test_substgroup_import_locals xsd/test_substgroup_import_locals.cpp)
+target_compile_definitions(test_substgroup_import_locals PRIVATE
+    LEPTRIS_SUBST_IMPORT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/subst-import")
 # leptris-ruby#713: the list builtins (NMTOKENS/IDREFS/ENTITIES)
 # validate their items instead of reporting -1 (unknown).
 leptris_add_test(test_xsd_713_list_builtins xsd/test_xsd_713_list_builtins.cpp)
@@ -423,6 +434,9 @@ leptris_add_test(test_nodeset_cow xpath/test_nodeset_cow.cpp)
 # strings (published results materialize owned copies).
 leptris_add_test(test_attr_numeric_predicate xpath/test_attr_numeric_predicate.cpp)
 leptris_add_test(test_attr_borrowed_strings xpath/test_attr_borrowed_strings.cpp)
+# #2512: predicate location paths answer in document order when an
+# earlier same-name element fails the predicate.
+leptris_add_test(test_nodeset_document_order xpath/test_nodeset_document_order.cpp)
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 if(LEPTRIS_ENABLE_DUCET)
     target_compile_definitions(test_xslt PRIVATE LEPTRIS_HAS_DUCET=1)

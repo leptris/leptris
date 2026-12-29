@@ -519,7 +519,8 @@ static long all_claim_particle(XsdCm* p, struct leptris_xsd_schema* s,
             /* #2184: substitution-group members count toward the
              * head's window (all002's <C/> under ref="c") */
             const XsdElementDecl* m =
-                xsd_substitute_member(s, names[i], p->name);
+                xsd_substitute_member_ns(s, names[i], uri, p->name,
+                                         p->ns);
             if (m) {
                 named = 1;
                 mns = m->ns;
@@ -831,8 +832,9 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                                 (strcmp(q->name, names[ci]) == 0);
                             if (!named && s) {
                                 const XsdElementDecl* m =
-                                    xsd_substitute_member(
-                                        s, names[ci], q->name);
+                                    xsd_substitute_member_ns(
+                                        s, names[ci], uri, q->name,
+                                        q->ns);
                                 if (m) {
                                     named = 1;
                                     if (m->ns) pns = m->ns;
@@ -965,8 +967,9 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                     int direct = named;
                     if (!named && n->s) {
                         const XsdElementDecl* m =
-                            xsd_substitute_member(n->s, names[c],
-                                                  p->name);
+                            xsd_substitute_member_ns(n->s, names[c],
+                                                     uri, p->name,
+                                                     p->ns);
                         if (m) {
                             named = 1;
                             if (m->ns) pns = m->ns;
