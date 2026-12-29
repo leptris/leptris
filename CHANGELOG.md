@@ -2,13 +2,12 @@
 
 ## [1.10.22] - 2026-12-29
 
-### Fixed
-
-- xpath predicate order, noblanks mixed content, namespace href char refs, imported substitution-group locals (#2512, #2511, #2510, #2509) (#2517)
-- inclusive C14N 1.1 keeps explicit xmlns=""; exclusive applies the empty-default rule (#2507, #2514) (#2516) (c14n)
-- unabsorb borrow probe must see mutation-block memory (#807) (#2515) (document)
-
-
+The 1.10.21 regression fixes plus the parser/XPath correctness batch: the
+inclusive C14N 1.1 form keeps an explicit `xmlns=""` again (the
+empty-default rule lives only in the exclusive serializer), the unabsorb
+walk can no longer touch a mutation-block node after its owner is freed,
+and four correctness fixes land for XPath predicate order, noblanks mixed
+content, namespace-declaration hrefs and imported substitution groups.
 
 ### Fixed
 
@@ -29,6 +28,40 @@
   byte-exact (no downstream decoder ran): `xmlns="foo:x&#38;x"` parsed
   as `foo:x&#38;x` instead of `foo:x&x` (libxml2/Nokogiri agree). The
   expansion now decodes numeric references in the same pass.
+- **Document: unabsorb borrow probe now sees mutation-block memory
+  (leptris/leptris-ruby#807).** `leptris_document_unabsorb`'s
+  borrowed-node probe only checked the source document's pool;
+  `leptris_element_create` carves elements from the document's mutation
+  blocks (`mut_elem_blocks`), memory the pool never tracks. A moved node
+  carved from a mutation block read as "not borrowed", so unabsorb
+  released the source's absorb link and the source's free released its
+  mutation blocks while the absorber's tree still walked the node — a
+  GC-time SIGSEGV in `node_visit_rec`. The probe now checks the source's
+  pool and its mutation blocks (element/attr/name) via
+  `absorb_doc_owns_node_memory`.
+- **XPath: `//a[@c="k"]` answers in document order again
+  (leptris/leptris#2512).** Three fused single-predicate VM fallbacks
+  and the descendant-axis dedup removed non-matching nodes by swapping
+  the last node into the hole, scrambling the walk order when an earlier
+  same-name element did not match the predicate; order-preserving
+  in-place compaction at all five sites.
+- **ParseOptions.noblanks follows libxml2's blank policy
+  (leptris/leptris#2511).** `LEPTRIS_PARSE_NOBLANKS` dropped every
+  whitespace-only text run; libxml2/Nokogiri drop one only in
+  element-only content — whitespace in mixed content (and inside
+  whitespace-only elements) is kept. Both the classic and interleaved
+  lanes.
+- **DOM: namespace-declaration hrefs decode character references
+  (leptris/leptris#2510).** `namespace_definitions[*].href` returned
+  the literal `&#38;` (`xmlns="foo&#38;bar"`) — the namespace-declaration
+  value path only expanded entities when a DTD existed and never applied
+  section 3.3.3 whitespace normalization; it now normalizes and decodes
+  via `leptris_decode_entities_view_with_dtd`.
+- **XSD: imported substitution-group members resolve with the head's
+  namespace (leptris/leptris#2509).** `xsd_substitute_member` picked the
+  member declaration by local name only, so an imported `a:local` lost to
+  a local `local`; the head QName namespace is captured
+  (`sub_heads_ns`) and the content-model matchers use it.
 
 ## [1.10.21] - 2026-12-28
 
