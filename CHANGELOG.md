@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.23] - 2026-12-29
+
+### Fixed
+
+- unabsorb borrow probe must walk the whole absorb chain (#807) (#2523) (document)
+- exclusive InclusiveNamespaces PrefixList and node-set entry (#2499) (c14n)
+- Apple x86_64 uses sysctlbyname("hw.optional.*") instead of __builtin_cpu_supports (#2519) (cpu)
+
+
+
 ### Fixed
 
 - **Exclusive C14N: InclusiveNamespaces PrefixList semantics and a C14N
