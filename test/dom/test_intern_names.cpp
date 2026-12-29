@@ -760,4 +760,23 @@ TEST(InternNames, FreshElementCarriesNoRecycledState) {
     leptris_document_free(d);
 }
 
+/* leptris-ts#154: mut_str_carve_word8 stores a full 8-byte word at
+ * slot+8. The slot stride must reserve that window on EVERY ABI —
+ * rounding to sizeof(void*) left 12-byte slots on ILP32 (wasm32,
+ * i686, armv7) for len <= 3, and the word store overran the 4 KB name
+ * block by 4 bytes (corrupting the malloc chunk header; wasm trap).
+ * The ILP32 CI lane is the falsifier: pre-fix need(0..3) == 12. */
+TEST(MutationNameSlot, ShortStringStrideReservesTheWord8Window) {
+    for (size_t len = 0; len <= 7; len++) {
+        size_t need = leptris_mut_str_slot_need(len);
+        EXPECT_GE(need, 8u + 8u) << "len=" << len;
+        EXPECT_EQ(need % 8u, 0u) << "len=" << len;
+    }
+    for (size_t len = 8; len <= 254; len++) {
+        size_t need = leptris_mut_str_slot_need(len);
+        EXPECT_GE(need, 8u + len + 1u) << "len=" << len;
+        EXPECT_EQ(need % 8u, 0u) << "len=" << len;
+    }
+}
+
 }  // namespace
