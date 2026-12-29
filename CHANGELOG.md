@@ -4,11 +4,21 @@
 
 The unabsorb borrow-probe follow-up (walk the whole absorb chain), the
 RelaxNG empty-element/attribute-choice fixes, the exclusive C14N
-InclusiveNamespaces PrefixList implementation, and the Apple x86_64
-CPU-detection fix.
+InclusiveNamespaces PrefixList implementation, the Apple x86_64
+CPU-detection fix, and the wasm32/ILP32 mutation name-block overrun fix.
 
 ### Fixed
 
+- **DOM: `mut_str_slot` stride rounds to the word size — wasm32/ILP32
+  name-block overrun (leptris-ts#154).** `mut_str_slot` rounded the
+  mutation name-block slot stride to `sizeof(void*)`: on ILP32 targets
+  (wasm32, i686, armv7) a 4-byte round-up left only 12 bytes for
+  `len <= 3`, and `mut_str_carve_word8`'s 8-byte store at `slot + 8`
+  ran 4 bytes past the slot — past the end of the 4 KB name block
+  whenever that slot was its last carve, corrupting the malloc chunk
+  header (the wasm `memory access out of bounds` trap). The stride now
+  rounds to `sizeof(uint64_t)` via `leptris_mut_str_slot_need`, pinned
+  on the ILP32 CI lane.
 - **Document: unabsorb's borrow probe walks the whole absorb chain
   (leptris/leptris-ruby#807 follow-up).** `leptris_document_unabsorb`
   probed only the immediate absorber's tree. A node moved by reference
