@@ -78,6 +78,7 @@ TEST(RngParse, RefsAndDefines) {
 
     const RngDefine* d = g->defines;
     ASSERT_NE(d, nullptr);
+    EXPECT_EQ(ref->define, d);
     EXPECT_STREQ(d->name, "content");
     ASSERT_NE(d->body, nullptr);
     EXPECT_EQ(d->body->kind, RNG_ELEMENT);
@@ -2810,6 +2811,85 @@ static int rng2093_check(LeptrisRelaxNG rng, const char* doc,
     }
     leptris_document_free(d);
     return ok;
+}
+
+TEST(RngMetanorma, RiceValidatesAgainstUnifiedGrammar) {
+    LeptrisRelaxNG rng = parse_file("rice/standoc-compile.rng");
+    ASSERT_NE(rng, nullptr) << leptris_last_error();
+    LeptrisDocument doc = leptris_parse_file(
+        LEPTRIS_RNG_INCLUDE_DIR "/rice/iso-semantic.xml", nullptr);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, doc), 1) << leptris_rng_error(rng);
+    EXPECT_EQ(leptris_rng_error_count(rng), 0u);
+    leptris_document_free(doc);
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, TermExpressionDoesNotRequireBilingualAttributes) {
+    // The other branch requires language. Checking the entire sibling
+    // list for the first ref used to require it for plain expressions too.
+    const char schema[] = SCHEMA(
+        "<start><element name='preferred'><choice><ref name='Designation'/>"
+        "<ref name='BilingualDesignation'/></choice></element></start>"
+        "<define name='Designation'><optional><attribute name='absent'/>"
+        "</optional><element name='expression'><oneOrMore>"
+        "<element name='name'><text/></element></oneOrMore></element></define>"
+        "<define name='BilingualDesignation'><attribute name='language'/>"
+        "<text/></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<preferred><expression><name>paddy</name>"
+                            "</expression></preferred>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<preferred language='en'>rice</preferred>",
+                            &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<preferred><expression/></preferred>", &msgs), 0);
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, DateChoiceChecksReferencedDatatypeAndLiterals) {
+    const char schema[] = SCHEMA(
+        "<start><element name='on'><choice><ref name='date'/>"
+        "<value>--</value></choice></element></start>"
+        "<define name='date'><data type='string'>"
+        "<param name='pattern'>[0-9]{4}-[0-9]{2}-[0-9]{2}</param>"
+        "</data></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<on>2024-09-17</on>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<on>--</on>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<on>bad</on>", &msgs), 0);
+    EXPECT_NE(msgs.find("character content"), std::string::npos) << msgs;
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, InterleavedExtensionsCanInterruptTheBaseSequence) {
+    std::string schema = "<grammar xmlns='" RNGNS "'>"
+        "<start><element name='ext'><ref name='base'/></element></start>"
+        "<define name='base'><oneOrMore><element name='doctype'><empty/>"
+        "</element></oneOrMore>"
+        "<element name='flavor'><empty/></element></define>";
+    // Enough independent optional branches to exceed the old cursor
+    // array and exhaust a search that enumerates orders of empty skips.
+    for (int i = 0; i < 70; ++i) {
+        schema += "<define name='base' combine='interleave'>"
+                  "<optional><element name='field" + std::to_string(i) +
+                  "'><empty/></element></optional></define>";
+    }
+    schema += "</grammar>";
+    LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng,
+        "<ext><doctype/><field69/><field0/><flavor/></ext>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng,
+        "<ext><doctype/><field1/><doctype/><flavor/></ext>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<ext><field1/><flavor/></ext>", &msgs), 0);
+    EXPECT_EQ(rng2093_check(rng, "<ext><doctype/><field69/></ext>", &msgs), 0);
+    EXPECT_EQ(rng2093_check(rng,
+        "<ext><doctype/><flavor/><unknown/></ext>", &msgs), 0);
+    leptris_rng_free(rng);
 }
 
 TEST(Rng2093InterleaveIntoGroup, AddedBodyGoesBetweenBaseMembers) {

@@ -1,0 +1,1197 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<grammar ns="https://www.metanorma.org/ns/standoc" xmlns:a="http://relaxng.org/ns/compatibility/annotations/1.0" xmlns="http://relaxng.org/ns/structure/1.0" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <!--
+    Shared Semantic XML entry point. Flavour-specific constraints belong to
+    the document model validators. Keep the standalone presentation overlay separate.
+  -->
+  <include href="biblio-standoc.rng">
+    <define name="BibDataExtensionType">
+      <optional>
+        <attribute name="schema-version"/>
+      </optional>
+      <ref name="doctype"/>
+      <optional>
+        <ref name="docsubtype"/>
+      </optional>
+      <optional>
+        <ref name="flavor"/>
+        <zeroOrMore>
+          <ref name="ics"/>
+        </zeroOrMore>
+      </optional>
+      <zeroOrMore>
+        <ref name="structuredidentifier"/>
+      </zeroOrMore>
+      <ref name="DocumentImages"/>
+    </define>
+    <define name="bdate">
+      <element name="date">
+        <ref name="bDateAttributes"/>
+        <optional>
+          <choice>
+            <group>
+              <element name="from">
+                <ref name="ISO8601Date"/>
+              </element>
+              <optional>
+                <element name="to">
+                  <ref name="ISO8601Date"/>
+                </element>
+              </optional>
+            </group>
+            <element name="on">
+              <choice>
+                <ref name="ISO8601Date"/>
+                <value>--</value>
+                <value>–</value>
+              </choice>
+            </element>
+          </choice>
+        </optional>
+      </element>
+    </define>
+  </include>
+  <include href="standoc.rng">
+    <define name="DocumentRepresentation">
+      <value>semantic</value>
+    </define>
+  </include>
+  <define name="RequiredId" combine="interleave">
+    <a:documentation>An embedded rendering can keep a source identifier when it copies a node.</a:documentation>
+    <ref name="EmbeddedIdentifiers"/>
+  </define>
+  <define name="OptionalId" combine="interleave">
+    <ref name="EmbeddedIdentifiers"/>
+  </define>
+  <define name="EmbeddedIdentifiers">
+    <optional>
+      <attribute name="semx-id"/>
+    </optional>
+    <optional>
+      <attribute name="original-id"/>
+    </optional>
+  </define>
+  <define name="Basic-Section-Attributes" combine="interleave">
+    <optional>
+      <attribute name="displayorder">
+        <data type="int"/>
+      </attribute>
+    </optional>
+  </define>
+  <define name="BlockAttributes" combine="interleave">
+    <optional>
+      <attribute name="displayorder">
+        <data type="int"/>
+      </attribute>
+    </optional>
+  </define>
+  <define name="version" combine="choice">
+    <a:documentation>Relaton also emits structured versions, plain place names and formatted notes.</a:documentation>
+    <element name="version">
+      <optional>
+        <attribute name="type"/>
+      </optional>
+      <optional>
+        <ref name="vedition"/>
+      </optional>
+      <ref name="revision-date"/>
+      <zeroOrMore>
+        <ref name="draft"/>
+      </zeroOrMore>
+    </element>
+  </define>
+  <define name="bplace" combine="choice">
+    <element name="place">
+      <text/>
+    </element>
+  </define>
+  <define name="biblionote" combine="choice">
+    <element name="note">
+      <optional>
+        <attribute name="type"/>
+      </optional>
+      <attribute name="format"/>
+      <ref name="LocalizedStringAttributes"/>
+      <choice>
+        <oneOrMore>
+          <ref name="BasicBlockNoId"/>
+        </oneOrMore>
+        <oneOrMore>
+          <ref name="TextElement"/>
+        </oneOrMore>
+      </choice>
+    </element>
+  </define>
+  <define name="BibliographicDateType" combine="choice">
+    <choice>
+      <value>feedback-ended</value>
+      <value>ieee-sasb-approved</value>
+      <value>abandoned</value>
+      <value>superseded</value>
+    </choice>
+  </define>
+  <define name="DocRelationType" combine="choice">
+    <choice>
+      <value>obsoletedBy</value>
+      <value>supersedes</value>
+      <value>supersededBy</value>
+    </choice>
+  </define>
+  <define name="structuredidentifier" combine="choice">
+    <a:documentation>Additional identifier forms used by the Relaton overlays.</a:documentation>
+    <element name="structuredidentifier">
+      <optional>
+        <attribute name="type"/>
+      </optional>
+      <element name="project-number">
+        <optional>
+          <attribute name="part">
+            <data type="int"/>
+          </attribute>
+        </optional>
+        <optional>
+          <attribute name="subpart">
+            <data type="int"/>
+          </attribute>
+        </optional>
+        <optional>
+          <attribute name="amendment">
+            <data type="int"/>
+          </attribute>
+        </optional>
+        <optional>
+          <attribute name="corrigendum">
+            <data type="int"/>
+          </attribute>
+        </optional>
+        <optional>
+          <attribute name="origyr">
+            <ref name="ISO8601Date"/>
+          </attribute>
+        </optional>
+        <text/>
+      </element>
+      <optional>
+        <element name="tc-document-number">
+          <data type="int"/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="structuredidentifier" combine="choice">
+    <element name="structuredidentifier">
+      <element name="docnumber">
+        <text/>
+      </element>
+      <optional>
+        <element name="part">
+          <text/>
+        </element>
+      </optional>
+      <choice>
+        <optional>
+          <element name="appendix">
+            <text/>
+          </element>
+        </optional>
+        <group>
+          <optional>
+            <element name="annexid">
+              <text/>
+            </element>
+          </optional>
+          <optional>
+            <element name="appendixid">
+              <text/>
+            </element>
+          </optional>
+          <optional>
+            <element name="supplementid">
+              <text/>
+            </element>
+          </optional>
+        </group>
+      </choice>
+    </element>
+  </define>
+  <define name="structuredidentifier" combine="choice">
+    <element name="structuredidentifier">
+      <ref name="bureau"/>
+      <element name="docnumber">
+        <text/>
+      </element>
+      <optional>
+        <element name="annexid">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="amendment">
+          <data type="int"/>
+        </element>
+      </optional>
+      <optional>
+        <element name="corrigendum">
+          <data type="int"/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="BibDataExtensionType" combine="interleave">
+    <a:documentation>The extension fields are interleaved with the common bibliographic fields.</a:documentation>
+    <optional>
+      <element name="horizontal">
+        <a:documentation>ISO, IEC, BSI, JIS, GB and Plateau</a:documentation>
+        <data type="boolean"/>
+      </element>
+    </optional>
+    <optional>
+      <element name="stagename">
+        <optional>
+          <attribute name="abbreviation"/>
+        </optional>
+        <text/>
+      </element>
+    </optional>
+    <optional>
+      <element name="updates-document-type">
+        <ref name="DocumentType"/>
+      </element>
+    </optional>
+    <optional>
+      <element name="fast-track">
+        <data type="boolean"/>
+      </element>
+    </optional>
+    <optional>
+      <element name="price-code">
+        <text/>
+      </element>
+    </optional>
+    <optional>
+      <element name="function">
+        <choice>
+          <value>emc</value>
+          <value>safety</value>
+          <value>environment</value>
+          <value>quality-assurance</value>
+        </choice>
+      </element>
+    </optional>
+    <optional>
+      <element name="accessibility-color-inside">
+        <data type="boolean"/>
+      </element>
+    </optional>
+    <optional>
+      <element name="cen-processing">
+        <data type="boolean"/>
+      </element>
+    </optional>
+    <optional>
+      <element name="secretary">
+        <text/>
+      </element>
+    </optional>
+    <optional>
+      <element name="interest-to-committees">
+        <text/>
+      </element>
+    </optional>
+    <optional>
+      <element name="filesize">
+        <data type="int"/>
+      </element>
+    </optional>
+    <optional>
+      <ref name="gbtype"/>
+    </optional>
+    <zeroOrMore>
+      <ref name="gbccs"/>
+    </zeroOrMore>
+    <optional>
+      <ref name="gbplannumber"/>
+    </optional>
+  </define>
+  <define name="gbccs">
+    <element name="ccs">
+      <element name="code">
+        <text/>
+      </element>
+      <optional>
+        <element name="text">
+          <text/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="gbplannumber">
+    <element name="plannumber">
+      <text/>
+    </element>
+  </define>
+  <define name="gbtype">
+    <element name="gbtype">
+      <ref name="gbscope"/>
+      <ref name="gbprefix"/>
+      <ref name="gbmandate"/>
+      <ref name="gbtopic"/>
+    </element>
+  </define>
+  <define name="gbscope">
+    <element name="gbscope">
+      <choice>
+        <value>national</value>
+        <value>sector</value>
+        <value>professional</value>
+        <value>local</value>
+        <value>enterprise</value>
+        <value>social-group</value>
+      </choice>
+    </element>
+  </define>
+  <define name="gbmandate">
+    <element name="gbmandate">
+      <choice>
+        <value>mandatory</value>
+        <value>recommended</value>
+        <value>guidelines</value>
+      </choice>
+    </element>
+  </define>
+  <define name="gbprefix">
+    <element name="gbprefix">
+      <text/>
+    </element>
+  </define>
+  <define name="gbtopic">
+    <element name="gbtopic">
+      <choice>
+        <value>basic</value>
+        <value>health-and-safety</value>
+        <value>environment-protection</value>
+        <value>engineering-and-construction</value>
+        <value>product</value>
+        <value>method</value>
+        <value>management-techniques</value>
+        <value>other</value>
+      </choice>
+    </element>
+  </define>
+  <define name="BibDataExtensionType" combine="interleave">
+    <a:documentation>IETF</a:documentation>
+    <zeroOrMore>
+      <ref name="area"/>
+    </zeroOrMore>
+    <optional>
+      <ref name="stream"/>
+    </optional>
+    <optional>
+      <ref name="ipr"/>
+    </optional>
+    <optional>
+      <ref name="processing-instructions"/>
+    </optional>
+    <optional>
+      <ref name="consensus"/>
+    </optional>
+    <optional>
+      <ref name="index-include"/>
+    </optional>
+    <optional>
+      <ref name="ipr-extract"/>
+    </optional>
+    <optional>
+      <ref name="sort-refs"/>
+    </optional>
+    <optional>
+      <ref name="sym-refs"/>
+    </optional>
+    <optional>
+      <ref name="toc-include"/>
+    </optional>
+    <optional>
+      <ref name="toc-depth"/>
+    </optional>
+    <optional>
+      <ref name="show-on-front-page"/>
+    </optional>
+  </define>
+  <define name="area">
+    <element name="area">
+      <choice>
+        <value>art</value>
+        <value>gen</value>
+        <value>int</value>
+        <value>ops</value>
+        <value>rtg</value>
+        <value>sec</value>
+        <value>tsv</value>
+        <value>Applications and Real-Time</value>
+        <value>General</value>
+        <value>Internet</value>
+        <value>Operations and Management</value>
+        <value>Routing</value>
+        <value>Security</value>
+        <value>Transport</value>
+      </choice>
+    </element>
+  </define>
+  <define name="ipr">
+    <element name="ipr">
+      <text/>
+    </element>
+  </define>
+  <define name="consensus">
+    <element name="consensus">
+      <text/>
+    </element>
+  </define>
+  <define name="index-include">
+    <element name="indexInclude">
+      <text/>
+    </element>
+  </define>
+  <define name="ipr-extract">
+    <element name="iprExtract">
+      <text/>
+    </element>
+  </define>
+  <define name="sort-refs">
+    <element name="sortRefs">
+      <text/>
+    </element>
+  </define>
+  <define name="sym-refs">
+    <element name="symRefs">
+      <text/>
+    </element>
+  </define>
+  <define name="toc-include">
+    <element name="tocInclude">
+      <text/>
+    </element>
+  </define>
+  <define name="toc-depth">
+    <element name="tocDepth">
+      <text/>
+    </element>
+  </define>
+  <define name="show-on-front-page">
+    <element name="showOnFrontPage">
+      <text/>
+    </element>
+  </define>
+  <!-- not relevant to relaton -->
+  <define name="processing-instructions">
+    <element name="pi">
+      <optional>
+        <element name="artworkdelimiter">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="artworklines">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="authorship">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="autobreaks">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="background">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="colonspace">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="comments">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="docmapping">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="editing">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="emoticonic">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="footer">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="header">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="inline">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="iprnotified">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="linkmailto">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="linefile">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="notedraftinprogress">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="private">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="refparent">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="rfcedstyle">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="slides">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="text-list-symbols">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="tocappendix">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="tocindent">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="tocnarrow">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="tocompact">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="topblock">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="useobject">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="strict">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="compact">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="subcompact">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="tocinclude">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="tocdepth">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="symrefs">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="sortrefs">
+          <text/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="stream">
+    <element name="stream">
+      <choice>
+        <value>IAB</value>
+        <value>IETF</value>
+        <value>Independent</value>
+        <value>IRTF</value>
+        <value>Legacy</value>
+        <value>Editorial</value>
+      </choice>
+    </element>
+  </define>
+  <define name="BibDataExtensionType" combine="interleave">
+    <a:documentation>ITU</a:documentation>
+    <zeroOrMore>
+      <ref name="question"/>
+    </zeroOrMore>
+    <optional>
+      <ref name="recommendationstatus"/>
+    </optional>
+    <optional>
+      <ref name="ipnoticereceived"/>
+    </optional>
+    <optional>
+      <ref name="studyperiod"/>
+    </optional>
+    <optional>
+      <ref name="meeting"/>
+    </optional>
+    <optional>
+      <ref name="meeting-place"/>
+    </optional>
+    <optional>
+      <ref name="meeting-date"/>
+    </optional>
+    <optional>
+      <ref name="intended-type"/>
+    </optional>
+    <optional>
+      <ref name="ext_source"/>
+    </optional>
+  </define>
+  <define name="meeting">
+    <element name="meeting">
+      <optional>
+        <attribute name="acronym"/>
+      </optional>
+      <text/>
+    </element>
+  </define>
+  <define name="meeting-place">
+    <element name="meeting-place">
+      <text/>
+    </element>
+  </define>
+  <define name="meeting-date">
+    <element name="meeting-date">
+      <choice>
+        <group>
+          <element name="from">
+            <ref name="ISO8601Date"/>
+          </element>
+          <optional>
+            <element name="to">
+              <ref name="ISO8601Date"/>
+            </element>
+          </optional>
+        </group>
+        <element name="on">
+          <ref name="ISO8601Date"/>
+        </element>
+      </choice>
+    </element>
+  </define>
+  <define name="intended-type">
+    <element name="intended-type">
+      <choice>
+        <value>R</value>
+        <value>C</value>
+        <value>TD</value>
+      </choice>
+    </element>
+  </define>
+  <define name="ext_source">
+    <element name="source">
+      <text/>
+    </element>
+  </define>
+  <define name="ipnoticereceived">
+    <element name="ip-notice-received">
+      <data type="boolean"/>
+    </element>
+  </define>
+  <define name="recommendationstatus">
+    <element name="recommendationstatus">
+      <element name="from">
+        <ref name="ISO8601Date"/>
+      </element>
+      <element name="to">
+        <ref name="ISO8601Date"/>
+      </element>
+      <optional>
+        <ref name="approvalstage"/>
+      </optional>
+    </element>
+  </define>
+  <define name="approvalstage">
+    <element name="approvalstage">
+      <attribute name="process">
+        <choice>
+          <value>tap</value>
+          <value>aap</value>
+        </choice>
+      </attribute>
+      <choice>
+        <value>determined</value>
+        <value>in-force</value>
+        <value>a</value>
+        <value>lc</value>
+        <value>ac</value>
+        <value>lj</value>
+        <value>aj</value>
+        <value>na</value>
+        <value>ar</value>
+        <value>ri</value>
+        <value>at</value>
+        <value>sg</value>
+        <value>c</value>
+        <value>tap</value>
+      </choice>
+    </element>
+  </define>
+  <define name="bureau">
+    <element name="bureau">
+      <choice>
+        <value>T</value>
+        <value>D</value>
+        <value>R</value>
+      </choice>
+    </element>
+  </define>
+  <define name="studyperiod">
+    <element name="studyperiod">
+      <element name="start">
+        <data type="gYear"/>
+      </element>
+      <optional>
+        <element name="end">
+          <data type="gYear"/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="question">
+    <element name="question">
+      <element name="identifier">
+        <text/>
+      </element>
+      <optional>
+        <element name="name">
+          <text/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="BibDataExtensionType" combine="interleave">
+    <a:documentation>IEEE, OGC, ETSI</a:documentation>
+    <optional>
+      <element name="stage">
+        <text/>
+      </element>
+    </optional>
+    <optional>
+      <element name="trial-use">
+        <data type="boolean"/>
+      </element>
+    </optional>
+    <optional>
+      <element name="standard_status">
+        <choice>
+          <value>Inactive</value>
+          <value>Active</value>
+          <value>Superseded</value>
+        </choice>
+      </element>
+    </optional>
+    <optional>
+      <element name="standard_modified">
+        <choice>
+          <value>Draft</value>
+          <value>Withdrawn</value>
+          <value>Superseded</value>
+          <value>Approved</value>
+          <value>Reserved</value>
+          <value>Redline</value>
+        </choice>
+      </element>
+    </optional>
+    <optional>
+      <element name="pubstatus">
+        <text/>
+      </element>
+    </optional>
+    <optional>
+      <element name="holdstatus">
+        <choice>
+          <value>Hold</value>
+          <value>Publish</value>
+        </choice>
+      </element>
+    </optional>
+    <optional>
+      <element name="program">
+        <text/>
+      </element>
+    </optional>
+    <optional>
+      <element name="marker">
+        <choice>
+          <value>Current</value>
+          <value>Superseded</value>
+        </choice>
+      </element>
+    </optional>
+    <zeroOrMore>
+      <element name="frequency">
+        <text/>
+      </element>
+    </zeroOrMore>
+    <zeroOrMore>
+      <element name="mandate">
+        <text/>
+      </element>
+    </zeroOrMore>
+    <optional>
+      <element name="custom-collection">
+        <choice>
+          <value>HSs cited in OJ</value>
+          <value>HSs not yet cited in OJ</value>
+          <value>HSs RED cited in OJ</value>
+          <value>HSs EMC cited in OJ</value>
+        </choice>
+      </element>
+    </optional>
+  </define>
+  <define name="BibDataExtensionType" combine="interleave">
+    <a:documentation>BIPM, NIST, IHO, Ribose, OASIS and CCSDS</a:documentation>
+    <optional>
+      <ref name="comment-period"/>
+    </optional>
+    <optional>
+      <ref name="si-aspect"/>
+    </optional>
+    <optional>
+      <ref name="meeting-note"/>
+    </optional>
+    <optional>
+      <ref name="commentperiod"/>
+    </optional>
+    <optional>
+      <ref name="security"/>
+    </optional>
+    <zeroOrMore>
+      <ref name="technology-area"/>
+    </zeroOrMore>
+  </define>
+  <define name="comment-period">
+    <element name="comment-period">
+      <element name="from">
+        <ref name="ISO8601Date"/>
+      </element>
+      <element name="to">
+        <ref name="ISO8601Date"/>
+      </element>
+    </element>
+  </define>
+  <define name="si-aspect">
+    <element name="si-aspect">
+      <choice>
+        <value>A_e_deltanu</value>
+        <value>A_e</value>
+        <value>cd_Kcd_h_deltanu</value>
+        <value>cd_Kcd</value>
+        <value>full</value>
+        <value>K_k_deltanu</value>
+        <value>K_k</value>
+        <value>kg_h_c_deltanu</value>
+        <value>kg_h</value>
+        <value>m_c_deltanu</value>
+        <value>m_c</value>
+        <value>mol_NA</value>
+        <value>s_deltanu</value>
+      </choice>
+    </element>
+  </define>
+  <define name="meeting-note">
+    <element name="meeting-note">
+      <text/>
+    </element>
+  </define>
+  <define name="commentperiod">
+    <element name="commentperiod">
+      <element name="from">
+        <ref name="ISO8601Date"/>
+      </element>
+      <optional>
+        <element name="to">
+          <ref name="ISO8601Date"/>
+        </element>
+      </optional>
+      <optional>
+        <element name="extended">
+          <ref name="ISO8601Date"/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="security">
+    <element name="security">
+      <text/>
+    </element>
+  </define>
+  <define name="technology-area">
+    <element name="technology-area">
+      <text/>
+    </element>
+  </define>
+  <define name="BibDataExtensionType" combine="interleave">
+    <a:documentation>3GPP</a:documentation>
+    <optional>
+      <ref name="radiotechnology"/>
+    </optional>
+    <optional>
+      <ref name="common-ims-spec"/>
+    </optional>
+    <optional>
+      <ref name="internal"/>
+    </optional>
+    <optional>
+      <ref name="release"/>
+    </optional>
+  </define>
+  <define name="RadioTechnologyType">
+    <choice>
+      <value>2G</value>
+      <value>3G</value>
+      <value>LTE</value>
+      <value>5G</value>
+    </choice>
+  </define>
+  <define name="radiotechnology">
+    <element name="radiotechnology">
+      <ref name="RadioTechnologyType"/>
+    </element>
+  </define>
+  <define name="common-ims-spec">
+    <element name="common-ims-spec">
+      <data type="boolean"/>
+    </element>
+  </define>
+  <define name="internal">
+    <element name="internal">
+      <data type="boolean"/>
+    </element>
+  </define>
+  <define name="release">
+    <element name="release">
+      <optional>
+        <element name="version2G">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="version3G">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="defunct">
+          <data type="boolean"/>
+        </element>
+      </optional>
+      <optional>
+        <element name="wpm-code-2G">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="wpm-code-3G">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="freeze-meeting">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="freeze-stage1-meeting">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="freeze-stage2-meeting">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="freeze-stage3-meeting">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="close-meeting">
+          <text/>
+        </element>
+      </optional>
+      <optional>
+        <element name="project-start">
+          <data type="date"/>
+        </element>
+      </optional>
+      <optional>
+        <element name="project-end">
+          <data type="date"/>
+        </element>
+      </optional>
+    </element>
+  </define>
+  <define name="BibDataExtensionType" combine="interleave">
+    <a:documentation>UN</a:documentation>
+    <zeroOrMore>
+      <ref name="submissionlanguage"/>
+    </zeroOrMore>
+    <optional>
+      <ref name="distribution"/>
+    </optional>
+    <optional>
+      <ref name="session"/>
+    </optional>
+    <optional>
+      <ref name="job_number"/>
+    </optional>
+  </define>
+  <define name="session">
+    <element name="session">
+      <optional>
+        <ref name="session-number"/>
+      </optional>
+      <optional>
+        <ref name="session-date"/>
+      </optional>
+      <zeroOrMore>
+        <ref name="item-number"/>
+      </zeroOrMore>
+      <zeroOrMore>
+        <ref name="item-name"/>
+      </zeroOrMore>
+      <zeroOrMore>
+        <ref name="subitem-name"/>
+      </zeroOrMore>
+      <optional>
+        <ref name="collaborator"/>
+      </optional>
+      <optional>
+        <ref name="agenda-id"/>
+      </optional>
+      <optional>
+        <ref name="item-footnote"/>
+      </optional>
+    </element>
+  </define>
+  <define name="session-number">
+    <element name="number">
+      <text/>
+    </element>
+  </define>
+  <define name="session-date">
+    <element name="session-date">
+      <data type="date"/>
+    </element>
+  </define>
+  <define name="item-number">
+    <element name="item-number">
+      <text/>
+    </element>
+  </define>
+  <define name="collaborator">
+    <element name="collaborator">
+      <text/>
+    </element>
+  </define>
+  <define name="agenda-id">
+    <element name="agenda-id">
+      <text/>
+    </element>
+  </define>
+  <define name="item-name">
+    <element name="item-name">
+      <text/>
+    </element>
+  </define>
+  <define name="subitem-name">
+    <element name="subitem-name">
+      <text/>
+    </element>
+  </define>
+  <define name="item-footnote">
+    <element name="item-footnote">
+      <text/>
+    </element>
+  </define>
+  <define name="submissionlanguage">
+    <element name="submissionlanguage">
+      <text/>
+    </element>
+  </define>
+  <define name="distribution">
+    <element name="distribution">
+      <choice>
+        <value>general</value>
+        <value>limited</value>
+        <value>restricted</value>
+        <value>provisional</value>
+      </choice>
+    </element>
+  </define>
+  <define name="job_number">
+    <element name="job_number">
+      <text/>
+    </element>
+  </define>
+</grammar>
