@@ -38,12 +38,37 @@ validation 2.8% | elem_pos journal ~2.5%.
 
 ## Track B — generation (2.23x)
 
-- [ ] **B1** profile `leptris_document_serialize` on the serialbench
+- [x] **B1** profile `leptris_document_serialize` on the serialbench
       fixture (same method: no-LTO sample, MB/s A/B vs pugixml's
-      `xml_document::save` to buffer).
-- [ ] **B2** levers from B1: expected candidates — escape-table
-      scans (the common no-escape fast path), buffer growth
-      strategy, per-node virtual dispatch on the writer.
+      `xml_document::save` to buffer). **DONE (2026-12-30, #2534):**
+      attr-heavy shape (compact walker): 58% of samples in the
+      per-byte attribute-value switch — its jump table mispredicted on
+      every value byte — 26% in a libc memcpy call for short copies,
+      and `strlen`/`memcmp` libc calls on namespace prefixes; pretty
+      shape: `memcpy` name copies, `memset` for indent leads, mixed
+      child scans through the out-of-line sibling switch, per-node
+      newline/indent buffer calls. On the `serialbench_users_medium`
+      twin the ser phase (compact, whitespace-heavy) was already
+      near pugixml (249.5 vs 367.4 us min-of-30, 3 interleaved rounds).
+- [x] **B2** levers from B1: class-table attr-value encoder (4-wide
+      plain-run scan, inline short copy, fixed-6-byte table escapes —
+      no jump table, no libc call); SWAR clean-run text emitter with
+      class-table escape bursts; inline prefix length/match; qualified
+      attribute names copied in one pass; dedicated pretty/indent fast
+      walker (stack frames, register out pointer, shared XML attr
+      helper, #534 mixed-content rules preserved); 1.5x seed in indent
+      mode. **MEASURED (M1, #2534, bench_matrix min-of-20):**
+      serialize_attr 416 vs 655-678 us (1.6-1.7x; interleaved CPU
+      medians 1.9x), serialize_text 317-330 vs 691-701 (2.1-2.2x),
+      serialize_escape 145-177 vs 345-374 (2.1-2.4x), serialize_ns
+      329-340 vs 517-558 (1.5-1.7x), serialize_pretty 211-219 vs
+      317-358 (1.5-1.6x). Interleaved A/B/B/A (CPU medians, no-LTO
+      Release lib, pugixml from source): attr 1.9x, text 1.9-2.0x,
+      escape 2.3-2.5x, ns 1.6-1.7x, pretty 1.7x vs pugixml (HEAD:
+      attr 1.6x, ns 1.3x, pretty 0.8x). Output byte-identical to HEAD
+      over the 1989-file fixture corpus in compact and indent 2/4
+      modes; users-fixture ser 229 vs 238 us CPU min (twin 218.6-219.3
+      vs 219.9-249.5).
 
 ## Track C — xpath (3.48x — the widest)
 

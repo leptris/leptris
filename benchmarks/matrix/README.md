@@ -14,9 +14,19 @@ rendered as `—` in the HTML report.
 |---|---|---|---|
 | DOM parse (4 shapes) | ✓ | ✓ | ✓ |
 | SAX parse (4 shapes) | ✓ | — | ✓ |
-| Serialize (2 shapes) | ✓ | ✓ | — |
-| Mutation (append, set-attr) | ✓ | ✓ | — |
+| Serialize (5 shapes) | ✓ | ✓ | ✓ |
+| Mutation (append, set-attr) | ✓ | ✓ | ✓ |
 | XPath (3 queries) | ✓ | ✓ | ✓ |
+
+Serialize shapes (#2534): `serialize_attr` (compact, attribute-heavy),
+`serialize_text` (compact, one multi-MB text node), `serialize_escape`
+(compact, entity-dense text and attribute values), `serialize_ns`
+(compact, default namespace plus two prefixes with prefixed attributes)
+and `serialize_pretty` (indent=2 over a nested tree). Every library runs
+the same parsed document through its equivalent API — leptris
+`leptris_document_serialize` (NULL or `options.indent = 2`), pugixml
+`save` (`format_raw` or `format_indent`, two-space indent), libxml2
+`xmlNodeDump` (`format` 0 or 1) — all without an XML declaration.
 
 ## Usage
 

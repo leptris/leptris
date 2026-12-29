@@ -99,6 +99,76 @@ static Fixture gen_pretty() {
     return {"pretty-ws-1MB", b};
 }
 
+// Escaping-heavy (#2534): every item carries & < > " in attribute values
+// and & < > in text, so the serializer's escape scan hits constantly on
+// both paths (input entities are decoded at parse and re-escaped on
+// output; apostrophes stay raw in double-quoted attributes, matching
+// libxml2). Same document for every library.
+static Fixture gen_escape_heavy() {
+    size_t cap = 1u << 20;
+    std::string b;
+    b.reserve(cap);
+    b += "<r>";
+    char buf[256];
+    for (int e = 0; e < 3000 && b.size() < cap - 1024; e++) {
+        snprintf(buf, sizeof(buf),
+                 "<e a=\"v&amp;%d&lt;x&gt;y&quot;z\" b='&#39;%d&#39;'>"
+                 "alpha &amp; beta &lt;gamma&gt; &quot;delta&quot; %d</e>",
+                 e, e, e);
+        b += buf;
+    }
+    b += "</r>";
+    return {"escape-heavy", b};
+}
+
+// Namespace-laden (#2534): a default namespace plus two prefixes, with
+// prefixed elements and attributes at every level. pugixml has no
+// namespace model (it serializes the qualified names and xmlns
+// declarations as text); libxml2 and leptris emit from their namespace
+// structures — the same document, each library's own serializer.
+static Fixture gen_ns_heavy() {
+    size_t cap = 1u << 20;
+    std::string b;
+    b.reserve(cap);
+    b += "<root xmlns=\"urn:example:root\" xmlns:p=\"urn:example:item\" "
+         "xmlns:q=\"urn:example:meta\">";
+    char buf[256];
+    for (int e = 0; e < 5000 && b.size() < cap - 512; e++) {
+        snprintf(buf, sizeof(buf),
+                 "<p:item p:id=\"%d\" q:type=\"t%d\" q:rank=\"%d\">"
+                 "<p:name>Item %d</p:name><q:value>%d</q:value></p:item>",
+                 e, e % 10, e % 100, e, e);
+        b += buf;
+    }
+    b += "</root>";
+    return {"ns-heavy", b};
+}
+
+// Nested tree for the pretty/indent row (#2534): element-only children
+// at three levels with text-only leaves, so the formatter owns the
+// layout (newline + indent per level) on both the structural path and
+// the leaf fast path.
+static Fixture gen_pretty_tree() {
+    std::string b;
+    b.reserve(1u << 20);
+    b += "<root>";
+    char buf[256], sbuf[64];
+    for (int s = 0; s < 60; s++) {
+        snprintf(sbuf, sizeof(sbuf), "<section id=\"s%d\">", s);
+        b += sbuf;
+        for (int i = 0; i < 60; i++) {
+            int n = s * 60 + i;
+            snprintf(buf, sizeof(buf),
+                     "<item k=\"v%d\"><name>Item %d</name>"
+                     "<value>%d</value></item>", n, n, n % 1000);
+            b += buf;
+        }
+        b += "</section>";
+    }
+    b += "</root>";
+    return {"pretty-tree-3.6k", b};
+}
+
 static Fixture gen_catalog(int n_items) {
     std::string b;
     b.reserve(n_items * 64 + 16);
@@ -306,25 +376,44 @@ static void bench_sax_parse(Library& lib, const std::vector<Fixture>& fixtures,
     }
 }
 
-// -- Serialize (leptris + pugixml) --
+// -- Serialize (leptris + pugixml + libxml2) --
+//
+// Five shapes (#2534): compact attr-heavy, compact text-heavy, compact
+// escaping-heavy, compact namespace-laden, and pretty/indent (2 spaces)
+// over a nested tree. Each library runs the same parsed document through
+// its equivalent API: leptris_document_serialize with indent=0/NULL vs
+// options.indent=2; pugixml save with format_raw vs format_indent and a
+// two-space indent string; libxml2 xmlNodeDump format=0 vs format=1 (its
+// default xmlTreeIndentString is two spaces). All omit the XML
+// declaration (format_no_declaration / options.xml_declaration=0).
 
-static void bench_serialize(Library& lib, const Fixture& attr_heavy,
-                            const Fixture& text_heavy, int iters) {
-    struct Shape { const Fixture* fx; const char* label; };
-    Shape shapes[] = {{&attr_heavy, "attr"}, {&text_heavy, "text"}};
+struct SerShape {
+    const Fixture* fx;
+    const char* label;
+    int indent;
+};
 
-    for (auto& sh : shapes) {
+static void bench_serialize(Library& lib, const SerShape* shapes,
+                            size_t n_shapes, int iters) {
+    for (size_t si = 0; si < n_shapes; si++) {
+        const SerShape& sh = shapes[si];
         char id[128];
         snprintf(id, sizeof(id), "serialize_%s", sh.label);
         size_t len = sh.fx->xml.size();
         const char* data = sh.fx->xml.data();
+        const int indent = sh.indent;
 
         if (lib.name == "leptris") {
             LeptrisStatus st = (LeptrisStatus)0;
             LeptrisDocument doc = leptris_parse_string(data, len, &st);
+            LeptrisSerializeOptions opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.indent = indent;
             lib.add(run_bench(id, "serialize", sh.label, len, iters,
                 [&]() {
-                    char* s = leptris_document_serialize(doc, NULL);
+                    char* s = indent > 0
+                        ? leptris_document_serialize(doc, &opts)
+                        : leptris_document_serialize(doc, NULL);
                     if (s) free(s);
                 }));
             leptris_document_free(doc);
@@ -340,10 +429,14 @@ static void bench_serialize(Library& lib, const Fixture& attr_heavy,
                     out.append((const char*)d, sz);
                 }
             };
+            const unsigned flags = indent > 0
+                ? (pugi::format_indent | pugi::format_no_declaration)
+                : (pugi::format_raw | pugi::format_no_declaration);
+            const char* indent_str = indent > 0 ? "  " : "";
             lib.add(run_bench(id, "serialize", sh.label, len, iters,
                 [&]() {
                     Sink w;
-                    doc.save(w, "", pugi::format_raw | pugi::format_no_declaration);
+                    doc.save(w, indent_str, flags);
                 }));
         }
 #endif
@@ -351,11 +444,12 @@ static void bench_serialize(Library& lib, const Fixture& attr_heavy,
         else if (lib.name == "libxml2") {
             xmlDocPtr doc = xmlReadMemory(data, (int)len, NULL, NULL, 0);
             if (!doc) continue;
+            const int format = indent > 0 ? 1 : 0;
             lib.add(run_bench(id, "serialize", sh.label, len, iters,
                 [&]() {
                     xmlBufferPtr buf = xmlBufferCreate();
                     xmlNodeDump(buf, doc, xmlDocGetRootElement(doc),
-                                0, 0);
+                                0, format);
                     xmlBufferFree(buf);
                 }));
             xmlFreeDoc(doc);
@@ -544,7 +638,19 @@ int main(int argc, char** argv) {
 
     Fixture attr_heavy = gen_attr_heavy();
     Fixture text_heavy = gen_text_heavy();
+    Fixture escape_heavy = gen_escape_heavy();
+    Fixture ns_heavy = gen_ns_heavy();
+    Fixture pretty_tree = gen_pretty_tree();
     Fixture catalog = gen_catalog(5000);
+
+    SerShape ser_shapes[] = {
+        {&attr_heavy, "attr", 0},
+        {&text_heavy, "text", 0},
+        {&escape_heavy, "escape", 0},
+        {&ns_heavy, "ns", 0},
+        {&pretty_tree, "pretty", 2},
+    };
+    const size_t n_ser_shapes = sizeof(ser_shapes) / sizeof(ser_shapes[0]);
 
     std::vector<Library> libraries;
 
@@ -556,7 +662,7 @@ int main(int argc, char** argv) {
         printf("running leptris...\n");
         bench_dom_parse(lib, parse_fixtures, iters);
         bench_sax_parse(lib, parse_fixtures, iters);
-        bench_serialize(lib, attr_heavy, text_heavy, iters);
+        bench_serialize(lib, ser_shapes, n_ser_shapes, iters);
         bench_mutation(lib, iters);
         bench_xpath(lib, catalog, iters);
         libraries.push_back(lib);
@@ -574,7 +680,7 @@ int main(int argc, char** argv) {
         }
         printf("running pugixml...\n");
         bench_dom_parse(lib, parse_fixtures, iters);
-        bench_serialize(lib, attr_heavy, text_heavy, iters);
+        bench_serialize(lib, ser_shapes, n_ser_shapes, iters);
         bench_mutation(lib, iters);
         bench_xpath(lib, catalog, iters);
         libraries.push_back(lib);
@@ -589,7 +695,7 @@ int main(int argc, char** argv) {
         printf("running libxml2...\n");
         bench_dom_parse(lib, parse_fixtures, iters);
         bench_sax_parse(lib, parse_fixtures, iters);
-        bench_serialize(lib, attr_heavy, text_heavy, iters);
+        bench_serialize(lib, ser_shapes, n_ser_shapes, iters);
         bench_mutation(lib, iters);
         bench_xpath(lib, catalog, iters);
         libraries.push_back(lib);
