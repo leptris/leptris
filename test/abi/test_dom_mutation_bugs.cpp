@@ -1047,3 +1047,89 @@ TEST(UnabsorbRelease, UnabsorbedSourceMayBeAbsorbedAgain) {
     leptris_free_string(xml);
     leptris_document_free(dst);
 }
+
+// ---------------------------------------------------------------------------
+// leptris-ruby#807: the borrow probe must see document-owned memory that
+// does NOT live in the memory pool. Elements created by leptris_element_create
+// are carved from the document's mutation blocks (malloc'd blocks chained on
+// the document — element_modify.c rounds 18/21/22), which leptris_pool_contains
+// never covered. A moved-by-reference node from such a block is still borrowed:
+// releasing the source's link would free the blocks while the absorber's tree
+// still walks the node (GC-time SIGSEGV in node_visit_rec).
+// ---------------------------------------------------------------------------
+
+TEST(UnabsorbRelease, MutationCarvedBorrowRefuses) {
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    // Programmatic source: its elements live in mutation blocks, not the pool.
+    LeptrisDocument src = leptris_document_create();
+    ASSERT_NE(src, nullptr);
+    LeptrisElement scratch = leptris_element_create(src, "scratch");
+    ASSERT_NE(scratch, nullptr);
+    LeptrisElement x = leptris_element_create(src, "x");
+    ASSERT_NE(x, nullptr);
+    ASSERT_EQ(leptris_element_append_child(scratch, x), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(src, scratch), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_absorb(dst, src), LEPTRIS_OK);
+
+    // Absorbed splice moves the mutation-carved node BY REFERENCE (#1548).
+    void* before = (void*)x;
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(dst), x),
+              LEPTRIS_OK);
+    EXPECT_EQ((void*)x, before);
+
+    // Refused: the node's storage still dies with src's document.
+    EXPECT_EQ(leptris_document_unabsorb(src),
+              LEPTRIS_ERROR_INVALID_ARG);
+
+    // State unchanged: src's free is handle-only, the moved node lives on.
+    leptris_document_free(src);
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<main><x/></main>");
+    leptris_free_string(xml);
+    leptris_document_free(dst);
+}
+
+TEST(UnabsorbRelease, UnabsorbWalkOverMutationBorrowStaysSound) {
+    // The GC-time crash shape (#807): a second absorbed source's
+    // unabsorb walks the absorber's tree while it holds a node borrowed
+    // from the first (mutation-block) source. With the borrow missed the
+    // source's free released the node's block and this walk is a UAF.
+    LeptrisDocument dst = Parse("<main/>");
+    ASSERT_NE(dst, nullptr);
+    LeptrisDocument src1 = leptris_document_create();
+    ASSERT_NE(src1, nullptr);
+    LeptrisElement root = leptris_element_create(src1, "scratch");
+    ASSERT_NE(root, nullptr);
+    LeptrisElement x = leptris_element_create(src1, "x");
+    ASSERT_NE(x, nullptr);
+    ASSERT_EQ(leptris_element_append_child(root, x), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_set_root(src1, root), LEPTRIS_OK);
+    ASSERT_EQ(leptris_document_absorb(dst, src1), LEPTRIS_OK);
+    void* before = (void*)x;
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(dst), x),
+              LEPTRIS_OK);
+    EXPECT_EQ((void*)x, before);
+
+    // Second absorbed source: nothing borrowed from it.
+    LeptrisDocument src2 = Parse("<s2/>");
+    ASSERT_NE(src2, nullptr);
+    ASSERT_EQ(leptris_document_absorb(dst, src2), LEPTRIS_OK);
+
+    EXPECT_EQ(leptris_document_unabsorb(src1),
+              LEPTRIS_ERROR_INVALID_ARG);
+    leptris_document_free(src1);  // handle-only while dst holds the borrow
+
+    // Walks dst's tree (the probe) — must stay inside live memory.
+    EXPECT_EQ(leptris_document_unabsorb(src2), LEPTRIS_OK);
+    leptris_document_free(src2);  // real release: nothing borrowed from src2
+
+    char* xml = leptris_document_serialize(dst, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<main><x/></main>");
+    leptris_free_string(xml);
+    leptris_document_free(dst);
+}

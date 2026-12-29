@@ -1267,9 +1267,10 @@ LEPTRIS_API LeptrisStatus leptris_document_absorb(LeptrisDocument dst,
  *
  * leptris_document_absorb transfers a DOOMED source's pool
  * ownership to its absorber. While any node carved from the source's
- * pool is reachable from the absorber's tree (a #1548 splice move),
- * the pool MUST outlive the absorber's tree — that guarantee is
- * unchanged and this call refuses to break it.
+ * document memory (its pool or its mutation blocks) is reachable
+ * from the absorber's tree (a #1548 splice move), that memory MUST
+ * outlive the absorber's tree — that guarantee is unchanged and
+ * this call refuses to break it.
  *
  * A source that only ever DONATED COPIES — its nodes were adopted by
  * copy into other documents (or none were spliced at all), so no
@@ -1284,10 +1285,11 @@ LEPTRIS_API LeptrisStatus leptris_document_absorb(LeptrisDocument dst,
  *         already deferred its release to this handle (#1557 — the
  *         free is already the real one), or the link was released
  *         (no borrowed node remains);
- *         LEPTRIS_ERROR_INVALID_ARG when any node from src's pool
- *         is still reachable from the absorber's tree (the borrow
- *         guarantee — nothing changes); LEPTRIS_ERROR_NULL_ARG on
- *         NULL src.
+ *         LEPTRIS_ERROR_INVALID_ARG when any node carved from src's
+ *         document memory (its pool OR its mutation blocks — the
+ *         storage leptris_element_create carves) is still reachable
+ *         from the absorber's tree (the borrow guarantee — nothing
+ *         changes); LEPTRIS_ERROR_NULL_ARG on NULL src.
  *
  * Memory: on LEPTRIS_OK the next leptris_document_free(src)
  * releases src's pool (and any documents it anchors). On
