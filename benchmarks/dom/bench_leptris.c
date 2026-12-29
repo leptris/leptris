@@ -5,6 +5,19 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* The engine pins its parse hot path to a 64-byte boundary (LEPTRIS_HOT,
+ * src/leptris/common/port.h). The walk loop that drives the measurement
+ * is pinned here too, the same way bench_matrix.cpp pins its harness:
+ * an unpinned loop's start address — and its I-cache block placement —
+ * is re-rolled by every unrelated edit in this file, and the traversal
+ * row swung ±15% on that lottery, larger than the deficit it measures
+ * (#2485). */
+#if defined(__GNUC__) || defined(__clang__)
+#define BENCH_HOT __attribute__((aligned(64)))
+#else
+#define BENCH_HOT
+#endif
+
 /* Context for parse + root benchmark */
 typedef struct {
     const char* xml;
@@ -43,7 +56,7 @@ typedef struct {
  * previous shape — child_count() + child(elem, i) — re-seeked the
  * child list from its head per access, O(N²/2) hops per parent, which
  * measured the indexed-lookup algorithm, not per-hop engine cost. */
-static void traverse_tree(LeptrisElement elem) {
+BENCH_HOT static void traverse_tree(LeptrisElement elem) {
     if (!elem) return;
 
     /* Access element name (simulates real usage) */
@@ -60,7 +73,7 @@ static void traverse_tree(LeptrisElement elem) {
 }
 
 /* Benchmark 2: Tree Traversal */
-void bench_traverse(void* ctx) {
+BENCH_HOT void bench_traverse(void* ctx) {
     doc_ctx_t* dctx = (doc_ctx_t*)ctx;
     LeptrisElement root = leptris_document_root(dctx->doc);
     traverse_tree(root);

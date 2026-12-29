@@ -5,6 +5,17 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Pin the harness's own walk loop to a 64-byte boundary, matching the
+ * BENCH_HOT treatment in bench_matrix.cpp and the engine's LEPTRIS_HOT:
+ * an unpinned loop's I-cache block placement moves with every unrelated
+ * edit in this file, and the traversal row's ±15% swing is larger than
+ * the deficit it measures (#2485). */
+#if defined(__GNUC__) || defined(__clang__)
+#define BENCH_HOT __attribute__((aligned(64)))
+#else
+#define BENCH_HOT
+#endif
+
 /* Context for parse + root benchmark */
 typedef struct {
     const char* xml;
@@ -26,7 +37,7 @@ void bench_parse_root(void* ctx) {
 }
 
 /* Recursive tree traversal helper */
-static void traverse_tree(xmlNodePtr node) {
+BENCH_HOT static void traverse_tree(xmlNodePtr node) {
     if (!node) return;
 
     /* Access node name */
@@ -42,7 +53,7 @@ static void traverse_tree(xmlNodePtr node) {
 }
 
 /* Benchmark 2: Tree Traversal */
-void bench_traverse(void* ctx) {
+BENCH_HOT void bench_traverse(void* ctx) {
     doc_ctx_t* dctx = (doc_ctx_t*)ctx;
     xmlNodePtr root = xmlDocGetRootElement(dctx->doc);
     traverse_tree(root);

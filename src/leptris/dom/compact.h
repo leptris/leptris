@@ -187,9 +187,14 @@ static inline int32_t leptris_compact_int32_encode_doc_inline(
 
 static inline void* leptris_compact_int32_decode_inline(
     void* base, int32_t off, const int32_t* field_addr) {
-    if (off == 0) return NULL;
-    if (off == LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
+    /* #2485: a left-shifted word is zero for exactly the two reserved
+     * encodings — 0 (none) and INT32_MIN (the overflow sentinel, whose
+     * top bit shifts out) — so one test catches both and the in-range
+     * fast path is a single branch instead of two compares. */
+    if (((uint32_t)off << 1) == 0) {
+        if (off == 0) return NULL;
         return leptris_compact_int32_decode(base, off, field_addr);
+    }
     return (char*)base + off;
 }
 

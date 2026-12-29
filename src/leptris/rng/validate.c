@@ -196,22 +196,30 @@ static int all_text_ws(LeptrisElement e) {
     return 1;
 }
 
+/* Compare expanded names throughout validation and diagnosis. A choice
+ * is a union, while the children of either wildcard are subtracted. */
+static int name_class_matches(const RngPattern* p, const char* local,
+                              const char* uri) {
+    if (p->name_class) p = p->name_class;
+    if (p->ns && strcmp(p->ns, uri ? uri : "") != 0) return 0;
+    if (p->name) return strcmp(p->name, local) == 0;
+    for (const RngPattern* c = p->first_child; c; c = c->next)
+        if (name_class_matches(c, local, uri)) return p->kind == RNG_CHOICE;
+    return p->kind == RNG_ANY_NAME || p->kind == RNG_NS_NAME;
+}
+
 static int names_match(const RngPattern* p, LeptrisElement e) {
-    /* A namespace-less instance element sits in NO namespace — "".
-     * The NULL check used to reject such elements outright, which is
-     * only right when the name class names a namespace; for the
-     * resolved-empty name class (grammar without ns, #2117) it must
-     * match. */
-    const char* uri = leptris_element_get_namespace_uri(e);
-    if (!uri) uri = "";
-    if (p->any_name) {
-        if (p->ns && strcmp(p->ns, uri) != 0) return 0;
-        return 1;
-    }
-    const char* n = leptris_element_name(e);
-    if (!n || strcmp(p->name, n) != 0) return 0;
-    if (p->ns && strcmp(p->ns, uri) != 0) return 0;
-    return 1;
+    const char* local = leptris_element_name(e);
+    return local && name_class_matches(p, local,
+                                       leptris_element_get_namespace_uri(e));
+}
+
+static int attr_matches(const RngPattern* p, LeptrisAttribute a) {
+    const char* name = attr_cname(a);
+    const char* colon = strchr(name, ':');
+    if (!colon) return name_class_matches(p, name, "");
+    const char* uri = leptris_attribute_namespace_uri(a);
+    return uri && name_class_matches(p, colon + 1, uri);
 }
 
 /* --- attribute matching (exact) ---------------------------------- */
@@ -278,30 +286,29 @@ static int attr_leaves_satisfied(RngVal* v, RngPattern* head,
 /* A define body is a sibling list, but a choice alternative is a
  * single node. Never follow ->next from an individual branch. */
 static int node_consumes_attr(RngVal* v, RngPattern* c, LeptrisElement e,
-                              const char* name);
+                              LeptrisAttribute a);
 
 static int list_consumes_attr(RngVal* v, RngPattern* head,
-                              LeptrisElement e, const char* name) {
+                              LeptrisElement e, LeptrisAttribute a) {
     for (RngPattern* c = head; c; c = c->next)
-        if (node_consumes_attr(v, c, e, name)) return 1;
+        if (node_consumes_attr(v, c, e, a)) return 1;
     return 0;
 }
 
 static int node_consumes_attr(RngVal* v, RngPattern* c, LeptrisElement e,
-                              const char* name) {
+                              LeptrisAttribute a) {
     switch (c->kind) {
         case RNG_ATTRIBUTE: {
-            if (!c->any_name && (!c->name || strcmp(c->name, name) != 0))
-                return 0;
-            const char* got = leptris_element_attribute(e, name);
+            if (!attr_matches(c, a)) return 0;
+            const char* got = leptris_attribute_get_value(e, a);
             return attr_content_satisfied(v, c, got ? got : "");
         }
         case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
         case RNG_GROUP: case RNG_INTERLEAVE: case RNG_CHOICE: case RNG_MIXED:
-            return list_consumes_attr(v, c->first_child, e, name);
+            return list_consumes_attr(v, c->first_child, e, a);
         case RNG_REF: {
             RngDefine* d = c->define;
-            return d && list_consumes_attr(v, d->body, e, name);
+            return d && list_consumes_attr(v, d->body, e, a);
         }
         default:
             return 0;  /* A child element owns its own attributes. */
@@ -316,7 +323,7 @@ static int optional_attrs_present(RngVal* v, RngPattern* body,
     if (!e) return 0;
     for (struct leptris_attribute* a = leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
-        if (list_consumes_attr(v, body, e, attr_cname(a))) return 1;
+        if (list_consumes_attr(v, body, e, a)) return 1;
     }
     return 0;
 }
@@ -327,8 +334,13 @@ typedef enum {
 
 /* Bare anyName permits arbitrary attributes in legacy schemas. An
  * enclosing oneOrMore gives the wildcard a minimum count of one. */
+static int bare_any_name(const RngPattern* attr) {
+    const RngPattern* nc = attr->name_class;
+    return nc && nc->kind == RNG_ANY_NAME && !nc->first_child;
+}
+
 static int attr_required(RngPattern* attr, AttrRequirement req) {
-    return attr->any_name ? req == ATTR_ONE_OR_MORE : req != ATTR_OPTIONAL;
+    return bare_any_name(attr) ? req == ATTR_ONE_OR_MORE : req != ATTR_OPTIONAL;
 }
 
 static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
@@ -342,30 +354,38 @@ static int check_required_list(RngVal* v, RngPattern* head, LeptrisElement e,
 }
 
 /* RELAX NG requires disjoint attribute names across grouped or
- * interleaved patterns. Each choice can therefore be checked locally:
+ * interleaved patterns. Each non-repeated choice can be checked locally:
  * one branch must cover every instance attribute consumed by this
  * choice (#2079), independently of the other choices (#2345). */
 static int branch_covers_attrs(RngVal* v, RngPattern* choice,
                                RngPattern* branch, LeptrisElement e) {
     for (struct leptris_attribute* a = leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
-        const char* name = attr_cname(a);
-        if (list_consumes_attr(v, choice->first_child, e, name) &&
-            !node_consumes_attr(v, branch, e, name))
+        if (list_consumes_attr(v, choice->first_child, e, a) &&
+            !node_consumes_attr(v, branch, e, a))
             return 0;
     }
     return 1;
 }
 
-static int attr_present(RngPattern* attr, LeptrisElement e) {
-    if (attr->any_name) return leptris_element_get_first_attribute(e) != NULL;
-    return leptris_element_attribute(e, attr->name) != NULL;
+/* A single attribute with a choice of names consumes one attribute.
+ * Stop once we know whether the class matches zero, one or many. */
+static int attr_count(RngPattern* attr, LeptrisElement e) {
+    if (attr->name)
+        return leptris_element_has_attribute_ns(e, attr->ns, attr->name);
+    int count = 0;
+    for (LeptrisAttribute a = leptris_element_get_first_attribute(e);
+         a; a = leptris_attr_next(a)) {
+        if (attr_matches(attr, a) && ++count == 2) break;
+    }
+    return count;
 }
 
 static int branch_attrs_ok(RngVal* v, RngPattern* choice, RngPattern* branch,
                            LeptrisElement e, AttrRequirement req) {
     return check_required_node(v, branch, e, req) &&
-           branch_covers_attrs(v, choice, branch, e);
+           (req == ATTR_ONE_OR_MORE ||
+            branch_covers_attrs(v, choice, branch, e));
 }
 
 /* Choice alternatives are speculative. Leave reporting to diagnose_attrs
@@ -373,8 +393,11 @@ static int branch_attrs_ok(RngVal* v, RngPattern* choice, RngPattern* branch,
 static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
                                AttrRequirement req) {
     switch (c->kind) {
-        case RNG_ATTRIBUTE:
-            return !attr_required(c, req) || attr_present(c, e);
+        case RNG_ATTRIBUTE: {
+            if (!attr_required(c, req)) return 1;
+            int count = attr_count(c, e);
+            return req == ATTR_ONE_OR_MORE ? count > 0 : count == 1;
+        }
         case RNG_ONE_OR_MORE:
             return check_required_list(v, c->first_child, e, ATTR_ONE_OR_MORE);
         case RNG_OPTIONAL:
@@ -387,6 +410,9 @@ static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
             return !d || check_required_list(v, d->body, e, req);
         }
         case RNG_CHOICE:
+            /* match_attrs checks each attribute's name and value. Under
+             * oneOrMore each occurrence may choose a different branch,
+             * but at least one alternative must still be satisfied. */
             for (RngPattern* alt = c->first_child; alt; alt = alt->next) {
                 if (branch_attrs_ok(v, c, alt, e, req)) return 1;
             }
@@ -399,7 +425,7 @@ static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
 static int match_attrs(RngVal* v, RngPattern* content, LeptrisElement e) {
     for (struct leptris_attribute* a = leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
-        if (!list_consumes_attr(v, content->first_child, e, attr_cname(a)))
+        if (!list_consumes_attr(v, content->first_child, e, a))
             return 0;
     }
     return check_required_list(v, content->first_child, e, ATTR_REQUIRED);
@@ -908,6 +934,7 @@ static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
         case RNG_ELEMENT: case RNG_EXTERNAL_REF:  /* matched by match_seq */
         case RNG_PARAM: case RNG_EXCEPT:         /* datatype constraints */
         case RNG_GRAMMAR: case RNG_DEFINE:       /* grammar declarations */
+        case RNG_NAME: case RNG_NS_NAME: case RNG_ANY_NAME:  /* name classes */
             return 0;
     }
     return 0;
@@ -1057,7 +1084,7 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
         if (!saw_leaf && !all_text_ws(e)) {
             diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
                  "element \"%s\" must be empty",
-                 p->name ? p->name : leptris_element_name(e), NULL);
+                 leptris_element_name(e), NULL);
             return 0;
         }
         return 1;
@@ -1089,7 +1116,7 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
         diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
              "element \"%s\" contains character data but the content "
              "model allows none",
-             p->name ? p->name : leptris_element_name(e), NULL);
+             leptris_element_name(e), NULL);
         return 0;
     }
     return 1;
@@ -1162,8 +1189,8 @@ static RngPattern* dpat_copy(RngVal* v, const RngPattern* src) {
     RngPattern* p = dpat_new(v, src->kind, src->first_child);
     if (!p) return NULL;
     p->name = src->name;
-    p->any_name = src->any_name;
     p->ns = src->ns;
+    p->name_class = src->name_class;
     p->datatype = src->datatype;
     p->datatype_lib = src->datatype_lib;
     p->value = src->value;
@@ -1242,9 +1269,25 @@ static void first_names_item(RngVal* v, RngPattern* p,
     p = deref(v, p);
     if (!p || *n >= 31) return;
     switch (p->kind) {
-        case RNG_ELEMENT:
+        case RNG_ELEMENT: case RNG_NAME:
             if (p->name) out[(*n)++] = p->name;
+            else first_names_item(v, p->name_class, out, n);
             return;
+        case RNG_ANY_NAME:
+            out[(*n)++] = "*";
+            return;
+        case RNG_NS_NAME: {
+            /* Keep the expanded wildcard alive until diagnosis ends. */
+            size_t size = strlen(p->ns) + 4;
+            DiagAny* label = (DiagAny*)malloc(sizeof(*label) + size);
+            if (!label) return;
+            label->link = (DiagAny*)v->diag_pool;
+            v->diag_pool = label;
+            char* text = (char*)(label + 1);
+            snprintf(text, size, "{%s}*", p->ns);
+            out[(*n)++] = text;
+            return;
+        }
         case RNG_CHOICE: case RNG_GROUP: case RNG_INTERLEAVE:
         case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
         case RNG_MIXED:
@@ -1271,27 +1314,6 @@ static void first_names_state(RngVal* v, DiagCell* s,
     for (int i = 0; i < *n; i++)
         if (out[i]) out[w++] = out[i];
     *n = w;
-}
-
-/* Is `x` a possible element name anywhere in the content subtree?
- * Ref bodies are sibling lists: every member counts. Depth-capped -
- * recursive grammars (section refs section) would otherwise loop. */
-static int name_in_tree(RngVal* v, RngPattern* p, const char* x,
-                        int depth) {
-    if (!p || depth > 64) return 0;
-    if (p->kind == RNG_REF) {
-        RngDefine* d = p->define;
-        if (!d || !d->body) return 0;
-        for (RngPattern* m = d->body; m; m = m->next)
-            if (name_in_tree(v, m, x, depth + 1)) return 1;
-        return 0;
-    }
-    if (p->kind == RNG_ELEMENT)
-        return p->any_name ||
-               (p->name && strcmp(p->name, x) == 0);
-    for (RngPattern* c = p->first_child; c; c = c->next)
-        if (name_in_tree(v, c, x, depth + 1)) return 1;
-    return 0;
 }
 
 /* Render the Jing "expected" set for a position: "the element
@@ -1343,7 +1365,7 @@ static void render_expected(RngVal* v, DiagCell* s, int text_ok,
  * may be NULL = end of content) or NULL-with-*ok=0 when not
  * consumable. Consuming item i requires items before it to be
  * nullable (matched zero times). Repeat wrappers stay active. */
-static DiagCell* d_state(RngVal* v, DiagCell* s, const char* x, int* ok) {
+static DiagCell* d_state(RngVal* v, DiagCell* s, LeptrisElement x, int* ok) {
     *ok = 0;
     for (DiagCell* c = s; c; c = c->next) {
         RngPattern* item = c->item;
@@ -1353,8 +1375,7 @@ static DiagCell* d_state(RngVal* v, DiagCell* s, const char* x, int* ok) {
         int consumed = 0;
         switch (d->kind) {
             case RNG_ELEMENT:
-                if ((d->name && strcmp(d->name, x) == 0) ||
-                    d->any_name) { consumed = 1; }
+                consumed = names_match(d, x);
                 break;
             case RNG_ATTRIBUTE:
                 /* Attributes are matched at the element level
@@ -1477,10 +1498,9 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e);
 
 /* Find the ELEMENT pattern for name `x` reachable from a content
  * list - through refs (bodies are sibling lists) and containers,
- * any depth (sections -> clause -> p). Depth-capped like
- * name_in_tree. */
+ * depth-capped for recursive grammars. */
 static RngPattern* find_element_pattern(RngVal* v, RngPattern* p,
-                                        const char* x, int depth) {
+                                        LeptrisElement x, int depth) {
     if (!p || depth > 64) return NULL;
     if (p->kind == RNG_REF) {
         RngDefine* d = p->define;
@@ -1492,7 +1512,7 @@ static RngPattern* find_element_pattern(RngVal* v, RngPattern* p,
         return NULL;
     }
     if (p->kind == RNG_ELEMENT)
-        return (p->name && strcmp(p->name, x) == 0) ? p : NULL;
+        return names_match(p, x) ? p : NULL;
     for (RngPattern* c = p->first_child; c; c = c->next) {
         RngPattern* r = find_element_pattern(v, c, x, depth + 1);
         if (r) return r;
@@ -1508,14 +1528,13 @@ static int collect_attr_patterns(RngVal* v, RngPattern* head, LeptrisElement e,
 /* Element patterns named `x` inside `p`, NOT following refs (every
  * define is visited by the caller, so refs add nothing but cycles).
  * Collects up to `cap` hits into `out`. */
-static int collect_named_elements(RngPattern* p, const char* x,
+static int collect_named_elements(RngPattern* p, LeptrisElement x,
                                   RngPattern** out, int n, int cap,
                                   int depth) {
     for (; p && n < cap; p = p->next) {
         if (depth > 64) return n;
         if (p->kind == RNG_REF) continue;
-        if (p->kind == RNG_ELEMENT && !p->any_name && p->name &&
-            strcmp(p->name, x) == 0)
+        if (p->kind == RNG_ELEMENT && names_match(p, x))
             out[n++] = p;
         n = collect_named_elements(p->first_child, x, out, n, cap,
                                    depth + 1);
@@ -1535,10 +1554,9 @@ static int attrs_named_in(RngVal* v, RngPattern* el, LeptrisElement e) {
     for (struct leptris_attribute* a =
              leptris_element_get_first_attribute(e);
          a; a = leptris_attr_next(a)) {
-        const char* name = attr_cname(a);
         int found = 0;
         for (int i = 0; i < nc && !found; i++)
-            if (cands[i]->name && strcmp(cands[i]->name, name) == 0)
+            if (attr_matches(cands[i], a))
                 found = 1;
         if (!found) return 0;
     }
@@ -1551,12 +1569,11 @@ static int attrs_named_in(RngVal* v, RngPattern* el, LeptrisElement e) {
  * (basicdoc: <define name="paragraph"><element name="p">). Prefer a
  * pattern that declares every attribute the instance carries, so the
  * value check runs against the definition that owns the attribute. */
-static RngPattern* recovery_element_pattern(RngVal* v, LeptrisElement e,
-                                            const char* x) {
+static RngPattern* recovery_element_pattern(RngVal* v, LeptrisElement e) {
     RngPattern* hits[32];
-    int n = collect_named_elements(v->g->start, x, hits, 0, 32, 0);
+    int n = collect_named_elements(v->g->start, e, hits, 0, 32, 0);
     for (RngDefine* d = v->g->defines; d && n < 32; d = d->next)
-        n = collect_named_elements(d->body, x, hits, n, 32, 0);
+        n = collect_named_elements(d->body, e, hits, n, 32, 0);
     if (n == 0) return NULL;
     for (int i = 0; i < n; i++)
         if (attrs_named_in(v, hits[i], e)) return hits[i];
@@ -1567,11 +1584,9 @@ static RngPattern* recovery_element_pattern(RngVal* v, LeptrisElement e,
  * then recurse on failure). */
 static void diagnose_child(RngVal* v, RngPattern* content,
                            LeptrisElement kid) {
-    const char* x = leptris_element_name(kid);
-    if (!x) return;
     RngPattern* found = NULL;
     for (RngPattern* c = content; c && !found; c = c->next)
-        found = find_element_pattern(v, c, x, 0);
+        found = find_element_pattern(v, c, kid, 0);
     if (!found) return;
     if (v->depth > 100) return;
     v->depth++;
@@ -1696,6 +1711,7 @@ static void render_quoted_list(const char* items[], int n,
             if (wrote < 0) break;
             w += (size_t)wrote;
         }
+        if (w >= cap - 1) break;
         int wrote = snprintf(out + w, cap - w, "\"%s\"", items[i]);
         if (wrote < 0) break;
         w += (size_t)wrote;
@@ -1722,7 +1738,7 @@ static int req_names(RngVal* v, RngPattern* p, const char* out[8],
     }
     switch (p->kind) {
         case RNG_ELEMENT:
-            if (p->name && !p->any_name) {
+            if (p->name) {
                 out[0] = p->name;
                 return 1;
             }
@@ -1790,18 +1806,17 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
         const char* name = attr_cname(a);
         /* The diagnostic candidate list is bounded. Check all branches
          * before blaming a valid attribute absent from that list. */
-        if (list_consumes_attr(v, p->first_child, e, name)) continue;
+        if (list_consumes_attr(v, p->first_child, e, a)) continue;
         int consumed = 0;
         for (int i = 0; i < n_attr_patterns && !consumed; i++)
-            if (cands[i]->name && strcmp(cands[i]->name, name) == 0)
+            if (attr_matches(cands[i], a))
                 consumed = 1;
         if (consumed) {
             /* Value constraint check. */
             for (int i = 0; i < n_attr_patterns; i++) {
                 RngPattern* c = cands[i];
-                if (!c->name || strcmp(c->name, name) != 0)
-                    continue;
-                const char* got = leptris_element_attribute(e, name);
+                if (!attr_matches(c, a)) continue;
+                const char* got = leptris_attribute_get_value(e, a);
                 if (!attr_content_satisfied(v, c, got ? got : "")) {
                     /* Jing formatDataDerivFailures: every VALUE
                      * leaf reachable (refs, choices), deduped,
@@ -1853,11 +1868,22 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
         int nm = 0;
         for (int i = 0; i < n_attr_patterns && nm < 24; i++) {
             RngPattern* c = cands[i];
-            if (cand_opt[i] || attr_present(c, e)) continue;
-            if (c->any_name) {
-                diag(v, LEPTRIS_DIAG_MISSING_REQUIRED_ATTR, e,
-                     "element \"%s\" requires at least one attribute",
-                     leptris_element_name(e));
+            if (cand_opt[i] || attr_count(c, e)) continue;
+            if (!c->name) {
+                if (bare_any_name(c)) {
+                    diag(v, LEPTRIS_DIAG_MISSING_REQUIRED_ATTR, e,
+                         "element \"%s\" requires at least one attribute",
+                         leptris_element_name(e));
+                } else {
+                    const char* names[32];
+                    int n = 0;
+                    char list[256];
+                    first_names_item(v, c->name_class, names, &n);
+                    render_quoted_list(names, n, "or", list, sizeof(list));
+                    diag(v, LEPTRIS_DIAG_MISSING_REQUIRED_ATTR, e,
+                         "element \"%s\" missing required attribute %s",
+                         leptris_element_name(e), list);
+                }
                 continue;
             }
             missing[nm++] = c->name;
@@ -1865,13 +1891,13 @@ static void diagnose_attrs(RngVal* v, RngPattern* p, LeptrisElement e) {
         if (nm == 1) {
             diag(v, LEPTRIS_DIAG_MISSING_REQUIRED_ATTR,  e,
         "element \"%s\" missing required attribute \"%s\"",
-                 p->name, missing[0]);
+                 leptris_element_name(e), missing[0]);
         } else if (nm > 1) {
             char list[256];
             render_quoted_list(missing, nm, "and", list, sizeof(list));
             diag(v, LEPTRIS_DIAG_MISSING_REQUIRED_ATTR,  e,
         "element \"%s\" missing required attributes %s",
-                 p->name, list);
+                 leptris_element_name(e), list);
         }
     }
     /* Individually allowed attributes can still span incompatible
@@ -2006,7 +2032,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
         const char* x = leptris_element_name(kid);
         if (!x) continue;
         int ok = 0;
-        DiagCell* ns = d_state(v, state, x, &ok);
+        DiagCell* ns = d_state(v, state, kid, &ok);
         if (ok) {
             state = ns;
             diagnose_child(v, p->first_child, kid);
@@ -2015,7 +2041,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
         /* Not consumable here. Classify per Jing. */
         int in_model = 0;
         for (RngPattern* c = p->first_child; c && !in_model; c = c->next)
-            in_model = name_in_tree(v, c, x, 0);
+            in_model = find_element_pattern(v, c, kid, 0) != NULL;
         char expected[512];
         render_expected(v, state, has_mixed, expected, sizeof(expected));
         if (in_model) {
@@ -2030,7 +2056,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
                     const char* r0 = first_required_name(v, tmp);
                     if (r0 && strcmp(r0, x) != 0) req = r0;
                 }
-                DiagCell* r = d_state(v, tmp, x, &hit_ok);
+                DiagCell* r = d_state(v, tmp, kid, &hit_ok);
                 if (hit_ok) { hit = r; break; }
                 tmp = tmp->next;
             }
@@ -2056,7 +2082,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
          * enums) go invisible exactly where documents are most
          * broken. Jing reports both, position first. */
         {
-            RngPattern* own_el = recovery_element_pattern(v, kid, x);
+            RngPattern* own_el = recovery_element_pattern(v, kid);
             if (own_el) {
                 diagnose_attrs(v, own_el, kid);
             } else {
@@ -2088,19 +2114,19 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
         if (nr == 1) {
             diag(v, LEPTRIS_DIAG_INCOMPLETE,  e,
         "element \"%s\" incomplete; missing required "
-                       "element \"%s\"", p->name, req[0]);
+                       "element \"%s\"", leptris_element_name(e), req[0]);
         } else if (nr > 1) {
             char list[256];
             render_quoted_list(req, nr, "and", list, sizeof(list));
             diag(v, LEPTRIS_DIAG_INCOMPLETE,  e,
         "element \"%s\" incomplete; missing required "
-                       "elements %s", p->name, list);
+                       "elements %s", leptris_element_name(e), list);
         } else {
             char expected[512];
             render_expected(v, state, has_mixed, expected, sizeof(expected));
             diag(v, LEPTRIS_DIAG_INCOMPLETE,  e,
         "element \"%s\" incomplete; expected %s",
-                 p->name, expected);
+                 leptris_element_name(e), expected);
         }
     }
     v->diag_parent = parent;
@@ -2127,55 +2153,18 @@ static void rng_diagnose(RngVal* v, struct leptris_relaxng* rng,
         break;
     }
     if (!start) return;
-    if (start->kind == RNG_CHOICE) {
-        /* Root-name mismatch: render the alternative names. */
-        int matched = 0;
-        const char* names[32];
-        int n = 0;
-        for (RngPattern* a = start->first_child; a; a = a->next) {
-            RngPattern* alt = deref(v, a);
-            if (alt->kind == RNG_GROUP && alt->first_child &&
-                !alt->first_child->next)
-                alt = deref(v, alt->first_child);
-            if (alt->kind != RNG_ELEMENT || !alt->name) continue;
-            if (names_match(alt, root)) {
-                /* The root matched this alternative; its CONTENT is
-                 * what failed. */
-                diagnose_element(v, alt, root);
-                matched = 1;
-                break;
-            }
-            if (n < 31) names[n++] = alt->name;
+    if (start->kind == RNG_CHOICE || start->kind == RNG_ELEMENT) {
+        RngPattern* match = find_element_pattern(v, start, root, 0);
+        if (match) {
+            diagnose_element(v, match, root);
+        } else {
+            DiagCell state = {{NULL}, start, NULL};
+            char expected[512];
+            render_expected(v, &state, 0, expected, sizeof(expected));
+            diag(v, LEPTRIS_DIAG_NOT_ALLOWED_ANYWHERE, root,
+                 "element \"%s\" not allowed anywhere; expected %s",
+                 leptris_element_name(root), expected);
         }
-        if (!matched && n > 0) {
-            char buf[512];
-            size_t w = 0;
-            for (int i = 0; i < n; i++) {
-                const char* sep = i == 0 ? "" :
-                                  (i == n - 1 ? " or " : ", ");
-                /* First name carries the element prefix (Jing). */
-                if (i == 0)
-                    w += snprintf(buf + w, sizeof(buf) - w,
-                                  "%selement \"%s\"", sep, names[i]);
-                else
-                    w += snprintf(buf + w, sizeof(buf) - w,
-                                  "%s\"%s\"", sep, names[i]);
-            }
-            diag(v, LEPTRIS_DIAG_NOT_ALLOWED_ANYWHERE,  root,
-        "element \"%s\" not allowed anywhere; expected %s",
-                 leptris_element_name(root), buf);
-        }
-        return;
-    }
-    if (start->kind == RNG_ELEMENT) {
-        if (names_match(start, root))
-            diagnose_element(v, start, root);
-        else
-            diag(v, LEPTRIS_DIAG_NOT_ALLOWED_ANYWHERE,  root,
-        "element \"%s\" not allowed anywhere; "
-                          "expected element \"%s\"",
-                 leptris_element_name(root),
-                 start->name ? start->name : "?");
         return;
     }
     /* Other shapes (ref at start was deref'd above). */
