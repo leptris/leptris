@@ -783,3 +783,322 @@ TEST(C14n2507, ExclusiveDefaultNamespaceRendering) {
         leptris_document_free(doc);
     }
 }
+
+/* ---- #2499: exclusive C14N InclusiveNamespaces PrefixList ----
+ * REC xml-exc-c14n §3: prefixes in the InclusiveNamespaces
+ * PrefixList are handled as in Canonical XML (included even when
+ * not visibly utilized, redundant with an output ancestor omitted),
+ * "#default" names the default namespace node, tokens are a
+ * whitespace-separated list, and tokens not in scope are no-ops. */
+
+namespace {
+
+/* Exclusive C14N of a whole document with an optional PrefixList. */
+std::string excl_c14n_2499(const char *xml, const char **prefixes) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    EXPECT_NE(doc, nullptr) << xml;
+    if (!doc)
+        return std::string();
+    char *out = leptris_c14n_canonicalize_ex(doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE,
+                                             prefixes, 0);
+    EXPECT_NE(out, nullptr) << xml;
+    std::string result = out ? out : "";
+    if (out)
+        leptris_free_string(out);
+    leptris_document_free(doc);
+    return result;
+}
+
+} // namespace
+
+TEST(C14n2499, DefaultTokenImportsDefaultNamespace) {
+    /* The issue's example: a prefixed root carries an unused default
+     * namespace; "#default" handles it as Canonical XML does, so the
+     * default namespace node renders on the prefixed root. */
+    const char xml[] = "<foo:Root xmlns:foo=\"http://example.org/foo\""
+                       " xmlns=\"http://example.org/\"><foo:Bar/></foo:Root>";
+    const char *prefixes[] = {"#default", nullptr};
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes), "<foo:Root xmlns=\"http://example.org/\""
+                                             " xmlns:foo=\"http://example.org/foo\">"
+                                             "<foo:Bar></foo:Bar></foo:Root>");
+}
+
+TEST(C14n2499, NoPrefixListControlKeepsExclusiveLaw) {
+    /* Control: without a PrefixList the same document drops the
+     * unused default namespace — existing exclusive behavior is
+     * unchanged. */
+    const char xml[] = "<foo:Root xmlns:foo=\"http://example.org/foo\""
+                       " xmlns=\"http://example.org/\"><foo:Bar/></foo:Root>";
+    EXPECT_EQ(excl_c14n_2499(xml, nullptr), "<foo:Root xmlns:foo=\"http://example.org/foo\">"
+                                            "<foo:Bar></foo:Bar></foo:Root>");
+}
+
+TEST(C14n2499, PrefixedTokenForceIncludesNamespace) {
+    const char xml[] = "<root xmlns:a=\"urn:a\" xmlns:b=\"urn:b\"><child/></root>";
+    const char *prefixes[] = {"a", nullptr};
+    /* "a" is in scope but not visibly utilized: rendered at the apex;
+     * the unlisted, unused "b" stays dropped. */
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes), "<root xmlns:a=\"urn:a\"><child></child></root>");
+}
+
+TEST(C14n2499, PrefixedTokenRedundantAndReboundBindings) {
+    const char xml[] = "<foo:Root xmlns:foo=\"urn:foo\" xmlns:a=\"http://www.w3.org\">"
+                       "<foo:Bar xmlns:a=\"http://www.w3.org\" a:x=\"1\">"
+                       "<foo:Baz xmlns:a=\"http://www.ietf.org\"/>"
+                       "</foo:Bar></foo:Root>";
+    const char *prefixes[] = {"a", nullptr};
+    /* The PrefixList token renders at the apex; the same binding on
+     * foo:Bar is redundant and omitted; the rebinding on foo:Baz
+     * renders the new URI. */
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes),
+              "<foo:Root xmlns:a=\"http://www.w3.org\" xmlns:foo=\"urn:foo\">"
+              "<foo:Bar a:x=\"1\">"
+              "<foo:Baz xmlns:a=\"http://www.ietf.org\"></foo:Baz>"
+              "</foo:Bar></foo:Root>");
+}
+
+TEST(C14n2499, SpaceSeparatedTokenList) {
+    /* REC §4: the PrefixList is an NMTOKENS list — whitespace-
+     * delimited tokens in one entry parse like separate entries. */
+    const char xml[] = "<foo:Root xmlns:foo=\"urn:foo\" xmlns:a=\"urn:a\" xmlns=\"urn:d\">"
+                       "<foo:Bar/></foo:Root>";
+    const char *prefixes[] = {"#default a", nullptr};
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes),
+              "<foo:Root xmlns=\"urn:d\" xmlns:a=\"urn:a\""
+              " xmlns:foo=\"urn:foo\"><foo:Bar></foo:Bar></foo:Root>");
+}
+
+TEST(C14n2499, TokenNotInScopeIsNoOp) {
+    /* "b" is declared nowhere: no declaration renders, no state is
+     * poisoned for later declarations of the same prefix. */
+    const char xml[] = "<root xmlns:a=\"urn:a\"><a:x xmlns:b=\"urn:b\"><b:y/></a:x></root>";
+    const char *prefixes[] = {"b", "nosuch", nullptr};
+    /* b IS declared on a:x: the apex no-ops, the declaration site
+     * renders once. */
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes), "<root><a:x xmlns:a=\"urn:a\" xmlns:b=\"urn:b\">"
+                                             "<b:y></b:y></a:x></root>");
+}
+
+TEST(C14n2499, NestedUndeclarationWithDefaultToken) {
+    /* With #default the C14N default-namespace rule applies: the
+     * nearest output ancestor's non-empty default is undeclared by
+     * xmlns=""; a second explicit xmlns="" below is redundant. */
+    const char xml[] = "<r xmlns=\"urn:x\"><c xmlns=\"\"><d xmlns=\"\"/></c></r>";
+    const char *prefixes[] = {"#default", nullptr};
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes), "<r xmlns=\"urn:x\"><c xmlns=\"\"><d></d></c></r>");
+}
+
+TEST(C14n2499, NestedUndeclarationAtPrefixedElement) {
+    /* With #default an undeclaration renders on the element that
+     * breaks the ancestor's default binding, even when that element
+     * is prefixed; without #default the undeclaration surfaces at the
+     * next unprefixed element (exclusive law). */
+    const char xml[] = "<root xmlns=\"urn:x\"><a:mid xmlns:a=\"urn:a\" xmlns=\"\">"
+                       "<c/></a:mid></root>";
+    const char *prefixes[] = {"#default", nullptr};
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes),
+              "<root xmlns=\"urn:x\">"
+              "<a:mid xmlns=\"\" xmlns:a=\"urn:a\"><c></c></a:mid></root>");
+    EXPECT_EQ(excl_c14n_2499(xml, nullptr),
+              "<root xmlns=\"urn:x\">"
+              "<a:mid xmlns:a=\"urn:a\"><c xmlns=\"\"></c></a:mid></root>");
+}
+
+TEST(C14n2499, SuperfluousEmptyDefaultWithDefaultToken) {
+    /* No ancestor renders a default namespace, so the explicit
+     * xmlns="" has nothing to undeclare and stays omitted. */
+    const char xml[] = "<root><e xmlns=\"\"/></root>";
+    const char *prefixes[] = {"#default", nullptr};
+    EXPECT_EQ(excl_c14n_2499(xml, prefixes), "<root><e></e></root>");
+}
+
+TEST(C14n2499, PrefixRebindingRendersWithoutPrefixList) {
+    /* exc-c14n redundant-declaration law without any PrefixList: a
+     * prefix rebound below its rendered ancestor renders the new
+     * binding. */
+    const char xml[] = "<a:r xmlns:a=\"urn:a\"><a:c xmlns:a=\"urn:b\"><a:d/></a:c></a:r>";
+    EXPECT_EQ(excl_c14n_2499(xml, nullptr), "<a:r xmlns:a=\"urn:a\"><a:c xmlns:a=\"urn:b\">"
+                                            "<a:d></a:d></a:c></a:r>");
+}
+
+TEST(C14n2499, SubtreeDefaultToken) {
+    /* The subtree entry shares the PrefixList semantics. */
+    const char xml[] = "<doc xmlns:foo=\"urn:foo\" xmlns=\"urn:d\">"
+                       "<foo:Sub><foo:Bar/></foo:Sub></doc>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    LeptrisNodeRef sub_node = leptris_node_first_child(leptris_element_as_node(root));
+    ASSERT_NE(sub_node, nullptr);
+    LeptrisElement sub = leptris_node_as_element(sub_node);
+    ASSERT_NE(sub, nullptr);
+    const char *prefixes[] = {"#default", nullptr};
+    char *out = leptris_c14n_canonicalize_subtree_ex(sub, LEPTRIS_C14N_1_0,
+                                                     LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<foo:Sub xmlns=\"urn:d\" xmlns:foo=\"urn:foo\">"
+                      "<foo:Bar></foo:Bar></foo:Sub>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+/* ---- #2499 part 2: leptris_c14n_canonicalize_nodeset ---- */
+
+namespace {
+
+bool node_under_element(LeptrisElement e, LeptrisElement target) {
+    while (e) {
+        if (e == target)
+            return true;
+        e = leptris_element_parent(e);
+    }
+    return false;
+}
+
+struct SubtreeSelection {
+    LeptrisElement target;
+};
+
+/* The W3C selection idiom's ancestor-or-self predicate over the
+ * callback surface: nodes in the target element's subtree. */
+int select_subtree(LeptrisC14nNodeKind kind, const void *node, const char *namespace_prefix,
+                   void *user_data) {
+    (void)namespace_prefix;
+    SubtreeSelection *ctx = (SubtreeSelection *)user_data;
+    if (kind == LEPTRIS_C14N_NODE_ELEMENT || kind == LEPTRIS_C14N_NODE_NAMESPACE) {
+        LeptrisElement e = leptris_node_as_element((LeptrisNodeRef)node);
+        return node_under_element(e, ctx->target) ? 1 : 0;
+    }
+    if (kind == LEPTRIS_C14N_NODE_ATTRIBUTE)
+        return 1; /* selected parent */
+    if (kind == LEPTRIS_C14N_NODE_TEXT || kind == LEPTRIS_C14N_NODE_COMMENT ||
+        kind == LEPTRIS_C14N_NODE_PI) {
+        LeptrisElement parent = leptris_node_parent((LeptrisNodeRef)node);
+        return node_under_element(parent, ctx->target) ? 1 : 0;
+    }
+    return 0;
+}
+
+int select_keep_attr_only(LeptrisC14nNodeKind kind, const void *node, const char *namespace_prefix,
+                          void *user_data) {
+    (void)namespace_prefix;
+    (void)user_data;
+    if (kind != LEPTRIS_C14N_NODE_ATTRIBUTE)
+        return 1;
+    const char *name = leptris_attribute_get_name((LeptrisAttribute)node);
+    return name && std::strcmp(name, "keep") == 0 ? 1 : 0;
+}
+
+int reject_namespace_a(LeptrisC14nNodeKind kind, const void *node, const char *namespace_prefix,
+                       void *user_data) {
+    (void)node;
+    (void)user_data;
+    if (kind == LEPTRIS_C14N_NODE_NAMESPACE && namespace_prefix &&
+        std::strcmp(namespace_prefix, "a") == 0)
+        return 0;
+    return 1;
+}
+
+} // namespace
+
+TEST(C14n2499Nodeset, SubtreeSelectionMatchesSubtreeEntry) {
+    const char xml[] = "<root xmlns:a=\"urn:a\" xmlns=\"urn:d\">"
+                       "<drop>nope<dinner/></drop>"
+                       "<keep a:attr=\"1\" plain=\"2\">hello<inner/>tail</keep>"
+                       "<drop2/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    LeptrisElement keep = leptris_element_find_child(root, "keep");
+    ASSERT_NE(keep, nullptr);
+
+    SubtreeSelection ctx = {keep};
+    char *out = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0, select_subtree, &ctx);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<keep xmlns=\"urn:d\" xmlns:a=\"urn:a\""
+                      " plain=\"2\" a:attr=\"1\">"
+                      "hello<inner></inner>tail</keep>");
+
+    /* Byte-identical to the whole-subtree entry on the same element:
+     * the invisible ancestor's namespace context is resolved for the
+     * apex node. */
+    char *sub = leptris_c14n_canonicalize_subtree_ex(keep, LEPTRIS_C14N_1_0,
+                                                     LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(sub, nullptr);
+    EXPECT_STREQ(out, sub);
+    leptris_free_string(sub);
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499Nodeset, AttributeSelectionFiltersEmittedAttributes) {
+    const char xml[] = "<r a=\"1\" keep=\"yes\" b=\"2\"><x keep=\"no\"/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char *out = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0, select_keep_attr_only, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<r keep=\"yes\"><x keep=\"no\"></x></r>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499Nodeset, NamespaceCallbackOmitsDeclaration) {
+    const char xml[] = "<r xmlns:a=\"urn:a\"><x/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    const char *prefixes[] = {"a", nullptr};
+    char *full = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0, NULL, NULL);
+    ASSERT_NE(full, nullptr);
+    EXPECT_STREQ(full, "<r xmlns:a=\"urn:a\"><x></x></r>");
+    leptris_free_string(full);
+    char *filtered = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, prefixes, 0, reject_namespace_a, NULL);
+    ASSERT_NE(filtered, nullptr);
+    EXPECT_STREQ(filtered, "<r><x></x></r>");
+    leptris_free_string(filtered);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499Nodeset, NullCallbackMatchesExtendedEntry) {
+    const char xml[] = "<?pi d?><a:r xmlns:a=\"urn:a\" xmlns=\"urn:d\"><a:c/></a:r>"
+                       "<?end?>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char *whole =
+        leptris_c14n_canonicalize_ex(doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
+    ASSERT_NE(whole, nullptr);
+    char *nodeset = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0, NULL, NULL);
+    ASSERT_NE(nodeset, nullptr);
+    EXPECT_STREQ(nodeset, whole);
+    EXPECT_STREQ(nodeset, "<?pi d?>\n<a:r xmlns:a=\"urn:a\">"
+                          "<a:c></a:c></a:r>\n<?end?>");
+    leptris_free_string(nodeset);
+    leptris_free_string(whole);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2499Nodeset, RejectsCanonicalModeAndNullDoc) {
+    const char xml[] = "<r><a/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(leptris_c14n_canonicalize_nodeset(doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_CANONICAL,
+                                                NULL, 0, NULL, NULL),
+              nullptr);
+    EXPECT_EQ(leptris_c14n_canonicalize_nodeset(nullptr, LEPTRIS_C14N_1_0,
+                                                LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0, NULL, NULL),
+              nullptr);
+    leptris_document_free(doc);
+}

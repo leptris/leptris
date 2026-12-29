@@ -720,19 +720,15 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree(LeptrisElement elem,
  * Extended C14N (issue #183)
  *
  * Adds:
- *   - Exclusive mode (drops unused namespace declarations)
- *   - Inclusive namespace prefixes (force-include list)
+ *   - Exclusive mode (W3C REC xml-exc-c14n, drops unused namespace
+ *     declarations; its own serializer below)
+ *   - InclusiveNamespaces PrefixList (force-include list — bare
+ *     prefix tokens plus the "#default" token, whitespace-separated)
  *   - with_comments toggle (strip comments when 0)
  *
- * The implementation reuses c14n_serialize_element for the heavy
- * lifting. The new behavior is layered as post-processing:
- *   1. Canonicalize with the existing algorithm
- *   2. If with_comments == 0, strip <!-- ... --> from the output
- *   3. If mode == EXCLUSIVE, this implementation falls back to
- *      CANONICAL — full exclusive C14N requires tracking namespace
- *      use during the walk, which is a follow-up. The API surface
- *      is here so bindings can target it; exclusive semantics land
- *      in a future minor release.
+ * Canonical mode reuses c14n_serialize_element, stripping comments
+ * from the output when with_comments == 0. Exclusive mode has its
+ * own namespace-aware walker (c14n_serialize_element_excl).
  * ============================================================================ */
 
 /* Strip <!-- ... --> from buf in-place. Comments cannot be nested
@@ -770,335 +766,655 @@ static void c14n_strip_comments(char* buf, size_t* size) {
 
 /* ----- Exclusive C14N (W3C exc-c14n 1.0) ----- */
 
-/* Visible-prefix stack: tracks prefixes already emitted by output
- * ancestors so children don't re-emit them. The spec cap is
- * realistically < 32 nested namespace contexts. */
-#define C14N_EXCL_STACK_SIZE 64
+/* A namespace prefix name as a slice — an attribute's prefix is a
+ * substring of its qualified name. */
+typedef struct {
+    const char *data;
+    size_t len;
+} C14nName;
+
+/* A rendered namespace binding: the prefix ("" = the default
+ * namespace) and the URI the output has bound it to. The stack
+ * mirrors the output namespace state along the current ancestry;
+ * the topmost binding for a prefix wins. */
+typedef struct {
+    C14nName prefix;
+    const char *uri;
+} C14nBinding;
 
 typedef struct {
-    const char* prefixes[C14N_EXCL_STACK_SIZE];
-    int count;
-    /* #2507: rendered default-namespace bindings, one per rendered
-     * unprefixed element (the exclusive default-namespace law: only
-     * an unprefixed element visibly utilizes the default namespace).
-     * The top entry is the binding an output ancestor rendered; the
-     * base state is the empty binding. */
-    const char* default_uris[C14N_EXCL_STACK_SIZE];
-    int default_count;
-} C14nPrefixStack;
+    C14nBinding *items;
+    size_t count;
+    size_t capacity;
+} C14nBindingStack;
 
-static int prefix_stack_find(const C14nPrefixStack* s, const char* p) {
-    if (!p) return 0;
-    for (int i = 0; i < s->count; i++) {
-        if (s->prefixes[i] && strcmp(s->prefixes[i], p) == 0) return 1;
+/* The parsed InclusiveNamespaces PrefixList (REC xml-exc-c14n §3,
+ * §4): a whitespace-separated token list where "#default" names the
+ * default namespace and bare tokens name prefixes. Tokens not in
+ * scope are no-ops at the element they are considered. */
+typedef struct {
+    int has_default;
+    char **prefixes;
+    size_t count;
+    size_t capacity;
+} C14nInclusiveList;
+
+static int c14n_name_eq(const C14nName *a, const C14nName *b) {
+    if (a->len != b->len)
+        return 0;
+    if (a->len == 0)
+        return 1;
+    return memcmp(a->data, b->data, a->len) == 0;
+}
+
+static C14nName c14n_default_name(void) {
+    C14nName n;
+    n.data = "";
+    n.len = 0;
+    return n;
+}
+
+static const char *c14n_binding_lookup(const C14nBindingStack *stack, const C14nName *prefix) {
+    for (size_t i = stack->count; i > 0; i--) {
+        if (c14n_name_eq(&stack->items[i - 1].prefix, prefix))
+            return stack->items[i - 1].uri;
+    }
+    return NULL;
+}
+
+static int c14n_binding_push(C14nBindingStack *stack, C14nName prefix, const char *uri) {
+    if (stack->count == stack->capacity) {
+        size_t new_cap = stack->capacity ? stack->capacity * 2 : 16;
+        C14nBinding *grown = (C14nBinding *)realloc(stack->items, new_cap * sizeof(*grown));
+        if (!grown)
+            return -1;
+        stack->items = grown;
+        stack->capacity = new_cap;
+    }
+    stack->items[stack->count].prefix = prefix;
+    stack->items[stack->count].uri = uri;
+    stack->count++;
+    return 0;
+}
+
+static void c14n_binding_truncate(C14nBindingStack *stack, size_t mark) {
+    if (mark <= stack->count)
+        stack->count = mark;
+}
+
+static int c14n_ws_char(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static int c14n_inclusive_add_token(C14nInclusiveList *list, const char *token, size_t len) {
+    /* A trailing ':' on a token is spelling (canon accepts "foo:" as
+     * the prefix "foo"). */
+    if (len > 1 && token[len - 1] == ':')
+        len--;
+    if (len == 0)
+        return 0;
+    if (len == 8 && memcmp(token, "#default", 8) == 0) {
+        list->has_default = 1;
+        return 0;
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        if (strlen(list->prefixes[i]) == len && memcmp(list->prefixes[i], token, len) == 0)
+            return 0;
+    }
+    if (list->count == list->capacity) {
+        size_t new_cap = list->capacity ? list->capacity * 2 : 8;
+        char **grown = (char **)realloc(list->prefixes, new_cap * sizeof(*grown));
+        if (!grown)
+            return -1;
+        list->prefixes = grown;
+        list->capacity = new_cap;
+    }
+    char *copy = (char *)malloc(len + 1);
+    if (!copy)
+        return -1;
+    memcpy(copy, token, len);
+    copy[len] = '\0';
+    list->prefixes[list->count++] = copy;
+    return 0;
+}
+
+/* Parse the caller's NULL-terminated array; each entry may itself be
+ * a whitespace-separated NMTOKENS list (the REC PrefixList form). */
+static int c14n_inclusive_parse(C14nInclusiveList *list, const char **inclusive_ns_prefixes) {
+    memset(list, 0, sizeof(*list));
+    if (!inclusive_ns_prefixes)
+        return 0;
+    for (const char **p = inclusive_ns_prefixes; *p; p++) {
+        const char *s = *p;
+        while (*s) {
+            while (*s && c14n_ws_char(*s))
+                s++;
+            const char *start = s;
+            while (*s && !c14n_ws_char(*s))
+                s++;
+            if (s > start && c14n_inclusive_add_token(list, start, (size_t)(s - start)) != 0) {
+                for (size_t i = 0; i < list->count; i++)
+                    free(list->prefixes[i]);
+                free(list->prefixes);
+                memset(list, 0, sizeof(*list));
+                return -1;
+            }
+        }
     }
     return 0;
 }
 
-static void prefix_stack_push(C14nPrefixStack* s, const char* p) {
-    if (s->count < C14N_EXCL_STACK_SIZE) {
-        s->prefixes[s->count++] = p;
-    }
+static void c14n_inclusive_free(C14nInclusiveList *list) {
+    if (!list)
+        return;
+    for (size_t i = 0; i < list->count; i++)
+        free(list->prefixes[i]);
+    free(list->prefixes);
+    list->prefixes = NULL;
+    list->count = 0;
+    list->capacity = 0;
+    list->has_default = 0;
 }
 
-/* Returns 1 if the prefix is newly-visible (not in `emitted`),
- * 0 if already covered by an output ancestor. */
-static int mark_visible_prefix(C14nPrefixStack* emitted, const char* prefix) {
-    if (!prefix || !*prefix) return 0;
-    if (prefix_stack_find(emitted, prefix)) return 0;
+typedef struct {
+    C14nName *items;
+    size_t count;
+    size_t capacity;
+} C14nNameList;
+
+static int c14n_name_list_add(C14nNameList *list, const char *data, size_t len) {
+    if (len == 0)
+        return 0;
+    /* The xml and xmlns prefixes are bound by definition (XML
+     * Namespaces) and never render declarations. */
+    if (len == 3 && memcmp(data, "xml", 3) == 0)
+        return 0;
+    if (len == 5 && memcmp(data, "xmlns", 5) == 0)
+        return 0;
+    C14nName n;
+    n.data = data;
+    n.len = len;
+    for (size_t i = 0; i < list->count; i++) {
+        if (c14n_name_eq(&list->items[i], &n))
+            return 0;
+    }
+    if (list->count == list->capacity) {
+        size_t new_cap = list->capacity ? list->capacity * 2 : 8;
+        C14nName *grown = (C14nName *)realloc(list->items, new_cap * sizeof(*grown));
+        if (!grown)
+            return -1;
+        list->items = grown;
+        list->capacity = new_cap;
+    }
+    list->items[list->count++] = n;
+    return 0;
+}
+
+typedef struct {
+    C14nName prefix;
+    const char *uri;
+} C14nDecl;
+
+typedef struct {
+    C14nDecl *items;
+    size_t count;
+    size_t capacity;
+} C14nDeclList;
+
+static int c14n_decl_list_add(C14nDeclList *list, C14nName prefix, const char *uri) {
+    if (list->count == list->capacity) {
+        size_t new_cap = list->capacity ? list->capacity * 2 : 8;
+        C14nDecl *grown = (C14nDecl *)realloc(list->items, new_cap * sizeof(*grown));
+        if (!grown)
+            return -1;
+        list->items = grown;
+        list->capacity = new_cap;
+    }
+    list->items[list->count].prefix = prefix;
+    list->items[list->count].uri = uri;
+    list->count++;
+    return 0;
+}
+
+/* Namespace declarations sort lexicographically by prefix (C14N 1.0
+ * §2.2); the default namespace is emitted first, separately. */
+static int c14n_compare_decls(const void *a, const void *b) {
+    const C14nDecl *da = (const C14nDecl *)a;
+    const C14nDecl *db = (const C14nDecl *)b;
+    size_t min_len = da->prefix.len < db->prefix.len ? da->prefix.len : db->prefix.len;
+    int cmp = min_len ? memcmp(da->prefix.data, db->prefix.data, min_len) : 0;
+    if (cmp != 0)
+        return cmp;
+    if (da->prefix.len < db->prefix.len)
+        return -1;
+    if (da->prefix.len > db->prefix.len)
+        return 1;
+    return 0;
+}
+
+/* Resolve a prefix's in-scope namespace URI by walking the element's
+ * ancestor chain. The element prefix/namespace_uri fallback covers
+ * declarations materialized outside the xmlns declaration list. */
+static const char *c14n_resolve_prefix(LeptrisElement elem, const C14nName *prefix) {
+    for (LeptrisElement p = elem; p; p = leptris_element_get_parent(p)) {
+        for (struct leptris_namespace *ns = leptris_elem_namespaces(p); ns; ns = ns->next) {
+            if (ns->prefix && strlen(ns->prefix) == prefix->len &&
+                memcmp(ns->prefix, prefix->data, prefix->len) == 0) {
+                if (ns->uri)
+                    return ns->uri;
+                break;
+            }
+        }
+        const char *ep = leptris_element_get_prefix(p);
+        if (ep && strlen(ep) == prefix->len && memcmp(ep, prefix->data, prefix->len) == 0) {
+            const char *uri = leptris_element_get_namespace_uri(p);
+            if (uri)
+                return uri;
+        }
+    }
+    return NULL;
+}
+
+/* The prefix slice of a qualified attribute name ("a" in "a:x"), or
+ * 0 when the name is unprefixed. Uses the cached prefix when stamped;
+ * otherwise splits the name view directly. */
+static int c14n_attr_prefix_name(const struct leptris_attribute *attr, C14nName *out) {
+    const char *pfx = leptris_attribute_prefix((LeptrisAttribute)attr);
+    if (pfx && pfx[0]) {
+        out->data = pfx;
+        out->len = strlen(pfx);
+        return 1;
+    }
+    const char *name = attr->name_view.data;
+    size_t nl = attr->name_view.length;
+    if (!name || nl == 0)
+        return 0;
+    const char *colon = (const char *)memchr(name, ':', nl);
+    if (!colon || colon == name || colon + 1 == name + nl)
+        return 0;
+    out->data = name;
+    out->len = (size_t)(colon - name);
     return 1;
 }
 
-/* Recursive exclusive-C14N walker. */
-static void c14n_serialize_element_excl(LeptrisElement elem,
-                                         char** buffer, size_t* size,
-                                         size_t* capacity,
-                                         C14nPrefixStack* emitted,
-                                         const char** inclusive) {
-    if (!elem) return;
+/* Optional node-set selection (issue #2499): a visibility callback
+ * over the nodes the exclusive walker considers. NULL selects the
+ * whole document. */
+typedef struct {
+    LeptrisC14nNodeFilterFn visible;
+    void *user_data;
+} C14nSelection;
 
-    const char* name = leptris_element_get_name(elem);
-    const char* elem_prefix = leptris_element_get_prefix(elem);
-    int pushed_default = 0;
+static void c14n_serialize_element_excl(LeptrisElement elem, char **buffer, size_t *size,
+                                        size_t *capacity, C14nBindingStack *rendered,
+                                        const C14nInclusiveList *inclusive,
+                                        const C14nSelection *sel);
 
-    /* Pass 1: collect visibly-used prefixes at this element. */
-    int need_elem_prefix = mark_visible_prefix(emitted, elem_prefix);
-    int inclusive_count = 0;
-    char needed_inclusive[16][64];
-    if (inclusive) {
-        for (const char** p = inclusive; *p && inclusive_count < 16; p++) {
-            if (mark_visible_prefix(emitted, *p)) {
-                strncpy(needed_inclusive[inclusive_count], *p, 63);
-                needed_inclusive[inclusive_count][63] = '\0';
-                inclusive_count++;
-            }
-        }
+/* NUL-terminated copy of a prefix slice for the callback (caller
+ * frees). NULL for len 0 (default namespace) or on OOM; *failed is
+ * set on allocation failure. */
+static char *c14n_name_dup_cstr(const C14nName *n, int *failed) {
+    *failed = 0;
+    if (!n || n->len == 0)
+        return NULL;
+    char *s = (char *)malloc(n->len + 1);
+    if (!s) {
+        *failed = 1;
+        return NULL;
     }
-    size_t attr_count = leptris_element_attribute_count(elem);
-    char needed_attr_prefix[16][64];
-    int attr_prefix_count = 0;
-    for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
-         a && attr_prefix_count < 16; a = leptris_attr_next(a)) {
-        LeptrisStringView nv = a->name_view;
-        if (nv.length > 0 && nv.data) {
-            const char* colon = (const char*)memchr(nv.data, ':', nv.length);
-            if (colon && colon > nv.data) {
-                size_t pl = (size_t)(colon - nv.data);
-                if (pl < 64) {
-                    char prefix[65];
-                    memcpy(prefix, nv.data, pl);
-                    prefix[pl] = '\0';
-                    if (mark_visible_prefix(emitted, prefix)) {
-                        memcpy(needed_attr_prefix[attr_prefix_count], prefix, pl + 1);
-                        attr_prefix_count++;
-                    }
-                }
-            }
-        }
-    }
+    memcpy(s, n->data, n->len);
+    s[n->len] = '\0';
+    return s;
+}
 
-    /* Push the new prefixes so children see them as inherited. */
-    int pushed_count = 0;
-    if (need_elem_prefix) { prefix_stack_push(emitted, elem_prefix); pushed_count++; }
-    for (int i = 0; i < inclusive_count; i++) {
-        prefix_stack_push(emitted, needed_inclusive[i]); pushed_count++;
+/* Ask the selection callback about an attribute node. */
+static int c14n_selected_attr(const C14nSelection *sel, const struct leptris_attribute *attr,
+                              const C14nName *prefix) {
+    if (!sel || !sel->visible)
+        return 1;
+    char *pfx = NULL;
+    const char *pass = NULL;
+    if (prefix && prefix->len) {
+        int failed = 0;
+        pfx = c14n_name_dup_cstr(prefix, &failed);
+        if (failed)
+            return 0;
+        pass = pfx;
     }
-    for (int i = 0; i < attr_prefix_count; i++) {
-        prefix_stack_push(emitted, needed_attr_prefix[i]); pushed_count++;
-    }
+    int include =
+        sel->visible(LEPTRIS_C14N_NODE_ATTRIBUTE, (const void *)attr, pass, sel->user_data);
+    free(pfx);
+    return include != 0;
+}
 
-    /* Open tag. */
-    if (elem_prefix && elem_prefix[0]) {
-        if (c14n_appendf(buffer, size, capacity, "<%s:%s", elem_prefix,
-                         name ? name : "element") != 0)
-            goto cleanup;
-    } else {
-        if (c14n_appendf(buffer, size, capacity, "<%s",
-                         name ? name : "element") != 0)
-            goto cleanup;
+/* Ask the selection callback about an in-scope namespace node. */
+static int c14n_selected_ns(const C14nSelection *sel, LeptrisElement elem, const C14nName *prefix) {
+    if (!sel || !sel->visible)
+        return 1;
+    char *pfx = NULL;
+    const char *pass = NULL;
+    if (prefix && prefix->len) {
+        int failed = 0;
+        pfx = c14n_name_dup_cstr(prefix, &failed);
+        if (failed)
+            return 0;
+        pass = pfx;
     }
+    int include = sel->visible(LEPTRIS_C14N_NODE_NAMESPACE,
+                               (const void *)leptris_element_as_node(elem), pass, sel->user_data);
+    free(pfx);
+    return include != 0;
+}
 
-    /* #2507: the exclusive default-namespace law (exc-c14n §3.3/§3.4).
-     * An unprefixed element visibly utilizes the default namespace; a
-     * prefixed one does not. An explicit xmlns="" is the XML
-     * Namespaces undeclaration — the XPath data model has no namespace
-     * node for an empty default (XPath 1.0 §5.4) — so the empty
-     * default is omitted whenever the in-scope default is already
-     * empty, and renders ONLY as `xmlns=""` to undeclare a non-empty
-     * binding an output ancestor rendered. The inclusive serializer
-     * keeps its C14N 1.1 canonical form unchanged (an explicit xmlns=""
-     * is rendered verbatim); this rule lives in the exclusive lane. */
-    if (!elem_prefix || !elem_prefix[0]) {
-        const char* cur = leptris_element_get_namespace_uri(elem);
-        if (!cur) cur = "";
-        const char* rendered = emitted->default_count > 0
-            ? emitted->default_uris[emitted->default_count - 1] : "";
-        if (strcmp(cur, rendered) != 0) {
-            if (c14n_appendf(buffer, size, capacity,
-                             " xmlns=\"%s\"", cur) != 0)
-                goto cleanup;
-        }
-        if (emitted->default_count < C14N_EXCL_STACK_SIZE) {
-            emitted->default_uris[emitted->default_count++] = cur;
-            pushed_default = 1;
-        }
-    }
-
-    /* Emit xmlns:prefix declarations for the newly-visible prefixes,
-     * sorted lexicographically. Issue #194: deduplicate — the same
-     * prefix may be both visibly-used AND in the inclusive list, in
-     * which case it must be emitted exactly once. */
-    const char* to_emit[40];
-    int to_emit_count = 0;
-    /* Helper: push if not already present. */
-    #define EMIT_ONCE(p) do { \
-        if ((p) && to_emit_count < 40) { \
-            int dup = 0; \
-            for (int k = 0; k < to_emit_count; k++) { \
-                if (to_emit[k] && strcmp(to_emit[k], (p)) == 0) { dup = 1; break; } \
-            } \
-            if (!dup) to_emit[to_emit_count++] = (p); \
-        } \
-    } while (0)
-    if (need_elem_prefix) EMIT_ONCE(elem_prefix);
-    for (int i = 0; i < attr_prefix_count; i++) EMIT_ONCE(needed_attr_prefix[i]);
-    for (int i = 0; i < inclusive_count; i++) EMIT_ONCE(needed_inclusive[i]);
-    #undef EMIT_ONCE
-    for (int i = 0; i < to_emit_count; i++) {
-        for (int j = i + 1; j < to_emit_count; j++) {
-            if (strcmp(to_emit[i], to_emit[j]) > 0) {
-                const char* t = to_emit[i]; to_emit[i] = to_emit[j]; to_emit[j] = t;
-            }
-        }
-    }
-    for (int i = 0; i < to_emit_count; i++) {
-        /* Resolve via xmlns declaration walk (not element prefix walk). */
-        const char* uri = NULL;
-        for (LeptrisElement p = elem; p && !uri; ) {
-            for (struct leptris_namespace* ns = leptris_elem_namespaces(p); ns; ns = ns->next) {
-                if (ns->prefix && strcmp(ns->prefix, to_emit[i]) == 0) {
-                    uri = ns->uri;
-                    break;
-                }
-            }
-            if (!uri) {
-                const char* pp = leptris_element_get_prefix(p);
-                if (pp && strcmp(pp, to_emit[i]) == 0) {
-                    uri = leptris_element_get_namespace_uri(p);
-                }
-            }
-            p = leptris_element_get_parent(p);
-        }
-        if (uri) {
-            if (c14n_appendf(buffer, size, capacity,
-                             " xmlns:%s=\"%s\"", to_emit[i], uri) != 0)
-                goto cleanup;
-        }
-    }
-
-    /* Attributes (sorted lexicographically as in canonical mode). */
-    struct leptris_attribute** sorted_attrs = NULL;
-    if (attr_count > 0) {
-        sorted_attrs = (struct leptris_attribute**)malloc(
-            attr_count * sizeof(*sorted_attrs));
-        if (sorted_attrs) {
-            size_t si = 0;
-            for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
-                 a && si < attr_count; a = leptris_attr_next(a)) {
-                sorted_attrs[si++] = a;
-            }
-            qsort(sorted_attrs, si, sizeof(*sorted_attrs), compare_attributes);
-            for (size_t i = 0; i < attr_count; i++) {
-                struct leptris_attribute* a = sorted_attrs[i];
-                if (!a) continue;
-                const char* an = a->name_view.data;
-                size_t an_len = a->name_view.length;
-                /* Single representation: entity values decode to a
-                 * temporary this loop frees; others read the view. */
-                const char* av = NULL;
-                int av_owned = 0;
-                LeptrisStringView av2 = leptris_attr_value_sv(a);
-                if (attr_has_entities(a) && !leptris_sv_is_empty(&av2)) {
-                    av = leptris_decode_entities_view(&av2, NULL);
-                    av_owned = (av != NULL);
-                }
-                if (!av) av = attr_cvalue(a);
-                if (an && av) {
-                    char* escaped = c14n_escape_text(av, 1);
-                    if (escaped) {
-                        int rc = c14n_appendf(buffer, size, capacity,
-                                              " %.*s=\"%s\"",
-                                              (int)an_len, an, escaped);
-                        free(escaped);
-                        if (rc != 0) {
-                            if (av_owned) free((void*)av);
-                            free(sorted_attrs);
-                            goto cleanup;
-                        }
-                    }
-                    if (av_owned) free((void*)av);
-                }
-            }
-            free(sorted_attrs);
-        }
-    }
-
-    /* Check for empty body. */
-    int has_content = 0;
-    int has_children = 0;
-    LeptrisNode* child = (LeptrisNode*)leptris_node_first_child_internal((LeptrisNode*)elem);
+/* Process a child chain in document order; an invisible element in a
+ * node-set subset still surfaces its visible descendants (orphan /
+ * apex semantics), so both the visible element body and the
+ * invisible-element passthrough share this walk. */
+static void c14n_serialize_children_excl(LeptrisNode *child, char **buffer, size_t *size,
+                                         size_t *capacity, C14nBindingStack *rendered,
+                                         const C14nInclusiveList *inclusive,
+                                         const C14nSelection *sel) {
     while (child) {
-        has_children = 1;
-        if (child->type == LEPTRIS_NODE_TYPE_TEXT) {
-            const char* text = leptris_text_get_content((LeptrisTextNode*)child);
-            if (text && *text) { has_content = 1; break; }
+        if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
+            c14n_serialize_element_excl((LeptrisElement)child, buffer, size, capacity, rendered,
+                                        inclusive, sel);
+            if (!buffer || !*buffer)
+                return;
+        } else if (child->type == LEPTRIS_NODE_TYPE_TEXT) {
+            if (!sel || !sel->visible ||
+                sel->visible(LEPTRIS_C14N_NODE_TEXT, (const void *)child, NULL, sel->user_data)) {
+                const char *text = leptris_text_get_content((LeptrisTextNode *)child);
+                if (text) {
+                    char *escaped = c14n_escape_text(text, 0);
+                    if (escaped) {
+                        APPEND_STRING(escaped, (int)strlen(escaped));
+                        free(escaped);
+                    }
+                }
+            }
+        } else if (child->type == LEPTRIS_NODE_TYPE_CDATA) {
+            if (!sel || !sel->visible ||
+                sel->visible(LEPTRIS_C14N_NODE_TEXT, (const void *)child, NULL, sel->user_data)) {
+                const char *text = leptris_cdata_get_content((LeptrisCDATANode *)child);
+                if (text) {
+                    char *escaped = c14n_escape_text(text, 0);
+                    if (escaped) {
+                        APPEND_STRING(escaped, (int)strlen(escaped));
+                        free(escaped);
+                    }
+                }
+            }
+        } else if (child->type == LEPTRIS_NODE_TYPE_PI) {
+            if (!sel || !sel->visible ||
+                sel->visible(LEPTRIS_C14N_NODE_PI, (const void *)child, NULL, sel->user_data)) {
+                LeptrisPINode *pi = (LeptrisPINode *)child;
+                const char *t = leptris_pi_get_target(pi);
+                const char *d = leptris_pi_get_data(pi);
+                if (t) {
+                    if (c14n_appendf(buffer, size, capacity, "<?%s", t) != 0)
+                        return;
+                    if (d && *d) {
+                        APPEND_STRING(" ", 1);
+                        APPEND_STRING(d, (int)strlen(d));
+                    }
+                    APPEND_STRING("?>", 2);
+                }
+            }
+        } else if (child->type == LEPTRIS_NODE_TYPE_COMMENT) {
+            if (c14n_include_comments &&
+                (!sel || !sel->visible ||
+                 sel->visible(LEPTRIS_C14N_NODE_COMMENT, (const void *)child, NULL,
+                              sel->user_data))) {
+                const char *text = leptris_comment_get_content((LeptrisCommentNode *)child);
+                if (text) {
+                    if (c14n_appendf(buffer, size, capacity, "<!--%s-->", text) != 0)
+                        return;
+                }
+            }
         }
         child = leptris_node_get_next_sibling(child);
     }
+cleanup:
+    return;
+}
 
-    if (!has_children && !has_content) {
-        if (elem_prefix && elem_prefix[0]) {
-            if (c14n_appendf(buffer, size, capacity, "></%s:%s>",
-                             elem_prefix,
-                             name ? name : "element") != 0)
+/* Recursive exclusive-C14N walker.
+ *
+ * REC xml-exc-c14n §3: a namespace node renders when its prefix is
+ * visibly utilized (the element's own prefix, or the prefix of a
+ * visibly-attributed attribute) or named on the InclusiveNamespaces
+ * PrefixList, and the output has not already bound that prefix to the
+ * same URI. The PrefixList is a union with the visible set — "a"
+ * keeps an otherwise-unused prefix, "#default" imports the default
+ * namespace as Canonical XML handles it. Redundant redeclarations
+ * (same prefix, same URI as an output ancestor) are omitted; a
+ * rebinding below renders. Tokens not in scope are no-ops.
+ *
+ * With `sel` non-NULL the node-set visibility callback filters
+ * elements, attributes, text/comments/PIs and namespace nodes; an
+ * invisible element emits no markup but still walks its children
+ * (orphan nodes become apex nodes of the output, resolving their
+ * namespace context from the document ancestors). */
+static void c14n_serialize_element_excl(LeptrisElement elem, char **buffer, size_t *size,
+                                        size_t *capacity, C14nBindingStack *rendered,
+                                        const C14nInclusiveList *inclusive,
+                                        const C14nSelection *sel) {
+    if (!elem)
+        return;
+
+    const char *name = leptris_element_get_name(elem);
+    const char *elem_prefix = leptris_element_get_prefix(elem);
+    if (elem_prefix && !elem_prefix[0])
+        elem_prefix = NULL;
+    if (sel && sel->visible &&
+        !sel->visible(LEPTRIS_C14N_NODE_ELEMENT, (const void *)leptris_element_as_node(elem),
+                      elem_prefix, sel->user_data)) {
+        /* Element outside the node-set: descend in document order
+         * with the output state untouched. */
+        LeptrisNode *first_child =
+            (LeptrisNode *)leptris_node_first_child_internal((LeptrisNode *)elem);
+        c14n_serialize_children_excl(first_child, buffer, size, capacity, rendered, inclusive, sel);
+        return;
+    }
+    size_t state_mark = rendered->count;
+
+    C14nNameList candidates = {0};
+    C14nDeclList decls = {0};
+    struct leptris_attribute **sorted_attrs = NULL;
+    size_t attr_count = leptris_element_attribute_count(elem);
+    size_t visible_attr_count = 0;
+
+    /* Collect the attributes in the node-set (all of them when no
+     * selection is active); visibility filters also drive which
+     * attribute prefixes count as visibly utilized (REC §1.1). */
+    if (attr_count > 0) {
+        sorted_attrs = (struct leptris_attribute **)malloc(attr_count * sizeof(*sorted_attrs));
+        if (sorted_attrs) {
+            for (struct leptris_attribute *a = leptris_element_get_first_attribute(elem);
+                 a && visible_attr_count < attr_count; a = leptris_attr_next(a)) {
+                if (sel && sel->visible) {
+                    C14nName ap;
+                    int has_pfx = c14n_attr_prefix_name(a, &ap);
+                    if (!c14n_selected_attr(sel, a, has_pfx ? &ap : NULL))
+                        continue;
+                }
+                sorted_attrs[visible_attr_count++] = a;
+            }
+            qsort(sorted_attrs, visible_attr_count, sizeof(*sorted_attrs), compare_attributes);
+        }
+    }
+
+    /* Pass 1: collect the candidate prefixes — visibly utilized
+     * prefixes (element and attributes) plus the InclusiveNamespaces
+     * PrefixList entries. */
+    if (elem_prefix && c14n_name_list_add(&candidates, elem_prefix, strlen(elem_prefix)) != 0)
+        goto oom;
+    for (size_t i = 0; i < visible_attr_count; i++) {
+        struct leptris_attribute *a = sorted_attrs[i];
+        C14nName ap;
+        if (a && c14n_attr_prefix_name(a, &ap) &&
+            c14n_name_list_add(&candidates, ap.data, ap.len) != 0)
+            goto oom;
+    }
+    if (inclusive) {
+        for (size_t i = 0; i < inclusive->count; i++) {
+            const char *p = inclusive->prefixes[i];
+            if (c14n_name_list_add(&candidates, p, strlen(p)) != 0)
+                goto oom;
+        }
+    }
+
+    /* Pass 2: resolve each candidate's in-scope binding; keep the
+     * ones not already rendered with the same value by an output
+     * ancestor. A candidate with no in-scope binding is a no-op, and
+     * the selection callback may omit the namespace node. */
+    for (size_t i = 0; i < candidates.count; i++) {
+        const C14nName *cand = &candidates.items[i];
+        const char *uri = c14n_resolve_prefix(elem, cand);
+        if (!uri)
+            continue;
+        if (!c14n_selected_ns(sel, elem, cand))
+            continue;
+        const char *already = c14n_binding_lookup(rendered, cand);
+        if (already && strcmp(already, uri) == 0)
+            continue;
+        if (c14n_decl_list_add(&decls, *cand, uri) != 0)
+            goto oom;
+    }
+
+    /* Default namespace (REC §3): handled as in Canonical XML when
+     * #default is on the PrefixList (on any element), or visibly
+     * utilized by an unprefixed element otherwise (#2507). */
+    int default_enabled = (inclusive && inclusive->has_default) || (elem_prefix == NULL);
+    C14nName default_prefix = c14n_default_name();
+    const char *default_cur = NULL;
+    int default_emit = 0;
+    if (default_enabled) {
+        if (elem_prefix == NULL) {
+            default_cur = leptris_element_get_namespace_uri(elem);
+        } else {
+            default_cur = leptris_element_lookup_namespace(elem, NULL);
+        }
+        if (!default_cur)
+            default_cur = "";
+        const char *already = c14n_binding_lookup(rendered, &default_prefix);
+        if (!already)
+            already = "";
+        if (strcmp(default_cur, already) != 0)
+            default_emit = 1;
+    }
+    /* The default namespace node is a namespace node only when its
+     * URI is non-empty (an explicit xmlns="" is the undeclaration,
+     * absent from the XPath data model); the callback sees the node
+     * form only. */
+    if (default_emit && default_cur[0] != '\0' && !c14n_selected_ns(sel, elem, &default_prefix))
+        default_emit = 0;
+
+    /* Push the rendered bindings so descendants see them; every exit
+     * below truncates the stack back to state_mark. */
+    if (default_emit && c14n_binding_push(rendered, default_prefix, default_cur) != 0)
+        goto oom;
+    for (size_t i = 0; i < decls.count; i++) {
+        if (c14n_binding_push(rendered, decls.items[i].prefix, decls.items[i].uri) != 0)
+            goto oom;
+    }
+
+    /* Open tag. */
+    if (elem_prefix) {
+        if (c14n_appendf(buffer, size, capacity, "<%s:%s", elem_prefix, name ? name : "element") !=
+            0)
+            goto cleanup;
+    } else {
+        if (c14n_appendf(buffer, size, capacity, "<%s", name ? name : "element") != 0)
+            goto cleanup;
+    }
+
+    if (default_emit) {
+        if (default_cur[0] == '\0') {
+            if (c14n_appendf(buffer, size, capacity, " xmlns=\"\"") != 0)
                 goto cleanup;
         } else {
-            if (c14n_appendf(buffer, size, capacity, "></%s>",
-                             name ? name : "element") != 0)
+            if (c14n_appendf(buffer, size, capacity, " xmlns=\"%s\"", default_cur) != 0)
                 goto cleanup;
         }
-        emitted->count -= pushed_count;
-        if (pushed_default) { emitted->default_count--; pushed_default = 0; }
-        return;
+    }
+    if (decls.count > 1) {
+        qsort(decls.items, decls.count, sizeof(*decls.items), c14n_compare_decls);
+    }
+    for (size_t i = 0; i < decls.count; i++) {
+        if (c14n_appendf(buffer, size, capacity, " xmlns:%.*s=\"%s\"",
+                         (int)decls.items[i].prefix.len, decls.items[i].prefix.data,
+                         decls.items[i].uri) != 0)
+            goto cleanup;
+    }
+
+    /* Attributes (sorted lexicographically as in canonical mode). */
+    for (size_t i = 0; i < visible_attr_count; i++) {
+        struct leptris_attribute *a = sorted_attrs[i];
+        if (!a)
+            continue;
+        const char *an = a->name_view.data;
+        size_t an_len = a->name_view.length;
+        /* Single representation: entity values decode to a temporary
+         * this loop frees; others read the view. */
+        const char *av = NULL;
+        int av_owned = 0;
+        LeptrisStringView av2 = leptris_attr_value_sv(a);
+        if (attr_has_entities(a) && !leptris_sv_is_empty(&av2)) {
+            av = leptris_decode_entities_view(&av2, NULL);
+            av_owned = (av != NULL);
+        }
+        if (!av)
+            av = attr_cvalue(a);
+        if (an && av) {
+            char *escaped = c14n_escape_text(av, 1);
+            if (escaped) {
+                int rc =
+                    c14n_appendf(buffer, size, capacity, " %.*s=\"%s\"", (int)an_len, an, escaped);
+                free(escaped);
+                if (rc != 0) {
+                    if (av_owned)
+                        free((void *)av);
+                    goto cleanup;
+                }
+            }
+            if (av_owned)
+                free((void *)av);
+        }
     }
 
     APPEND_STRING(">", 1);
 
     /* Walk children. */
-    child = (LeptrisNode*)leptris_node_first_child_internal((LeptrisNode*)elem);
-    while (child) {
-        if (child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
-            c14n_serialize_element_excl((LeptrisElement)child, buffer, size,
-                                         capacity, emitted, inclusive);
-        } else if (child->type == LEPTRIS_NODE_TYPE_TEXT) {
-            const char* text = leptris_text_get_content((LeptrisTextNode*)child);
-            if (text) {
-                char* escaped = c14n_escape_text(text, 0);
-                if (escaped) {
-                    APPEND_STRING(escaped, (int)strlen(escaped));
-                    free(escaped);
-                }
-            }
-        } else if (child->type == LEPTRIS_NODE_TYPE_CDATA) {
-            const char* text = leptris_cdata_get_content((LeptrisCDATANode*)child);
-            if (text) {
-                char* escaped = c14n_escape_text(text, 0);
-                if (escaped) {
-                    APPEND_STRING(escaped, (int)strlen(escaped));
-                    free(escaped);
-                }
-            }
-        } else if (child->type == LEPTRIS_NODE_TYPE_PI) {
-            LeptrisPINode* pi = (LeptrisPINode*)child;
-            const char* t = leptris_pi_get_target(pi);
-            const char* d = leptris_pi_get_data(pi);
-            if (t) {
-                if (c14n_appendf(buffer, size, capacity, "<?%s", t) != 0)
-                    goto cleanup;
-                if (d && *d) { APPEND_STRING(" ", 1); APPEND_STRING(d, (int)strlen(d)); }
-                APPEND_STRING("?>", 2);
-            }
-        } else if (child->type == LEPTRIS_NODE_TYPE_COMMENT) {
-            if (c14n_include_comments) {
-                const char* text = leptris_comment_get_content(
-                    (LeptrisCommentNode*)child);
-                if (text) {
-                    if (c14n_appendf(buffer, size, capacity,
-                                     "<!--%s-->", text) != 0)
-                        goto cleanup;
-                }
-            }
-        }
-        child = leptris_node_get_next_sibling(child);
+    {
+        LeptrisNode *child = (LeptrisNode *)leptris_node_first_child_internal((LeptrisNode *)elem);
+        c14n_serialize_children_excl(child, buffer, size, capacity, rendered, inclusive, sel);
+        if (!buffer || !*buffer)
+            goto cleanup;
     }
 
     /* Close. */
-    if (elem_prefix && elem_prefix[0]) {
+    if (elem_prefix) {
         if (c14n_appendf(buffer, size, capacity, "</%s:%s>", elem_prefix,
                          name ? name : "element") != 0)
             goto cleanup;
     } else {
-        if (c14n_appendf(buffer, size, capacity, "</%s>",
-                         name ? name : "element") != 0)
+        if (c14n_appendf(buffer, size, capacity, "</%s>", name ? name : "element") != 0)
             goto cleanup;
     }
+    goto cleanup;
 
-    emitted->count -= pushed_count;
-    if (pushed_default) { emitted->default_count--; pushed_default = 0; }
-
+oom:
+    if (buffer && *buffer) {
+        free(*buffer);
+        *buffer = NULL;
+    }
 cleanup:
-    if (pushed_default) emitted->default_count--;
-    return;
+    c14n_binding_truncate(rendered, state_mark);
+    free(candidates.items);
+    free(decls.items);
+    if (sorted_attrs)
+        free(sorted_attrs);
 }
 
 LEPTRIS_API char* leptris_c14n_canonicalize_ex(
@@ -1230,10 +1546,18 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree_ex(
     buf[0] = '\0';
 
     if (mode == LEPTRIS_C14N_MODE_EXCLUSIVE) {
-        C14nPrefixStack emitted = {0};
+        C14nInclusiveList inclusive;
+        if (c14n_inclusive_parse(&inclusive, inclusive_ns_prefixes) != 0) {
+            free(buf);
+            c14n_include_comments = saved;
+            return NULL;
+        }
+        C14nBindingStack rendered = {0};
         char* buffer = buf;
         c14n_serialize_element_excl(elem, &buffer, &size, &capacity,
-                                     &emitted, inclusive_ns_prefixes);
+                                     &rendered, &inclusive, NULL);
+        free(rendered.items);
+        c14n_inclusive_free(&inclusive);
         buf = buffer;
         if (!buf) {
             c14n_include_comments = saved;
@@ -1257,3 +1581,144 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree_ex(
     return buf;
 }
 
+/* Append raw bytes to a growable buffer; frees and NULLs *buffer on
+ * allocation failure (the c14n_appendf OOM contract). */
+static int c14n_append_bytes(char **buffer, size_t *size, size_t *capacity, const char *data,
+                             size_t len) {
+    if (!buffer || !*buffer || !size || !capacity)
+        return -1;
+    while (*size + len + 1 > *capacity) {
+        size_t new_cap = *capacity ? *capacity * 2 : 64;
+        char *grown = (char *)realloc(*buffer, new_cap);
+        if (!grown) {
+            free(*buffer);
+            *buffer = NULL;
+            return -1;
+        }
+        *buffer = grown;
+        *capacity = new_cap;
+    }
+    if (len)
+        memcpy(*buffer + *size, data, len);
+    *size += len;
+    (*buffer)[*size] = '\0';
+    return 0;
+}
+
+/* Exclusive C14N of a document subset selected by a visibility
+ * callback (issue #2499). Elements outside the subset emit no markup
+ * but their visible descendants render as orphan/apex nodes, up to
+ * the REC §3.1 constrained implementation (namespace nodes travel
+ * with their owner element). */
+LEPTRIS_API char *
+leptris_c14n_canonicalize_nodeset(struct leptris_document *doc, int version, LeptrisC14NMode mode,
+                                  const char **inclusive_ns_prefixes, int with_comments,
+                                  LeptrisC14nNodeFilterFn visible, void *user_data) {
+    (void)version;
+    if (!doc || mode != LEPTRIS_C14N_MODE_EXCLUSIVE)
+        return NULL;
+    leptris_document_ensure_promoted(doc);
+    LeptrisElement root = (LeptrisElement)doc->new_dom_root;
+    if (!root)
+        return NULL;
+
+    C14nInclusiveList inclusive;
+    if (c14n_inclusive_parse(&inclusive, inclusive_ns_prefixes) != 0)
+        return NULL;
+
+    int saved = c14n_include_comments;
+    c14n_include_comments = with_comments ? 1 : 0;
+
+    C14nSelection sel_storage;
+    C14nSelection *sel = NULL;
+    if (visible) {
+        sel_storage.visible = visible;
+        sel_storage.user_data = user_data;
+        sel = &sel_storage;
+    }
+
+    size_t capacity = 4096;
+    size_t size = 0;
+    char *buffer = (char *)malloc(capacity);
+    if (!buffer) {
+        c14n_inclusive_free(&inclusive);
+        c14n_include_comments = saved;
+        return NULL;
+    }
+    buffer[0] = '\0';
+
+    C14nBindingStack rendered = {0};
+    LeptrisNode *root_node = (LeptrisNode *)root;
+    int emitted = 0;
+    int failed = 0;
+    for (LeptrisNode *c = (LeptrisNode *)doc->doc_children_head; c;
+         c = leptris_node_get_next_sibling(c)) {
+        if (c == root_node) {
+            size_t rcap = 4096;
+            size_t rsize = 0;
+            char *rbuf = (char *)malloc(rcap);
+            if (!rbuf) {
+                failed = 1;
+                break;
+            }
+            rbuf[0] = '\0';
+            c14n_serialize_element_excl(root, &rbuf, &rsize, &rcap, &rendered, &inclusive, sel);
+            if (!rbuf) {
+                failed = 1;
+                break;
+            }
+            if (rsize > 0) {
+                if (emitted && c14n_append_bytes(&buffer, &size, &capacity, "\n", 1) != 0) {
+                    failed = 1;
+                } else if (c14n_append_bytes(&buffer, &size, &capacity, rbuf, rsize) != 0) {
+                    failed = 1;
+                } else {
+                    emitted = 1;
+                }
+            }
+            free(rbuf);
+            if (failed)
+                break;
+        } else if (c->type == LEPTRIS_NODE_TYPE_PI) {
+            int take = !sel || !sel->visible ||
+                       sel->visible(LEPTRIS_C14N_NODE_PI, (const void *)c, NULL, sel->user_data);
+            if (!take)
+                continue;
+            if (emitted && c14n_append_bytes(&buffer, &size, &capacity, "\n", 1) != 0) {
+                failed = 1;
+                break;
+            }
+            c14n_append_pi((LeptrisPINode *)c, &buffer, &size, &capacity);
+            if (!buffer) {
+                failed = 1;
+                break;
+            }
+            emitted = 1;
+        } else if (c->type == LEPTRIS_NODE_TYPE_COMMENT && c14n_include_comments) {
+            int take =
+                !sel || !sel->visible ||
+                sel->visible(LEPTRIS_C14N_NODE_COMMENT, (const void *)c, NULL, sel->user_data);
+            if (!take)
+                continue;
+            if (emitted && c14n_append_bytes(&buffer, &size, &capacity, "\n", 1) != 0) {
+                failed = 1;
+                break;
+            }
+            const char *cc = leptris_comment_get_content((LeptrisCommentNode *)c);
+            if (c14n_appendf(&buffer, &size, &capacity, "<!--%s-->", cc ? cc : "") != 0) {
+                failed = 1;
+                break;
+            }
+            emitted = 1;
+        }
+    }
+    free(rendered.items);
+    c14n_inclusive_free(&inclusive);
+    c14n_include_comments = saved;
+    if (failed || !buffer) {
+        free(buffer);
+        return NULL;
+    }
+    buffer[size] = '\0';
+    return buffer;
+}

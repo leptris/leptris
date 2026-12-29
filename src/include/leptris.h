@@ -3217,6 +3217,53 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree_ex(
     const char** inclusive_ns_prefixes,
     int with_comments);
 
+/**
+ * Canonicalize a document subset selected by a visibility callback
+ * (exclusive C14N node-set entry, issue #2499).
+ *
+ * `visible` is invoked for every node the canonicalizer considers —
+ * elements, attributes, text/CDATA, comments, processing
+ * instructions, and in-scope namespace nodes — and returns non-zero
+ * to include the node in the document subset. A NULL callback selects
+ * the whole document. Elements excluded from the subset still have
+ * their visible descendants rendered (orphan/apex semantics: the
+ * nearest output ancestor carries the exclusive namespace state), so
+ * a caller-side predicate over the callback reproduces the W3C
+ * selection idiom `(//. | //@* | //namespace::*)[predicate]`.
+ *
+ * Mode: LEPTRIS_C14N_MODE_EXCLUSIVE (W3C REC xml-exc-c14n). The
+ * InclusiveNamespaces PrefixList semantics match the `_ex` entries.
+ * LEPTRIS_C14N_MODE_CANONICAL node-set selection is not supported by
+ * this entry yet (returns NULL).
+ *
+ * Namespace nodes: the callback is asked for every candidate prefix
+ * (visibly utilized or PrefixList) in scope on an included element;
+ * returning 0 omits that declaration and descendants keep the
+ * previous output binding. The in-scope default namespace node is
+ * reported with namespace_prefix == NULL. The xmlns="" undeclaration
+ * is not a namespace node in the XPath data model and follows the
+ * exclusive rules without a callback. Node-set subsets that select
+ * namespace nodes without their owner elements are not supported
+ * (REC xml-exc-c14n §3.1 constrained implementation).
+ *
+ * @param doc Document
+ * @param version LEPTRIS_C14N_1_0 or LEPTRIS_C14N_1_1
+ * @param mode LEPTRIS_C14N_MODE_EXCLUSIVE
+ * @param inclusive_ns_prefixes NULL or NULL-terminated PrefixList
+ * @param with_comments 0 to strip comments, non-zero to preserve
+ * @param visible Node visibility callback, or NULL for the whole
+ *        document
+ * @param user_data Opaque callback context pointer
+ * @return Canonicalized XML string (caller frees with
+ *         leptris_free_string), or NULL on error/invalid arguments
+ *
+ * Memory: Caller must free the returned string (leptris_free_string).
+ */
+LEPTRIS_API char *
+leptris_c14n_canonicalize_nodeset(struct leptris_document *doc, int version, LeptrisC14NMode mode,
+                                  const char **inclusive_ns_prefixes, int with_comments,
+                                  LeptrisC14nNodeFilterFn visible, void *user_data);
+
 /* ============================================================================
  * Namespace Operations
  * ============================================================================ */
