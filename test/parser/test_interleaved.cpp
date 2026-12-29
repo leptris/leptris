@@ -212,6 +212,13 @@ TEST(PageLoopParity, FixturesByteShapeAndPositionsIdentical) {
         "<r>pq=\r\nrs</r>",
         /* Guarded (amp-bearing) scan path with the same predecessor. */
         "<r>AB==&amp;x</r>",
+        /* #2545: literal ']' runs (legal without ']]>') take the
+         * classic bail path in the page loop. */
+        "<r>abc]def</r>",
+        "<r>a]b]]c</r>",
+        "<r>]]&gt;</r>",
+        "<r><![CDATA[a ]]> b</r>",
+        "<r><![CDATA[a]]]]><![CDATA[> b]]></r>",
     };
     for (const char* xml : fixtures) {
         std::string classic = parse_page_loop_str(xml, false);
@@ -245,6 +252,12 @@ TEST(PageLoopParity, MalformedInputsMatchClassicVerdictsAndErrors) {
         "<a><b x=\"1\" x=\"2\"/></a>",
         "<a><b =\"1\"/></a>",
         "<a><1bad/></a>",
+        /* #2545: strict WFC — ']]>' in CharData and duplicate
+         * attributes (plain and xmlns) must fail identically on both
+         * page-loop and classic lanes. */
+        "<r>a ]]> b</r>",
+        "<r><![CDATA[a ]]> b]]></r>",
+        "<r xmlns:p=\"urn:a\" xmlns:p=\"urn:b\"/>",
     };
     for (const char* xml : malformed) {
         std::string err_classic, err_paged;
@@ -252,6 +265,20 @@ TEST(PageLoopParity, MalformedInputsMatchClassicVerdictsAndErrors) {
         std::string paged = parse_page_loop_str(xml, true, &err_paged);
         ASSERT_EQ(classic, paged) << xml;
         ASSERT_EQ(err_classic, err_paged) << xml;
+    }
+    /* #2545: long text run through the simulated-vector scan path. */
+    {
+        std::string long_xml = "<r>";
+        long_xml.append(100, 'x');
+        long_xml += "]]> tail</r>";
+        std::string err_classic, err_paged;
+        std::string classic =
+            parse_page_loop_str(long_xml.c_str(), false, &err_classic);
+        std::string paged =
+            parse_page_loop_str(long_xml.c_str(), true, &err_paged);
+        ASSERT_EQ(classic, paged);
+        ASSERT_EQ(err_classic, err_paged);
+        EXPECT_EQ(classic, "(null)-2") << err_classic;
     }
 }
 
@@ -425,8 +452,12 @@ TEST(InterleavedParity, DeclaredPrefixNamespaceParity) {
     unset_env("LEPTRIS_INTERLEAVED");
 }
 
-TEST(InterleavedParity, DupAttrDiagnosticParity) {
+TEST(InterleavedParity, DupAttrStrictRejectionParity) {
+    /* #2545: the strict lanes both reject a duplicate attribute with
+     * the same diagnostic and position (the IL lane bails to classic
+     * on its own dup check). */
     const char* xml = "<r a='1' a='2'/>";
+    std::string errs[2];
     for (int lane = 0; lane <= 1; lane++) {
         if (lane) { set_env("LEPTRIS_INTERLEAVED", "1");
                     set_env("LEPTRIS_IL_MIN", "1"); }
@@ -434,15 +465,28 @@ TEST(InterleavedParity, DupAttrDiagnosticParity) {
                unset_env("LEPTRIS_IL_MIN"); }
         LeptrisStatus st = LEPTRIS_OK;
         LeptrisDocument d = leptris_parse_string(xml, strlen(xml), &st);
-        ASSERT_NE(d, nullptr);
-        /* #1200: duplicate reported as a RECOVER diagnostic, first
-         * wins in the tree, parse still succeeds. */
-        EXPECT_EQ(leptris_document_parse_diag_count(d), 1u);
-        LeptrisElement root = leptris_document_root(d);
-        EXPECT_STREQ(leptris_element_attribute(root, "a"), "1");
-        leptris_document_free(d);
+        EXPECT_EQ(d, nullptr);
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+        if (d) leptris_document_free(d);
+        const char* e = leptris_last_error();
+        errs[lane] = e ? e : "";
+        EXPECT_NE(errs[lane].find("Attribute a redefined"),
+                  std::string::npos) << errs[lane];
         unset_env("LEPTRIS_INTERLEAVED");
+        unset_env("LEPTRIS_IL_MIN");
     }
+    EXPECT_EQ(errs[0], errs[1]);
+
+    /* RECOVER (classic lane; the interleaved lane has no recovery
+     * support): first definition wins + one RECOVER diagnostic. */
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d = leptris_parse_string_flags(
+        xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_document_parse_diag_count(d), 1u);
+    LeptrisElement root = leptris_document_root(d);
+    EXPECT_STREQ(leptris_element_attribute(root, "a"), "1");
+    leptris_document_free(d);
 }
 
 

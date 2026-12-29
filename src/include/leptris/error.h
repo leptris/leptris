@@ -98,7 +98,8 @@ LEPTRIS_API const char* leptris_document_last_error(LeptrisDocument doc);
 
 /* ============================================================================
  * Parse diagnostics (#1200): recover-class events recorded on the
- * DOM parse (duplicate attributes today) — the SAX lane's recover
+ * DOM parse (duplicate attributes under LEPTRIS_PARSE_RECOVER today —
+ * the strict lane rejects them, #2545) — the SAX lane's recover
  * error list, unified engine-side so both lanes report the same
  * surface. Documents stay usable; the diagnostics are advisory.
  * ============================================================================ */

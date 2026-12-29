@@ -2725,24 +2725,39 @@ TEST(DomBasics, RawAttributesSurviveNamespaceUpgradePaths) {
 
 /* Lane-18 round 18 (leptris#1436 Door A): the SKIP_ parse flags let
  * performance-critical callers drop diagnostics features pugixml
- * does not carry. Defaults keep every feature ON — zero-initialized
- * flag words parse exactly like today. */
+ * does not carry. Defaults keep every feature ON. #2545: the strict
+ * default now rejects a duplicate attribute (WFC Unique Att Spec);
+ * RECOVER keeps the first definition with the recover diagnostic,
+ * and SKIP_DUP_DETECTION still admits both silently per the flag's
+ * documented contract. */
 TEST(DomBasics, ParseSkipDupDetectionAdmitsBothSilently) {
     /* Default-lane pin: the interleaved lane always tracks (its
      * builder is a separate construction path). */
     if (getenv("LEPTRIS_INTERLEAVED")) GTEST_SKIP();
     const char xml[] = "<r a='1' a='2'/>";
+    /* strict default: duplicate attribute fails the parse (#2545) */
+    LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument d0 =
         leptris_parse_string_flags(xml, std::strlen(xml),
-                                   (LeptrisParseFlags)0, nullptr);
-    ASSERT_NE(d0, nullptr);
-    LeptrisElement r0 = leptris_document_root(d0);
-    EXPECT_EQ(leptris_document_parse_diag_count(d0), 1u);
-    EXPECT_EQ(leptris_element_attributes_raw(r0, nullptr, nullptr, 0), 1u);
-    leptris_document_free(d0);
+                                   (LeptrisParseFlags)0, &st);
+    EXPECT_EQ(d0, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    if (d0) leptris_document_free(d0);
+
+    /* recover default: first wins, one RECOVER diag */
+    LeptrisDocument dr = leptris_parse_string_flags(
+        xml, std::strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+    ASSERT_NE(dr, nullptr);
+    LeptrisElement rr = leptris_document_root(dr);
+    EXPECT_EQ(leptris_document_parse_diag_count(dr), 1u);
+    EXPECT_EQ(leptris_element_attributes_raw(rr, nullptr, nullptr, 0), 1u);
+    EXPECT_STREQ(leptris_element_attribute(rr, "a"), "1");
+    leptris_document_free(dr);
 
     LeptrisDocument d1 = leptris_parse_string_flags(
-        xml, std::strlen(xml), LEPTRIS_PARSE_SKIP_DUP_DETECTION,
+        xml, std::strlen(xml),
+        (LeptrisParseFlags)(LEPTRIS_PARSE_SKIP_DUP_DETECTION |
+                            LEPTRIS_PARSE_RECOVER),
         nullptr);
     ASSERT_NE(d1, nullptr);
     LeptrisElement r1 = leptris_document_root(d1);
@@ -2755,6 +2770,15 @@ TEST(DomBasics, ParseSkipDupDetectionAdmitsBothSilently) {
     /* Queries still resolve first-wins by chain order. */
     EXPECT_STREQ(leptris_element_attribute(r1, "a"), "1");
     leptris_document_free(d1);
+
+    /* strict + SKIP_DUP_DETECTION: the opt-out still admits both */
+    LeptrisDocument d2 = leptris_parse_string_flags(
+        xml, std::strlen(xml), LEPTRIS_PARSE_SKIP_DUP_DETECTION,
+        nullptr);
+    ASSERT_NE(d2, nullptr);
+    EXPECT_EQ(leptris_element_attributes_raw(leptris_document_root(d2),
+                                             nullptr, nullptr, 0), 2u);
+    leptris_document_free(d2);
 }
 
 TEST(DomBasics, ParseSkipPositionsDegradesColumnsToZeros) {

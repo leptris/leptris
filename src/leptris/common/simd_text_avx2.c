@@ -270,10 +270,13 @@ void leptris_copy_census_cr_avx2(char* dst, const char* src, size_t len,
 /* #1842: one-pass text-run scan — AVX2 mirror of the NEON kernel:
  * full 32-byte chunks OR-accumulate the f1/f2 movemasks; the term
  * mask hits and the first lane is ctz-resolved with a scalar prefix
- * fold. */
+ * fold. #2545: the ']' presence gate rides a vector accumulator
+ * (one branch-free cmpeq+or per chunk; reduced once at return).
+ * Non-parser callers (serialize, SAX) pass saw_rb == NULL and run
+ * the pre-#2545 loop unchanged — no ']' work on their rows. */
 ptrdiff_t leptris_text_scan_run_avx2(const char* s, size_t len, char term,
                                      char f1, char f2,
-                                     int* saw_f1, int* saw_f2) {
+                                     int* saw_f1, int* saw_f2, int* saw_rb) {
     const char* p = s;
     const char* end = s + len;
     const __m256i kt = _mm256_set1_epi8(term);
@@ -281,27 +284,29 @@ ptrdiff_t leptris_text_scan_run_avx2(const char* s, size_t len, char term,
     const __m256i k2 = _mm256_set1_epi8(f2);
     uint32_t acc1 = 0, acc2 = 0;
 
-    while (end - p >= 32) {
-        __m256i v = _mm256_loadu_si256((const __m256i*)p);
-        uint32_t mt =
-            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, kt));
-        if (mt) {
-            unsigned idx = (unsigned)LEPTRIS_CTZ(mt);
-            int a = (acc1 != 0);
-            int b = (acc2 != 0);
-            for (unsigned j = 0; j < idx; j++) {
-                a |= (p[j] == f1);
-                b |= (p[j] == f2);
+    if (!saw_rb) {
+        while (end - p >= 32) {
+            __m256i v = _mm256_loadu_si256((const __m256i*)p);
+            uint32_t mt =
+                (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, kt));
+            if (mt) {
+                unsigned idx = (unsigned)LEPTRIS_CTZ(mt);
+                int a = (acc1 != 0);
+                int b = (acc2 != 0);
+                for (unsigned j = 0; j < idx; j++) {
+                    a |= (p[j] == f1);
+                    b |= (p[j] == f2);
+                }
+                *saw_f1 = a;
+                *saw_f2 = b;
+                return (ptrdiff_t)(p + idx - s);
             }
-            *saw_f1 = a;
-            *saw_f2 = b;
-            return (ptrdiff_t)(p + idx - s);
+            acc1 |= (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(v, k1));
+            acc2 |= (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(v, k2));
+            p += 32;
         }
-        acc1 |= (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, k1));
-        acc2 |= (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, k2));
-        p += 32;
-    }
-    {
         int a = (acc1 != 0);
         int b = (acc2 != 0);
         while (p < end) {
@@ -313,6 +318,50 @@ ptrdiff_t leptris_text_scan_run_avx2(const char* s, size_t len, char term,
         }
         *saw_f1 = a;
         *saw_f2 = b;
+        return (p < end) ? (ptrdiff_t)(p - s) : -1;
+    }
+    const __m256i k3 = _mm256_set1_epi8(']');
+    __m256i acc3 = _mm256_setzero_si256();
+
+    while (end - p >= 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)p);
+        uint32_t mt =
+            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, kt));
+        if (mt) {
+            unsigned idx = (unsigned)LEPTRIS_CTZ(mt);
+            int a = (acc1 != 0);
+            int b = (acc2 != 0);
+            int c = !_mm256_testz_si256(acc3, acc3);
+            for (unsigned j = 0; j < idx; j++) {
+                a |= (p[j] == f1);
+                b |= (p[j] == f2);
+                c |= (p[j] == ']');
+            }
+            *saw_f1 = a;
+            *saw_f2 = b;
+            *saw_rb = c;
+            return (ptrdiff_t)(p + idx - s);
+        }
+        acc1 |= (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, k1));
+        acc2 |= (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, k2));
+        acc3 = _mm256_or_si256(acc3, _mm256_cmpeq_epi8(v, k3));
+        p += 32;
+    }
+    {
+        int a = (acc1 != 0);
+        int b = (acc2 != 0);
+        int c = !_mm256_testz_si256(acc3, acc3);
+        while (p < end) {
+            char ch = *p;
+            if (ch == term) break;
+            a |= (ch == f1);
+            b |= (ch == f2);
+            c |= (ch == ']');
+            p++;
+        }
+        *saw_f1 = a;
+        *saw_f2 = b;
+        *saw_rb = c;
         return (p < end) ? (ptrdiff_t)(p - s) : -1;
     }
 }
@@ -464,34 +513,72 @@ int leptris_utf8_valid_avx2(const char* src, size_t len) {
 }
 
 /* leptris#2033 round 2: the census-gated term-only scan — no
- * accumulator chains (the census proved the flags constant 0). */
+ * accumulator chains (the census proved the flags constant 0).
+ * #2545: the ']' presence gate (saw_rb) rides the same vector loop
+ * as one branch-free compare + OR (vector accumulator, reduced only
+ * on return). The main loop takes 64 bytes per iteration and one
+ * branch for 64 bytes, so the gate stays under the pre-#2545
+ * memory-bandwidth bound on text-heavy documents. */
 ptrdiff_t leptris_text_scan_run_pristine_avx2(const char* s, size_t len,
                                               char term,
-                                              int* saw_f1, int* saw_f2) {
+                                              int* saw_f1, int* saw_f2,
+                                              int* saw_rb) {
     const char* p = s;
     const char* end = s + len;
     const __m256i kt = _mm256_set1_epi8(term);
+    const __m256i k3 = _mm256_set1_epi8(']');
+    __m256i acc3 = _mm256_setzero_si256();
+    while (end - p >= 64) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)p);
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(p + 32));
+        uint32_t m0 =
+            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, kt));
+        uint32_t m1 =
+            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, kt));
+        if (m0 | m1) {
+            unsigned idx = m0 ? (unsigned)LEPTRIS_CTZ(m0)
+                              : 32u + (unsigned)LEPTRIS_CTZ(m1);
+            int c = !_mm256_testz_si256(acc3, acc3);
+            for (unsigned j = 0; j < idx; j++) c |= (p[j] == ']');
+            *saw_f1 = 0;
+            *saw_f2 = 0;
+            if (saw_rb) *saw_rb = c;
+            return (ptrdiff_t)(p + idx - s);
+        }
+        acc3 = _mm256_or_si256(
+            acc3, _mm256_or_si256(_mm256_cmpeq_epi8(v0, k3),
+                                  _mm256_cmpeq_epi8(v1, k3)));
+        p += 64;
+    }
     while (end - p >= 32) {
         __m256i v = _mm256_loadu_si256((const __m256i*)p);
         uint32_t mt =
             (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, kt));
         if (mt) {
             unsigned idx = (unsigned)LEPTRIS_CTZ(mt);
+            int c = !_mm256_testz_si256(acc3, acc3);
+            for (unsigned j = 0; j < idx; j++) c |= (p[j] == ']');
             *saw_f1 = 0;
             *saw_f2 = 0;
+            if (saw_rb) *saw_rb = c;
             return (ptrdiff_t)(p + idx - s);
         }
+        acc3 = _mm256_or_si256(acc3, _mm256_cmpeq_epi8(v, k3));
         p += 32;
     }
+    int c = !_mm256_testz_si256(acc3, acc3);
     while (p < end) {
         if (*p == term) {
             *saw_f1 = 0;
             *saw_f2 = 0;
+            if (saw_rb) *saw_rb = c;
             return (ptrdiff_t)(p - s);
         }
+        c |= (*p == ']');
         p++;
     }
     *saw_f1 = 0;
     *saw_f2 = 0;
+    if (saw_rb) *saw_rb = c;
     return -1;
 }

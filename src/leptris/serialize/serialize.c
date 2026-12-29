@@ -481,7 +481,8 @@ static char* emit_escaped_inline(char* out, const char* content,
          * is ordinary: one memcpy, done. */
         int saw_lt = 0, saw_gt = 0;
         ptrdiff_t amp = leptris_text_scan_run(content, len, '&',
-                                              '<', '>', &saw_lt, &saw_gt);
+                                              '<', '>', &saw_lt, &saw_gt,
+                                              NULL);
         ptrdiff_t cr = leptris_text_find(content, len, '\r');
         if (amp < 0 && !saw_lt && !saw_gt && cr < 0) {
             memcpy(out, content, len);
@@ -1474,7 +1475,7 @@ static LEPTRIS_ALWAYS_INLINE size_t ser_text_probe_need(const char* s,
     if (n < ESCAPE_SIMD_RUN) return 5 * n + 8;
     int saw_lt = 0, saw_gt = 0;
     ptrdiff_t amp = leptris_text_scan_run(s, n, '&', '<', '>',
-                                          &saw_lt, &saw_gt);
+                                          &saw_lt, &saw_gt, NULL);
     ptrdiff_t cr = leptris_text_find(s, n, '\r');
     if (amp < 0 && !saw_lt && !saw_gt && cr < 0) {
         *clean = 1;

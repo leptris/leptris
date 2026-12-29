@@ -458,10 +458,13 @@ size_t leptris_text_scan_events_neon(const char* buf, size_t len,
  * seen-flags over the prefix. Full chunks OR-accumulate the f1/f2
  * compare masks; a term hit resolves its lane scalar (once per run,
  * at most 15 bytes of prefix re-check) and returns without folding
- * the post-hit lanes. */
+ * the post-hit lanes. #2545: the ']' presence gate rides a vector
+ * accumulator (one branch-free compare + OR per chunk). Non-parser
+ * callers (serialize, SAX) pass saw_rb == NULL and run the
+ * pre-#2545 loop unchanged — no ']' work on their rows. */
 ptrdiff_t leptris_text_scan_run_neon(const char* s, size_t len, char term,
                                      char f1, char f2,
-                                     int* saw_f1, int* saw_f2) {
+                                     int* saw_f1, int* saw_f2, int* saw_rb) {
     const char* p = s;
     const char* end = s + len;
     const uint8x16_t kt = vdupq_n_u8((uint8_t)term);
@@ -470,27 +473,27 @@ ptrdiff_t leptris_text_scan_run_neon(const char* s, size_t len, char term,
     uint8x16_t acc1 = vdupq_n_u8(0);
     uint8x16_t acc2 = vdupq_n_u8(0);
 
-    while (end - p >= 16) {
-        uint8x16_t v = vld1q_u8((const uint8_t*)p);
-        uint8x16_t eqt = vceqq_u8(v, kt);
-        if (vmaxvq_u8(eqt) != 0) {
-            int i = 0;
-            while (p[i] != term) i++;
-            int a = vmaxvq_u8(acc1) != 0;
-            int b = vmaxvq_u8(acc2) != 0;
-            for (int j = 0; j < i; j++) {
-                a |= (p[j] == f1);
-                b |= (p[j] == f2);
+    if (!saw_rb) {
+        while (end - p >= 16) {
+            uint8x16_t v = vld1q_u8((const uint8_t*)p);
+            uint8x16_t eqt = vceqq_u8(v, kt);
+            if (vmaxvq_u8(eqt) != 0) {
+                int i = 0;
+                while (p[i] != term) i++;
+                int a = vmaxvq_u8(acc1) != 0;
+                int b = vmaxvq_u8(acc2) != 0;
+                for (int j = 0; j < i; j++) {
+                    a |= (p[j] == f1);
+                    b |= (p[j] == f2);
+                }
+                *saw_f1 = a;
+                *saw_f2 = b;
+                return (ptrdiff_t)(p + i - s);
             }
-            *saw_f1 = a;
-            *saw_f2 = b;
-            return (ptrdiff_t)(p + i - s);
+            acc1 = vorrq_u8(acc1, vceqq_u8(v, k1));
+            acc2 = vorrq_u8(acc2, vceqq_u8(v, k2));
+            p += 16;
         }
-        acc1 = vorrq_u8(acc1, vceqq_u8(v, k1));
-        acc2 = vorrq_u8(acc2, vceqq_u8(v, k2));
-        p += 16;
-    }
-    {
         int a = vmaxvq_u8(acc1) != 0;
         int b = vmaxvq_u8(acc2) != 0;
         while (p < end) {
@@ -502,6 +505,50 @@ ptrdiff_t leptris_text_scan_run_neon(const char* s, size_t len, char term,
         }
         *saw_f1 = a;
         *saw_f2 = b;
+        return (p < end) ? (ptrdiff_t)(p - s) : -1;
+    }
+    const uint8x16_t k3 = vdupq_n_u8((uint8_t)']');
+    uint8x16_t acc3 = vdupq_n_u8(0);
+
+    while (end - p >= 16) {
+        uint8x16_t v = vld1q_u8((const uint8_t*)p);
+        uint8x16_t eqt = vceqq_u8(v, kt);
+        if (vmaxvq_u8(eqt) != 0) {
+            int i = 0;
+            while (p[i] != term) i++;
+            int a = vmaxvq_u8(acc1) != 0;
+            int b = vmaxvq_u8(acc2) != 0;
+            int c = vmaxvq_u8(acc3) != 0;
+            for (int j = 0; j < i; j++) {
+                a |= (p[j] == f1);
+                b |= (p[j] == f2);
+                c |= (p[j] == ']');
+            }
+            *saw_f1 = a;
+            *saw_f2 = b;
+            *saw_rb = c;
+            return (ptrdiff_t)(p + i - s);
+        }
+        acc1 = vorrq_u8(acc1, vceqq_u8(v, k1));
+        acc2 = vorrq_u8(acc2, vceqq_u8(v, k2));
+        acc3 = vorrq_u8(acc3, vceqq_u8(v, k3));
+        p += 16;
+    }
+    {
+        int a = vmaxvq_u8(acc1) != 0;
+        int b = vmaxvq_u8(acc2) != 0;
+        int c = vmaxvq_u8(acc3) != 0;
+        while (p < end) {
+            char ch = *p;
+            if (ch == term) break;
+            a |= (ch == f1);
+            b |= (ch == f2);
+            c |= (ch == ']');
+            p++;
+        }
+        *saw_f1 = a;
+        *saw_f2 = b;
+        *saw_rb = c;
         return (p < end) ? (ptrdiff_t)(p - s) : -1;
     }
 }
@@ -620,32 +667,73 @@ int leptris_utf8_valid_neon(const char* src, size_t len) {
 #undef IN_RANGE
 
 /* leptris#2033 round 2: the census-gated term-only scan — no
- * accumulator chains (the census proved the flags constant 0). */
+ * accumulator chains (the census proved the flags constant 0).
+ * #2545: the ']' presence gate (saw_rb) rides the same vector loop
+ * as one branch-free compare + OR (vector accumulator). The main
+ * loop takes 32 bytes per iteration with ONE vmaxv/branch per 32
+ * bytes, keeping the gate under the pre-#2545 memory-bandwidth
+ * bound on text-heavy documents. */
 ptrdiff_t leptris_text_scan_run_pristine_neon(const char* s, size_t len,
                                               char term,
-                                              int* saw_f1, int* saw_f2) {
+                                              int* saw_f1, int* saw_f2,
+                                              int* saw_rb) {
     const char* p = s;
     const char* end = s + len;
     const uint8x16_t kt = vdupq_n_u8((uint8_t)term);
-    while (end - p >= 16) {
-        if (vmaxvq_u8(vceqq_u8(vld1q_u8((const uint8_t*)p), kt)) != 0) {
+    const uint8x16_t k3 = vdupq_n_u8((uint8_t)']');
+    uint8x16_t acc3 = vdupq_n_u8(0);
+    while (end - p >= 32) {
+        uint8x16_t v0 = vld1q_u8((const uint8_t*)p);
+        uint8x16_t v1 = vld1q_u8((const uint8_t*)(p + 16));
+        uint8x16_t e0 = vceqq_u8(v0, kt);
+        uint8x16_t e1 = vceqq_u8(v1, kt);
+        if (vmaxvq_u8(vorrq_u8(e0, e1)) != 0) {
             int i = 0;
-            while (p[i] != term) i++;
+            if (vmaxvq_u8(e0) != 0) {
+                while (p[i] != term) i++;
+            } else {
+                i = 16;
+                while (p[i] != term) i++;
+            }
+            int c = vmaxvq_u8(acc3) != 0;
+            for (int j = 0; j < i; j++) c |= (p[j] == ']');
             *saw_f1 = 0;
             *saw_f2 = 0;
+            if (saw_rb) *saw_rb = c;
             return (ptrdiff_t)(p + i - s);
         }
+        acc3 = vorrq_u8(acc3,
+                        vorrq_u8(vceqq_u8(v0, k3), vceqq_u8(v1, k3)));
+        p += 32;
+    }
+    while (end - p >= 16) {
+        uint8x16_t v = vld1q_u8((const uint8_t*)p);
+        if (vmaxvq_u8(vceqq_u8(v, kt)) != 0) {
+            int i = 0;
+            while (p[i] != term) i++;
+            int c = vmaxvq_u8(acc3) != 0;
+            for (int j = 0; j < i; j++) c |= (p[j] == ']');
+            *saw_f1 = 0;
+            *saw_f2 = 0;
+            if (saw_rb) *saw_rb = c;
+            return (ptrdiff_t)(p + i - s);
+        }
+        acc3 = vorrq_u8(acc3, vceqq_u8(v, k3));
         p += 16;
     }
+    int c = vmaxvq_u8(acc3) != 0;
     while (p < end) {
         if (*p == term) {
             *saw_f1 = 0;
             *saw_f2 = 0;
+            if (saw_rb) *saw_rb = c;
             return (ptrdiff_t)(p - s);
         }
+        c |= (*p == ']');
         p++;
     }
     *saw_f1 = 0;
     *saw_f2 = 0;
+    if (saw_rb) *saw_rb = c;
     return -1;
 }

@@ -204,6 +204,14 @@ typedef struct {
      * of the setting block's scope, so a stack pointer there would
      * be use-after-scope (the Linux ASAN lane caught exactly that). */
     char strict_fail_msg[192];
+    /* #2545: strict duplicate-attribute deferral — libxml2 reports
+     * "Attribute %s redefined" at the start tag's closing byte ('>'
+     * or the '/' of '/>'), after the whole attribute list has been
+     * scanned. The first duplicate's name is recorded here by the
+     * attribute paths and dp_parse_attrs fails at that closing byte
+     * (p->pos carries the position). */
+    const char* dup_fail_name;
+    size_t dup_fail_len;
     int had_declaration;
     /* Per-kind bump-page cursors inside the non-compacting arena (#2352). */
     struct leptris_element* elem_cursor;
@@ -702,10 +710,18 @@ static LEPTRIS_ALWAYS_INLINE void dp_scan_name(DParser* p) {
  * the bytes above 0x80 the subtraction can set are masked by ~x).
  * Returns the byte offset of the first '<' within [s, s+16), or -1
  * when none. The caller guarantees the 16 bytes are readable (the
- * parse scratch's zeroed slack; NUL is not '<'). */
-static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s) {
+ * parse scratch's zeroed slack; NUL is not '<').
+ *
+ * #2545: the same pass rides a ']' haszero; *rb reports whether a
+ * literal ']' occurs before the returned '<' (or anywhere in the 16
+ * bytes when there is no '<'). The caller falls back to the exact
+ * dispatched scan when set — the ']]>' WFC probe gates on it, so the
+ * common bracket-free run never pays a second pass. */
+static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s,
+                                                    int* rb) {
     uint32_t w[4];
     memcpy(w, s, sizeof(w));
+    int saw_rb = 0;
     for (int i = 0; i < 4; i++) {
         /* #2298 law: the word is converted to LE lane order at the load
          * boundary, so lane 0 is memory byte 0. The haszero subtraction
@@ -716,11 +732,21 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s) {
         if (LEPTRIS_HOST_BIG_ENDIAN) v = LEPTRIS_BSWAP32(v);
         uint32_t x = v ^ 0x3C3C3C3Cu;
         uint32_t m = (x - 0x01010101u) & ~x & 0x80808080u;
+        uint32_t y = v ^ 0x5D5D5D5Du;
+        uint32_t mr = (y - 0x01010101u) & ~y & 0x80808080u;
         if (m) {
             int b = LEPTRIS_CTZ(m) >> 3;
+            /* ']' lanes strictly before the '<' lane only (the borrow
+             * false positives sit at or after a true hit, never before). */
+            if (b > 0) mr &= (1u << (b * 8)) - 1u;
+            else mr = 0;
+            saw_rb |= (mr != 0);
+            *rb = saw_rb;
             return (ptrdiff_t)(i * 4 + b);
         }
+        saw_rb |= (mr != 0);
     }
+    *rb = saw_rb;
     return -1;
 }
 
@@ -746,10 +772,15 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt16(const char* s) {
  * guard stays conservative: a CR anywhere in the 32 bytes takes the
  * exact scan. */
 static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt32(const char* s) {
-    ptrdiff_t off = dp_find_lt16(s);
-    if (off >= 0) return off;
-    off = dp_find_lt16(s + 16);
-    return off < 0 ? -1 : off + 16;
+    int rb = 0;
+    ptrdiff_t off = dp_find_lt16(s, &rb);
+    if (off >= 0) return rb ? -1 : off;
+    int rb2 = 0;
+    off = dp_find_lt16(s + 16, &rb2);
+    if (off < 0) return -1;
+    /* #2545: a ']' in either half falls back to the exact dispatched
+     * scan, which reports the bracket flag itself. */
+    return (rb || rb2) ? -1 : off + 16;
 }
 
 /* #2279 wave 9: the text-run probe scans the 32 bytes ONCE for both
@@ -759,7 +790,9 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_find_lt32(const char* s) {
  * wave-7 contract unchanged: the offset of the first '<' when the
  * whole 32 bytes are CR-free, else -1 (a CR anywhere, or no '<' in
  * the window, takes the exact scan). The words are taken in memcpy
- * loading order and each hit lane converts at the boundary (#2298). */
+ * loading order and each hit lane converts at the boundary (#2298).
+ * #2545: a literal ']' before the '<' also returns -1 — the exact
+ * scan reports the ']]>' presence gate (saw_rb). */
 static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe32(const char* s) {
     uint32_t w[8];
     memcpy(w, s, sizeof(w));
@@ -771,15 +804,21 @@ static LEPTRIS_ALWAYS_INLINE ptrdiff_t dp_text_probe32(const char* s) {
         mcr |= (xc - 0x01010101u) & ~xc & 0x80808080u;
     }
     if (DP_UNLIKELY(mcr)) return -1;
+    int rb_prev = 0;
     for (int i = 0; i < 8; i++) {
         uint32_t v = w[i];
         if (LEPTRIS_HOST_BIG_ENDIAN) v = LEPTRIS_BSWAP32(v);
         uint32_t xl = v ^ 0x3C3C3C3Cu;
         uint32_t m = (xl - 0x01010101u) & ~xl & 0x80808080u;
+        uint32_t yr = v ^ 0x5D5D5D5Du;
+        uint32_t mr = (yr - 0x01010101u) & ~yr & 0x80808080u;
         if (m) {
             int b = LEPTRIS_CTZ(m) >> 3;
+            if (rb_prev) return -1;
+            if (b > 0 && (mr & ((1u << (b * 8)) - 1u))) return -1;
             return (ptrdiff_t)(i * 4 + b);
         }
+        rb_prev |= (mr != 0);
     }
     return -1;
 }
@@ -985,16 +1024,72 @@ static LEPTRIS_NOINLINE int dp_attr_dup_confirm(
 
 /* "Attribute %s redefined" recovery diagnostic — the duplicate is
  * dropped (first definition wins, libxml2 recover semantics). */
-static LEPTRIS_NOINLINE void dp_attr_dup_diag(
-    DParser* p, const struct leptris_attribute* attr) {
+static LEPTRIS_NOINLINE void dp_attr_dup_diag_name(
+    DParser* p, const char* name, size_t name_len) {
     if (!p->doc) return;
     char qname[130];
-    size_t ql = attr->name_view.length < 129 ? attr->name_view.length : 129;
-    memcpy(qname, attr->name_view.data, ql);
+    size_t ql = name_len < 129 ? name_len : 129;
+    memcpy(qname, name, ql);
     qname[ql] = '\0';
     leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
                       &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
                       "Attribute %s redefined", qname);
+}
+
+static LEPTRIS_NOINLINE void dp_attr_dup_diag(
+    DParser* p, const struct leptris_attribute* attr) {
+    dp_attr_dup_diag_name(p, attr->name_view.data, attr->name_view.length);
+}
+
+/* #2545: XML 1.0 §3.1 WFC Unique Att Spec — a duplicate attribute on
+ * one start tag is fatal on the strict lane. The failure message is
+ * libxml2's ("Attribute %s redefined"); dp_parse_attrs stamps the
+ * position when the start tag closes (libxml2 reports the closing
+ * '>' / '/' byte). */
+static LEPTRIS_NOINLINE void dp_attr_dup_fail(DParser* p, const char* name,
+                                              size_t name_len) {
+    char qname[130];
+    size_t ql = name_len < 129 ? name_len : 129;
+    memcpy(qname, name, ql);
+    qname[ql] = '\0';
+    snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
+             "Attribute %s redefined", qname);
+}
+
+/* #2545: strict-lane record of the first duplicate on this start tag;
+ * dp_parse_attrs fails when the tag closes. */
+static LEPTRIS_ALWAYS_INLINE void dp_attr_dup_record_strict(
+    DParser* p, const char* name, size_t name_len) {
+    if (!p->dup_fail_name) {
+        p->dup_fail_name = name;
+        p->dup_fail_len = name_len;
+    }
+}
+
+/* #2545: duplicate namespace declaration on one start tag — the
+ * declarations chain is the element's own namespace surface (xmlns
+ * attrs never enter the attribute chain). A NULL prefix is the
+ * default `xmlns=` declaration; otherwise "xmlns:P" carries prefix P
+ * (name_len > 6). */
+static LEPTRIS_NOINLINE int dp_ns_dup_confirm(DParser* p,
+                                              LeptrisElement elem,
+                                              const char* name_start,
+                                              size_t name_len) {
+    struct leptris_ns_cache* ecache =
+        elem_get_ns_cache_doc(elem, p->doc);
+    if (!ecache) return 0;
+    const char* want = name_len > 6 ? name_start + 6 : NULL;
+    size_t want_len = name_len > 6 ? name_len - 6 : 0;
+    for (struct leptris_namespace* d = ecache->declarations; d;
+         d = d->next) {
+        if (!want) {
+            if (!d->prefix) return 1;
+        } else if (d->prefix && strlen(d->prefix) == want_len &&
+                   memcmp(d->prefix, want, want_len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Raw-view journal (#635) refill: one pool chunk (128 entries, 32 in the
@@ -1285,9 +1380,16 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
             seen = dp_dup_seen_or_add(p, name_hash);
         }
         /* Hash hit: the real chain decides (collision vs genuine
-         * duplicate) — shared confirm + diagnostic (wave 2). */
+         * duplicate) — shared confirm + diagnostic (wave 2). #2545:
+         * strict records the violation and fails when the start tag
+         * closes (libxml2's position); RECOVER keeps first-wins + the
+         * diagnostic (duplicate dropped). */
         if (seen && dp_attr_dup_confirm(elem, attr)) {
-            dp_attr_dup_diag(p, attr);
+            if (DP_UNLIKELY(!p->recover))
+                dp_attr_dup_record_strict(p, attr->name_view.data,
+                                          attr->name_view.length);
+            else
+                dp_attr_dup_diag(p, attr);
             /* 1 = duplicate skipped (keep first): the caller skips
              * the raw-attr registration so BOTH surfaces agree. */
             return 1;
@@ -2456,6 +2558,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
     }
     p->attr_dup_used = 0;
     p->cur_elem_cache = NULL;
+    /* #2545: per-start-tag strict duplicate record (see dup_fail_name). */
+    p->dup_fail_name = NULL;
+    p->dup_fail_len = 0;
     /* #2255 attr-shape fast path: the attrparse profile put 92.7% of
      * the parse in this function on the twins shape (100 elements x
      * 50 attrs), so the dominant pattern gets a specialized loop.
@@ -2661,10 +2766,16 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                 f_used = p->attr_dup_used;
             }
             /* Hash hit: the real chain decides (collision vs genuine
-             * duplicate). First definition wins; the duplicate costs
-             * its already-carved slot and never enters the chain. */
+             * duplicate). #2545: strict records the WFC Unique Att Spec
+             * violation and fails when the start tag closes (libxml2's
+             * position); RECOVER keeps first-wins, drops the duplicate,
+             * and reports the diagnostic. */
             if (DP_UNLIKELY(seen) && dp_attr_dup_confirm(elem, attr)) {
-                dp_attr_dup_diag(p, attr);
+                if (DP_UNLIKELY(!p->recover))
+                    dp_attr_dup_record_strict(p, attr->name_view.data,
+                                              attr->name_view.length);
+                else
+                    dp_attr_dup_diag(p, attr);
                 pos = v;
                 continue;
             }
@@ -2742,6 +2853,12 @@ fast_exit:
         unsigned ch = dp_class_after_ws(p);
         if (!(ch & (CT_NAME_START | CT_UTF8))) {
             if (ch & CT_ATTR_GT) {
+                /* #2545: a strict duplicate attribute fails at the
+                 * tag's closing '>' (libxml2's position). */
+                if (DP_UNLIKELY(p->dup_fail_name)) {
+                    dp_attr_dup_fail(p, p->dup_fail_name, p->dup_fail_len);
+                    return -1;
+                }
                 p->pos++;
                 elem_attr_count_set(elem, p->cur_attr_count);
                 /* Issue #542: prefixed attrs got their owner-stamped
@@ -2750,6 +2867,11 @@ fast_exit:
             }
             if (ch & CT_ATTR_SLASH) {
                 if (p->pos[1] != '>') return -1; /* '/' not followed by '>' */
+                /* #2545: strict duplicate fails at the '/' of '/>'. */
+                if (DP_UNLIKELY(p->dup_fail_name)) {
+                    dp_attr_dup_fail(p, p->dup_fail_name, p->dup_fail_len);
+                    return -1;
+                }
                 p->pos += 2;
                 elem_attr_count_set(elem, p->cur_attr_count);
                 return 1;
@@ -2971,6 +3093,31 @@ fast_exit:
         if (name_len >= 5 && name_start[0] == 'x' &&
             name_start[1] == 'm' && name_start[2] == 'l' &&
             name_start[3] == 'n' && name_start[4] == 's') {
+            /* #2545: a duplicate namespace declaration on the same
+             * start tag is the same WFC Unique Att Spec violation as
+             * a duplicate plain attribute (libxml2: "Attribute xmlns:p
+             * redefined"). The dup hash table prefilter is shared with
+             * the plain-attribute path; the confirm walks this
+             * element's declarations chain (xmlns attrs never enter
+             * the attribute chain). Strict records the violation and
+             * fails when the start tag closes; RECOVER keeps the first
+             * definition, drops the duplicate, and reports the
+             * diagnostic. */
+            if (need_dup_hash) {
+                int ns_dup = 0;
+                if (dp_dup_seen_or_add(p, dh)) {
+                    ns_dup = dp_ns_dup_confirm(p, elem, name_start,
+                                               name_len);
+                }
+                if (DP_UNLIKELY(ns_dup)) {
+                    if (DP_UNLIKELY(!p->recover)) {
+                        dp_attr_dup_record_strict(p, name_start, name_len);
+                    } else {
+                        dp_attr_dup_diag_name(p, name_start, name_len);
+                    }
+                    continue;
+                }
+            }
             /* xmlns or xmlns:prefix. Name was NUL-terminated at
              * name_end above; value at val_start (closing quote
              * replaced with NUL). For "xmlns:foo" the prefix
@@ -3993,29 +4140,46 @@ static int dp_page_loop_enabled(void);
  *   1 — cold construct at p->pos (no scratch bytes mutated for it); caller
  *       processes that single token in classic and may re-enter.
  * ============================================================================ */
-static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt(char* s, char* end) {
+static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt(char* s, char* end,
+                                                  int* saw_rb) {
     char* p = s;
+    /* #2545: '<' and ']' share ONE masked haszero — (b & 0x9E) == 0x1C
+     * holds for both (0x3C & 0x9E == 0x1C, 0x5D & 0x9E == 0x1C) plus
+     * the projection's false positives ('=', '\', '|', '}', 0x1C/0x1D).
+     * Only the earliest lane matters: a '<' hit is returned (no ']'
+     * can precede it — ']' maps to the same code); any other hit
+     * (']' or a false positive) sets *saw_rb and the caller bails to
+     * the classic lane, which scans the run exactly. One extra AND
+     * per 8-byte word instead of a second mask chain. */
     for (int iter = 0; iter < 8; iter++) {
         uint64_t w;
         memcpy(&w, p, 8);
         /* #2298 law: convert to LE lane order at the load so the lowest
-         * marked lane is the first '<' in memory order. A big-endian
+         * marked lane is the first hit in memory order. A big-endian
          * borrow chain runs toward EARLIER memory bytes and marks a
-         * preceding 0x01 lane ('=' ^ '<') — taking that mark as the hit
-         * would stop the text run before the '<' and stall the loop. */
+         * preceding 0x01 lane — the byte read below rejects it (bails
+         * to classic). */
         if (LEPTRIS_HOST_BIG_ENDIAN) w = LEPTRIS_BSWAP64(w);
-        uint64_t x = w ^ 0x3C3C3C3C3C3C3C3CULL;
+        uint64_t x =
+            (w & 0x9E9E9E9E9E9E9E9EULL) ^ 0x1C1C1C1C1C1C1C1CULL;
         uint64_t m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
         if (m) {
             char* hit = p + (LEPTRIS_CTZ64(m) >> 3);
-            return hit < end ? hit : end;
+            /* The zeroed slack makes *hit readable even when hit
+             * reaches past end (never the '<' byte, so the common
+             * return needs only the one compare). */
+            if (*hit == '<') { *saw_rb = 0; return hit; }
+            if (hit >= end) { *saw_rb = 0; return end; }
+            *saw_rb = 1;
+            return hit;
         }
         p += 8;
-        if (DP_UNLIKELY(p >= end)) return end;
+        if (DP_UNLIKELY(p >= end)) { *saw_rb = 0; return end; }
     }
-    int a = 0, c = 0;
+    int a = 0, c = 0, rb2 = 0;
     ptrdiff_t off = leptris_text_scan_run_pristine(
-        p, (size_t)(end - p), '<', &a, &c);
+        p, (size_t)(end - p), '<', &a, &c, &rb2);
+    *saw_rb = rb2;
     return off >= 0 ? p + off : end;
 }
 
@@ -4026,7 +4190,12 @@ static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt_guarded(char* s, char* end,
         uint64_t w;
         memcpy(&w, p, 8);
         if (LEPTRIS_HOST_BIG_ENDIAN) w = LEPTRIS_BSWAP64(w);
-        uint64_t x1 = w ^ 0x3C3C3C3C3C3C3C3CULL; /* '<' */
+        /* #2545: '<' and ']' share one masked haszero (see
+         * dp_pl_find_lt); a non-'<' hit — '&', '\r', ']' or a
+         * projection false positive — bails to the classic lane, which
+         * scans the run exactly. */
+        uint64_t x1 =
+            (w & 0x9E9E9E9E9E9E9E9EULL) ^ 0x1C1C1C1C1C1C1C1CULL;
         uint64_t x2 = w ^ 0x2626262626262626ULL; /* '&' */
         uint64_t x3 = w ^ 0x0D0D0D0D0D0D0D0DULL; /* '\r' */
         uint64_t m = (((x1 - 0x0101010101010101ULL) & ~x1) |
@@ -4035,8 +4204,9 @@ static LEPTRIS_ALWAYS_INLINE char* dp_pl_find_lt_guarded(char* s, char* end,
                      0x8080808080808080ULL;
         if (m) {
             char* hit = p + (LEPTRIS_CTZ64(m) >> 3);
+            if (*hit == '<') return hit;
             if (hit >= end) return end;
-            if (*hit != '<') *saw_special = 1;
+            *saw_special = 1;
             return hit;
         }
         p += 8;
@@ -4190,13 +4360,18 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
             }
             char* text_start = pos;
             char* lt;
+            int rb = 0;
             if (fast_text) {
-                lt = dp_pl_find_lt(pos, end);
+                lt = dp_pl_find_lt(pos, end, &rb);
             } else {
                 int spec = 0;
                 lt = dp_pl_find_lt_guarded(pos, end, &spec);
                 if (DP_UNLIKELY(spec)) { rc = 1; goto sync_exit; }
             }
+            /* #2545: a literal ']' before the run's '<' — the classic
+             * lane owns the ']]>' WFC verdict (only it knows the run
+             * bounds and the fail path); bail before mutating anything. */
+            if (DP_UNLIKELY(rb)) { rc = 1; goto sync_exit; }
             size_t tlen = (size_t)(lt - text_start);
             if (DP_LIKELY(tlen > 0)) {
                 LeptrisTextNode* tn = text_cur;
@@ -4317,7 +4492,24 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
 
                 if (fast_text && after_gt < end) {
                     if (*after_gt != '<') {
-                        char* lt = dp_pl_find_lt(after_gt, end);
+                        int rb = 0;
+                        char* lt = dp_pl_find_lt(after_gt, end, &rb);
+                        /* #2545: a literal ']' in the fused leaf's text
+                         * — push the element and hand the text run to
+                         * the classic lane (same sync as the OOM bail
+                         * below), which owns the ']]>' verdict. */
+                        if (DP_UNLIKELY(rb)) {
+                            last_stack[depth - 1] = cur_last;
+                            open_stack[depth] = elem;
+                            if (ho_pos_record)
+                                pos_stack[depth] = dp_pos_record(doc, elem, ste, 0u);
+                            cur_parent = elem;
+                            cur_last = NULL;
+                            depth++;
+                            pos = after_gt;
+                            rc = 1;
+                            goto sync_exit;
+                        }
                         LeptrisTextNode* tn = text_cur;
                         if (DP_UNLIKELY(tn >= text_end)) {
                             size_t cap = p->text_page_cap;
@@ -5065,6 +5257,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.allow_huge_expansion = allow_huge_expansion;
     p.reject_doctype = reject_doctype;
     p.strict_fail_msg[0] = '\0';
+    p.dup_fail_name = NULL;
+    p.dup_fail_len = 0;
     p.dtd = NULL;
     p.eframes = NULL;
     p.eframe_count = 0;
@@ -5273,7 +5467,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * CR-bearing runs take the pool-copy collapse, CR-free
              * runs (the norm) keep the zero-copy carve. */
             int has_cr = 0;
-            int saw_amp = 0, saw_cr = 0;
+            int saw_amp = 0, saw_cr = 0, saw_rb = 0;
             ptrdiff_t t_off;
             if (pristine_text) {
                 /* #2255 catalog row: the census proved this document
@@ -5293,7 +5487,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 if (t_off < 0) {
                     t_off = leptris_text_scan_run_pristine(
                         p.pos, (size_t)(p.end - p.pos), '<',
-                        &saw_amp, &saw_cr);
+                        &saw_amp, &saw_cr, &saw_rb);
                 }
             } else if (doc_no_amp && ho_probe_slack) {
                 /* #2279 wave 3: amp-free documents answer short CONTENT
@@ -5304,12 +5498,12 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 if (t_off < 0) {
                     t_off = leptris_text_scan_run(
                         p.pos, (size_t)(p.end - p.pos), '<', '&',
-                        '\r', &saw_amp, &saw_cr);
+                        '\r', &saw_amp, &saw_cr, &saw_rb);
                 }
             } else {
                 t_off = leptris_text_scan_run(
                     p.pos, (size_t)(p.end - p.pos), '<', '&',
-                    '\r', &saw_amp, &saw_cr);
+                    '\r', &saw_amp, &saw_cr, &saw_rb);
             }
             lt = (t_off >= 0) ? (char*)(p.pos + t_off) : NULL;
             has_amp |= saw_amp;
@@ -5341,7 +5535,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 int saw_amp2 = 0, saw_cr2 = 0;
                 ptrdiff_t n_off = leptris_text_scan_run(
                     nq, (size_t)(p.end - nq), '<', '&', '\r',
-                    &saw_amp2, &saw_cr2);
+                    &saw_amp2, &saw_cr2, NULL);
                 has_amp |= saw_amp2;
                 has_cr |= saw_cr2;
                 lt = (n_off >= 0) ? (char*)(nq + n_off) : NULL;
@@ -5350,6 +5544,24 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             size_t tlen = p.pos - text_start;
 
             if (tlen == 0) continue;
+            /* #2545: XML 1.0 §2.4 CharData excludes the literal
+             * sequence ']]>' — libxml2: "Sequence ']]>' not allowed in
+             * content" (fatal). The scan pass flagged a literal ']'
+             * before the run's terminator (saw_rb); only such runs pay
+             * the three-byte sequence walk. Entity/char references
+             * (]]&gt;) decode after this check and stay allowed, and
+             * CDATA content never reaches this path. RECOVER keeps the
+             * literal text (dispositioned divergence). */
+            if (!ho_recover && DP_UNLIKELY(saw_rb)) {
+                ptrdiff_t cd =
+                    leptris_text_find3(text_start, tlen, ']', ']', '>');
+                if (cd >= 0) {
+                    p.pos = text_start + cd;
+                    snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
+                             "Sequence ']]>' not allowed in content");
+                    goto fail;
+                }
+            }
             /* (ws handling lives at the text-branch ENTRY — see the
              * ho_drop_ws_text fast path before text_start.) */
             if (p.depth == 0) {
@@ -6710,20 +6922,25 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
             size_t t0 = j;
             /* FUSED text scan: 48 bytes inline for '<'/'&' (the
              * common text run is short), then memchr('<') + SIMD
-             * '&' over the tail. '&' = bail (classic owns entities). */
+             * '&' over the tail. '&' = bail (classic owns entities).
+             * #2545: a literal ']' in text also bails — classic owns
+             * the strict ']]>' CharData verdict (the record table has
+             * no error channel). */
             const char* tq = s + t0;
             const char* tend = NULL;
             while (tq < s + t0 + 48) {
                 char v = *tq;
                 if (v == '<') { tend = tq; goto tdone; }
                 if (v == '&') return 0;
+                if (v == ']') return 0;
                 tq++;
             }
             if (tq >= send) return 0;   /* ran to the sentinel */
             tend = (const char*)memchr(tq, '<', (size_t)(send - tq));
             if (!tend) return 0;
             if (tq < tend &&
-                leptris_text_contains(tq, (size_t)(tend - tq), '&'))
+                (leptris_text_contains(tq, (size_t)(tend - tq), '&') ||
+                 leptris_text_contains(tq, (size_t)(tend - tq), ']')))
                 return 0;
         tdone:
             ;
