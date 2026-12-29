@@ -306,8 +306,21 @@ static void verr_push_full(struct xsd_validator* v, const char* kind,
         return;
     }
     memcpy(e->text, msg, n);
+    /* leptris#2541: component can come from the instance document
+     * (a content-model error names the executed element), so copy it
+     * — the report must stay readable after the document is freed. */
+    e->component = NULL;
+    if (component) {
+        size_t cn = strlen(component) + 1;
+        e->component = (char*)malloc(cn);
+        if (!e->component) {
+            free(e->text);
+            free(e);
+            return;
+        }
+        memcpy(e->component, component, cn);
+    }
     e->kind = kind;
-    e->component = component;
     e->line = line;
     e->column = column;
     e->next = NULL;
@@ -4622,6 +4635,7 @@ void xsd_validator_free(struct xsd_validator* v) {
     while (e) {
         struct xsd_error* n = e->next;
         free(e->text);
+        free(e->component);
         free(e);
         e = n;
     }

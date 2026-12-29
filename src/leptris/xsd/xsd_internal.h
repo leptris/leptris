@@ -133,14 +133,16 @@ struct xsd_attr_decl;
 const struct xsd_attr_decl* xsd_find_top_attr(
     struct leptris_xsd_schema* s, const char* local);
 
-/* One validation finding (slice 4). text is malloc'd; kind and
- * component are BORROWED (static names / schema-owned component
- * names — both outlive the per-validate list). #1841 added the
- * structured fields beside the text. */
+/* One validation finding (slice 4). text and component are malloc'd
+ * and freed with the validator; kind is BORROWED (a static name — it
+ * outlives the per-validate list). #2541: component is copied at push
+ * time because content-model errors name the instance element, whose
+ * name dies with the document. #1841 added the structured fields
+ * beside the text. */
 struct xsd_error {
     char* text;
     const char* kind;
-    const char* component;
+    char* component;
     int line;
     int column;
     struct xsd_error* next;

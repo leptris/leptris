@@ -4759,6 +4759,45 @@ TEST(XsdErrorReport, ValidDocumentYieldsZeroRows) {
     leptris_xsd_free(s);
 }
 
+// #2541: a content-model error names the instance element it was
+// raised on. The report row must stay readable after the validated
+// document is freed — component is copied at push time (under ASan
+// the old borrowed pointer is a heap-use-after-free here).
+TEST(XsdErrorReport, ComponentOutlivesTheValidatedDocument) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xsd[] =
+        "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">"
+        "<xs:element name=\"book\">"
+        "<xs:complexType>"
+        "<xs:sequence>"
+        "<xs:element name=\"title\" type=\"xs:string\"/>"
+        "<xs:element name=\"author\" type=\"xs:string\"/>"
+        "</xs:sequence>"
+        "</xs:complexType>"
+        "</xs:element>"
+        "</xs:schema>";
+    LeptrisXsdSchema s = leptris_xsd_compile(xsd, strlen(xsd), &st);
+    ASSERT_NE(s, (LeptrisXsdSchema)0) << "status " << (int)st;
+    const char doc[] = "<book><author>a</author></book>";
+    LeptrisDocument d = leptris_parse_string(doc, strlen(doc), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_xsd_validate(s, d), 0);
+    leptris_document_free(d);
+
+    const LeptrisXsdErrorRecord* rows = NULL;
+    size_t rn = leptris_xsd_error_report(s, &rows);
+    ASSERT_GT(rn, (size_t)0);
+    int saw_model = 0;
+    for (size_t i = 0; i < rn; i++) {
+        if (strcmp(rows[i].kind, "content-model") == 0) {
+            saw_model = 1;
+            EXPECT_STREQ(rows[i].component, "book");
+        }
+    }
+    EXPECT_TRUE(saw_model);
+    leptris_xsd_free(s);
+}
+
 // moxml#460 (1): version reporting — the facade and lutaml-xsd scope
 // 1.0-only checks against the effective version. "1.1" when the
 // schema root carries @version="1.1" (the engine applies 1.1
