@@ -443,9 +443,12 @@ typedef struct {
 } RngChildren;
 
 /* Try to match `p` against the element child window [idx, kids->count).
- * On success return the next index; on failure return (size_t)-1. */
+ * On success return the next index; on failure return (size_t)-1.
+ * `repeated` is set inside zeroOrMore/oneOrMore: each iteration may
+ * choose a different alternative, so an alternative matching content
+ * need not also cover the element's attributes. */
 static size_t match_seq(RngVal* v, RngPattern* p,
-                        const RngChildren* kids, size_t idx);
+                        const RngChildren* kids, size_t idx, int repeated);
 
 /* The interleave matcher (ruby#650): branches match NON-contiguously
  * — that is what interleaving IS — so a window matcher is wrong (a
@@ -479,6 +482,7 @@ typedef struct {
     size_t memo_cap, memo_len;
     IlvBranch* pool;
     size_t pool_len, pool_cap;
+    int repeated;   /* this interleave sits inside a repeat */
 } IlvState;
 
 static size_t ilv_hash(const IlvState* st, size_t i) {
@@ -565,7 +569,7 @@ static size_t ilv_advance(RngVal* v, IlvState* st, const RngChildren* kids,
     while (frame->next < st->cn) {
         IlvBranch* branch = &st->branches[frame->next++];
         for (RngPattern* p = branch->cur; p; p = branch->unit ? NULL : p->next) {
-            size_t r = match_seq(v, p, kids, frame->i);
+            size_t r = match_seq(v, p, kids, frame->i, st->repeated);
             if (r == (size_t)-1) {
                 v->failed = 0;
                 v->err[0] = 0;
@@ -635,19 +639,22 @@ static size_t rng_interleave_try(RngVal* v, IlvState* st,
 }
 
 /* The attribute pass can accept a different branch. Only keep a
- * successful content match if this very branch covers the attributes. */
+ * successful content match if this very branch covers the attributes.
+ * Inside a repeat each iteration may pick a different alternative, so
+ * attributes and content need not come from the same occurrence. */
 static size_t match_alternative(RngVal* v, RngPattern* choice,
                                 RngPattern* alt, const RngChildren* kids,
-                                size_t idx) {
-    size_t r = match_seq(v, alt, kids, idx);
+                                size_t idx, int repeated) {
+    size_t r = match_seq(v, alt, kids, idx, repeated);
     if (r == (size_t)-1 ||
-        !branch_attrs_ok(v, choice, alt, kids->parent, ATTR_REQUIRED))
+        (!repeated &&
+         !branch_attrs_ok(v, choice, alt, kids->parent, ATTR_REQUIRED)))
         return (size_t)-1;
     return r;
 }
 
 static size_t match_seq(RngVal* v, RngPattern* p,
-                        const RngChildren* kids, size_t idx) {
+                        const RngChildren* kids, size_t idx, int repeated) {
     if (v->failed) return (size_t)-1;
     switch (p->kind) {
         case RNG_ELEMENT:
@@ -662,7 +669,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
              * TextElement). */
             size_t r0 = (size_t)-1;
             for (RngPattern* c = p->first_child; c; c = c->next) {
-                size_t r = match_alternative(v, p, c, kids, idx);
+                size_t r = match_alternative(v, p, c, kids, idx, repeated);
                 if (r != (size_t)-1) {
                     if (r > idx) return r;
                     if (r0 == (size_t)-1) r0 = r;
@@ -675,7 +682,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
         case RNG_GROUP: {
             size_t i = idx;
             for (RngPattern* c = p->first_child; c; c = c->next) {
-                i = match_seq(v, c, kids, i);
+                i = match_seq(v, c, kids, i, repeated);
                 if (i == (size_t)-1) return (size_t)-1;
             }
             return i;
@@ -690,6 +697,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
              * consumes at the frontier (ruby#650: the added element
              * may sit between any two base elements, §4.17). */
             IlvState st = {0};
+            st.repeated = repeated;
             for (RngPattern* c = p->first_child; c; c = c->next) st.cn++;
             if (!st.cn) return idx;
             st.branches = (IlvBranch*)calloc(st.cn, sizeof(*st.branches));
@@ -717,7 +725,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
              * the first (openmath2.rng's OMATP). */
             size_t i = idx;
             for (RngPattern* c = p->first_child; c; c = c->next) {
-                i = match_seq(v, c, kids, i);
+                i = match_seq(v, c, kids, i, repeated);
                 if (i == (size_t)-1) {
                     /* The branch is skippable: an inner mismatch is
                      * speculative, not a failure — clear the latch like
@@ -737,7 +745,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
             for (;;) {
                 size_t i = idx;
                 for (RngPattern* c = p->first_child; c; c = c->next) {
-                    i = match_seq(v, c, kids, i);
+                    i = match_seq(v, c, kids, i, 1);
                     if (i == (size_t)-1) {
                         v->failed = 0;
                         v->err[0] = 0;
@@ -753,7 +761,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
              * match (#2078). */
             size_t i = idx;
             for (RngPattern* c = p->first_child; c; c = c->next) {
-                i = match_seq(v, c, kids, i);
+                i = match_seq(v, c, kids, i, 1);
                 if (i == (size_t)-1) return (size_t)-1;
             }
             /* Subsequent iterations: repeat the body while it makes
@@ -761,7 +769,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
             for (;;) {
                 size_t j = i;
                 for (RngPattern* c = p->first_child; c; c = c->next) {
-                    j = match_seq(v, c, kids, j);
+                    j = match_seq(v, c, kids, j, 1);
                     if (j == (size_t)-1) {
                         v->failed = 0;
                         v->err[0] = 0;
@@ -798,7 +806,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
              * match every member, not just the head. */
             size_t i = idx;
             for (RngPattern* b = d->body; b; b = b->next) {
-                i = match_seq(v, b, kids, i);
+                i = match_seq(v, b, kids, i, repeated);
                 if (i == (size_t)-1) {
                     v->depth--;
                     return (size_t)-1;
@@ -809,7 +817,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
         }
         case RNG_MIXED: {
             /* mixed = interleave(content, text*) — phase 2: any order. */
-            return match_seq(v, p->first_child, kids, idx);
+            return match_seq(v, p->first_child, kids, idx, repeated);
         }
         default:
             return (size_t)-1;
@@ -817,9 +825,10 @@ static size_t match_seq(RngVal* v, RngPattern* p,
 }
 
 /* Text from an alternative whose attributes do not match cannot
- * make a sibling element-only branch mixed. */
+ * make a sibling element-only branch mixed. Inside a repeat the
+ * attributes and the text may come from different iterations. */
 static int content_allows_text(RngVal* v, RngPattern* content, LeptrisElement e,
-                               int depth, int single) {
+                               int depth, int single, int repeated) {
     if (depth > 32) return 1;
     for (RngPattern* c = content; c; c = single ? NULL : c->next) {
         switch (c->kind) {
@@ -828,17 +837,23 @@ static int content_allows_text(RngVal* v, RngPattern* content, LeptrisElement e,
                 return 1;
             case RNG_REF:
                 if (c->define &&
-                    content_allows_text(v, c->define->body, e, depth + 1, 0))
+                    content_allows_text(v, c->define->body, e, depth + 1, 0,
+                                        repeated))
                     return 1;
                 break;
             case RNG_CHOICE:
                 for (RngPattern* a = c->first_child; a; a = a->next)
-                    if (content_allows_text(v, a, e, depth + 1, 1) &&
-                        branch_attrs_ok(v, c, a, e, ATTR_REQUIRED)) return 1;
+                    if (content_allows_text(v, a, e, depth + 1, 1, repeated) &&
+                        (repeated ||
+                         branch_attrs_ok(v, c, a, e, ATTR_REQUIRED))) return 1;
                 break;
-            case RNG_INTERLEAVE: case RNG_GROUP:
-            case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
-                if (content_allows_text(v, c->first_child, e, depth + 1, 0))
+            case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
+                if (content_allows_text(v, c->first_child, e, depth + 1, 0, 1))
+                    return 1;
+                break;
+            case RNG_INTERLEAVE: case RNG_GROUP: case RNG_OPTIONAL:
+                if (content_allows_text(v, c->first_child, e, depth + 1, 0,
+                                        repeated))
                     return 1;
                 break;
             default:
@@ -885,17 +900,27 @@ static int list_ok(RngPattern* p, const char* t, ListFailure* failure);
 /* match_attrs establishes that some branch accepts the attributes.
  * The branch accepting the text must also satisfy those same constraints.
  * Walk sibling lists inside a group or define, never across alternatives.
+ * Inside a repeat (zeroOrMore/oneOrMore) each iteration may choose a
+ * different alternative, so the text alternative need not cover the
+ * attributes; they are matched by the attribute alternative.
  * During diagnosis, NULL e checks text independently of an attribute
  * error already reported on this element. */
 static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
-                           const char* t, int depth) {
+                           const char* t, int depth, int repeated) {
     if (!p || depth > 32) return 0;
     switch (p->kind) {
         case RNG_OPTIONAL: case RNG_ZERO_OR_MORE:
             /* Either text or an attribute can select the whole body. */
             if (ws_only(t) && !optional_attrs_present(v, p->first_child, e))
                 return 1;
-            if (e && !check_required_list(v, p->first_child, e, ATTR_REQUIRED))
+            if (e && p->kind == RNG_OPTIONAL &&
+                !check_required_list(v, p->first_child, e, ATTR_REQUIRED))
+                return 0;
+            /* A repeat may take zero occurrences, so attributes are not
+             * required up front; attributes that are consumed still need
+             * an alternative that accepts them. */
+            if (e && p->kind == RNG_ZERO_OR_MORE &&
+                !check_required_list(v, p->first_child, e, ATTR_OPTIONAL))
                 return 0;
             /* fall through */
         case RNG_ONE_OR_MORE:
@@ -905,18 +930,22 @@ static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
                 if (!p->define || !p->define->body) return 0;
                 body = p->define->body;
             }
+            int child_repeated = repeated || p->kind == RNG_ZERO_OR_MORE ||
+                                 p->kind == RNG_ONE_OR_MORE;
             int saw_text = 0;
             for (RngPattern* c = body; c; c = c->next) {
                 if (node_attributes_only(v->g, c, depth + 1)) continue;
-                if (!text_pattern_ok(v, c, e, t, depth + 1)) return 0;
+                if (!text_pattern_ok(v, c, e, t, depth + 1, child_repeated))
+                    return 0;
                 saw_text = 1;
             }
             return saw_text || ws_only(t);
         }
         case RNG_CHOICE:
             for (RngPattern* c = p->first_child; c; c = c->next)
-                if ((!e || branch_attrs_ok(v, p, c, e, ATTR_REQUIRED)) &&
-                    text_pattern_ok(v, c, e, t, depth + 1)) return 1;
+                if ((!e || repeated ||
+                     branch_attrs_ok(v, p, c, e, ATTR_REQUIRED)) &&
+                    text_pattern_ok(v, c, e, t, depth + 1, repeated)) return 1;
             return 0;
         case RNG_EMPTY: case RNG_ATTRIBUTE:
             return ws_only(t);
@@ -1036,7 +1065,7 @@ static size_t fold_list(RngVal* v, RngPattern* p,
     if (!p) return idx == kids->count ? idx : (size_t)-1;
     if (p->kind == RNG_CHOICE) {
         for (RngPattern* a = p->first_child; a; a = a->next) {
-            size_t r = match_alternative(v, p, a, kids, idx);
+            size_t r = match_alternative(v, p, a, kids, idx, 0);
             v->failed = 0;
             v->err[0] = 0;
             if (r != (size_t)-1) {
@@ -1046,7 +1075,7 @@ static size_t fold_list(RngVal* v, RngPattern* p,
         }
         return (size_t)-1;
     }
-    size_t r = match_seq(v, p, kids, idx);
+    size_t r = match_seq(v, p, kids, idx, 0);
     if (r == (size_t)-1) return (size_t)-1;
     return fold_list(v, p->next, kids, r);
 }
@@ -1073,7 +1102,7 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
             if (node_attributes_only(v->g, c, 0)) continue;
             saw_leaf = 1;
             const char* text = leptris_element_text(e);
-            if (!text_pattern_ok(v, c, e, text ? text : "", 0)) return 0;
+            if (!text_pattern_ok(v, c, e, text ? text : "", 0, 0)) return 0;
         }
         LeptrisElement child = leptris_element_first_child_any(e);
         if (child) {
@@ -1112,7 +1141,7 @@ static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
     /* Element-only content: stray character data rejects (#1153) —
      * unless the model also carries a text-accepting leaf (mixed
      * models, data choices) or allows it via a ref. */
-    if (!all_text_ws(e) && !content_allows_text(v, p->first_child, e, 0, 0)) {
+    if (!all_text_ws(e) && !content_allows_text(v, p->first_child, e, 0, 0, 0)) {
         diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
              "element \"%s\" contains character data but the content "
              "model allows none",
@@ -1922,7 +1951,7 @@ static void diagnose_text(RngVal* v, RngPattern* p, LeptrisElement e,
     if (!t) t = "";
     for (RngPattern* c = p->first_child; c; c = c->next) {
         if (node_attributes_only(v->g, c, 0) ||
-            text_pattern_ok(v, c, attrs_ok ? e : NULL, t, 0))
+            text_pattern_ok(v, c, attrs_ok ? e : NULL, t, 0, 0))
             continue;
         ListFailure failure = {0};
         if (c->kind == RNG_LIST) list_ok(c, t, &failure);
@@ -2096,7 +2125,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
         /* Skip the offending child; position unchanged. */
     }
     if (v->r->diag_count == before && !all_text_ws(e) &&
-        !content_allows_text(v, p->first_child, e, 0, 0)) {
+        !content_allows_text(v, p->first_child, e, 0, 0, 0)) {
         diag(v, LEPTRIS_DIAG_CHAR_CONTENT_INVALID, e,
              "element \"%s\" contains character data but the content model allows none",
              leptris_element_name(e));
