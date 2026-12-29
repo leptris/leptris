@@ -366,7 +366,7 @@ static int check_required_list(RngVal* v, RngPattern* head, LeptrisElement e,
 }
 
 /* RELAX NG requires disjoint attribute names across grouped or
- * interleaved patterns. Each choice can therefore be checked locally:
+ * interleaved patterns. Each non-repeated choice can be checked locally:
  * one branch must cover every instance attribute consumed by this
  * choice (#2079), independently of the other choices (#2345). */
 static int branch_covers_attrs(RngVal* v, RngPattern* choice,
@@ -415,9 +415,13 @@ static int check_required_node(RngVal* v, RngPattern* c, LeptrisElement e,
             return !d || check_required_list(v, d->body, e, req);
         }
         case RNG_CHOICE:
+            /* match_attrs checks each attribute's name and value. Under
+             * oneOrMore each occurrence may choose a different branch,
+             * but at least one alternative must still be satisfied. */
             for (RngPattern* alt = c->first_child; alt; alt = alt->next) {
                 if (check_required_node(v, alt, e, req) &&
-                    branch_covers_attrs(v, c, alt, e)) return 1;
+                    (req == ATTR_ONE_OR_MORE ||
+                     branch_covers_attrs(v, c, alt, e))) return 1;
             }
             return 0;
         default:

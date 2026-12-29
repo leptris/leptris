@@ -1279,6 +1279,42 @@ TEST(RngNameClass, RepeatedAttributeWildcardsRequireAnAllowedName) {
     EXPECT_EQ(validates(schema, "<r/>"), 0);
 }
 
+TEST(RngNameClass, EachAttributeRepetitionCanSelectItsOwnNamespace) {
+    const char* schema =
+        "<start><element name='r'><oneOrMore><ref name='attr'/>"
+        "</oneOrMore><empty/></element></start>"
+        "<define name='attr'><choice>"
+        "<attribute><nsName ns='urn:x'/><value>x</value></attribute>"
+        "<attribute><nsName ns='urn:y'><except><name>skip</name></except>"
+        "</nsName><value>y</value></attribute>"
+        "</choice></define>";
+    const std::string root = "<r xmlns:a='urn:x' xmlns:b='urn:y' ";
+    struct { const char* attrs; int valid; } cases[] = {
+        {"a:id='x' b:id='y'", 1},
+        {"b:id='y' a:id='x' b:other='y'", 1},
+        {"b:id='y'", 1},
+        {"", 0},
+        {"a:id='x' b:id='x'", 0},
+        {"a:id='x' b:skip='y'", 0},
+        {"a:id='x' id='y'", 0},
+    };
+    for (const auto& c : cases) {
+        const std::string xml = root + c.attrs + "/>";
+        EXPECT_EQ(validates(schema, xml.c_str()), c.valid) << xml;
+    }
+}
+
+TEST(RngNameClass, RepetitionAppliesOnlyToChoicesInsideIt) {
+    const char* schema =
+        "<start><element name='r'><choice>"
+        "<oneOrMore><attribute><nsName ns='urn:x'/></attribute></oneOrMore>"
+        "<oneOrMore><attribute><nsName ns='urn:y'/></attribute></oneOrMore>"
+        "</choice></element></start>";
+    EXPECT_EQ(validates(schema, "<r xmlns:a='urn:x' a:id='1' a:k='2'/>"), 1);
+    EXPECT_EQ(validates(schema,
+        "<r xmlns:a='urn:x' xmlns:b='urn:y' a:id='1' b:id='2'/>"), 0);
+}
+
 TEST(RngNameClass, ExplicitAttributeNamesDistinguishIdenticalLocalNames) {
     const char* schema =
         "<start><element name='r'><attribute><name>id</name>"
