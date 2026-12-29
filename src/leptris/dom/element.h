@@ -541,7 +541,8 @@ struct leptris_element {
  * count accessor and snapshot walk it when saturated). Increments stop
  * at 255; a removal at saturation recounts after the unlink. */
 static inline void elem_attr_count_inc(struct leptris_element* e) {
-    if (e->attr_count < 255) e->attr_count++;
+    unsigned c = e->attr_count;
+    e->attr_count = (uint8_t)(c + (c < 255u));   /* saturating at 255 */
 }
 static inline void elem_attr_count_set(struct leptris_element* e, size_t n) {
     e->attr_count = n >= 255 ? 255 : (uint8_t)n;
