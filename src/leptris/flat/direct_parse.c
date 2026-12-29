@@ -113,6 +113,34 @@ int leptris_element_add_namespace(struct leptris_element* elem,
  * cost is one bulk memcpy of the document instead of a log entry
  * plus a pool copy per borrowed string. */
 
+/* #2544: one input frame for an internal entity's replacement text.
+ * When a content reference names an entity whose replacement text is
+ * parsed as content (markup / malformed references), the parser saves
+ * the parent input position here, switches p.buf/p.pos/p.end to a
+ * mutable pool copy of the replacement text, and parses it with the
+ * main loop (same open-element stack, pool and document) until the
+ * frame is exhausted. Nested frames form a stack; the frame records
+ * the rollback snapshot so a failed expansion under RECOVER can be
+ * dropped whole (libxml2's balanced-chunk recovery). */
+typedef struct {
+    char* pos;              /* resume position in the parent input */
+    char* end;              /* parent input end */
+    char* buf;              /* parent input base (offset base) */
+    char* ref_pos;          /* '&' of the reference in the parent input */
+    DTDEntityDecl* entity;  /* DTD-owned declaration (name for errors) */
+    int base_depth;         /* p.depth when the frame was pushed */
+    /* Rollback snapshot (taken at push, restored on a recover drop). */
+    int32_t parent_first_child_off;
+    uint16_t parent_aux;
+    LeptrisNode* prev_last;
+    int32_t prev_last_next_off;
+    unsigned char drop_mixed_prev;
+    int saw_namespace_prev;
+    int prev_text_valid;
+    const char* prev_text_ptr;
+    uint32_t prev_text_len;
+} DPEntityFrame;
+
 typedef struct {
     char* buf;
     char* pos;
@@ -291,6 +319,15 @@ typedef struct {
      * leptris_decode_entities_view_with_dtd so custom entities
      * (&foo; where foo is declared in the DTD) resolve correctly. */
     LeptrisDTD* dtd;
+    /* #2544: entity-content input frames (see DPEntityFrame). */
+    DPEntityFrame* eframes;
+    size_t eframe_count;
+    size_t eframe_cap;
+    /* 1 when the parsed DTD declares an internal entity whose
+     * replacement text must be parsed as content (markup-bearing).
+     * 0 for DTDs whose entities are plain text — the content text path
+     * then skips the frame-splitting scan entirely. */
+    int dtd_frame_mode;
 } DParser;
 
 /* Depth stacks (leptris#1577): the default cap stays on the in-struct
@@ -324,6 +361,10 @@ static int dp_stacks_init(DParser* p, size_t cap) {
 static void dp_stacks_release(DParser* p) {
     free(p->stack_heap);
     p->stack_heap = NULL;
+    free(p->eframes);
+    p->eframes = NULL;
+    p->eframe_count = 0;
+    p->eframe_cap = 0;
 }
 
 /* leptris#2281: an entity-expansion limit breached on the parsed DTD.
@@ -1125,8 +1166,12 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
     if (vlen > 0 && has_amp) {
         if (p->dtd) {
             LeptrisStringView dsv = leptris_sv_from_ptr(val, vlen);
-            char* expanded = leptris_decode_entities_view_with_dtd(
-                &dsv, p->dtd, p->pool);
+            unsigned eflags = LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS;
+            if (!p->recover) eflags |= LEPTRIS_ENTITY_EXPAND_ATTR_WFC;
+            const char* bad_entity = NULL;
+            int cycle = 0;
+            char* expanded = leptris_decode_entities_view_with_dtd_ctx(
+                &dsv, p->dtd, p->pool, eflags, &bad_entity, &cycle);
             if (expanded) {
                 leptris_attr_value_set_heap(attr, leptris_sv_from_cstr(expanded));
             } else if (leptris_dtd_entity_limit_hit(p->dtd)) {
@@ -1134,6 +1179,18 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
                  * fails; the lazy-raw fallback below is for cycles and
                  * OOM only, never for a limit (no silent truncation). */
                 dp_note_entity_limit(p);
+                return -1;
+            } else if (bad_entity) {
+                /* #2544: WFC: No < in Attribute Values. */
+                snprintf(p->strict_fail_msg,
+                         sizeof(p->strict_fail_msg),
+                         "'<' in entity '%s' is not allowed in "
+                         "attributes values", bad_entity);
+                return -1;
+            } else if (cycle && !p->recover) {
+                snprintf(p->strict_fail_msg,
+                         sizeof(p->strict_fail_msg),
+                         "Detected an entity reference loop");
                 return -1;
             } else {
                 ent = 1;
@@ -2158,8 +2215,14 @@ fast_exit:
                 if (has_amp) {
                     LeptrisStringView nsv =
                         leptris_sv_from_ptr(ns_raw, ns_raw_len);
-                    char* nuri = leptris_decode_entities_view_with_dtd(
-                        &nsv, p->dtd, p->pool);
+                    unsigned eflags = LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS;
+                    if (!p->recover)
+                        eflags |= LEPTRIS_ENTITY_EXPAND_ATTR_WFC;
+                    const char* bad_entity = NULL;
+                    int cycle = 0;
+                    char* nuri = leptris_decode_entities_view_with_dtd_ctx(
+                        &nsv, p->dtd, p->pool, eflags, &bad_entity,
+                        &cycle);
                     if (nuri) {
                         ns->uri = nuri;
                     } else if (p->dtd &&
@@ -2167,6 +2230,17 @@ fast_exit:
                         /* leptris#2281: a breached limit is a parse
                          * failure, never a raw-URI fallback. */
                         dp_note_entity_limit(p);
+                        return -1;
+                    } else if (bad_entity) {
+                        snprintf(p->strict_fail_msg,
+                                 sizeof(p->strict_fail_msg),
+                                 "'<' in entity '%s' is not allowed in "
+                                 "attributes values", bad_entity);
+                        return -1;
+                    } else if (cycle && !p->recover) {
+                        snprintf(p->strict_fail_msg,
+                                 sizeof(p->strict_fail_msg),
+                                 "Detected an entity reference loop");
                         return -1;
                     } else {
                         /* undecodable reference: normalized raw */
@@ -2663,6 +2737,391 @@ static int dp_text_amp_malformed(const char* s, size_t len) {
     return 0;
 }
 
+/* ========================================================================
+ * #2544: internal entity replacement text parsed as content
+ *
+ * XML 1.0 §4.4.2: when a parsed entity is referenced in content, its
+ * replacement text is processed as part of the document. An internal
+ * entity whose replacement text carries markup (or a malformed
+ * reference) is therefore parsed by the main loop itself: the parser
+ * pushes an input frame holding a mutable pool copy of the replacement
+ * text (the DTD declaration's text, character references already
+ * included at declaration) and resumes the parent input when the frame
+ * is exhausted. Using the main loop keeps element/attribute/namespace/
+ * comment/PI/CDATA handling and the open-element stack identical to
+ * the document's own content; the frame stack gives nesting, cycle
+ * detection (WFC: No Recursion) and recover-mode rollback.
+ * ====================================================================== */
+
+static int dp_predef_entity_name(const char* nm, size_t nlen) {
+    if (nlen == 2)
+        return (nm[0] == 'l' && nm[1] == 't') ||
+               (nm[0] == 'g' && nm[1] == 't');
+    if (nlen == 3) return nm[0] == 'a' && nm[1] == 'm' && nm[2] == 'p';
+    if (nlen == 4)
+        return (nm[0] == 'a' && nm[1] == 'p' && nm[2] == 'o' &&
+                nm[3] == 's') ||
+               (nm[0] == 'q' && nm[1] == 'u' && nm[2] == 'o' &&
+                nm[3] == 't');
+    return 0;
+}
+
+/* Classify an internal entity's replacement text: 1 when the main
+ * content parser must process it (it contains literal markup '<', a
+ * malformed reference, or a reference to another such entity — a
+ * cycle routes here too so the frame stack reports the loop), 0 when
+ * flat text expansion is semantically identical. Cached on the
+ * declaration (frame_class: 0 unknown, 1 text-only, 2 content,
+ * 3 classifying). */
+static int dp_entity_frame_classify(LeptrisDTD* dtd, DTDEntityDecl* ent,
+                                    int depth) {
+    if (!ent || ent->type != DTD_ENTITY_INTERNAL || !ent->value) return 0;
+    if (ent->frame_class == 1) return 0;
+    if (ent->frame_class == 2) return 1;
+    if (ent->frame_class == 3) return 1;   /* cycle → frame path */
+    if (depth > 64) return 1;
+    ent->frame_class = 3;
+    int result = 0;
+    const char* q = ent->value;
+    while (*q) {
+        if (*q == '<') { result = 1; break; }
+        if (*q == '&') {
+            if (q[1] == '#') {
+                const char* r = q + 2;
+                int hex = (*r == 'x' || *r == 'X');
+                if (hex) r++;
+                const char* dg = r;
+                unsigned long cp = 0;
+                while (*r) {
+                    char c = *r;
+                    unsigned d;
+                    if (c >= '0' && c <= '9')
+                        d = (unsigned)(c - '0');
+                    else if (hex && c >= 'a' && c <= 'f')
+                        d = (unsigned)(c - 'a' + 10);
+                    else if (hex && c >= 'A' && c <= 'F')
+                        d = (unsigned)(c - 'A' + 10);
+                    else
+                        break;
+                    cp = cp <= 0x10FFFFul
+                        ? cp * (hex ? 16ul : 10ul) + d : 0x110000ul;
+                    r++;
+                }
+                if (r > dg && *r == ';' && cp > 0 && cp <= 0x10FFFFul) {
+                    q = r + 1;
+                    continue;
+                }
+                result = 1;   /* malformed character reference */
+                break;
+            }
+            const char* nm = q + 1;
+            while (IS_NAME_CHAR(*nm)) nm++;
+            if (nm == q + 1 || *nm != ';') { result = 1; break; }
+            size_t nlen = (size_t)(nm - (q + 1));
+            if (!dp_predef_entity_name(q + 1, nlen)) {
+                DTDEntityDecl* f = ttdtd_lookup_entity_n(dtd, q + 1, nlen);
+                if (f && f->type == DTD_ENTITY_INTERNAL && f->value) {
+                    if (f == ent || f->frame_class == 3 ||
+                        dp_entity_frame_classify(dtd, f, depth + 1)) {
+                        result = 1;
+                        break;
+                    }
+                }
+            }
+            q = nm + 1;
+            continue;
+        }
+        q++;
+    }
+    ent->frame_class = result ? 2 : 1;
+    return result;
+}
+
+typedef struct {
+    LeptrisDTD* dtd;
+    int found;
+} DPDtdFrameScan;
+
+static int dp_dtd_frame_scan_cb(const char* key, size_t key_len,
+                                void* value, void* user) {
+    (void)key;
+    (void)key_len;
+    DPDtdFrameScan* s = (DPDtdFrameScan*)user;
+    DTDEntityDecl* ent = (DTDEntityDecl*)value;
+    if (ent && dp_entity_frame_classify(s->dtd, ent, 0)) {
+        s->found = 1;
+        return 0;
+    }
+    return 1;
+}
+
+/* 1 when the DTD declares any content-parsed internal entity. */
+static int dp_dtd_has_frame_entities(LeptrisDTD* dtd) {
+    if (!dtd) return 0;
+    DPDtdFrameScan s;
+    s.dtd = dtd;
+    s.found = 0;
+    leptris_hash_table_for_each((StringHashTable*)dtd->tables.entities,
+                                dp_dtd_frame_scan_cb, &s);
+    return s.found;
+}
+
+/* First reference in [s, s+len) to a content-parsed internal entity:
+ * returns the '&' address, or NULL. Text-only/predefined/numeric/
+ * malformed/unknown references keep the existing flat text path. */
+static const char* dp_scan_frame_entity_ref(DParser* p, const char* s,
+                                            size_t len) {
+    size_t i = 0;
+    const char* lim = s + len;
+    while (i < len) {
+        const char* amp = (const char*)memchr(s + i, '&', len - i);
+        if (!amp) return NULL;
+        size_t at = (size_t)(amp - s);
+        if (amp + 1 < lim && amp[1] == '#') { i = at + 1; continue; }
+        const char* nm = amp + 1;
+        while (nm < lim && IS_NAME_CHAR(*nm)) nm++;
+        if (nm == amp + 1 || nm >= lim || *nm != ';') {
+            i = at + 1;
+            continue;
+        }
+        size_t nlen = (size_t)(nm - (amp + 1));
+        if (!dp_predef_entity_name(amp + 1, nlen)) {
+            DTDEntityDecl* ent =
+                ttdtd_lookup_entity_n(p->dtd, amp + 1, nlen);
+            if (ent && ent->type == DTD_ENTITY_INTERNAL && ent->value &&
+                dp_entity_frame_classify(p->dtd, ent, 0))
+                return amp;
+        }
+        i = (size_t)(nm - s) + 1;
+    }
+    return NULL;
+}
+
+/* Coalesce adjacent text children (libxml2's character-data merge;
+ * entity expansion splits a text run around a markup-bearing
+ * reference, leaving adjacent text nodes libxml2 would have joined).
+ * Out of line: only reachable when the parent's last child is already
+ * text, which a DTD-less document's parse never produces. */
+static LEPTRIS_NOINLINE void dp_merge_trailing_text(DParser* p,
+                                                    LeptrisTextNode* prev,
+                                                    LeptrisTextNode* tn) {
+    size_t alen = (size_t)prev->content_len;
+    size_t blen = (size_t)tn->content_len;
+    if (alen <= 0xFFFFFFFFu - blen) {
+        char* merged =
+            (char*)leptris_pool_alloc(p->pool, alen + blen + 1);
+        if (merged) {
+            const char* a = leptris_textnode_content(prev);
+            const char* b = leptris_textnode_content(tn);
+            if (!a) a = "";
+            if (!b) b = "";
+            if (alen) memcpy(merged, a, alen);
+            if (blen) memcpy(merged + alen, b, blen);
+            merged[alen + blen] = '\0';
+            leptris_textnode_set_content_ptr_doc(prev, merged,
+                                                 alen + blen, p->doc);
+            prev->content_len = (uint32_t)(alen + blen);
+            return;
+        }
+    }
+    /* Merge failed (OOM): keep the node as its own sibling. */
+    dp_wire_text(p, p->open_stack[p->depth - 1], tn);
+}
+
+/* Wire a text node, coalescing with the parent's trailing text child
+ * first. Inline fast path: non-text/no trailing child → dp_wire_text. */
+static LEPTRIS_ALWAYS_INLINE void dp_wire_text_merged(
+    DParser* p, LeptrisElement parent, LeptrisTextNode* tn) {
+    LeptrisNode* last = p->last_child_stack[p->depth - 1];
+    if (DP_UNLIKELY(last && last != (LeptrisNode*)tn &&
+                   last->type == LEPTRIS_NODE_TYPE_TEXT)) {
+        dp_merge_trailing_text(p, (LeptrisTextNode*)last, tn);
+        return;
+    }
+    dp_wire_text(p, parent, tn);
+}
+
+/* Emit the text segment before a content-parsed entity reference.
+ * Mirrors the main text-node path for the prefix: §2.11 CR collapse /
+ * recover lt-drop normalization, strict malformed-reference check,
+ * DTD expansion with the limit guard, and adjacent-text merge. */
+static int dp_emit_entity_prefix(DParser* p, char* s, size_t len,
+                                 uint32_t line_off, int lt_drops) {
+    int seg_cr = (memchr(s, '\r', len) != NULL);
+    char* collapsed = NULL;
+    size_t clen = len;
+    if (lt_drops || seg_cr) {
+        collapsed = lt_drops
+            ? dp_text_normalize_copy(p->pool, s, len, &clen)
+            : dp_eol_collapse(p->pool, s, len, &clen);
+        if (!collapsed) return -1;
+    }
+    LeptrisTextNode* tn = NULL;
+    if (memchr(s, '&', len) != NULL) {
+        const char* amp_src = collapsed ? collapsed : s;
+        if (!p->recover && dp_text_amp_malformed(amp_src, clen)) {
+            snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
+                     "xmlParseEntityRef: malformed entity reference");
+            return -1;
+        }
+        LeptrisStringView sv = leptris_sv_from_ptr(amp_src, clen);
+        char* expanded = p->dtd
+            ? leptris_decode_entities_view_with_dtd(&sv, p->dtd, p->pool)
+            : leptris_decode_entities_view(&sv, p->pool);
+        if (!expanded && p->dtd && leptris_dtd_entity_limit_hit(p->dtd)) {
+            dp_note_entity_limit(p);
+            return -1;
+        }
+        if (expanded)
+            tn = dp_text_create_pool(p, expanded, strlen(expanded));
+    }
+    if (!tn) {
+        tn = collapsed ? dp_text_create_pool(p, collapsed, clen)
+                       : dp_text_create(p, s, len);
+    }
+    if (!tn) return -1;
+    tn->base.line = line_off;
+    dp_wire_text_merged(p, p->open_stack[p->depth - 1], tn);
+    if (p->drop_ws_text)
+        p->drop_mixed[p->depth - 1] = 1;
+    return 0;
+}
+
+static int dp_frame_stack_grow(DParser* p) {
+    if (p->eframe_count < p->eframe_cap) return 1;
+    size_t ncap = p->eframe_cap ? p->eframe_cap * 2 : 8;
+    DPEntityFrame* nf =
+        (DPEntityFrame*)realloc(p->eframes, ncap * sizeof(*nf));
+    if (!nf) return 0;
+    p->eframes = nf;
+    p->eframe_cap = ncap;
+    return 1;
+}
+
+static int dp_frame_has_entity(const DParser* p,
+                               const DTDEntityDecl* ent) {
+    for (size_t i = 0; i < p->eframe_count; i++)
+        if (p->eframes[i].entity == ent) return 1;
+    return 0;
+}
+
+/* Undo everything an expansion wrote into its parent (recover mode:
+ * libxml2 discards an entity chunk that failed to parse). Nodes
+ * allocated by the frame stay in the pool, unreachable. */
+static void dp_entity_frame_rollback(DParser* p, const DPEntityFrame* f) {
+    int base = f->base_depth;
+    LeptrisElement parent = p->open_stack[base - 1];
+    parent->first_child_off = f->parent_first_child_off;
+    parent->base.aux = f->parent_aux;
+    p->last_child_stack[base - 1] = f->prev_last;
+    if (f->prev_last) {
+        ((LeptrisTreeNodeHdr*)f->prev_last)->next_sibling_off =
+            f->prev_last_next_off;
+        if (f->prev_text_valid) {
+            LeptrisTextNode* pt = (LeptrisTextNode*)f->prev_last;
+            leptris_textnode_set_content_ptr_doc(pt, f->prev_text_ptr,
+                                                 (size_t)f->prev_text_len,
+                                                 p->doc);
+            pt->content_len = f->prev_text_len;
+        }
+    }
+    p->depth = base;
+    p->drop_mixed[base - 1] = f->drop_mixed_prev;
+    p->saw_namespace = f->saw_namespace_prev;
+}
+
+/* Push one entity-content frame.
+ * Returns 1 pushed, 0 reference dropped (recover: recursion, or not an
+ * internal entity), -1 parse failure (strict recursion, limit breach,
+ * OOM). */
+static int dp_push_entity_frame(DParser* p, char* ref_pos,
+                                char* ref_after, const char* name,
+                                size_t nlen) {
+    DTDEntityDecl* ent = ttdtd_lookup_entity_n(p->dtd, name, nlen);
+    if (!ent || ent->type != DTD_ENTITY_INTERNAL || !ent->value) return 0;
+    if (dp_frame_has_entity(p, ent)) {
+        if (!p->recover) {
+            snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
+                     "Detected an entity reference loop");
+            return -1;
+        }
+        leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
+                          &p->doc->parse_diag_cap,
+                          LEPTRIS_DIAG_MALFORMED_ENTITY_REF, NULL,
+                          "Detected an entity reference loop");
+        return 0;
+    }
+    size_t vlen = strlen(ent->value);
+    if (vlen > (size_t)-1 - 80) return -1;
+    if (p->dtd &&
+        !leptris_dtd_limits_charge_frame(p->dtd, p->eframe_count, vlen)) {
+        dp_note_entity_limit(p);
+        return -1;
+    }
+    if (!dp_frame_stack_grow(p)) return -1;
+    char* fb = (char*)leptris_pool_alloc(p->pool, vlen + 1 + 64);
+    if (!fb) return -1;
+    if (vlen) memcpy(fb, ent->value, vlen);
+    fb[vlen] = '\0';
+    memset(fb + vlen + 1, 0, 64);
+    int base = p->depth;
+    LeptrisElement parent = p->open_stack[base - 1];
+    LeptrisNode* prev_last = p->last_child_stack[base - 1];
+    DPEntityFrame* f = &p->eframes[p->eframe_count];
+    f->pos = ref_after;
+    f->end = p->end;
+    f->buf = p->buf;
+    f->ref_pos = ref_pos;
+    f->entity = ent;
+    f->base_depth = base;
+    f->parent_first_child_off = parent->first_child_off;
+    f->parent_aux = parent->base.aux;
+    f->prev_last = prev_last;
+    f->prev_last_next_off = prev_last
+        ? ((LeptrisTreeNodeHdr*)prev_last)->next_sibling_off : 0;
+    f->drop_mixed_prev = p->drop_mixed[base - 1];
+    f->saw_namespace_prev = p->saw_namespace;
+    f->prev_text_valid = 0;
+    f->prev_text_ptr = NULL;
+    f->prev_text_len = 0;
+    if (prev_last && prev_last->type == LEPTRIS_NODE_TYPE_TEXT) {
+        LeptrisTextNode* pt = (LeptrisTextNode*)prev_last;
+        f->prev_text_valid = 1;
+        f->prev_text_ptr = leptris_textnode_content(pt);
+        f->prev_text_len = pt->content_len;
+    }
+    p->eframe_count++;
+    p->pos = fb;
+    p->end = fb + vlen;
+    p->buf = fb;
+    return 1;
+}
+
+/* Pop the top entity-content frame on exhaustion. Returns 0 when the
+ * parent input resumes, -1 on a strict-mode imbalance (Entity 'x'
+ * failed to parse); recover mode rolls the partial expansion back and
+ * resumes. */
+static int dp_pop_entity_frame(DParser* p) {
+    DPEntityFrame* f = &p->eframes[p->eframe_count - 1];
+    if (p->depth != f->base_depth) {
+        if (!p->recover) {
+            snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
+                     "Entity '%s' failed to parse", f->entity->name);
+            return -1;
+        }
+        leptris_diag_emit(&p->doc->parse_diags, &p->doc->parse_diag_count,
+                          &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER,
+                          NULL, "Entity '%s' failed to parse",
+                          f->entity->name);
+        dp_entity_frame_rollback(p, f);
+    }
+    p->eframe_count--;
+    p->pos = f->pos;
+    p->end = f->end;
+    p->buf = f->buf;
+    return 0;
+}
+
 /* Internal: parse from a writable, NUL-terminated buffer.
  * owns_buffer: 1 = document frees buf on leptris_document_free,
  *              0 = caller owns buf (in-place mode). */
@@ -2892,6 +3351,15 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
 
     while (pos < end) {
         if (*pos != '<') {
+            /* #2544: a text run following a text child (entity-frame
+             * expansion splits runs and the classic lane coalesces)
+             * must go through the classic path's merge helper. */
+            if (DP_UNLIKELY(cur_last &&
+                            ((LeptrisNode*)cur_last)->type ==
+                                LEPTRIS_NODE_TYPE_TEXT)) {
+                rc = 1;
+                goto sync_exit;
+            }
             char* text_start = pos;
             char* lt;
             if (fast_text) {
@@ -3778,6 +4246,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.reject_doctype = reject_doctype;
     p.strict_fail_msg[0] = '\0';
     p.dtd = NULL;
+    p.eframes = NULL;
+    p.eframe_count = 0;
+    p.eframe_cap = 0;
+    p.dtd_frame_mode = 0;
     /* Only ever set to 1 in the loop; without the zero here the
      * field rides the stack (MSVC C4701) and doc->has_namespaces
      * gets garbage on namespace-less documents. */
@@ -3818,8 +4290,17 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         arena->size < 0x70000000u;
 #define P_LINE_OFFSETS_OK line_offsets_ok
     (void)ho_drop_ws_text; (void)ho_keep_entity_refs; (void)ho_recover;
+    /* #2544: entity-content frames. The inner loop parses the current
+     * input frame; when a frame's input is exhausted the outer loop
+     * pops it and resumes the parent input. Page-loop runs are off
+     * while a frame is active (its close paths do not know the frame
+     * boundary); breaks inside the inner loop reachable with a frame
+     * open only mean "frame exhausted", so the outer loop resumes the
+     * parent. */
+    int ho_page_loop_now = ho_page_loop;
+    for (;;) {
     while (p.pos < p.end) {
-        if (ho_page_loop && p.depth > 0) {
+        if (ho_page_loop_now && p.depth > 0) {
             int pl_rc = dp_page_loop(&p, arena, doc_no_amp, doc_no_cr,
                                      ho_pos_record, ho_max_depth);
             if (pl_rc < 0) goto fail;
@@ -3948,8 +4429,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     /* frozen is the carve's own store (dp_text_fill;
                      * the grow tail stamps the borrowed fallback) — the
                      * per-node test-and-store is gone (#2279 wave 3). */
-                    dp_wire_text(&p, p.open_stack[p.depth - 1],
-                                   wtn);
+                    dp_wire_text_merged(&p, p.open_stack[p.depth - 1],
+                                        wtn);
                     p.pos = q;
                     continue;
                 }
@@ -4175,6 +4656,42 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 }
                 continue;
             }
+            /* #2544: a reference to an internal entity whose
+             * replacement text carries markup (or malformed
+             * references) is parsed as content (XML 1.0 §4.4.2):
+             * emit the text before the reference, then push an input
+             * frame holding the replacement text for the main loop. */
+            if (DP_UNLIKELY(has_amp) && p.dtd && p.dtd_frame_mode) {
+                const char* fref =
+                    dp_scan_frame_entity_ref(&p, text_start, tlen);
+                if (fref) {
+                    const char* semi = (const char*)memchr(
+                        fref + 1, ';',
+                        (size_t)((text_start + tlen) - (fref + 1)));
+                    if (semi) {
+                        char* ref_pos = (char*)fref;
+                        char* ref_after = (char*)semi + 1;
+                        size_t plen = (size_t)(fref - text_start);
+                        size_t nlen = (size_t)(semi - (fref + 1));
+                        /* The '&' is dead: terminate the prefix run. */
+                        dp_nul(&p, ref_pos);
+                        if (plen > 0 &&
+                            dp_emit_entity_prefix(&p, text_start, plen,
+                                                  text_off, lt_drops) != 0)
+                            goto fail;
+                        int pr = dp_push_entity_frame(
+                            &p, ref_pos, ref_after, fref + 1, nlen);
+                        if (pr < 0) goto fail;
+                        if (pr == 0) {
+                            /* recover: recursive reference dropped */
+                            p.pos = ref_after;
+                            continue;
+                        }
+                        ho_page_loop_now = 0;
+                        continue;
+                    }
+                }
+            }
             /* Entity-bearing runs decode EAGERLY now (#1285 slice
              * 4): get_content is a plain field read, so the old
              * no-DTD lazy expansion (which mutated the node on
@@ -4253,7 +4770,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * carve in dp_text_fill, the pool mint in
              * dp_text_create_pool) — the per-node test is gone (#2279
              * wave 3). */
-            dp_wire_text(&p, p.open_stack[p.depth - 1], tn);
+            dp_wire_text_merged(&p, p.open_stack[p.depth - 1], tn);
             if (ho_drop_ws_text)
                 p.drop_mixed[p.depth - 1] = 1;
             continue;
@@ -4468,6 +4985,28 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     break;
                 }
                 goto fail;
+            }
+            /* #2544: an end tag inside an entity-content frame must
+             * close an element opened inside that frame (the
+             * replacement text must be well-balanced). A close that
+             * would reach the element the frame was pushed inside is
+             * a strict failure; recover drops the end tag. */
+            if (DP_UNLIKELY(p.eframe_count != 0) &&
+                p.depth <= p.eframes[p.eframe_count - 1].base_depth) {
+                DPEntityFrame* ef = &p.eframes[p.eframe_count - 1];
+                if (!p.recover) {
+                    snprintf(p.strict_fail_msg,
+                             sizeof(p.strict_fail_msg),
+                             "Entity '%s' failed to parse",
+                             ef->entity->name);
+                    goto fail;
+                }
+                leptris_diag_emit(
+                    &p.doc->parse_diags, &p.doc->parse_diag_count,
+                    &p.doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
+                    "End tag not allowed inside entity '%s'",
+                    ef->entity->name);
+                continue;
             }
             /* Verify the close tag matches the open element. XML 1.0
              * §3.1: the Name in the EndTag must match the Name in the
@@ -4743,6 +5282,25 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                              "(LEPTRIS_PARSE_REJECT_DOCTYPE)");
                     goto fail;
                 }
+                /* #2544: a DOCTYPE declaration may not appear inside an
+                 * entity's replacement text. */
+                if (DP_UNLIKELY(p.eframe_count != 0) &&
+                    p.end - p.pos >= 9 &&
+                    memcmp(p.pos + 2, "DOCTYPE", 7) == 0) {
+                    if (!p.recover) {
+                        snprintf(p.strict_fail_msg,
+                                 sizeof(p.strict_fail_msg),
+                                 "Entity '%s' failed to parse",
+                                 p.eframes[p.eframe_count - 1]
+                                     .entity->name);
+                        goto fail;
+                    }
+                    char* q = p.pos + 2;
+                    while (q < p.end && *q != '>') q++;
+                    if (q < p.end) q++;
+                    p.pos = q;
+                    continue;
+                }
                 /* DOCTYPE: extract name + internal subset. Cold path
                  * extracted to dp_parse_doctype (TODO 166 Phase A). */
                 {
@@ -4767,6 +5325,11 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                         p.dtd, (size_t)(p.end - p.buf),
                         p.allow_huge_expansion,
                         g_leptris_max_entity_expansion);
+                    /* #2544: mark a DTD with content-parsed internal
+                     * entities (markup in the replacement text). */
+                    p.dtd_frame_mode =
+                        !ho_keep_entity_refs &&
+                        dp_dtd_has_frame_entities(p.dtd);
                 }
             }
                 continue;
@@ -4876,6 +5439,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         else {
             goto fail;
         }
+    }
+    if (p.eframe_count == 0) break;
+    if (dp_pop_entity_frame(&p) < 0) goto fail;
+    if (p.eframe_count == 0) ho_page_loop_now = ho_page_loop;
     }
 
     if (p.depth != 0) {
@@ -5001,10 +5568,24 @@ fail:
      * scan failures and the entry-lane gates (#2293): the reason
      * through leptris_set_error, the 1-based line/column of the byte
      * through leptris_set_error_position (issue #510). */
-    leptris_set_parse_error_at(p.buf, (size_t)(p.end - p.buf),
-                               p.pos ? (size_t)(p.pos - p.buf) : 0u,
-                               p.strict_fail_msg[0] ? p.strict_fail_msg
-                                                    : "malformed input");
+    {
+        char* err_buf = p.buf;
+        size_t err_end = (size_t)(p.end - p.buf);
+        size_t err_pos = p.pos ? (size_t)(p.pos - p.buf) : 0u;
+        if (p.eframe_count > 0) {
+            /* #2544: inside an entity-content frame the scan buffer is
+             * the frame's own pool copy — report the position of the
+             * outermost reference in the document input instead. */
+            const DPEntityFrame* f0 = &p.eframes[0];
+            err_buf = f0->buf;
+            err_end = (size_t)(f0->end - f0->buf);
+            err_pos = (size_t)(f0->ref_pos - f0->buf);
+        }
+        leptris_set_parse_error_at(err_buf, err_end, err_pos,
+                                   p.strict_fail_msg[0]
+                                       ? p.strict_fail_msg
+                                       : "malformed input");
+    }
     {
         /* Cached env lookup — getenv is a linear environ scan, too
          * costly to repeat on every parse. Benign init race. */
