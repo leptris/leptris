@@ -2880,6 +2880,72 @@ TEST(RngMetanorma, ReferencedDesignationChoiceKeepsAttributesAndContentTogether)
     leptris_rng_free(rng);
 }
 
+TEST(RngInterleave, ReportsAttributeChoiceInsideInterleave) {
+    const char* schemas[] = {
+        SCHEMA("<start><element name='r'><ref name='x'/></element></start>"
+               "<define name='x'><element name='g'><empty/></element></define>"
+               "<define name='x' combine='interleave'><choice><attribute name='p'/>"
+               "<element name='a'><empty/></element></choice></define>"),
+        SCHEMA("<start><element name='r'><interleave><element name='g'><empty/>"
+               "</element><choice><attribute name='p'/><element name='a'>"
+               "<empty/></element></choice></interleave></element></start>"),
+        SCHEMA("<start><element name='r'><interleave><element name='g'><empty/>"
+               "</element><choice><attribute name='p'/><mixed><element name='a'>"
+               "<empty/></element></mixed></choice></interleave></element></start>"),
+        SCHEMA("<start><element name='r'><interleave><element name='g'><empty/>"
+               "</element><choice><attribute name='p'/><ref name='y'/></choice>"
+               "</interleave></element></start><define name='y'><optional>"
+               "<element name='b'><empty/></element></optional>"
+               "<element name='a'><empty/></element></define>"),
+    };
+    for (const char* schema : schemas) {
+        SCOPED_TRACE(schema);
+        LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+        ASSERT_NE(rng, nullptr);
+        std::string msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r><g/></r>", &msgs), 0);
+        EXPECT_NE(msgs.find("missing required element \"a\""), std::string::npos) << msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r p='1'><g/><a/></r>", &msgs), 0);
+        EXPECT_NE(msgs.find("element \"a\" not allowed here"), std::string::npos) << msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r p='1'><g/></r>", &msgs), 1) << msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r><a/><g/></r>", &msgs), 1) << msgs;
+        leptris_rng_free(rng);
+    }
+}
+
+TEST(RngInterleave, ReportsIncompleteIterationInSelectedChoice) {
+    const char schema[] = SCHEMA(
+        "<start><element name='r'><choice><zeroOrMore><interleave>"
+        "<element name='e'><empty/></element><element name='g'><empty/></element>"
+        "</interleave></zeroOrMore><group><attribute name='p'/>"
+        "<element name='f'><empty/></element></group></choice></element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<r><g/><g/></r>", &msgs), 0);
+    EXPECT_NE(msgs.find("element \"g\" not allowed"), std::string::npos) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<r><g/></r>", &msgs), 0);
+    EXPECT_NE(msgs.find("missing required element \"e\""), std::string::npos) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<r><g/><e/><e/><g/></r>", &msgs), 1) << msgs;
+    leptris_rng_free(rng);
+}
+
+TEST(RngInterleave, LongAlternatingRunsDoNotExhaustTheCallStack) {
+    const char schema[] = SCHEMA(
+        "<start><element name='r'><interleave><zeroOrMore>"
+        "<element name='p'><empty/></element></zeroOrMore><zeroOrMore>"
+        "<element name='q'><empty/></element></zeroOrMore></interleave>"
+        "</element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string xml = "<r>", msgs;
+    for (int i = 0; i < 40000; ++i) xml += "<p/><q/>";
+    xml += "</r>";
+    EXPECT_EQ(rng2093_check(rng, xml.c_str(), &msgs), 1) << msgs;
+    EXPECT_TRUE(msgs.empty());
+    leptris_rng_free(rng);
+}
+
 TEST(RngMetanorma, AllRequiredInterleaveChildrenReachTheMatcher) {
     std::string schema = "<element xmlns='" RNGNS "' name='ext'><interleave>";
     std::string children;

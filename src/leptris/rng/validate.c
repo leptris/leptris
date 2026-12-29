@@ -33,6 +33,7 @@ typedef struct {
      * per-element list. */
     int quiet;
     void* diag_pool;  /* diagnose allocations, freed on exit */
+    LeptrisElement diag_parent;  /* owns the attributes of nested choices */
 } RngVal;
 
 /* #1126: one kind-aware emitter through dom/diag. The KIND
@@ -426,7 +427,7 @@ static size_t match_seq(RngVal* v, RngPattern* p,
  * second element matches two positions later, after another branch
  * consumes there). Each branch carries a CURSOR into its own child
  * chain; the search advances one branch's head pattern at the shared
- * frontier, recurses, and backtracks on overall failure. Jing does
+ * frontier and backtracks on overall failure. Jing does
  * the same search over its interleave automaton. */
 /* Only consuming moves change a cursor. A repeat that has already
  * consumed may stop even when it is a oneOrMore. */
@@ -521,49 +522,90 @@ static void ilv_store(IlvState* st, size_t h, size_t i, size_t val) {
     st->memo_len++;
 }
 
-/* At a fixed frontier, skipping an absent optional in A and then in B
- * is equivalent to skipping them in the opposite order. Scan each
- * branch's zero-width prefix locally. Commit skips only in the branch
- * that consumes a child, so the others can still match at a later
- * frontier. If every branch can finish here, i is also a completion. */
-static size_t rng_interleave_try(RngVal* v, IlvState* st,
-                                 const RngChildren* kids, size_t i) {
-    size_t hash = ilv_hash(st, i);
-    const IlvMemo* seen = ilv_lookup(st, hash, i);
-    if (seen) return seen->val;
-    if (++st->steps > 200000) return (size_t)-1;
+/* Backtracking lives on the heap: the number of consuming moves can
+ * be as large as the number of children even with only two branches.
+ * Only one cursor changes per descent, so save just that cursor. */
+typedef struct {
+    size_t i, hash, next, best;
+    int complete;
+    IlvBranch saved;  /* old cursor of branch next - 1 */
+} IlvFrame;
 
-    size_t best = (size_t)-1;
-    int complete = 1;
-    for (size_t b = 0; b < st->cn; b++) {
-        IlvBranch* branch = &st->branches[b];
-        IlvBranch saved = *branch;
-        for (RngPattern* p = saved.cur; p; p = saved.unit ? NULL : p->next) {
-            size_t r = match_seq(v, p, kids, i);
+/* Skipping an absent optional in A and then in B is equivalent to
+ * skipping them in the opposite order. Scan zero-width prefixes locally
+ * and commit skips only in the branch that actually consumes a child. */
+static size_t ilv_advance(RngVal* v, IlvState* st, const RngChildren* kids,
+                          IlvFrame* frame) {
+    while (frame->next < st->cn) {
+        IlvBranch* branch = &st->branches[frame->next++];
+        for (RngPattern* p = branch->cur; p; p = branch->unit ? NULL : p->next) {
+            size_t r = match_seq(v, p, kids, frame->i);
             if (r == (size_t)-1) {
                 v->failed = 0;
                 v->err[0] = 0;
-                if (p == saved.cur && saved.repeated) continue;
-                complete = 0;
+                if (p == branch->cur && branch->repeated) continue;
+                frame->complete = 0;
                 break;
             }
-            if (r == i) continue;
+            if (r == frame->i) continue;
 
-            complete = 0;
+            frame->complete = 0;
+            frame->saved = *branch;
             branch->repeated = p->kind == RNG_ZERO_OR_MORE ||
                                p->kind == RNG_ONE_OR_MORE;
-            branch->cur = branch->repeated ? p : (saved.unit ? NULL : p->next);
-            size_t out = rng_interleave_try(v, st, kids, r);
-            *branch = saved;
-            if (out == kids->count) return out;  /* No caller can improve on this. */
-            if (out != (size_t)-1 && (best == (size_t)-1 || out > best))
-                best = out;
-            break;
+            branch->cur = branch->repeated ? p : (branch->unit ? NULL : p->next);
+            return r;
         }
     }
-    if (complete) best = i;
-    if (best != kids->count) ilv_store(st, hash, i, best);
-    return best;
+    return (size_t)-1;
+}
+
+static size_t rng_interleave_try(RngVal* v, IlvState* st,
+                                 const RngChildren* kids, size_t i) {
+    IlvFrame* stack = NULL;
+    size_t depth = 0, cap = 0;
+    IlvFrame frame = {0};
+    frame.i = i;
+    for (;;) {
+        if (!frame.next) {
+            frame.hash = ilv_hash(st, frame.i);
+            const IlvMemo* seen = ilv_lookup(st, frame.hash, frame.i);
+            frame.best = seen ? seen->val : (size_t)-1;
+            if (seen || ++st->steps > 200000) goto unwind;
+            frame.complete = 1;
+        }
+        size_t r = ilv_advance(v, st, kids, &frame);
+        if (r != (size_t)-1) {
+            if (depth == cap) {
+                /* Depth is bounded by the search step budget. */
+                cap = cap ? cap * 2 : 16;
+                IlvFrame* grown = (IlvFrame*)realloc(stack, cap * sizeof(*stack));
+                if (!grown) {
+                    free(stack);
+                    return (size_t)-1;
+                }
+                stack = grown;
+            }
+            stack[depth++] = frame;
+            frame.i = r;
+            frame.next = 0;
+            continue;
+        }
+        if (frame.complete) frame.best = frame.i;
+        if (frame.best != kids->count)
+            ilv_store(st, frame.hash, frame.i, frame.best);
+
+    unwind:
+        /* Consuming the entire input is optimal for every ancestor. */
+        if (!depth || frame.best == kids->count) break;
+        size_t out = frame.best;
+        frame = stack[--depth];
+        st->branches[frame.next - 1] = frame.saved;
+        if (out != (size_t)-1 && (frame.best == (size_t)-1 || out > frame.best))
+            frame.best = out;
+    }
+    free(stack);
+    return frame.best;
 }
 
 /* The attribute pass can accept a different branch. Only keep a
@@ -1120,6 +1162,7 @@ static RngPattern* dpat_copy(RngVal* v, const RngPattern* src) {
     RngPattern* p = dpat_new(v, src->kind, src->first_child);
     if (!p) return NULL;
     p->name = src->name;
+    p->any_name = src->any_name;
     p->ns = src->ns;
     p->datatype = src->datatype;
     p->datatype_lib = src->datatype_lib;
@@ -1138,41 +1181,45 @@ static void diag_pool_free(RngVal* v) {
     v->diag_pool = NULL;
 }
 
-/* Resolve REF chains to their body (depth-guarded). */
-static RngPattern* deref(RngPattern* p) {
+/* A ref used as one diagnostic item still includes every member of
+ * its define's implicit group, even inside a choice or interleave. */
+static RngPattern* deref(RngVal* v, RngPattern* p) {
     int guard = 0;
     while (p && p->kind == RNG_REF && guard++ < 200) {
         if (!p->define) return NULL;
         p = p->define->body;
+        if (p && p->next) return dpat_new(v, RNG_GROUP, p);
     }
     return p;
 }
 
+/* A choice nested inside a residual (e.g. an interleave) has the
+ * same attribute constraints as one at the top of the element. */
+static int diag_branch_ok(RngVal* v, RngPattern* choice, RngPattern* alt) {
+    return branch_attrs_ok(v, choice, alt, v->diag_parent, ATTR_REQUIRED);
+}
+
 /* Nullable: can the item match zero occurrences? */
 static int nullable_item(RngVal* v, RngPattern* p) {
-    p = deref(p);
+    p = deref(v, p);
     if (!p) return 0;
     switch (p->kind) {
         case RNG_EMPTY: case RNG_TEXT: case RNG_OPTIONAL:
-        case RNG_ZERO_OR_MORE: case RNG_MIXED: case RNG_LIST:
+        case RNG_ZERO_OR_MORE: case RNG_LIST:
         case RNG_ATTRIBUTE:
             /* Attributes are matched at the element level; they
              * never make element CONTENT incomplete and never
              * block the content walk (Jing checks them at the
              * start-tag close, not in endTagDeriv). */
             return 1;
-        case RNG_ONE_OR_MORE:
-            return nullable_item(v, p->first_child);
         case RNG_CHOICE: {
             for (RngPattern* c = p->first_child; c; c = c->next)
-                if (nullable_item(v, c)) return 1;
+                if (diag_branch_ok(v, p, c) && nullable_item(v, c)) return 1;
             return 0;
         }
-        case RNG_GROUP: {
-            for (RngPattern* c = p->first_child; c; c = c->next)
-                if (!nullable_item(v, c)) return 0;
-            return 1;
-        }
+        case RNG_MIXED:
+        case RNG_ONE_OR_MORE:
+        case RNG_GROUP:
         case RNG_INTERLEAVE: {
             for (RngPattern* c = p->first_child; c; c = c->next)
                 if (!nullable_item(v, c)) return 0;
@@ -1192,7 +1239,7 @@ static int nullable_state(RngVal* v, DiagCell* s) {
 /* FIRST element names of an item (dedup not done here). */
 static void first_names_item(RngVal* v, RngPattern* p,
                              const char* out[32], int* n) {
-    p = deref(p);
+    p = deref(v, p);
     if (!p || *n >= 31) return;
     switch (p->kind) {
         case RNG_ELEMENT:
@@ -1201,8 +1248,10 @@ static void first_names_item(RngVal* v, RngPattern* p,
         case RNG_CHOICE: case RNG_GROUP: case RNG_INTERLEAVE:
         case RNG_OPTIONAL: case RNG_ZERO_OR_MORE: case RNG_ONE_OR_MORE:
         case RNG_MIXED:
-            for (RngPattern* c = p->first_child; c; c = c->next)
+            for (RngPattern* c = p->first_child; c; c = c->next) {
+                if (p->kind == RNG_CHOICE && !diag_branch_ok(v, p, c)) continue;
                 first_names_item(v, c, out, n);
+            }
             return;
         default:
             return;
@@ -1298,7 +1347,7 @@ static DiagCell* d_state(RngVal* v, DiagCell* s, const char* x, int* ok) {
     *ok = 0;
     for (DiagCell* c = s; c; c = c->next) {
         RngPattern* item = c->item;
-        RngPattern* d = deref(item);
+        RngPattern* d = deref(v, item);
         if (!d) return NULL;
         RngPattern* repl = NULL;
         int consumed = 0;
@@ -1314,43 +1363,49 @@ static DiagCell* d_state(RngVal* v, DiagCell* s, const char* x, int* ok) {
                 continue;
             case RNG_CHOICE:
                 for (RngPattern* a = d->first_child; a; a = a->next) {
+                    if (!diag_branch_ok(v, d, a)) continue;
                     int sub = 0;
                     DiagCell tmp; tmp.item = a; tmp.next = NULL;
-                    d_state(v, &tmp, x, &sub);
-                    if (sub) { consumed = 1; break; }
+                    DiagCell* rest = d_state(v, &tmp, x, &sub);
+                    if (!sub) continue;
+                    consumed = 1;
+                    repl = rest ? rest->item : NULL;
+                    break;
                 }
                 break;
+            case RNG_ZERO_OR_MORE:
+            case RNG_ONE_OR_MORE:
+            case RNG_MIXED:
             case RNG_OPTIONAL:
             case RNG_GROUP: {
-                /* Once an optional sequence starts, its remaining
-                 * members are required just like a group's (#2345). */
+                /* Finish this occurrence's whole sequence before
+                 * allowing another iteration or skipping an optional. */
                 DiagCell* inner = NULL;
-                for (RngPattern* ch = d->first_child; ch; ch = ch->next)
-                    inner = dcell_new(v, ch, inner);
-                /* build in order */
-                DiagCell* rev = NULL;
-                for (DiagCell* ic = inner; ic; ) {
-                    DiagCell* nx = ic->next;
-                    ic->next = rev; rev = ic; ic = nx;
+                DiagCell** next = &inner;
+                for (RngPattern* ch = d->first_child; ch; ch = ch->next) {
+                    *next = dcell_new(v, ch, NULL);
+                    if (!*next) return NULL;
+                    next = &(*next)->next;
                 }
                 int sub = 0;
-                DiagCell* r = d_state(v, rev, x, &sub);
+                DiagCell* r = d_state(v, inner, x, &sub);
                 if (sub) {
                     consumed = 1;
+                    if (!r && d->kind == RNG_ZERO_OR_MORE)
+                        repl = item;
+                    else if (d->kind == RNG_ZERO_OR_MORE || d->kind == RNG_ONE_OR_MORE)
+                        repl = dpat_new(v, RNG_ZERO_OR_MORE, d->first_child);
                     if (r) {
-                        /* rebuild a GROUP holding the remainder */
                         RngPattern* kids = NULL;
+                        RngPattern** tail = &kids;
                         for (DiagCell* ic = r; ic; ic = ic->next) {
                             RngPattern* cp = dpat_copy(v, ic->item);
                             if (!cp) { consumed = 0; break; }
-                            cp->next = kids; kids = cp;
+                            *tail = cp;
+                            tail = &cp->next;
                         }
-                        RngPattern* ord = NULL;
-                        for (RngPattern* k = kids; k; ) {
-                            RngPattern* nx = k->next;
-                            k->next = ord; ord = k; k = nx;
-                        }
-                        repl = kids ? dpat_new(v, RNG_GROUP, ord) : NULL;
+                        *tail = repl;
+                        repl = kids && kids->next ? dpat_new(v, RNG_GROUP, kids) : kids;
                     }
                 }
                 break;
@@ -1386,41 +1441,6 @@ static DiagCell* d_state(RngVal* v, DiagCell* s, const char* x, int* ok) {
                     repl = ord ? dpat_new(v, RNG_INTERLEAVE, ord) : NULL;
                     break;
                 }
-                break;
-            }
-            case RNG_ZERO_OR_MORE: {
-                DiagCell tmp; tmp.item = d->first_child; tmp.next = NULL;
-                int sub = 0;
-                d_state(v, &tmp, x, &sub);
-                if (sub) {
-                    consumed = 1;
-                    repl = item;  /* stays active */
-                }
-                break;
-            }
-            case RNG_ONE_OR_MORE: {
-                DiagCell tmp; tmp.item = d->first_child; tmp.next = NULL;
-                int sub = 0;
-                d_state(v, &tmp, x, &sub);
-                if (sub) {
-                    consumed = 1;
-                    repl = dpat_new(v, RNG_ZERO_OR_MORE, d->first_child);
-                }
-                break;
-            }
-            case RNG_MIXED: {
-                /* Elements come from the inner wrapper; mixed stays. */
-                DiagCell* inner = NULL;
-                for (RngPattern* ch = d->first_child; ch; ch = ch->next)
-                    inner = dcell_new(v, ch, inner);
-                DiagCell* rev = NULL;
-                for (DiagCell* ic = inner; ic; ) {
-                    DiagCell* nx = ic->next;
-                    ic->next = rev; rev = ic; ic = nx;
-                }
-                int sub = 0;
-                d_state(v, rev, x, &sub);
-                if (sub) { consumed = 1; repl = item; }
                 break;
             }
             default:
@@ -1711,6 +1731,7 @@ static int req_names(RngVal* v, RngPattern* p, const char* out[8],
             const char* acc[8];
             int have = 0;
             for (RngPattern* c = p->first_child; c; c = c->next) {
+                if (!diag_branch_ok(v, p, c)) continue;
                 const char* tmp[8];
                 int m = req_names(v, c, tmp, depth + 1);
                 if (m == 0) return 0;
@@ -1722,19 +1743,24 @@ static int req_names(RngVal* v, RngPattern* p, const char* out[8],
                 int w = 0;
                 for (int i = 0; i < have; i++)
                     for (int j = 0; j < m; j++)
-                        if (strcmp(acc[i], tmp[j]) == 0)
+                        if (strcmp(acc[i], tmp[j]) == 0) {
                             acc[w++] = acc[i];
+                            break;
+                        }
                 have = w;
                 if (!have) return 0;
             }
-            memcpy(out, acc, sizeof(acc));
+            memcpy(out, acc, have * sizeof(*out));
             return have;
         }
         case RNG_INTERLEAVE: case RNG_ONE_OR_MORE: case RNG_MIXED: {
             int n = 0;
             for (RngPattern* c = p->first_child; c && n < 8;
-                 c = c->next)
-                n += req_names(v, c, out + n, depth + 1);
+                 c = c->next) {
+                const char* tmp[8];
+                int m = req_names(v, c, tmp, depth + 1);
+                for (int i = 0; i < m && n < 8; i++) out[n++] = tmp[i];
+            }
             return n;
         }
         case RNG_GROUP:
@@ -1900,14 +1926,14 @@ static void diagnose_text(RngVal* v, RngPattern* p, LeptrisElement e,
  * content order. Bare groups flatten the same way (#878). Depth
  * caps recursive define splices. */
 static DiagCell* cell_push(RngVal* v, RngPattern* item, DiagCell* state,
-                           LeptrisElement e, int depth) {
+                           int depth) {
     if (!item || depth > 8) return state;
     if (item->kind == RNG_ATTRIBUTE) return state;
     if (item->kind == RNG_REF) {
         RngDefine* d = item->define;
         if (d && d->body)
             for (RngPattern* m = d->body; m; m = m->next)
-                state = cell_push(v, m, state, e, depth + 1);
+                state = cell_push(v, m, state, depth + 1);
         return state;
     }
     /* When the attributes select a single branch, diagnose its entire
@@ -1916,16 +1942,15 @@ static DiagCell* cell_push(RngVal* v, RngPattern* item, DiagCell* state,
     if (item->kind == RNG_CHOICE) {
         RngPattern* selected = NULL;
         for (RngPattern* a = item->first_child; a; a = a->next) {
-            if (!branch_attrs_ok(v, item, a, e, ATTR_REQUIRED)) continue;
+            if (!diag_branch_ok(v, item, a)) continue;
             if (selected) return dcell_new(v, item, state);
             selected = a;
         }
-        if (selected) return cell_push(v, selected, state, e, depth + 1);
+        if (selected) return cell_push(v, selected, state, depth + 1);
     }
-    RngPattern* g = deref(item);
-    if (g && g->kind == RNG_GROUP)
-        for (RngPattern* c = g->first_child; c; c = c->next)
-            state = cell_push(v, c, state, e, depth + 1);
+    if (item->kind == RNG_GROUP)
+        for (RngPattern* c = item->first_child; c; c = c->next)
+            state = cell_push(v, c, state, depth + 1);
     else
         state = dcell_new(v, item, state);
     return state;
@@ -1951,12 +1976,14 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
     }
 
     /* Element-content walk. */
+    LeptrisElement parent = v->diag_parent;
+    v->diag_parent = e;
     DiagCell* state = NULL;
     /* Cells see individual members: define bodies behind refs (the
      * sibling list) and bare GROUP children flatten; attributes
      * stay with diagnose_attrs (#878). */
     for (RngPattern* c = p->first_child; c; c = c->next)
-        state = cell_push(v, c, state, e, 0);
+        state = cell_push(v, c, state, 0);
     {
         DiagCell* rev = NULL;
         for (DiagCell* c = state; c; ) {
@@ -1967,7 +1994,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
     }
     int has_mixed = 0;
     for (RngPattern* c = p->first_child; c; c = c->next) {
-        RngPattern* target = deref(c);
+        RngPattern* target = deref(v, c);
         if (target && target->kind == RNG_MIXED) {
             has_mixed = 1;
             break;
@@ -2076,6 +2103,7 @@ static void diagnose_element(RngVal* v, RngPattern* p, LeptrisElement e) {
                  p->name, expected);
         }
     }
+    v->diag_parent = parent;
 }
 
 /* Entry: the verdict pass failed — walk and report. */
@@ -2089,7 +2117,7 @@ static void rng_diagnose(RngVal* v, struct leptris_relaxng* rng,
     }
     RngPattern* start = rng->grammar->start;
     while (start) {
-        RngPattern* d = deref(start);
+        RngPattern* d = deref(v, start);
         if (!d) break;
         if (d->kind == RNG_GROUP && d->first_child && !d->first_child->next) {
             start = d->first_child;
@@ -2105,10 +2133,10 @@ static void rng_diagnose(RngVal* v, struct leptris_relaxng* rng,
         const char* names[32];
         int n = 0;
         for (RngPattern* a = start->first_child; a; a = a->next) {
-            RngPattern* alt = deref(a);
+            RngPattern* alt = deref(v, a);
             if (alt->kind == RNG_GROUP && alt->first_child &&
                 !alt->first_child->next)
-                alt = deref(alt->first_child);
+                alt = deref(v, alt->first_child);
             if (alt->kind != RNG_ELEMENT || !alt->name) continue;
             if (names_match(alt, root)) {
                 /* The root matched this alternative; its CONTENT is
