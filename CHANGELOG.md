@@ -1,7 +1,41 @@
 ## [Unreleased]
 
+## [1.10.23] - 2026-12-29
+
+The unabsorb borrow-probe follow-up (walk the whole absorb chain), the
+RelaxNG empty-element/attribute-choice fixes, the exclusive C14N
+InclusiveNamespaces PrefixList implementation, the Apple x86_64
+CPU-detection fix, and the wasm32/ILP32 mutation name-block overrun fix.
+
 ### Fixed
 
+- **DOM: `mut_str_slot` stride rounds to the word size — wasm32/ILP32
+  name-block overrun (leptris-ts#154).** `mut_str_slot` rounded the
+  mutation name-block slot stride to `sizeof(void*)`: on ILP32 targets
+  (wasm32, i686, armv7) a 4-byte round-up left only 12 bytes for
+  `len <= 3`, and `mut_str_carve_word8`'s 8-byte store at `slot + 8`
+  ran 4 bytes past the slot — past the end of the 4 KB name block
+  whenever that slot was its last carve, corrupting the malloc chunk
+  header (the wasm `memory access out of bounds` trap). The stride now
+  rounds to `sizeof(uint64_t)` via `leptris_mut_str_slot_need`, pinned
+  on the ILP32 CI lane.
+- **Document: unabsorb's borrow probe walks the whole absorb chain
+  (leptris/leptris-ruby#807 follow-up).** `leptris_document_unabsorb`
+  probed only the immediate absorber's tree. A node moved by reference
+  into an absorber that is itself absorbed lives in the upper absorber's
+  tree; the probe saw an empty tree, reported "not borrowed", detached
+  the source, and the source's free released memory under the live upper
+  tree — a GC-time SIGSEGV in `node_visit_rec`. The probe now walks every
+  tree in the absorb chain, stopping at an ancestor marked
+  `absorbed_deferred`.
+- **RelaxNG: valid empty elements and attribute-only references
+  (leptris/leptris#2345).** The validator rejected a valid `<empty/>`
+  when an attribute-only reference preceded it, and mismodeled optional
+  attribute groups and choices. Attribute-only references now resolve
+  before `empty`, optional attribute groups are enforced, one complete
+  branch is selected in optional attribute choices, empty attribute
+  alternatives resolve, and empty content and required wildcard
+  repetitions validate through groups.
 - **Exclusive C14N: InclusiveNamespaces PrefixList semantics and a C14N
   node-set entry (#2499).** `leptris_c14n_canonicalize_ex` /
   `_subtree_ex` now apply the W3C REC xml-exc-c14n PrefixList: bare
@@ -13,6 +47,12 @@
   over elements, attributes, text/CDATA, comments, PIs and namespace
   nodes for document-subset canonicalization (orphan/apex semantics),
   the native entry for the W3C Exc-C14N suite's selection idiom.
+- **CPU: Apple x86_64 uses `sysctlbyname("hw.optional.*")` instead of
+  `__builtin_cpu_supports` (#2519).** Apple clang compiles
+  `__builtin_cpu_supports` to libgcc CPU-model symbols that do not exist
+  on Darwin, so an `x86_64-apple-darwin` link failed. AVX2/SSE4.2 now
+  come from `sysctlbyname("hw.optional.avx2_0")` /
+  `"hw.optional.sse4_2"`, keeping the AVX2 execute canary.
 
 ## [1.10.22] - 2026-12-29
 
