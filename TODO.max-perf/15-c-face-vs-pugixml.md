@@ -572,3 +572,88 @@ ahead of pugixml 84864), attr 5 MB 35984 -> 31120 (-13.5%); text/pretty
 unchanged (no attributes). bench_matrix rows: attr-heavy-5k 4336 -> 4016
 KiB, catalog-5000 2432 -> 2112 KiB. Interleaved A/B: attr-heavy parse
 -9.8%, catalog -13.7%, pretty -8.4%, 0 regressions beyond the 10% gate.
+
+## Track D addendum 14 — #2533: attr-heavy fast-loop levers on #2536 (2026-12-30)
+
+`dom_parse_attr-heavy-5k` was the one matrix parse row at parity/loss
+(issue #2533). On current main (266d434b, v1.10.26, which carries
+#2536's tagged raw-journal / no-ns_cache cut) the #2533 fast-loop levers
+flip it to a clear win vs pugixml.
+
+### Measurement
+
+Same-process dlopen A/B: one process alternating base = origin/main
+266d434b, candidate = this branch, and pugixml (parse_ws_pcdata) on the
+exact bench_matrix attr-heavy-5k fixture (5000 elements x 10 attrs),
+20 iterations per trial, 10 interleaved reps per session, two sessions.
+Apple M1 Max, Release+LTO (thin), shared machine (load avg ~150), so
+only same-runner ratios are meaningful.
+
+| session | side | med-of-med CPU µs | med-of-min CPU µs | after/before | pugi/after |
+|---|---|---:|---:|---:|---:|
+| 1 | base (main) | 397.0 | 393.0 | — | 1.063 / 1.041 |
+| 1 | candidate | 363.0 | 360.0 | 1.094 / 1.092 | 1.163 / 1.136 |
+| 2 | base (main) | 397.0 | 392.0 | — | 1.065 / 1.054 |
+| 2 | candidate | 366.0 | 359.0 | 1.085 / 1.092 | 1.156 / 1.150 |
+
+(ratios are med-of-med / med-of-min; pugixml med-of-med 422-423 µs,
+med-of-min 409-413 µs.) Twins shape (100 elements x 50 attrs): base
+37 µs, candidate 32 µs, pugixml 36 µs — after/before 1.156, pugi/after
+1.125 med-of-med (1.094 min), flipped from 0.97x. bench_matrix row
+`dom_parse_attr-heavy-5k` (separate-process): leptris 360 µs, pugixml
+420 µs (1.17x), libxml2 8490 µs. Differential parse corpus (serialized
+DOM + status over 269 cases incl. RECOVER / SKIP_DUP_DETECTION flags
+and both parse lanes): 0 diffs vs base.
+
+Memory: the journal layout is untouched — #2536's bit0-tagged
+ns_cache_off journal-only state and 24-byte linked raw entries stay.
+Isolated probe `dom_parse_attr-heavy-5k`: delta 4064 KiB (peak 14032,
+baseline 9968) vs 4016 KiB recorded by #2536 (4336 KiB before that
+cut) — the RSS cut is intact.
+
+### Levers shipped
+
+1. **Name scan 8 → 5 instructions/byte** via the shared chartype
+   table's CT_SAFE bit (was CT_UTF8): letters, digits, '-', '.', '_'
+   and every byte >= 0x80 carry CT_SAFE (0x08); ':' is CT_NAME_START
+   alone. The fast loop's name scan tests CT_SAFE, so ':' ends the name
+   exactly like '=' and aborts to the general loop; the per-byte colon
+   compare/branch is gone and the hash stays in one register. Every
+   IS_NAME_CHAR / IS_NAME_START / DP_CT_NAME_CHAR truth table is
+   unchanged.
+2. **Single resource-budget countdown** in the fast attr loop: one
+   `cbz budget` + decrement replaces the three per-attribute bounds
+   checks (attr slot, raw-journal slot, dup-table slot) and drops
+   f_end / f_raw_end / f_limit from the hot register set (they had been
+   spilling). The slow path refills attr/raw chunks and grows the dup
+   table (`dp_dup_ensure_capacity` split out of `dp_dup_seen_or_add`),
+   falling back to the general loop on OOM. The budget is conservative
+   on duplicate skips (they consume only the attr slot), so every fast
+   write is provably in bounds.
+3. **Value stop tables** laid out `[2][256]` and selected with
+   `quote & 1` (row 0 '"' = 34 even, row 1 '\'' = 39 odd) — one add
+   instead of two adrp+add + csel per attribute.
+4. `dp_wire_attr_next` unsigned `d < 2^18` bound (exact cp16 range, one
+   cmp immediate on AArch64), and a branchy one-space head unroll;
+   `dp_raw_refill` leaves the fresh chunk slot at the cursor for its
+   callers.
+
+### Dropped on the #2536 rebase
+
+The original contiguous raw-attribute journal variant (`leptris_raw_attr`
+16 bytes without `next`, `[raw_attrs, raw_attrs_end)` bounds carried on
+`ns_cache`) is dropped: #2536 stores a plain attribute element's journal
+head in `ns_cache_off` with bit 0 tagged and allocates no ns_cache for
+such elements, so the tagged single-field state can carry a head but
+not a range. Keeping the linked chain preserves the #2536 peak-RSS cut
+and the #1431 single-field stale-element accessor shape; the measured
+acceptance (1.15-1.16x vs pugixml) is met without it.
+
+### Measured negative (do not repeat)
+
+- 2-byte unrolled value scan: 1.000x (the scalar table loop is not
+  branch-bound on 2-byte values).
+- Dedicated 256-byte fast-name predicate table: 0.93x — the extra base
+  register tipped the fast loop over the register cliff (raw cursor /
+  count / limits spilled per attribute). The CT_SAFE bit reuses the
+  already-hot chartype base instead.

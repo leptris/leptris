@@ -18,12 +18,16 @@
 #define CT_NAME_START  0x01  /* Letter, '_', ':' — valid XML name start */
 #define CT_NAME        0x02  /* CT_NAME_START + '-', '.', '0'-'9' */
 #define CT_WS          0x04  /* Space, tab, CR, LF */
-#define CT_UTF8        0x08  /* Bytes >= 0x80: UTF-8 multibyte sequences.
-                              * Included in name-char/name-start tests so
-                              * Unicode names (<café>) aren't truncated.
-                              * Matches flat_parser's lenient UTF-8
-                              * fallback (c >= 0xC0 for start, c >= 0x80
-                              * for continuation). */
+#define CT_SAFE        0x08  /* Name-char byte that is NOT ':' — letters,
+                              * digits, '-', '.', '_', and every byte
+                              * >= 0x80 (lenient UTF-8 name bytes,
+                              * <café>). IS_NAME_CHAR folds it in so
+                              * Unicode names aren't truncated; ':' in
+                              * the table is CT_NAME_START alone (no
+                              * CT_SAFE), so a name-char test built
+                              * from CT_SAFE rejects ':' — the fast
+                              * attr loop's colon-abort predicate
+                              * (#2533; was the old CT_UTF8 bit). */
 /* Attr-loop delimiter bits (#1436 fused scanner). The open-tag/
  * attribute loop dispatches on ONE table load: the whitespace skip
  * itself yields the stop byte's class — tag close, self-close, '=',
@@ -36,7 +40,7 @@
 #define CT_ATTR_QUOTE  0x80  /* '"', '\'' — value delimiters */
 
 /* The shared table. Defined once in chartype.c — fully static and
- * const, including the CT_UTF8 entries for bytes >= 0x80 (no
+ * const, including the CT_SAFE entries for bytes >= 0x80 (no
  * load-time initializer; issue #626). */
 extern const uint8_t leptris_chartype_table[256];
 
@@ -45,10 +49,11 @@ extern const uint8_t leptris_chartype_table[256];
     (!!(leptris_chartype_table[(unsigned char)(c)] & (flags)))
 
 /* Convenience wrappers mirroring the old per-TU helpers.
- * CT_UTF8 is folded into name-char/name-start so that UTF-8
- * multibyte names scan without truncation. */
-#define IS_NAME_CHAR(c)  IS_CHARTYPE(c, CT_NAME | CT_NAME_START | CT_UTF8)
-#define IS_NAME_START(c) IS_CHARTYPE(c, CT_NAME_START | CT_UTF8)
+ * CT_SAFE (name chars incl. UTF-8 bytes, excl. ':') is folded into
+ * name-char; ':' carries CT_NAME_START alone and is included via that
+ * bit in both wrappers. */
+#define IS_NAME_CHAR(c)  IS_CHARTYPE(c, CT_NAME | CT_NAME_START | CT_SAFE)
+#define IS_NAME_START(c) IS_CHARTYPE(c, CT_NAME_START)
 #define IS_WS(c)         IS_CHARTYPE(c, CT_WS)
 
 #endif /* LEPTRIS_COMMON_CHARTYPE_H */
