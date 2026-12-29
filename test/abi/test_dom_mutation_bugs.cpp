@@ -1133,3 +1133,79 @@ TEST(UnabsorbRelease, UnabsorbWalkOverMutationBorrowStaysSound) {
     leptris_free_string(xml);
     leptris_document_free(dst);
 }
+
+// ---------------------------------------------------------------------------
+// leptris-ruby#807 (follow-up): the borrow probe walked only the IMMEDIATE
+// absorber's tree. When the absorber is itself absorbed and its tree is
+// moved up into ITS absorber (leptris_document_adopt_move detaches the
+// direct absorber's root — that tree is then empty), a source's node
+// borrowed from below lives in the UPPER absorber's tree. Walking only the
+// empty immediate absorber reported "not borrowed", released the source's
+// memory, and the next walk over the upper absorber's tree dereferenced the
+// freed node (node_visit_rec SIGSEGV). The probe must walk every tree up
+// the absorb chain.
+// ---------------------------------------------------------------------------
+
+TEST(UnabsorbRelease, ChainedAbsorberBorrowRefuses) {
+    LeptrisDocument top = Parse("<top/>");
+    ASSERT_NE(top, nullptr);
+    LeptrisDocument mid = Parse("<mid><m/></mid>");
+    ASSERT_NE(mid, nullptr);
+    LeptrisDocument src = Parse("<scratch><ci/></scratch>");
+    ASSERT_NE(src, nullptr);
+    ASSERT_EQ(leptris_document_absorb(mid, src), LEPTRIS_OK);
+
+    // Absorbed splice moves the src node BY REFERENCE into mid's tree.
+    LeptrisElement ci = FirstChildElem(leptris_document_root(src));
+    void* before = (void*)ci;
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(mid), ci),
+              LEPTRIS_OK);
+    EXPECT_EQ((void*)ci, before);
+
+    // A second absorbed source with nothing borrowed from it.
+    LeptrisDocument src2 = Parse("<s2/>");
+    ASSERT_NE(src2, nullptr);
+    ASSERT_EQ(leptris_document_absorb(mid, src2), LEPTRIS_OK);
+
+    // top absorbs mid, and mid's whole tree — the borrowed ci node —
+    // moves into top's tree; mid's root detaches (mid's tree is empty).
+    LeptrisElement mid_root = leptris_document_root(mid);
+    ASSERT_NE(mid_root, nullptr);
+    ASSERT_EQ(leptris_document_absorb(top, mid), LEPTRIS_OK);
+    LeptrisElement moved = nullptr;
+    ASSERT_EQ(leptris_document_adopt_move(top, mid, mid_root, &moved),
+              LEPTRIS_OK);
+    EXPECT_EQ((void*)moved, (void*)mid_root);
+    ASSERT_EQ(leptris_element_append_child(
+                  leptris_document_root(top), moved),
+              LEPTRIS_OK);
+    EXPECT_EQ(leptris_document_root(mid), nullptr);
+
+    // The borrow lives in TOP's tree now: the probe must see it and
+    // refuse (before the chain walk it saw only mid's empty tree and
+    // released).
+    EXPECT_EQ(leptris_document_unabsorb(src),
+              LEPTRIS_ERROR_INVALID_ARG);
+
+    // State unchanged: src's free is handle-only and top's tree keeps
+    // the moved node intact.
+    leptris_document_free(src);
+    char* xml = leptris_document_serialize(top, NULL);
+    ASSERT_NE(xml, nullptr);
+    EXPECT_STREQ(xml, "<top><mid><m/><ci/></mid></top>");
+    leptris_free_string(xml);
+
+    // The sibling source's probe walks the chain (mid empty, top holds
+    // the borrow) — nothing of src2 is in either tree: releases.
+    EXPECT_EQ(leptris_document_unabsorb(src2), LEPTRIS_OK);
+    leptris_document_free(src2);
+
+    // The middle absorber is also borrowed (its own tree moved up):
+    // the probe must refuse via top's tree.
+    EXPECT_EQ(leptris_document_unabsorb(mid),
+              LEPTRIS_ERROR_INVALID_ARG);
+
+    leptris_document_free(top);
+    leptris_document_free(mid);
+}
