@@ -970,14 +970,50 @@ LEPTRIS_API LeptrisStatus leptris_document_absorb(LeptrisDocument dst,
 }
 
 /* --- leptris_document_unabsorb (leptris-ruby#784) -----------------
- * Bounded absorb retention: an absorbed source whose pool is not
+ * Bounded absorb retention: an absorbed source whose memory is not
  * borrowed by the absorber's tree (it only ever donated copies) is
  * detached from the absorber's ownership chain so its own free is
  * the real release. The borrowed case keeps the #1548 guarantee. */
 struct leptris_unabsorb_probe {
-    const LeptrisMemoryPool* pool;
+    const struct leptris_document* src;
     int borrowed;
 };
+
+/* #807: document-owned NODE memory is not only the pool. Elements
+ * created by mutation (leptris_element_create) are carved from the
+ * document's mutation blocks (element_modify.c rounds 18/21/22) —
+ * malloc'd block chains on the document, released by its free.
+ * leptris_pool_contains cannot see them, so a moved-by-reference
+ * node carved there was reported "not borrowed" and the source's
+ * release turned the absorber's tree into dangling pointers (the
+ * next walk — a sibling source's unabsorb probe — SIGSEGV'd in
+ * node_visit_rec). Attributes and names ride the same blocks. */
+static int absorb_doc_owns_node_memory(const struct leptris_document* doc,
+                                       const void* ptr) {
+    if (!doc || !ptr) return 0;
+    if (doc->pool && leptris_pool_contains(doc->pool, ptr)) return 1;
+    for (const struct leptris_mut_elem_block* b = doc->mut_elem_blocks;
+         b; b = b->next) {
+        const char* lo = b->bytes;
+        const char* hi =
+            lo + (size_t)MUT_ELEM_BLOCK_COUNT * sizeof(struct leptris_element);
+        if ((const char*)ptr >= lo && (const char*)ptr < hi) return 1;
+    }
+    for (const struct leptris_mut_attr_block* b = doc->mut_attr_blocks;
+         b; b = b->next) {
+        const char* lo = b->bytes;
+        const char* hi =
+            lo + (size_t)MUT_ATTR_BLOCK_COUNT * sizeof(struct leptris_attribute);
+        if ((const char*)ptr >= lo && (const char*)ptr < hi) return 1;
+    }
+    for (const struct leptris_mut_name_block* b = doc->mut_name_blocks;
+         b; b = b->next) {
+        const char* lo = b->bytes;
+        const char* hi = lo + MUT_NAME_BLOCK_BYTES;
+        if ((const char*)ptr >= lo && (const char*)ptr < hi) return 1;
+    }
+    return 0;
+}
 
 static void unabsorb_probe_visit(void* user, LeptrisNodeRef node,
                                  int entering, int depth) {
@@ -986,7 +1022,7 @@ static void unabsorb_probe_visit(void* user, LeptrisNodeRef node,
     (void)entering;
     (void)depth;
     if (probe->borrowed || !node) return;
-    if (leptris_pool_contains(probe->pool, (const void*)node))
+    if (absorb_doc_owns_node_memory(probe->src, (const void*)node))
         probe->borrowed = 1;
 }
 
@@ -1018,13 +1054,14 @@ LEPTRIS_API LeptrisStatus leptris_document_unabsorb(LeptrisDocument src) {
     if (src->absorbed_deferred) return LEPTRIS_OK;
 
     struct leptris_unabsorb_probe probe;
-    probe.pool = src->pool;
+    probe.src = src;
     probe.borrowed = 0;
     LeptrisNodeRef doc_node = leptris_document_node(dst);
-    if (probe.pool && doc_node) {
+    if (src->pool && doc_node) {
         /* Any node reachable from the absorber's tree that lives in
-         * src's pool is a borrowed (moved-by-reference) node: the
-         * pool must stay with the absorber. */
+         * src's document memory (pool or mutation blocks) is a
+         * borrowed (moved-by-reference) node: that memory must stay
+         * with the absorber. */
         leptris_node_visit_entering(doc_node, unabsorb_probe_visit,
                                     &probe);
     }
