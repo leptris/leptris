@@ -49,6 +49,21 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <ctype.h>
+
+/* XPath 1.0 §4.4 number(string) for a C string: optional leading /
+ * trailing whitespace around a Number; anything else — the empty
+ * string included — is NaN (#2537 sum() parity with libxml2). */
+static double vm_number_from_cstr(const char* s) {
+    if (!s) return NAN;
+    const char* p = s;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == '\0') return NAN;
+    char* endptr;
+    double v = strtod(p, &endptr);
+    while (isspace((unsigned char)*endptr)) endptr++;
+    return (*endptr == '\0') ? v : NAN;
+}
 
 /* #2486: the operand stack lives inside the XPathVM struct for the
  * common shallow evaluation (a handful of operands). The old
@@ -791,6 +806,10 @@ static struct leptris_xpath_result* vm_apply_axis_child_name_pos(
     }
 
     xpath_nodeset_free_ctx(ctx,input);
+    /* #2537: multi-context input interleaves per-context matches
+     * (r's direct child::a[1] before x's descendant child::a[1]);
+     * XPath node-sets are in document order. */
+    if (out->count > 1) xpath_nodeset_sort_doc_order(ctx, out, 0);
     struct leptris_xpath_result* r = xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
     if (!r) { xpath_nodeset_free_ctx(ctx,out); return NULL; }
     r->value.nodeset_value = out;
@@ -1906,6 +1925,23 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
             case XPATH_BC_PATH_RELATIVE: {
                 struct leptris_xpath_result* r =
                     make_singleton_nodeset(ctx, ctx->context_node);
+                if (!r) { vm.error = 1; break; }
+                vm_push(&vm, r);
+                break;
+            }
+
+            case XPATH_BC_ABSOLUTE_DOCUMENT_NODE: {
+                /* Bare `/` (#2537): the root is the document node
+                 * (XPath 1.0 §2), resolved in the context node's
+                 * document — same anchor as the AST evaluator. */
+                struct leptris_document* ctx_doc =
+                    xpath_context_document(ctx);
+                LeptrisNodeRef dn = ctx_doc
+                    ? (LeptrisNodeRef)leptris_document_get_node(ctx_doc)
+                    : NULL;
+                if (!dn) { vm.error = 1; break; }
+                struct leptris_xpath_result* r =
+                    make_singleton_nodeset(ctx, dn);
                 if (!r) { vm.error = 1; break; }
                 vm_push(&vm, r);
                 break;
@@ -3187,20 +3223,29 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 struct leptris_xpath_result* arg = vm_pop(&vm);
                 if (!arg) { vm.error = 1; break; }
                 double sum = 0.0;
+                int have_nan = 0;
                 if (arg->type == XPATH_RESULT_NODESET && arg->value.nodeset_value) {
                     XPathNodeSet* ns = arg->value.nodeset_value;
                     for (size_t i = 0; i < ns->count; i++) {
                         char* txt = get_node_text(ns->nodes[i]);
-                        if (txt) {
-                            sum += atof(txt);
-                            free(txt);
-                        }
+                        double v = vm_number_from_cstr(txt);
+                        if (txt) free(txt);
+                        /* XPath 1.0 §4.4: any member whose string-value
+                         * is not a Number (the empty string too) makes
+                         * the whole sum NaN — atof()'s 0 was wrong
+                         * (#2537, libxml2 parity). */
+                        if (isnan(v)) { have_nan = 1; break; }
+                        sum += v;
                     }
+                } else if (arg->type != XPATH_RESULT_NODESET) {
+                    double v = xpath_to_number(arg);
+                    if (isnan(v)) have_nan = 1;
+                    else sum = v;
                 }
                 xpath_result_free_ctx(ctx,arg);
                 struct leptris_xpath_result* r = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
                 if (!r) { vm.error = 1; break; }
-                r->value.number_value = sum;
+                r->value.number_value = have_nan ? NAN : sum;
                 vm_push(&vm, r);
                 break;
             }

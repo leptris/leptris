@@ -1087,8 +1087,10 @@ static void compile_absolute_path(CompilerState* st, XPathASTNode* node) {
     /* The first child may be a STEP directly or wrapped in
      * RELATIVE_PATH. Handle both. */
     if (node->child_count == 0) {
-        /* `/` alone — select the document root. */
-        emit_op(st, XPATH_BC_ABSOLUTE_ROOT_MATCH_WILD);
+        /* `/` alone selects the ROOT (document) node (XPath 1.0 §2)
+         * — not the root element: result identity and child::* from
+         * it depend on the document node type (#2537). */
+        emit_op(st, XPATH_BC_ABSOLUTE_DOCUMENT_NODE);
         return;
     }
 

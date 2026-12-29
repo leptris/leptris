@@ -5,7 +5,7 @@
   <!-- #2183 absent focus: position() is undefined during simple-type
        assertion validation (assert-simple009). The test raises
        XPDY0002, the assertion does not hold, the instance is
-       invalid -- for every value. -->
+       invalid - for every value. -->
 
   <xs:element name="date">
     <xs:simpleType>

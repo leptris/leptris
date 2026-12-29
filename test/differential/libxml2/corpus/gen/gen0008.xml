@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE r [<!ELEMENT r ANY><!ENTITY nbsp "&#160;"><!ENTITY mdash "custom"><!ENTITY ce "&#8212;">]>
+<n2:node sku='x y' status="1" kind="a&lt;b" n2:attr="42" xmlns:n2="urn:leptris:test"><n2:node id='x y' lang="a&lt;b" type="1" n2:attr="11"><leaf id="1" n2:attr="93">a &amp; b</leaf></n2:node><a status='x y' n2:attr="56"/><n2:rec sku="line1
+line2" n2:attr="39" xmlns="urn:leptris:test"><!-- comment 17 --><leaf status="1" kind="  spaced  " id="✓" n2:attr="75"><![CDATA[traps & gone]]></leaf><leaf n2:attr="19">  spaced  </leaf><n2:leaf status='x y'>café</n2:leaf></n2:rec>t&amp;t</n2:node>

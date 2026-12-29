@@ -1,0 +1,3 @@
+<!DOCTYPE r [<!ELEMENT r ANY><!ENTITY nbsp "custom"><!ENTITY mdash "custom"><!ENTITY ce "&#8212;">]>
+<rec id="a&lt;b" xmlns:n1="http://example.com/ns1"><n1:entry xmlns="http://example.com/ns1"><r sku="a &amp; b" id="✓" n1:attr="67" xmlns="http://example.com/ns2"><?pi7 data?></r></n1:entry><b sku="✓" n1:attr="86">✓<n1:a status="a&lt;b" n1:attr="6" xmlns="urn:leptris:test"><n1:leaf sku="1" status="line1
+line2">✓</n1:leaf><n1:leaf lang="1" sku="hello" status='x y' n1:attr="37">café</n1:leaf>42</n1:a><!-- comment 62 --></b><node lang="a &amp; b" type='x y' sku='x y' n1:attr="7" xmlns=""><!-- comment 97 --><?pi0 data?>✓<!-- comment 48 --></node></rec>

@@ -4,7 +4,7 @@
 
   <!-- #2183 arithmetic error semantics (assert012): xs:integer
        division by zero inside a test expression is a dynamic error,
-       the assertion does not hold -- the instance is invalid, never
+       the assertion does not hold - the instance is invalid, never
        a crash. (The engine's XPath 1.0 lane keeps 1 div 0 = INF;
        the assertion lane follows the XQuery error rules.) -->
 

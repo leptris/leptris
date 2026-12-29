@@ -1,0 +1,7 @@
+<r id="1"><leaf sku="1" status="line1
+line2" type="line1
+line2" xmlns="urn:leptris:test"><leaf xmlns="http://example.com/ns2"><entry lang='x y' type="1" xmlns="http://example.com/ns2"><leaf status="line1
+line2" id="a&lt;b">line1
+line2</leaf><leaf kind="1" status="hello" sku="line1
+line2"><![CDATA[traps & gone]]></leaf></entry>  spaced  <!-- comment 52 --></leaf>line1
+line2t&apos;t</leaf><?pi2 data?><rec kind='x y' id='x y' xmlns="http://example.com/ns2"><!-- comment 21 --></rec><a type="✓">✓<!-- comment 0 --></a></r>

@@ -33,6 +33,7 @@ option(LEPTRIS_ENABLE_ICONV "Enable encoding conversion via iconv" ON)
 option(LEPTRIS_ENABLE_DUCET "Vendor DUCET table for UCA collation (requires utf8proc)" ON)
 option(LEPTRIS_ENABLE_ASAN "Enable AddressSanitizer (catches heap bugs at runtime)" OFF)
 option(LEPTRIS_ENABLE_FUZZING "Build libFuzzer harness" OFF)
+option(LEPTRIS_BUILD_LIBXML2_DIFF "Build the libxml2 differential oracle harness (requires libxml2)" OFF)
 option(LEPTRIS_BUILD_DOCS "Build Doxygen API docs" OFF)
 
 # LTO default: ON for Release/RelWithDebInfo, OFF for Debug/empty.

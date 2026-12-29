@@ -591,3 +591,10 @@ if(LEPTRIS_ENABLE_FUZZING)
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
     endforeach()
 endif()
+
+# libxml2-oracle differential harness (#2537) — built only when
+# LEPTRIS_BUILD_LIBXML2_DIFF=ON (the PR seed-corpus lane and the
+# nightly diff-fuzz workflow enable it).
+if(LEPTRIS_BUILD_LIBXML2_DIFF)
+    add_subdirectory(differential/libxml2)
+endif()

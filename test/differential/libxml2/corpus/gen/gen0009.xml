@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE r [<!ELEMENT r ANY><!ENTITY nbsp "&#160;"><!ENTITY mdash "custom"><!ENTITY ce "custom">]>
+<span type='x y' n1:attr="13" xmlns:n1="http://example.com/ns2"><span lang='x y' sku="1" n1:attr="14"/></span>

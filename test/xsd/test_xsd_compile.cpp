@@ -890,8 +890,8 @@ TEST(XsdDatatypes, PatternPropertyClassesAndSubtraction) {
         "<xs:simpleType name=\"ST_ContentType\">"
         "<xs:restriction base=\"xs:string\">"
         "<xs:pattern value="
-        "\"[\\p{IsBasicLatin}-[\\p{Cc}\\s()<>@,;:]]+/"
-        "[\\p{IsBasicLatin}-[\\p{Cc}\\s()<>@,;:]]+\"/>"
+        "\"[\\p{IsBasicLatin}-[\\p{Cc}\\s()&lt;&gt;@,;:]]+/"
+        "[\\p{IsBasicLatin}-[\\p{Cc}\\s()&lt;&gt;@,;:]]+\"/>"
         "</xs:restriction></xs:simpleType></xs:schema>";
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisXsdSchema s = leptris_xsd_compile(xsd, strlen(xsd), &st);

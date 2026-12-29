@@ -46,7 +46,9 @@ static int x10_has_3x_syntax(const char* e) {
             continue;
         }
         if (p[0] == '=' && p[1] == '>') return 1;
-        if (*p == '!' || *p == '?' || *p == '`') return 1;
+        /* `!=` is the XPath 1.0 not-equal operator — only a bare
+         * bang (the 3.x simple-map operator) is 3.x-only (#2537). */
+        if ((*p == '!' && p[1] != '=') || *p == '?' || *p == '`') return 1;
         if ((p == e || !isalnum((unsigned char)p[-1])) &&
             strncmp(p, "let ", 4) == 0) return 1;
         if ((p == e || !isalnum((unsigned char)p[-1])) &&

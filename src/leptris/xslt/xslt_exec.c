@@ -3001,21 +3001,26 @@ static struct leptris_xpath_result* eval_xsl_map(XsltExec* ex,
     return xpath_map_builder_finish(b);
 }
 
+static struct leptris_xpath_result* eval_variable_value(
+        XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
+    if (!in || !in->name) return NULL;
+    if (in->select) {
+        return xslt_eval(ex, in->select, node);
+    }
+    if (in->child && in->child->kind == XSLT_INSTR_MAP &&
+        !in->child->next) {
+        /* §18: a variable whose content is a lone xsl:map binds the
+         * map VALUE (the Saxon as="map(*)" shape). */
+        return eval_xsl_map(ex, in->child, node);
+    }
+    if (in->child) return xslt_capture_content(ex, in->child, node);
+    return NULL;
+}
+
 static int op_variable(XsltExec* ex, const XsltInstr* in,
                        LeptrisElement node) {
     if (!in->name) return 0;
-    struct leptris_xpath_result* v = NULL;
-    if (in->select) {
-        v = xslt_eval(ex, in->select, node);
-    } else if (in->child && in->child->kind == XSLT_INSTR_MAP &&
-               !in->child->next) {
-        /* §18: a variable whose content is a lone xsl:map binds the
-         * map VALUE (the Saxon as="map(*)" shape). */
-        v = eval_xsl_map(ex, in->child, node);
-    } else if (in->child) {
-        v = xslt_capture_content(ex, in->child, node);
-    }
-    xslt_push_var(ex, in->name, v);
+    xslt_push_var(ex, in->name, eval_variable_value(ex, in, node));
     return 0;
 }
 
@@ -5170,8 +5175,51 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
         }
         if (ex->eval_error) { xslt_exec_free(ex); return NULL; }
     }
+    /* #2537 (libxslt bug-225): XSLT 1.0 §11 leaves the order of
+     * global variable evaluation unspecified, and a template or
+     * extension function applied while building an earlier global
+     * can reference a later (or in-progress) global. Pre-bind every
+     * declared global name with an empty nodeset placeholder so that
+     * reference resolves instead of aborting as an unbound variable;
+     * the sequential loop below replaces each frame's value in place
+     * as it evaluates the binding. */
+    size_t gv_count = 0;
+    for (const XsltInstr* g = sheet->globals; g; g = g->next)
+        if (g->kind == XSLT_INSTR_VARIABLE && g->name) gv_count++;
+    XsltVar** gv_frames = gv_count
+        ? (XsltVar**)calloc(gv_count, sizeof(*gv_frames)) : NULL;
+    size_t gv_idx = 0;
+    if (gv_frames) {
+        for (const XsltInstr* g = sheet->globals; g; g = g->next) {
+            if (g->kind != XSLT_INSTR_VARIABLE || !g->name) continue;
+            int cb = 0;
+            for (size_t i = 0; i < ex->caller_param_count; i++) {
+                if (ex->caller_param_names[i] &&
+                    strcmp(g->name, ex->caller_param_names[i]) == 0) {
+                    cb = 1;
+                    break;
+                }
+            }
+            if (cb) { gv_frames[gv_idx++] = NULL; continue; }
+            struct leptris_xpath_result* ph =
+                xpath_result_new(XPATH_RESULT_NODESET);
+            if (ph) {
+                ph->value.nodeset_value = xpath_nodeset_new();
+                xslt_push_var(ex, g->name, ph);
+                gv_frames[gv_idx++] = ex->vars;
+            } else {
+                gv_frames[gv_idx++] = NULL;
+            }
+        }
+        ex->global_vars = ex->vars;
+    }
+    size_t gvi = 0;
     for (const XsltInstr* g = sheet->globals; g; g = g->next) {
         if (g->kind == XSLT_INSTR_VARIABLE) {
+            XsltVar* pre = NULL;
+            if (g->name && gv_frames && gvi < gv_count)
+                pre = gv_frames[gvi];
+            if (g->name) gvi++;
             int caller_bound = 0;
             for (size_t i = 0; i < ex->caller_param_count; i++) {
                 if (g->name && ex->caller_param_names[i] &&
@@ -5183,7 +5231,19 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
             if (!caller_bound) {
                 LeptrisXPathNsSet saved_gns = ex->current_ns;
                 ex->current_ns = g->ns;
-                op_variable(ex, g, globals_ctx);
+                struct leptris_xpath_result* gv =
+                    eval_variable_value(ex, g, globals_ctx);
+                if (pre && pre->name == g->name) {
+                    struct leptris_xpath_result* old = pre->value;
+                    pre->value = gv;
+                    if (ex->varset && !ex->vars_dirty)
+                        xslt_scratch_bind(ex, g->name, gv);
+                    else
+                        ex->vars_dirty = 1;
+                    if (old) leptris_xpath_result_free(old);
+                } else {
+                    xslt_push_var(ex, g->name, gv);
+                }
                 ex->current_ns = saved_gns;
             }
             /* §11: a named template invoked while later globals are
@@ -5194,6 +5254,7 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
             ex->global_vars = ex->vars;
         }
     }
+    if (gv_frames) free(gv_frames);
     ex->global_vars = ex->vars;   /* §11: the call-template reset point */
     if (!ex->terminated) {
 

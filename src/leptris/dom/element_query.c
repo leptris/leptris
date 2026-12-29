@@ -1585,7 +1585,9 @@ LEPTRIS_API size_t leptris_element_namespace_count(LeptrisElement elem) {
         if (nv.length >= 5 && nv.data &&
             nv.data[0] == 'x' && nv.data[1] == 'm' &&
             nv.data[2] == 'l' && nv.data[3] == 'n' &&
-            nv.data[4] == 's') {
+            nv.data[4] == 's' &&
+            (nv.length == 5 ||
+             (nv.length > 6 && nv.data[5] == ':'))) {
             count++;
         }
         attr = leptris_attr_next(attr);
@@ -1615,7 +1617,9 @@ static int element_namespace_decl_at(LeptrisElement elem, size_t index,
         if (nv.length >= 5 && nv.data &&
             nv.data[0] == 'x' && nv.data[1] == 'm' &&
             nv.data[2] == 'l' && nv.data[3] == 'n' &&
-            nv.data[4] == 's') {
+            nv.data[4] == 's' &&
+            (nv.length == 5 ||
+             (nv.length > 6 && nv.data[5] == ':'))) {
             if (i == index) {
                 /* View data is NUL-terminated and document-lifetime —
                  * no materialization (TODO 184 round 3). */

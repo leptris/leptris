@@ -297,6 +297,21 @@ char* leptris_encoding_to_utf8(leptris_encoding_t from_encoding,
 }
 
 
+/* XML 1.0 §4.3.3 EncName: [A-Za-z] ([A-Za-z0-9._] | '-')* */
+static int dp_decl_encname_valid(const char* s) {
+    if (!s || !*s) return 0;
+    char c0 = s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')))
+        return 0;
+    for (size_t i = 1; s[i]; i++) {
+        char c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
 /**
  * Auto-detect and convert XML to UTF-8
  */
@@ -310,6 +325,14 @@ char* leptris_encoding_auto_convert(const char* xml,
 
     /* First try to parse encoding from XML declaration */
     char* declared_encoding = leptris_encoding_parse_declaration(xml, len);
+    if (declared_encoding && !dp_decl_encname_valid(declared_encoding)) {
+        /* An invalid declared encoding name fails the parse (XML 1.0
+         * §4.3.3) — the heuristic fallback + declaration rewrite used
+         * to rescue it into UTF-8, masking the malformed declaration
+         * from the parser's own validation (#2537). */
+        free(declared_encoding);
+        return NULL;
+    }
 
     /* If no declared encoding, use BOM/heuristic detection */
     leptris_encoding_t detected = LEPTRIS_ENCODING_UNKNOWN;
@@ -380,28 +403,13 @@ char* leptris_encoding_auto_convert(const char* xml,
     char* converted = leptris_encoding_convert(encoding_to_use, "UTF-8",
                                                xml, len, output_len);
 
-    /* If conversion with declared encoding failed, try heuristic detection */
+    /* XML 1.0 §4.3.3: a declared encoding the processor cannot decode
+     * is a fatal error. The heuristic fallback used to silently
+     * reinterpret the bytes as UTF-8 and rewrite the declaration
+     * (#2537 — libxml2 "Unsupported encoding <name>"). */
     if (!converted && declared_encoding) {
-        /* Free the failed declared encoding and try heuristic detection */
         free(declared_encoding);
-        declared_encoding = NULL;
-
-        /* Try heuristic detection */
-        detected = leptris_encoding_detect(xml, len);
-        if (detected != LEPTRIS_ENCODING_UNKNOWN) {
-            encoding_to_use = leptris_encoding_name(detected);
-            if (encoding_to_use) {
-                /* Update detected encoding output */
-                if (detected_encoding) {
-                    if (*detected_encoding) free(*detected_encoding);
-                    *detected_encoding = strdup(encoding_to_use);
-                }
-
-                /* Try conversion again with detected encoding */
-                converted = leptris_encoding_convert(encoding_to_use, "UTF-8",
-                                                   xml, len, output_len);
-            }
-        }
+        return NULL;
     }
 
     if (!converted) {

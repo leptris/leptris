@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<entry id="  spaced  " kind="line1
+line2" xmlns:n1="urn:leptris:test"><rec kind="a&lt;b" status='x y' n1:attr="30"/><b lang="hello" id="line1
+line2" sku="a&lt;b" xmlns="http://example.com/ns1"><n1:rec>café<?pi4 data?></n1:rec><item n1:attr="70" xmlns="http://example.com/ns2"><leaf sku='x y' lang="42" type="  spaced  "><![CDATA[plain]]></leaf>t&lt;t</item></b>  spaced  <n1:a n1:attr="96" xmlns=""><b><!-- comment 39 --><leaf n1:attr="95">✓</leaf></b></n1:a></entry>

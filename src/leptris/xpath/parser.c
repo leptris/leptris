@@ -3426,8 +3426,18 @@ static XPathASTNode* parse_location_path(XPathParser* parser) {
 
         /* Optimization: double-slash followed by star should be a single descendant-or-self::* step,
          * not two steps (descendant-or-self::node() + child::*).
-         * This matches how most XPath implementations handle double-slash-star for efficiency. */
-        if (current_token_is(parser, TOK_STAR)) {
+         * This matches how most XPath implementations handle double-slash-star for efficiency.
+         *
+         * Only when NO predicate follows: `//` abbreviates
+         * `/descendant-or-self::node()/`, so a predicate binds to the
+         * child::* step (`//*[1]` = first element child per parent).
+         * Attaching it to descendant-or-self::* instead filters by
+         * global document position (#2537). Predicate-carrying forms
+         * take the general two-step expansion below, which the
+         * evaluator/compiler already lower per-parent (#645). */
+        if (current_token_is(parser, TOK_STAR) &&
+            !(peek_token(parser, 1) &&
+              peek_token(parser, 1)->type == TOK_LBRACKET)) {
             /* Create single step: descendant-or-self::* */
             XPathASTNode* desc_step = ast_node_new(XPATH_AST_STEP);
             if (!desc_step) {

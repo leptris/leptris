@@ -1,0 +1,48 @@
+# dispositions.tsv — recorded triage for libleptris vs libxml2 divergences (#2537)
+#
+# Columns (tab-separated):
+#   stage    strict | recover | xpath | c14n
+#   key      sha256:<hex> of the input, or a mismatch class key:
+#              libxml2-fatal:<domain>:<code>   libxml2 fatal error from the parse
+#              libxml2-error:<domain>:<code>   libxml2 non-fatal error (accepted doc)
+#              feature:<name>                  input feature (no error code)
+#              libxml2-quirk:<name>            libxml2 result quirk vs spec
+#              recover:<class>                 recover-tree divergence class
+#              any
+#   detail   "*" or the stage detail ("libxml2=ERR,leptris=OK",
+#            "tree-shape", the XPath expression, "canonical")
+#   disposition  accepted | libxml2-limitation | leptris-spec | followup-#NNNN
+#   reason   one-line justification (with test/issue reference)
+#
+# Rules are matched in file order; the first match wins. An unexplained
+# mismatch fails the run.
+strict	libxml2-fatal:1:26	*	accepted	Undeclared entity reference accepted as literal text: documented lenient decode (tests/parser/test_recover_amp.cpp ParseStrict.AcceptsWellFormedAndUnknownReferences; test_entity_decode.cpp); libxml2 rejects (XML 1.0 §4.1).
+recover	libxml2-fatal:1:42	*	accepted	libxml2 recover keeps both duplicate attributes; leptris keeps the first (documented recover first-wins policy; #2545/#2557 test_parser.cpp WfcStrict2545.RecoverKeepsFirstDuplicateAndDiagnostic).
+recover	libxml2-fatal:1:62	*	accepted	']]>' recover: libxml2 drops the run prefix (']> b'); leptris keeps the literal text (documented recover behavior; #2545/#2557 test_parser.cpp WfcStrict2545.CdataEndRecoverKeepsLiteralText).
+recover	libxml2-fatal:1:38	*	accepted	Unescaped '<' in an attribute value: libxml2 recover truncates the attribute at '<' and drops the tag tail; leptris keeps the attribute literal (recover heuristic; strict now rejects per #2537).
+recover	libxml2-error:3:200	*	accepted	xmlns:p='' prefixed namespace undeclaration: libxml2 ignores the declaration and keeps the inherited binding; leptris records the undeclaration and unbinds (Namespaces 1.1 semantics). Both strict-accept at error level.
+recover	libxml2-fatal:1:4	*	accepted	Recover fallback (#547): libxml2 keeps a comment-only document; leptris recover returns the documented empty (rootless) document for unrecoverable input.
+recover	libxml2-fatal:1:63	*	accepted	Unterminated CDATA: libxml2 recover keeps the partial element; leptris recover returns the documented empty document (#547 fallback).
+recover	libxml2-fatal:1:45	*	accepted	Unterminated comment: libxml2 recover keeps the partial element; leptris recover returns the documented empty document (#547 fallback).
+xpath	libxml2-error:3:201	*	accepted	Undeclared element prefix: libxml2 keeps the written qname as the element name (//a does not match <p:a>); leptris splits prefix/local (local-name/no-namespace matching). A namespace-well-formedness error in both.
+xpath	libxml2-error:3:200	*	accepted	xmlns:p='' prefixed namespace undeclaration: libxml2 keeps the parent binding; leptris unbinds (Namespaces 1.1 semantics), so prefixed name tests differ.
+c14n	libxml2-error:3:200	*	accepted	xmlns:p='' prefixed namespace undeclaration: libxml2 omits the declaration (keeps the stale parent binding); leptris canonicalizes the Namespaces 1.1 undeclaration xmlns:p=''.
+recover	recover:leptris-empty	*	accepted	Recover fallback (#547): libxml2 XML_PARSE_RECOVER builds a partial tree; leptris returns the documented empty (rootless) document for still-fatal input. Parity tracked in #2548.
+recover	recover:libxml2-empty	*	accepted	Recover heuristic (#2548): libxml2 produced no tree while leptris's RECOVER lane built a partial tree.
+recover	recover:libxml2-keeps-text	*	accepted	Recover heuristic (#2548): libxml2 kept malformed markup characters as text; leptris dropped them.
+recover	recover:leptris-keeps-text	*	accepted	Recover heuristic (#2548): leptris kept text/libxml2 dropped.
+recover	recover:text-content-diff	*	accepted	Recover heuristic (#2548): entity/character-reference decoding after a recover error differs (libxml2 drops or literals refs, leptris decodes).
+recover	recover:element-line-diff	*	accepted	Recover heuristic (#2548): malformed start-tag/attribute recovery keeps different attributes/elements.
+xpath	libxml2-quirk:negative-zero-number	*	accepted	libxml2 number('-') returns -0; XPath 1.0 §4.4 requires NaN for a string with a sign but no Number. Leptris returns NaN (spec-correct).
+xpath	libxml2-quirk:noent-entity-preceding	*	accepted	libxml2 XML_PARSE_NOENT duplicates parsed entity replacement markup under the DTD entity declaration; its XPath preceding axis walks that mirror subtree (child/descendant axes do not), so preceding::* counts exceed the spec tree by the mirror element count. Leptris counts only the real tree (spec-correct).
+xpath	libxml2-error:3:202	*	accepted	Namespace-invalid prefix (e.g. xmlns:5='urn:b'): libxml2 keeps the invalid declaration as an ordinary attribute; leptris's namespace model differs on a namespace-ill-formed document.
+c14n	libxml2-error:3:202	*	accepted	Namespace-invalid prefix (e.g. xmlns:5='urn:b'): libxml2 treats it as an ordinary attribute and interleaves it with others; C14N is undefined for namespace-ill-formed input. Leptris keeps namespace ordering.
+c14n	libxml2-error:3:201	*	accepted	Undeclared element/attribute prefix: libxml2/leptris canonicalize the namespace-ill-formed document differently (C14N undefined for namespace errors).
+recover	recover:pi-content-diff	*	accepted	Recover heuristic (#2548): malformed PI target/separator — libxml2 splits the PI data at a different point; both keep the PI node.
+recover	recover:document-structure-diff	*	accepted	Recover heuristic (#2548): libxml2 stops at the malformed markup while leptris keeps the remaining document siblings (or vice versa).
+c14n	libxml2-error:3:99	*	accepted	Invalid namespace URI (e.g. contains '>' or a space after normalization): libxml2 reports a namespace error and its C14N refuses output; leptris emits canonical form. C14N of namespace-ill-formed documents is undefined.
+c14n	libxml2-c14n-error	*	accepted	libxml2 C14N refused the document (relative/invalid namespace URI; libxml2: "Relative namespace UR is invalid here" / "is not a valid URI"); leptris emits canonical form.
+recover	recover:nesting-diff	*	accepted	Recover heuristic (#2548): malformed start-tag tail — libxml2 closes the element early while leptris keeps the following children (or vice versa).
+xpath	feature:leptris-doc-level-text	*	accepted	Top-level whitespace text node after a prolog comment: leptris keeps it (#580/bug-195 XSLT identity round-trip); libxml2's DOM omits Misc whitespace outside the root, so / string-value and //node() counts/sets differ.
+strict	feature:doctype-missing-s	*	libxml2-limitation	`<!DOCTYPEcr ...>` (missing S after DOCTYPE): XML 1.0 §2.8 requires S; leptris rejects, libxml2 accepts leniently.
+recover	feature:doctype-missing-s	*	accepted	Missing S after DOCTYPE in recover: libxml2 treats it as a DOCTYPE declaration; leptris skips the unknown markup.
