@@ -1268,13 +1268,18 @@ LEPTRIS_API LeptrisStatus leptris_document_absorb(LeptrisDocument dst,
  * leptris_document_absorb transfers a DOOMED source's pool
  * ownership to its absorber. While any node carved from the source's
  * document memory (its pool or its mutation blocks) is reachable
- * from the absorber's tree (a #1548 splice move), that memory MUST
- * outlive the absorber's tree — that guarantee is unchanged and
- * this call refuses to break it.
+ * from an absorber's tree (a #1548 splice move), that memory MUST
+ * outlive the tree — that guarantee is unchanged and this call
+ * refuses to break it. The probe walks the WHOLE absorb chain: the
+ * source's nodes can move by reference into its direct absorber's
+ * tree, which is itself absorbed upward when that absorber is
+ * absorbed (its tree moved into ITS absorber, its own root
+ * detached) — the source's node then lives in the upper absorber's
+ * tree, not the direct absorber's.
  *
  * A source that only ever DONATED COPIES — its nodes were adopted by
  * copy into other documents (or none were spliced at all), so no
- * node in the absorber's tree lives in its pool — has nothing
+ * node in any absorber tree lives in its memory — has nothing
  * borrowing its storage. This call detaches it from the absorber's
  * ownership chain: its own leptris_document_free then performs the
  * real release, bounding the retention to the source's lifetime.
@@ -1288,16 +1293,16 @@ LEPTRIS_API LeptrisStatus leptris_document_absorb(LeptrisDocument dst,
  *         LEPTRIS_ERROR_INVALID_ARG when any node carved from src's
  *         document memory (its pool OR its mutation blocks — the
  *         storage leptris_element_create carves) is still reachable
- *         from the absorber's tree (the borrow guarantee — nothing
- *         changes); LEPTRIS_ERROR_NULL_ARG on NULL src.
+ *         from any absorber tree in the chain (the borrow guarantee —
+ *         nothing changes); LEPTRIS_ERROR_NULL_ARG on NULL src.
  *
  * Memory: on LEPTRIS_OK the next leptris_document_free(src)
  * releases src's pool (and any documents it anchors). On
  * LEPTRIS_ERROR_INVALID_ARG nothing changes: src stays owned by
  * its absorber exactly as after leptris_document_absorb.
  *
- * Cost: the check walks the absorber's tree once (explicit release
- * call only). The tree is untouched.
+ * Cost: the check walks every tree in the absorber chain once
+ * (explicit release call only). The trees are untouched.
  *
  * Ordering contract: a node detached by leptris_document_adopt_move's
  * absorbed-identity branch (returned as `moved_out`, not yet spliced

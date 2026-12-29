@@ -1056,14 +1056,32 @@ LEPTRIS_API LeptrisStatus leptris_document_unabsorb(LeptrisDocument src) {
     struct leptris_unabsorb_probe probe;
     probe.src = src;
     probe.borrowed = 0;
-    LeptrisNodeRef doc_node = leptris_document_node(dst);
-    if (src->pool && doc_node) {
-        /* Any node reachable from the absorber's tree that lives in
-         * src's document memory (pool or mutation blocks) is a
-         * borrowed (moved-by-reference) node: that memory must stay
-         * with the absorber. */
-        leptris_node_visit_entering(doc_node, unabsorb_probe_visit,
-                                    &probe);
+    /* #807: a borrowed node can live in ANY absorber tree up the
+     * absorb chain, not only the immediate absorber's. Nodes move by
+     * reference from a source into its direct absorber; when that
+     * absorber is itself absorbed and its tree is moved up into ITS
+     * absorber (leptris_document_adopt_move), the direct absorber's
+     * own root is detached and its tree empties — the moved nodes
+     * (the source's among them) live in the upper absorber's tree.
+     * Walking only `dst` reported "not borrowed" and freed the
+     * source's memory under the live tree (SIGSEGV on the next walk:
+     * node_visit_rec over a sibling source's dangling document node).
+     * Walk every tree in the chain up to the top absorber. An
+     * ancestor marked absorbed_deferred lost its absorber first —
+     * its `absorbed_by` is stale, so stop there. */
+    struct leptris_document* a = dst;
+    while (a && !probe.borrowed) {
+        LeptrisNodeRef doc_node = leptris_document_node(a);
+        if (src->pool && doc_node) {
+            /* Any node reachable from an absorber tree that lives in
+             * src's document memory (pool or mutation blocks) is a
+             * borrowed (moved-by-reference) node: that memory must
+             * stay with the absorber. */
+            leptris_node_visit_entering(doc_node, unabsorb_probe_visit,
+                                        &probe);
+        }
+        if (a->absorbed_deferred) break;
+        a = a->absorbed_by;
     }
     if (probe.borrowed) return LEPTRIS_ERROR_INVALID_ARG;
 
