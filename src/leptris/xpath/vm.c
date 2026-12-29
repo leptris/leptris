@@ -1399,6 +1399,9 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
             if (doc_root)
                 descendant_walk(ctx, out, doc_root, name, wild, 1);
             if (need_dedup) {
+                /* #2512: compact in place (document order) — the old
+                 * swap-with-last removal reordered the survivors. */
+                size_t w = mark;
                 for (size_t k = mark; k < out->count; k++) {
                     int dup = 0;
                     for (size_t j = 0; j < mark; j++) {
@@ -1407,12 +1410,9 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
                             break;
                         }
                     }
-                    if (dup) {
-                        out->nodes[k] = out->nodes[out->count - 1];
-                        out->count--;
-                        k--;
-                    }
+                    if (!dup) out->nodes[w++] = out->nodes[k];
                 }
+                out->count = w;
             }
             continue;
         }
@@ -1423,6 +1423,8 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
         descendant_walk(ctx, out, elem, name, wild, include_self);
 
         if (need_dedup) {
+            /* #2512: compact in place (document order). */
+            size_t w = mark;
             for (size_t k = mark; k < out->count; k++) {
                 int dup = 0;
                 for (size_t j = 0; j < mark; j++) {
@@ -1431,12 +1433,9 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
                         break;
                     }
                 }
-                if (dup) {
-                    out->nodes[k] = out->nodes[out->count - 1];
-                    out->count--;
-                    k--;
-                }
+                if (!dup) out->nodes[w++] = out->nodes[k];
             }
+            out->count = w;
         }
     }
 
@@ -2211,8 +2210,12 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                         LeptrisElement elem = (LeptrisElement)input->nodes[i];
                         size_t mark = out->count;
                         descendant_walk(ctx, out, elem, name, 0, 0);
-                        for (size_t w = mark; w < out->count;) {
-                            LeptrisElement e2 = (LeptrisElement)out->nodes[w];
+                        /* #2512: order-preserving compaction — the
+                         * swap-with-last removal of non-matches
+                         * shuffled later matches ahead of earlier. */
+                        size_t w = mark;
+                        for (size_t r = mark; r < out->count; r++) {
+                            LeptrisElement e2 = (LeptrisElement)out->nodes[r];
                             const char* v = NULL;
                             for (struct leptris_attribute* a =
                                      leptris_element_get_first_attribute(e2);
@@ -2226,12 +2229,10 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                             }
                             if (value ? (v && strcmp(v, value) == 0)
                                       : (v != NULL)) {
-                                w++;
-                            } else {
-                                out->nodes[w] = out->nodes[out->count - 1];
-                                out->count--;
+                                out->nodes[w++] = out->nodes[r];
                             }
                         }
+                        out->count = w;
                     }
                 }
 
@@ -2503,8 +2504,10 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                             attr_hash15(attr_name, strlen(attr_name));
                         size_t mark = out->count;
                         descendant_walk(ctx, out, root, name, 0, 1);
-                        for (size_t w = mark; w < out->count;) {
-                            LeptrisElement e2 = (LeptrisElement)out->nodes[w];
+                        /* #2512: order-preserving compaction. */
+                        size_t w = mark;
+                        for (size_t r = mark; r < out->count; r++) {
+                            LeptrisElement e2 = (LeptrisElement)out->nodes[r];
                             const char* v = NULL;
                             for (struct leptris_attribute* a =
                                      leptris_element_get_first_attribute(e2);
@@ -2518,12 +2521,10 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                             }
                             if (value ? (v && strcmp(v, value) == 0)
                                       : (v != NULL)) {
-                                w++;
-                            } else {
-                                out->nodes[w] = out->nodes[out->count - 1];
-                                out->count--;
+                                out->nodes[w++] = out->nodes[r];
                             }
                         }
+                        out->count = w;
                     }
                 }
 
@@ -2637,8 +2638,10 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                             attr_hash15(attr_name, strlen(attr_name));
                         size_t mark = out->count;
                         descendant_walk(ctx, out, root, name, 0, 1);
-                        for (size_t w = mark; w < out->count;) {
-                            LeptrisElement e2 = (LeptrisElement)out->nodes[w];
+                        /* #2512: order-preserving compaction. */
+                        size_t w = mark;
+                        for (size_t r = mark; r < out->count; r++) {
+                            LeptrisElement e2 = (LeptrisElement)out->nodes[r];
                             const char* v = NULL;
                             for (struct leptris_attribute* a =
                                      leptris_element_get_first_attribute(e2);
@@ -2651,12 +2654,10 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                                 }
                             }
                             if (v && strcmp(v, value) == 0) {
-                                w++;
-                            } else {
-                                out->nodes[w] = out->nodes[out->count - 1];
-                                out->count--;
+                                out->nodes[w++] = out->nodes[r];
                             }
                         }
+                        out->count = w;
                     }
                 }
                 free(value);

@@ -423,6 +423,9 @@ leptris_add_test(test_nodeset_cow xpath/test_nodeset_cow.cpp)
 # strings (published results materialize owned copies).
 leptris_add_test(test_attr_numeric_predicate xpath/test_attr_numeric_predicate.cpp)
 leptris_add_test(test_attr_borrowed_strings xpath/test_attr_borrowed_strings.cpp)
+# #2512: predicate location paths answer in document order when an
+# earlier same-name element fails the predicate.
+leptris_add_test(test_nodeset_document_order xpath/test_nodeset_document_order.cpp)
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 if(LEPTRIS_ENABLE_DUCET)
     target_compile_definitions(test_xslt PRIVATE LEPTRIS_HAS_DUCET=1)
