@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [1.10.25] - 2026-12-29
+
 ### Fixed
 
 - **C14N: the inclusive C14N 1.1 canonical form omits a superfluous
@@ -14,6 +16,30 @@
   canon's canonical form (moxml/canon#429) drop it too. The inclusive
   serializer omits a superfluous empty default again — the exclusive
   serializer's empty-default law from #2516 stays unchanged.
+- **Port: spinlock mutex on Windows without MSVC (mingw/gnullvm cross)
+  (leptris/leptris#2531).** A cross build for
+  `aarch64-pc-windows-gnullvm` defines `_WIN32` but not `_MSC_VER`, so
+  `LEPTRIS_MUTEX` in `common/port.h` took the `pthread_mutex` branch and
+  the aarch64-mingw-ucrt gem link failed with `undefined symbol:
+  pthread_mutex_lock` (the mingw cross sysroot carries no pthread
+  runtime). Select a CAS spinlock on the `__sync` builtins (the same
+  builtins `arena.c` already uses off MSVC) when `_WIN32` is defined
+  without `_MSC_VER`.
+
+### CI
+
+- **PGO battery: resolve multi-config generator binaries and fail loud
+  in train mode (leptris/leptris#2483).** Windows Visual Studio
+  generators place the benchmark binaries under
+  `build/benchmarks/<Config>/`; `pgo_battery.sh` now finds them and
+  exits non-zero when a train-mode binary is missing instead of
+  silently training on nothing.
+- **TSan lane: instrument the C++ test translation units.** The TSAN
+  workflow passed `-fsanitize=thread` only to the C compiler and the
+  linker, so the gtest sources compiled uninstrumented and the
+  sanitizer gate in the RSS-bound lifecycle test never engaged (the
+  test read TSan shadow-page growth against its 1 MB bound). Set
+  `CMAKE_CXX_FLAGS` to match the C build.
 
 ## [1.10.24] - 2026-12-29
 
