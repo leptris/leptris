@@ -2,7 +2,7 @@
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 
 	<!-- #2183 subtree rooting (d4_3_15ii14): recursive descent in an
-	     assert test is rooted at the VALIDATED element's subtree --
+	     assert test is rooted at the VALIDATED element's subtree -
 	     it cannot count ele1 elements outside it. The nested
 	     rootType recursion drives the assert at depth. -->
 	<xs:element name="root" type="rootType"/>

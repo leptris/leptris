@@ -213,6 +213,9 @@ typedef struct {
     const char* dup_fail_name;
     size_t dup_fail_len;
     int had_declaration;
+    /* First content byte after an optional BOM: the only position an
+     * XML declaration may occupy (XML 1.0 §2.8, #2537). */
+    char* doc_start;
     /* Per-kind bump-page cursors inside the non-compacting arena (#2352). */
     struct leptris_element* elem_cursor;
     struct leptris_element* elem_end;
@@ -479,6 +482,98 @@ static int dp_decl_canonical(char* data, size_t len, DParser* p) {
     return 0;
 }
 
+/* XML 1.0 §2.8 XMLDecl grammar check (#2537): version first ("1.0"
+ * or "1.1"), then optional S encoding (EncName), then optional S
+ * standalone ("yes"/"no"), then optional S, nothing else. libxml2
+ * rejects every other spelling on the strict lane; the best-effort
+ * tokenizer below used to accept malformed declarations. */
+static int dp_xml_decl_valid(const char* s, size_t n) {
+    size_t i = 0;
+#define DP_DECL_WS(c) ((c) == ' ' || (c) == '\t' || (c) == '\r' || \
+                       (c) == '\n')
+    while (i < n && DP_DECL_WS(s[i])) i++;
+    if (i + 7 > n || memcmp(s + i, "version", 7) != 0) return 0;
+    i += 7;
+    while (i < n && DP_DECL_WS(s[i])) i++;
+    if (i >= n || s[i] != '=') return 0;
+    i++;
+    while (i < n && DP_DECL_WS(s[i])) i++;
+    if (i >= n || (s[i] != '"' && s[i] != '\'')) return 0;
+    {
+        char q = s[i++];
+        size_t v0 = i;
+        while (i < n && s[i] != q) i++;
+        if (i >= n) return 0;
+        size_t vlen = i - v0;
+        /* VersionNum ::= '1.' [0-9]+ (XML 1.0 §2.8); libxml2 accepts
+         * 1.x with a warning, rejects major != 1. (#2537) */
+        if (!(vlen >= 3 && s[v0] == '1' && s[v0 + 1] == '.'))
+            return 0;
+        for (size_t k = 2; k < vlen; k++)
+            if (s[v0 + k] < '0' || s[v0 + k] > '9') return 0;
+        i++;
+    }
+    int saw_enc = 0, saw_sa = 0;
+    for (;;) {
+        size_t ws_start = i;
+        while (i < n && DP_DECL_WS(s[i])) i++;
+        if (i >= n) return 1;   /* trailing S, end of declaration */
+        int had_ws = i > ws_start;
+        if (i + 8 <= n && memcmp(s + i, "encoding", 8) == 0) {
+            if (!had_ws || saw_enc || saw_sa) return 0;
+            saw_enc = 1;
+            i += 8;
+            while (i < n && DP_DECL_WS(s[i])) i++;
+            if (i >= n || s[i] != '=') return 0;
+            i++;
+            while (i < n && DP_DECL_WS(s[i])) i++;
+            if (i >= n || (s[i] != '"' && s[i] != '\'')) return 0;
+            char q = s[i++];
+            size_t e0 = i;
+            while (i < n && s[i] != q) i++;
+            if (i >= n) return 0;
+            size_t elen = i - e0;
+            if (elen == 0) return 0;
+            char c0 = s[e0];
+            if (!((c0 >= 'A' && c0 <= 'Z') ||
+                  (c0 >= 'a' && c0 <= 'z')))
+                return 0;
+            for (size_t k = 1; k < elen; k++) {
+                char c = s[e0 + k];
+                if (!((c >= 'A' && c <= 'Z') ||
+                      (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                      c == '-'))
+                    return 0;
+            }
+            i++;
+            continue;
+        }
+        if (i + 10 <= n && memcmp(s + i, "standalone", 10) == 0) {
+            if (!had_ws || saw_sa) return 0;
+            saw_sa = 1;
+            i += 10;
+            while (i < n && DP_DECL_WS(s[i])) i++;
+            if (i >= n || s[i] != '=') return 0;
+            i++;
+            while (i < n && DP_DECL_WS(s[i])) i++;
+            if (i >= n || (s[i] != '"' && s[i] != '\'')) return 0;
+            char q = s[i++];
+            size_t s0 = i;
+            while (i < n && s[i] != q) i++;
+            if (i >= n) return 0;
+            size_t slen = i - s0;
+            if (!((slen == 3 && memcmp(s + s0, "yes", 3) == 0) ||
+                  (slen == 2 && memcmp(s + s0, "no", 2) == 0)))
+                return 0;
+            i++;
+            continue;
+        }
+        return 0;
+    }
+#undef DP_DECL_WS
+}
+
 /* Test hook: the shape table by index. A NULL `data` (or an index past
  * the end) is the count-only query. */
 size_t leptris_dp_decl_shape_for_tests(size_t idx, const char** data,
@@ -577,9 +672,9 @@ static LEPTRIS_ALWAYS_INLINE unsigned dp_class_after_ws(DParser* p) {
  * explicit bound. */
 static const unsigned char dp_val_stop[2][256] = {
     { [0] = 4, ['"'] = 1, ['&'] = 2,
-      ['\t'] = 3, ['\n'] = 3, ['\r'] = 3 },
+      ['\t'] = 3, ['\n'] = 3, ['\r'] = 3, ['<'] = 5 },
     { [0] = 4, ['\''] = 1, ['&'] = 2,
-      ['\t'] = 3, ['\n'] = 3, ['\r'] = 3 },
+      ['\t'] = 3, ['\n'] = 3, ['\r'] = 3, ['<'] = 5 },
 };
 
 static LEPTRIS_ALWAYS_INLINE void dp_scan_name_p(char** pos) {
@@ -2382,8 +2477,17 @@ static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
     /* Skip to '[' (internal subset) or '>' (no subset). */
     char* subset_start = NULL;
     char* subset_end = NULL;
+    /* Quote-aware scan: SystemLiteral/PublicID may contain '>' or '['
+     * (XML 1.0 §2.3 [11] allows any char except the matching quote;
+     * #2537). */
     while (pos < end && *pos != '>' && *pos != '[') {
-        pos++;
+        if (*pos == '"' || *pos == '\'') {
+            char q = *pos++;
+            while (pos < end && *pos != q) pos++;
+            if (pos < end) pos++;
+        } else {
+            pos++;
+        }
     }
     if (pos < end && *pos == '[') {
         subset_start = ++pos;
@@ -2582,6 +2686,8 @@ static LEPTRIS_ALWAYS_INLINE size_t dp_fast_budget(
  * samples in prologue spill traffic). Own frame = own allocation —
  * the hot fields stay in registers; the call cost is one frame per
  * TAG, not per attribute. */
+static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg);
+
 static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                                            LeptrisElement elem) {
     /* Reset the per-element caches so dp_add_attr_inline and the
@@ -2680,6 +2786,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
          * one load + one test on the name byte itself. */
         char* a0 = pos;
         unsigned k0 = leptris_chartype_table[(unsigned char)a0[0]];
+        int f_had_ws = (k0 & CT_WS) != 0;
         if (DP_LIKELY(k0 & CT_WS)) {
             /* One-space unroll: the steady-state separator is a single
              * space; a branchy first step lets the next-byte load issue
@@ -2694,10 +2801,16 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                 } while (k0 & CT_WS);
             }
         }
-        if (DP_UNLIKELY(!(k0 & DP_CT_FAST_NAME_CHAR))) {
+        /* XML 1.0 §3.1 [40]: an attribute must be preceded by S —
+         * "a='1'b='2'" is not well-formed (#2537). The general loop
+         * below owns the strict rejection (and the lenient RECOVER
+         * parse), so the fast loop defers when the separator was
+         * not whitespace. */
+        if (DP_UNLIKELY(!(k0 & CT_NAME_START))) {
             break; /* element end / ws / malformed: general dispatch */
         }
-        /* Name scan + dup-hash fold in ONE pass (wave 2).
+        if (DP_UNLIKELY(!f_had_ws)) break;
+        /* Name scan + dup-hash fold + ':' probe in ONE pass (wave 2).
          * The attr-heavy profile put the extent walk and the post-scan
          * FNV fold at 14.5% + 13.5% of the row: two loads of every name
          * byte and two loop controls, for names of 2-6 bytes. The fold
@@ -2712,8 +2825,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
          * the scan with a non-'=' class and the EQ test below aborts to
          * the general loop's prefixed-attr machinery (before any NUL is
          * written, so the abort is a plain break with p->pos unmoved).
-         * The head check uses the same mask, so a leading ':' aborts
-         * there. SKIP_DUP_DETECTION (the ablation lane) skips the
+         * The head check requires CT_NAME_START (#2537), so a leading
+         * digit, '-' or '.' aborts to the general loop. SKIP_DUP_DETECTION
+         * (the ablation lane) skips the
          * multiply chain. The sentinel NUL fails the predicate, so an
          * input that ends mid-name lands here with a non-'=' class and
          * aborts below. */
@@ -2939,7 +3053,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
          * second load of an already-classified byte) leave the
          * per-attribute path. The next-attribute case dispatches on
          * the first test; close-tag bytes pay one predicted miss. */
+        char* ws_before = p->pos;
         unsigned ch = dp_class_after_ws(p);
+        int had_ws = (p->pos != ws_before);
         if (!(ch & CT_NAME_START)) {
             if (ch & CT_ATTR_GT) {
                 /* #2545: a strict duplicate attribute fails at the
@@ -2965,6 +3081,14 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                 elem_attr_count_set(elem, p->cur_attr_count);
                 return 1;
             }
+            return -1;
+        }
+        /* XML 1.0 §3.1 [40]: S is required before every Attribute
+         * (#2537 — libxml2 "attributes construct error"). RECOVER
+         * keeps the lenient parse. */
+        if (!had_ws && !p->recover) {
+            snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
+                     "attributes construct error");
             return -1;
         }
 
@@ -3109,6 +3233,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
         char* val_start = p->pos;
         int has_amp = 0;
         int has_ws = 0;   /* literal \t/\n/\r — §3.3.3 (#576) */
+        int has_lt = 0;   /* unescaped '<' — WFC AttValue, #2537 */
         char* val_end = NULL;
         {
             /* #2132: probe_slack is written once at parse setup and
@@ -3133,6 +3258,19 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                         val_end = (char*)q;
                         goto value_done;
                     }
+                    if (vch == '<') {
+                        /* AttValue WFC (XML 1.0 §3.1): '<' is not
+                         * allowed in an attribute value (#2537). */
+                        if (!p->recover) {
+                            snprintf(p->strict_fail_msg,
+                                     sizeof(p->strict_fail_msg),
+                                     "Unescaped '<' not allowed in "
+                                     "attributes values");
+                            return -1;
+                        }
+                        q++;
+                        continue;
+                    }
                     if (vch == '&') has_amp = 1;
                     else if (vch != '\0') has_ws = 1;
                     else break; /* NUL = the sentinel bound */
@@ -3148,6 +3286,17 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                         val_end = (char*)q;
                         goto value_done;
                     }
+                    if (vch == '<') {
+                        if (!p->recover) {
+                            snprintf(p->strict_fail_msg,
+                                     sizeof(p->strict_fail_msg),
+                                     "Unescaped '<' not allowed in "
+                                     "attributes values");
+                            return -1;
+                        }
+                        q++;
+                        continue;
+                    }
                     if (vch == '&') has_amp = 1;
                     else if (vch != '\0') has_ws = 1;
                 }
@@ -3157,30 +3306,48 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
         memchr_tail:
             val_end = (char*)memchr(q, quote, p->end - q);
             if (!val_end) return -1;
-            if (q < val_end && (!has_amp || !has_ws)) {
-                /* One fused pass for '&' and literal \t/\n/\r: the old
-                 * shape paid a SIMD-contains CALL plus a second byte
-                 * loop per attribute — 3 scans of every value on the
-                 * #1842 profile (50-byte values just miss the 48-byte
-                 * inline probe, so this tail ran for all of them). */
+            if (q < val_end && (!has_amp || !has_ws || !has_lt)) {
+                /* One fused pass for '&', literal \t/\n/\r and '<':
+                 * the old shape paid a SIMD-contains CALL plus a second
+                 * byte loop per attribute — 3 scans of every value on
+                 * the #1842 profile (50-byte values just miss the
+                 * 48-byte inline probe, so this tail ran for all of
+                 * them). */
                 for (const char* w = q; w < val_end; w++) {
                     unsigned char c = (unsigned char)*w;
                     has_amp |= (c == '&');
                     has_ws |= (c == '\t' || c == '\n' || c == '\r');
-                    if (has_amp && has_ws) break;
+                    has_lt |= (c == '<');
+                    if (has_amp && has_ws && has_lt) break;
                 }
+            }
+            if (has_lt && !p->recover) {
+                snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
+                         "Unescaped '<' not allowed in attributes values");
+                return -1;
             }
         }
     value_done:
+        if (has_amp && !p->recover) {
+            const char* rmsg = NULL;
+            if (dp_ref_invalid_msg(val_start,
+                                   (size_t)(val_end - val_start), &rmsg)) {
+                snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
+                         "%s", rmsg ? rmsg : "malformed entity reference");
+                return -1;
+            }
+        }
         p->pos = val_end;
         if (dp_nul(p, p->pos)) return -1; /* closing quote, not a delimiter */
         size_t val_len = p->pos - val_start;
         p->pos++; /* skip the NUL */
 
-        /* Check for xmlns. */
-        if (name_len >= 5 && name_start[0] == 'x' &&
-            name_start[1] == 'm' && name_start[2] == 'l' &&
-            name_start[3] == 'n' && name_start[4] == 's') {
+        /* Check for xmlns. Only the exact name `xmlns` or a
+         * `xmlns:prefix` name (length > 6 with the colon) is a
+         * namespace declaration — `xmlns9`/`xmlnsfoo` are ordinary
+         * attributes (#2537). */
+        if ((name_len == 5 && memcmp(name_start, "xmlns", 5) == 0) ||
+            (name_len > 6 && memcmp(name_start, "xmlns:", 6) == 0)) {
             /* #2545: a duplicate namespace declaration on the same
              * start tag is the same WFC Unique Att Spec violation as
              * a duplicate plain attribute (libxml2: "Attribute xmlns:p
@@ -3757,7 +3924,21 @@ static char* dp_recover_text_decode(DParser* p, const char* s, size_t len) {
  * "EntityRef: expecting ';'"). Unknown but well-formed references
  * stay literal (leptris's documented lenient decode). Returns 1 when
  * the run carries a malformed reference. */
-static int dp_text_amp_malformed(const char* s, size_t len) {
+/* XML 1.0 §2.2 Char production. */
+static int dp_is_xml_char(unsigned long cp) {
+    return cp == 0x9 || cp == 0xA || cp == 0xD ||
+           (cp >= 0x20 && cp <= 0xD7FF) ||
+           (cp >= 0xE000 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0x10FFFF);
+}
+
+/* #2537: strict reference-syntax validation shared by text runs and
+ * attribute values. Rejects malformed character references (missing
+ * digits / semicolon, invalid XML Char) and malformed entity references
+ * (no name, missing semicolon). Well-formed unknown named references
+ * stay accepted (leptris's documented lenient decode, disposition
+ * libxml2-fatal:1:26). Returns 1 with *msg naming the libxml2 class. */
+static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg) {
     size_t i = 0;
     while (i < len) {
         if (s[i] != '&') { i++; continue; }
@@ -3781,20 +3962,35 @@ static int dp_text_amp_malformed(const char* s, size_t len) {
                 digits++;
                 j++;
             }
-            if (digits == 0 || j >= len || s[j] != ';' ||
-                cp == 0 || cp > 0x10FFFFul)
+            if (digits == 0 || j >= len || s[j] != ';') {
+                if (msg)
+                    *msg = hex ? "CharRef: invalid hexadecimal value"
+                               : "CharRef: invalid decimal value";
                 return 1;
+            }
+            if (!dp_is_xml_char(cp)) {
+                if (msg) *msg = "xmlParseCharRef: invalid xmlChar value";
+                return 1;
+            }
             i = j + 1;
             continue;
         }
         size_t j = i + 1;
+        if (j >= len || !IS_NAME_START(s[j])) {
+            if (msg) *msg = "xmlParseEntityRef: no name";
+            return 1;
+        }
         while (j < len && IS_NAME_CHAR(s[j])) j++;
-        if (j == i + 1) return 1;                /* bare '&' */
-        if (j >= len || s[j] != ';') return 1;   /* unterminated */
+        if (j >= len || s[j] != ';') {
+            if (msg) *msg = "EntityRef: expecting ';'";
+            return 1;
+        }
         i = j + 1;
     }
     return 0;
 }
+
+static int dp_text_amp_malformed(const char* s, size_t len);
 
 /* ========================================================================
  * #2544: internal entity replacement text parsed as content
@@ -4179,6 +4375,10 @@ static int dp_pop_entity_frame(DParser* p) {
     p->end = f->end;
     p->buf = f->buf;
     return 0;
+}
+
+static int dp_text_amp_malformed(const char* s, size_t len) {
+    return dp_ref_invalid_msg(s, len, NULL);
 }
 
 /* Internal: parse from a writable, NUL-terminated buffer.
@@ -5357,6 +5557,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
         p.pos += 3;
     }
+    p.doc_start = p.pos;
 
     /* #1842 A4 slice: the loop-invariant DParser fields hoisted to
      * const locals — written once above, never inside the loop, but
@@ -5540,8 +5741,12 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * ~55-byte run). Identical semantics: flags cover
              * [text_start, lt) only. */
             char* text_start = p.pos;
+            /* #2544: a node produced inside an entity-content frame has
+             * no offset in the document buffer (p.buf is the frame copy).
+             * 0 = unknown (#223) — the XPath doc-order offset fast path
+             * declines and falls back to the tree walk. */
             uint32_t text_off =
-                ho_line_offsets_ok
+                (ho_line_offsets_ok && p.eframe_count == 0)
                     ? (uint32_t)(text_start - p.buf) + 1u : 0u;
             char* lt = NULL;
             int has_amp = 0;
@@ -5907,8 +6112,9 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         if (IS_NAME_START(next)) {
             /* Element. Snapshot line BEFORE scanning the open tag so
              * the element reports the line where '<' appeared. */
-            uint32_t elem_off = ho_line_offsets_ok
-                ? (uint32_t)(p.pos - p.buf) + 1u : 0u;
+            uint32_t elem_off =
+                (ho_line_offsets_ok && p.eframe_count == 0)
+                    ? (uint32_t)(p.pos - p.buf) + 1u : 0u;
             LeptrisElement elem = p.elem_cursor;
             if (DP_UNLIKELY(elem >= p.elem_end)) {
                 elem = dp_elem_refill(&p);
@@ -6316,8 +6522,9 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         }
         else if (next == '!') {
             /* Comment, CDATA, or DOCTYPE. */
-            uint32_t markup_off = ho_line_offsets_ok
-                ? (uint32_t)(p.pos - p.buf) + 1u : 0u;
+            uint32_t markup_off =
+                (ho_line_offsets_ok && p.eframe_count == 0)
+                    ? (uint32_t)(p.pos - p.buf) + 1u : 0u;
             if (p.end - p.pos >= 4 && p.pos[2] == '-' && p.pos[3] == '-') {
                 /* Comment: <!-- ... --> */
                 p.pos += 4;
@@ -6330,6 +6537,31 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     p.pos, (size_t)(p.end - p.pos), '-', '-', '>');
                 if (hit < 0) goto fail;
                 p.pos += hit;
+                /* XML 1.0 §2.5: the comment body may not contain "--"
+                 * and may not end with '-' (which forms "--" with the
+                 * closing delimiter) — libxml2 "Double hyphen within
+                 * comment" (#2537). RECOVER keeps the comment as-is. */
+                {
+                    size_t blen = (size_t)(p.pos - start);
+                    int bad_dd = blen > 0 && start[blen - 1] == '-';
+                    if (!bad_dd) {
+                        const char* cq = start;
+                        const char* clim = start + blen;
+                        while (cq + 1 < clim) {
+                            const char* d = (const char*)memchr(
+                                cq, '-', (size_t)(clim - 1 - cq));
+                            if (!d) break;
+                            if (d[1] == '-') { bad_dd = 1; break; }
+                            cq = d + 1;
+                        }
+                    }
+                    if (bad_dd && !p.recover) {
+                        snprintf(p.strict_fail_msg,
+                                 sizeof(p.strict_fail_msg),
+                                 "Double hyphen within comment");
+                        goto fail;
+                    }
+                }
                 if (dp_nul(&p, p.pos)) goto fail; /* NUL-term content */
                 LeptrisCommentNode* cn = (LeptrisCommentNode*)
                     dp_cpi_carve(&p, LEPTRIS_NODE_TYPE_COMMENT);
@@ -6387,6 +6619,25 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 }
                 p.pos += 3;
             } else {
+                /* XML 1.0 §2.9: the only markup declarations are
+                 * <!DOCTYPE, <![CDATA[ and <!-- (the latter two
+                 * handled above). Any other `<!...` construct is a
+                 * well-formedness error — libxml2 "StartTag: invalid
+                 * element name" (#2537). RECOVER keeps the lenient
+                 * skip. */
+                if (!p.recover) {
+                    int is_doctype =
+                        (p.end - p.pos > 9 &&
+                         memcmp(p.pos + 2, "DOCTYPE", 7) == 0 &&
+                         (p.pos[9] == ' ' || p.pos[9] == '\t' ||
+                          p.pos[9] == '\r' || p.pos[9] == '\n'));
+                    if (!is_doctype) {
+                        snprintf(p.strict_fail_msg,
+                                 sizeof(p.strict_fail_msg),
+                                 "StartTag: invalid element name");
+                        goto fail;
+                    }
+                }
                 /* LEPTRIS_PARSE_REJECT_DOCTYPE (#2386): refuse the
                  * construct before the internal subset is processed. */
                 if (p.reject_doctype && p.end - p.pos >= 9 &&
@@ -6414,6 +6665,19 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     if (q < p.end) q++;
                     p.pos = q;
                     continue;
+                }
+                /* XML 1.0 §2.8: a DOCTYPE declaration may appear only
+                 * once, in the prolog before the root element. libxml2
+                 * rejects a DOCTYPE after the root ("Extra content at
+                 * the end of the document") or a second DOCTYPE
+                 * ("StartTag: invalid element name"); #2537 diff fuzz. */
+                if (!p.recover && (p.root || p.doc->doctype)) {
+                    snprintf(p.strict_fail_msg,
+                             sizeof(p.strict_fail_msg),
+                             p.root ? "Extra content at the end of the "
+                                      "document"
+                                    : "StartTag: invalid element name");
+                    goto fail;
                 }
                 /* DOCTYPE: extract name + internal subset. Cold path
                  * extracted to dp_parse_doctype (TODO 166 Phase A). */
@@ -6460,8 +6724,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         }
         else if (next == '?') {
             /* PI: <?target data?> or XML declaration. */
-            uint32_t pi_off = ho_line_offsets_ok
-                ? (uint32_t)(p.pos - p.buf) + 1u : 0u;
+            char* pi_markup = p.pos;
+            uint32_t pi_off =
+                (ho_line_offsets_ok && p.eframe_count == 0)
+                    ? (uint32_t)(p.pos - p.buf) + 1u : 0u;
             p.pos += 2;
             char* target_start = p.pos;
             if (!IS_NAME_START(*p.pos)) goto fail;
@@ -6474,7 +6740,23 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * scan to find and fail the whole parse. */
             char* data_start = p.pos;
             size_t target_len = (size_t)(p.pos - target_start);
+            if (*p.pos == '?' && !p.recover &&
+                (p.pos + 1 >= p.end || p.pos[1] != '>')) {
+                /* `<?pi? data?>`: a '?' right after PITarget is only
+                 * valid as the immediate `?>` close; otherwise S is
+                 * required (libxml2 "ParsePI: PI space expected", #2537). */
+                snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
+                         "ParsePI: PI space expected");
+                goto fail;
+            }
             if (*p.pos != '?') {
+                /* XML 1.0 §2.6: PITarget must be followed by S or `?>`.
+                 * libxml2 "ParsePI: PI <target> space expected" (#2537). */
+                if (!p.recover && !IS_WS(*p.pos)) {
+                    snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
+                             "ParsePI: PI space expected");
+                    goto fail;
+                }
                 if (dp_nul(&p, p.pos)) goto fail;
                 p.pos++;
                 /* consuming the separator may exhaust the buffer
@@ -6483,21 +6765,66 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                  * the data memchr below walked off the allocation
                  * (nightly-fuzz crash-aac3c9bb, no-LTO build) */
                 if (p.pos >= p.end) goto fail;
+                /* XML 1.0 §2.6: the separator S after PITarget is
+                 * not part of the data — all of it is skipped
+                 * (libxml2 strips the full whitespace run; #2537). */
+                while (p.pos < p.end && IS_WS(*p.pos)) p.pos++;
+                if (p.pos >= p.end) goto fail;
                 data_start = p.pos;
             }
-            /* memchr for '?' — fast-skip PI data bodies. */
+            /* Find the closing '?>' — a '?' in PI data that is not
+             * followed by '>' is ordinary data (#2537: <?pi a?b?>). */
             {
-                char* q = (char*)memchr(p.pos, '?', p.end - p.pos);
-                if (!q) goto fail;
+                char* q = p.pos;
+                for (;;) {
+                    q = (char*)memchr(q, '?', (size_t)(p.end - q));
+                    if (!q) goto fail;
+                    if (q + 1 >= p.end) goto fail;
+                    if (q[1] == '>') break;
+                    q++;
+                }
                 p.pos = q;
             }
-            if (p.pos + 1 >= p.end || p.pos[1] != '>') goto fail;
             if (dp_nul(&p, p.pos)) goto fail; /* NUL-terminate data */
             size_t data_len = p.pos - data_start;
             p.pos += 2;
 
-            /* XML declaration handling. */
-            if (strcmp(target_start, "xml") == 0) {
+            /* XML declaration handling (XML 1.0 §2.8): the target
+             * "xml" is reserved in any case. Only a lowercase
+             * `<?xml ...?>` sitting at the very start of the content
+             * (after an optional BOM, before anything else) is a
+             * declaration; anywhere else — or any other case
+             * spelling — is a well-formedness error (#2537, libxml2
+             * error 64 / "Invalid PI name"). RECOVER keeps the
+             * construct as an ordinary PI node, matching libxml2's
+             * recovered tree. */
+            int xml_target_ci =
+                target_len == 3 &&
+                (target_start[0] == 'x' || target_start[0] == 'X') &&
+                (target_start[1] == 'm' || target_start[1] == 'M') &&
+                (target_start[2] == 'l' || target_start[2] == 'L');
+            int xml_target = (target_len == 3 && target_start[0] == 'x' &&
+                              target_start[1] == 'm' &&
+                              target_start[2] == 'l');
+            int xml_decl_ok = xml_target && !p.had_declaration &&
+                              p.depth == 0 && !p.root &&
+                              pi_markup == p.doc_start;
+            if (xml_target_ci && !xml_decl_ok) {
+                if (!p.recover) {
+                    snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
+                             "%s",
+                             xml_target
+                                 ? "XML declaration allowed only at the "
+                                   "start of the document"
+                                 : "Invalid PI name");
+                    goto fail;
+                }
+            } else if (xml_decl_ok) {
+                if (!p.recover && !dp_xml_decl_valid(data_start, data_len)) {
+                    snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
+                             "Malformed XML declaration");
+                    goto fail;
+                }
                 p.had_declaration = 1;
                 if (dp_decl_canonical(data_start, data_len, &p)) continue;
                 /* Parse version/encoding/standalone from data. Values

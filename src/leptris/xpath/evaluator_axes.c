@@ -592,8 +592,29 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
             DEBUG_LOG("        [%zu] NAME test: looking for '%s', matches=%d",
                      i, test->value ? test->value : "(null)", matches);
         } else if (test && test->type == XPATH_AST_NODE_TEST_ALL) {
-            /* Wildcard - matches all attributes */
+            /* Wildcard - matches all attributes unless a namespace
+             * prefix scopes it (p:* = every attribute in the bound
+             * URI, whatever prefix the document spelled; #2537 —
+             * the prefix used to be ignored here, so //@p:* matched
+             * every attribute). */
             matches = 1;
+            if (test->prefix) {
+                const char* ans = leptris_attribute_namespace_uri(
+                    (LeptrisAttribute)attr);
+                const char* test_uri = xpath_expr_prefix_uri(
+                    ctx, test->prefix, strlen(test->prefix));
+                if (test_uri) {
+                    matches = ans && strcmp(ans, test_uri) == 0;
+                } else {
+                    /* Unbound prefix: literal qname-prefix compare. */
+                    const char* a = attr->name_view.data;
+                    size_t al = attr->name_view.length;
+                    const char* ac = a ? (const char*)memchr(a, ':', al) : NULL;
+                    size_t plen = strlen(test->prefix);
+                    matches = ac && (size_t)(ac - a) == plen &&
+                              memcmp(a, test->prefix, plen) == 0;
+                }
+            }
             DEBUG_LOG("        [%zu] WILDCARD test: matches=%d", i, matches);
         } else if (!test) {
             /* No test means match all */

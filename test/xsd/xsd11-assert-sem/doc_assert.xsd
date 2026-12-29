@@ -3,8 +3,8 @@
            elementFormDefault="qualified" attributeFormDefault="unqualified">
 
   <!-- #2183 fn:doc inside an assert test (assert011): the relative
-       URI resolves against the SCHEMA's base URI -- the directory
-       this schema file lives in -- and the loaded document is
+       URI resolves against the SCHEMA's base URI - the directory
+       this schema file lives in - and the loaded document is
        cached for the schema's assertions. -->
 
   <xs:element name="temp">

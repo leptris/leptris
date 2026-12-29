@@ -4,7 +4,7 @@
 
    <!-- #2183 castable-as over an unprefixed 1.1 builtin name
         (assert-simple003/004): xpathDefaultNamespace makes `double`
-        resolve to xs:double -- '10f4' is not a double lexical. -->
+        resolve to xs:double - '10f4' is not a double lexical. -->
 
   <xs:element name="n">
     <xs:simpleType>

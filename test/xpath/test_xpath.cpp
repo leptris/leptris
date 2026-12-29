@@ -3274,3 +3274,177 @@ TEST(XPathAttributeAxis, SpilledArenaAttributeOffsetDecodes) {
 
     leptris_document_free(doc);
 }
+
+/* #2537 (libxml2 differential): `//` abbreviates
+ * `/descendant-or-self::node()/`, so a predicate on `//*` binds to the
+ * child::* step — `//*[1]` is the first element child of EVERY parent,
+ * not the first element in document order. The parser's `//*` fusion
+ * used to build one descendant-or-self::*[pred] step, filtering by
+ * global position; the predicate-carrying form now takes the
+ * two-step expansion (the same shape `//child::*[1]` already used). */
+TEST(XPathAbbrev, DoubleSlashStarPositionalPredicateIsPerParent) {
+    struct { const char* xml; const char* expr; size_t want; } cases[] = {
+        {"<r><a/><b/></r>", "//*[1]", 2},
+        {"<r><a/><b/></r>", "//*[2]", 1},
+        {"<r><a/><b/></r>", "//*[position()=2]", 1},
+        {"<r><a/><b/></r>", "//*[last()]", 2},
+        {"<r><a/><b/></r>", "//*[position()=last()]", 2},
+        {"<r><a/><b/></r>", "//*", 3},
+        {"<r><x><a/><a/></x><a/></r>", "//a[1]", 2},
+        {"<r><x><a/><a/></x><a/></r>", "//a[last()]", 2},
+        {"<r><x><a/><a/></x><a/></r>", "//a[position()=2]", 1},
+        {"<r>t<a/>u<b/>v</r>", "//node()[1]", 2},
+    };
+    for (auto& c : cases) {
+        LeptrisDocument doc = ParseWith(c.xml);
+        ASSERT_NE(doc, nullptr) << c.xml;
+        LeptrisXPathResult r = leptris_xpath_eval(doc, NULL, c.expr);
+        ASSERT_NE(r, nullptr) << c.expr;
+        EXPECT_EQ(leptris_xpath_result_count(r), c.want)
+            << c.expr << " on " << c.xml;
+        leptris_xpath_result_free(r);
+        leptris_document_free(doc);
+    }
+
+    /* `//*[1]` on <r><a/><b/></r> selects the root and its first
+     * child element — in document order. */
+    LeptrisDocument doc = ParseWith("<r><a/><b/></r>");
+    ASSERT_NE(doc, nullptr);
+    LeptrisXPathResult r = leptris_xpath_eval(doc, NULL, "//*[1]");
+    ASSERT_NE(r, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(r), 2u);
+    EXPECT_STREQ(leptris_xpath_result_node_name(r, 0), "r");
+    EXPECT_STREQ(leptris_xpath_result_node_name(r, 1), "a");
+    leptris_xpath_result_free(r);
+    leptris_document_free(doc);
+}
+
+/* #2537 (libxml2 differential): `/` selects the root (DOCUMENT) node
+ * per XPath 1.0 §2, not the root element — the VM's bare-`/` opcode
+ * returned the root element, so node identity and context semantics
+ * diverged from libxml2/Nokogiri. */
+TEST(XPathRoot, SlashSelectsDocumentNode) {
+    LeptrisDocument doc = ParseWith("<r><a>x</a></r>");
+    ASSERT_NE(doc, nullptr);
+
+    LeptrisXPathResult r = leptris_xpath_eval(doc, NULL, "/");
+    ASSERT_NE(r, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(r), 1u);
+    LeptrisNodeRef n = leptris_xpath_result_get_node(r, 0);
+    ASSERT_NE(n, nullptr);
+    EXPECT_EQ(leptris_node_get_type(n), LEPTRIS_NODE_TYPE_DOCUMENT);
+    EXPECT_EQ(n, leptris_document_node(doc));
+    char* s = leptris_xpath_result_string(r);
+    EXPECT_STREQ(s ? s : "", "x");
+    leptris_free_string(s);
+    leptris_xpath_result_free(r);
+
+    /* From an element context the root is still the owner document. */
+    r = leptris_xpath_eval(doc, leptris_document_root(doc), "/");
+    ASSERT_NE(r, nullptr);
+    ASSERT_EQ(leptris_xpath_result_count(r), 1u);
+    n = leptris_xpath_result_get_node(r, 0);
+    ASSERT_NE(n, nullptr);
+    EXPECT_EQ(leptris_node_get_type(n), LEPTRIS_NODE_TYPE_DOCUMENT);
+    leptris_xpath_result_free(r);
+
+    leptris_document_free(doc);
+}
+
+/* #2537 (libxml2 differential): sum() converts every node's
+ * string-value with XPath 1.0 §4.4 number() — an empty or
+ * non-numeric value is NaN and propagates (the VM's atof() summed
+ * such members as 0). */
+TEST(XPathFunctions, SumPropagatesNaNAndTreatsEmptyAsNaN) {
+    struct { const char* xml; const char* expr; int is_nan; double want; } cases[] = {
+        {"<r><n>1</n><n>2</n><n>3</n></r>", "sum(//n)", 0, 6.0},
+        {"<r><n> 1 </n><n>2</n></r>", "sum(//n)", 0, 3.0},
+        {"<r><n></n></r>", "sum(//n)", 1, 0.0},
+        {"<r><n>abc</n></r>", "sum(//n)", 1, 0.0},
+        {"<r><a/><b/></r>", "sum(//*)", 1, 0.0},
+        {"<r/>", "sum(//nope)", 0, 0.0},
+    };
+    for (auto& c : cases) {
+        LeptrisDocument doc = ParseWith(c.xml);
+        ASSERT_NE(doc, nullptr) << c.xml;
+        LeptrisXPathResult r = leptris_xpath_eval(doc, NULL, c.expr);
+        ASSERT_NE(r, nullptr) << c.expr;
+        double v = leptris_xpath_result_number(r);
+        if (c.is_nan) EXPECT_TRUE(std::isnan(v)) << c.expr << " on " << c.xml;
+        else EXPECT_DOUBLE_EQ(v, c.want) << c.expr << " on " << c.xml;
+        leptris_xpath_result_free(r);
+        leptris_document_free(doc);
+    }
+    LeptrisDocument doc = ParseWith("<r><n></n></r>");
+    ASSERT_NE(doc, nullptr);
+    LeptrisXPathResult r = leptris_xpath_eval_versioned(
+        doc, NULL, "sum(//n)", LEPTRIS_XPATH_10, NULL);
+    ASSERT_NE(r, nullptr);
+    EXPECT_TRUE(std::isnan(leptris_xpath_result_number(r)));
+    leptris_xpath_result_free(r);
+    leptris_document_free(doc);
+}
+
+/* #2537 (libxml2 differential): `prefix:*` on the attribute axis
+ * filters by the bound namespace URI (whatever prefix the document
+ * spelled) — it used to match every attribute. */
+TEST(XPathAttributeAxis, PrefixWildcardScopesNamespace) {
+    const char xml[] =
+        "<r xmlns:p='urn:x' p:a='1' b='2'><p:e p:v='3'/></r>";
+    LeptrisDocument doc = ParseWith(xml);
+    ASSERT_NE(doc, nullptr);
+    LeptrisXPathNsSet ns = leptris_xpath_ns_set_new();
+    ASSERT_EQ(leptris_xpath_ns_set_add(ns, "p", "urn:x"), LEPTRIS_OK);
+    struct { const char* q; size_t want; } cases[] = {
+        {"//@p:*", 2},
+        {"count(//@p:*)", 2},
+        {"//p:e/@p:*", 1},
+        {"//@*", 3},
+    };
+    for (auto& c : cases) {
+        LeptrisXPathResult r = leptris_xpath_eval_ns(doc, NULL, c.q, ns);
+        ASSERT_NE(r, nullptr) << c.q;
+        if (strncmp(c.q, "count(", 6) == 0)
+            EXPECT_DOUBLE_EQ(leptris_xpath_result_number(r), (double)c.want)
+                << c.q;
+        else
+            EXPECT_EQ(leptris_xpath_result_count(r), c.want) << c.q;
+        leptris_xpath_result_free(r);
+    }
+    leptris_xpath_ns_set_free(ns);
+    leptris_document_free(doc);
+}
+
+/* #2537 (libxml2 differential): `//a[1]` is
+ * /descendant-or-self::node()/child::a[1] — the positional predicate
+ * binds per context node, and the resulting node-set is in document
+ * order. The fused child::NAME[k] VM opcode appended per context in
+ * input order, so an ancestor's later child could precede a
+ * descendant's earlier one. */
+TEST(XPathAbbrev, DoubleSlashPositionPredicateDocumentOrder) {
+    struct { const char* xml; const char* expr; const char* want[4]; } cases[] = {
+        {"<r><x><a id='1'/></x><a id='2'/></r>", "//a[1]/@id", {"1", "2"}},
+        {"<r><x><n><a id='1'/></n><a id='2'/></x></r>", "//a[1]/@id",
+         {"1", "2"}},
+        {"<r><x><a id='1'/><a id='2'/></x><a id='3'/></r>", "//a[1]/@id",
+         {"1", "3"}},
+        {"<r><x><a id='1'/><a id='2'/></x><a id='3'/></r>", "//a[2]/@id",
+         {"2"}},
+    };
+    for (auto& c : cases) {
+        LeptrisDocument doc = ParseWith(c.xml);
+        ASSERT_NE(doc, nullptr) << c.xml;
+        LeptrisXPathResult r = leptris_xpath_eval(doc, NULL, c.expr);
+        ASSERT_NE(r, nullptr) << c.expr;
+        size_t n = 0;
+        while (n < 4 && c.want[n]) n++;
+        ASSERT_EQ(leptris_xpath_result_count(r), n) << c.expr << " on " << c.xml;
+        for (size_t i = 0; i < n; i++) {
+            const char* v = leptris_xpath_result_node_value(r, i);
+            EXPECT_STREQ(v ? v : "", c.want[i])
+                << c.expr << " on " << c.xml << " node " << i;
+        }
+        leptris_xpath_result_free(r);
+        leptris_document_free(doc);
+    }
+}

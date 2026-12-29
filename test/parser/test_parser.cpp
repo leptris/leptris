@@ -484,9 +484,27 @@ TEST(AttributeValueScan, TerminatorAtChunkBoundary) {
 }
 
 TEST(AttributeValueScan, FlagByteJustBeforeTerminator) {
-    expect_attr("<r a='abc&'/>", "a", "abc&");
+    /* #2537: a bare '&' in an attribute value is a well-formedness
+     * error in strict mode (libxml2 rejects it), so the scan-parity
+     * rows that put '&' just before the closing quote ride RECOVER. */
+    {
+        struct { const char* xml; const char* want; } rows[] = {
+            {"<r a='abc&'/>", "abc&"},
+            {"<r a='ab&\tc'/>", "ab& c"},
+        };
+        for (const auto& row : rows) {
+            LeptrisStatus st = LEPTRIS_OK;
+            LeptrisDocument doc = leptris_parse_string_flags(
+                row.xml, std::strlen(row.xml), LEPTRIS_PARSE_RECOVER, &st);
+            ASSERT_NE(doc, nullptr) << row.xml;
+            LeptrisElement root = leptris_document_root(doc);
+            const char* v = leptris_element_attribute(root, "a");
+            ASSERT_NE(v, nullptr) << row.xml;
+            EXPECT_STREQ(v, row.want) << row.xml;
+            leptris_document_free(doc);
+        }
+    }
     expect_attr("<r a='ab\tc'/>", "a", "ab c");
-    expect_attr("<r a='ab&\tc'/>", "a", "ab& c");
     expect_attr("<r a='&amp;tail'/>", "a", "&tail");
 }
 
@@ -1014,9 +1032,9 @@ TEST(ParseFailTeardown, DtdModelBeforeFailureAndRecovery) {
 /* Nightly-fuzz leak-168da36a: a second <!DOCTYPE re-entered
  * dp_parse_doctype with the first model still in hand —
  * "dtd = parsed" orphaned it (its realloc'd default_decls array
- * leaked). The lane is lenient about the duplicate, so the FIRST
- * model wins, matching the duplicate-attribute keep-first rule;
- * the replacement is freed. Observable: the first subset's
+ * leaked). The strict lane rejects the duplicate (#2537, XML 1.0
+ * §2.8); the recover lane stays lenient, so the FIRST model wins
+ * and the replacement is freed. Observable: the first subset's
  * entities keep expanding. */
 TEST(ParseDoctype, SecondDoctypeKeepsFirstModel) {
     const char xml[] =
@@ -1025,7 +1043,8 @@ TEST(ParseDoctype, SecondDoctypeKeepsFirstModel) {
         "<!DOCTYPE a [<!ENTITY e \"second\">]>"
         "<a>&e;</a>";
     LeptrisStatus st = LEPTRIS_OK;
-    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), &st);
+    LeptrisDocument d = leptris_parse_string_flags(
+        xml, strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
     ASSERT_NE(d, nullptr);
     LeptrisElement root = leptris_document_root(d);
     ASSERT_NE(root, nullptr);
@@ -2207,8 +2226,10 @@ TEST(Declaration, NonCanonicalSpellingsTakeTheTokenizer) {
         {"<?xml version='1.0' encoding='UTF-8'?><r/>", "1.0", "UTF-8", -1},
         {"<?xml version=\"1.1\"?><r/>", "1.1", nullptr, -1},
         {"<?xml version=\"1.0\"  encoding=\"UTF-8\"?><r/>", "1.0", "UTF-8", -1},
-        {"<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><r/>",
-         "1.0", "UTF-8", 1},
+        {"<?xml version=\"1.0\"  standalone=\"yes\"?><r/>", "1.0", nullptr, 1},
+        /* #2537: swapped-order (standalone before encoding) is a
+         * well-formedness error per XML 1.0 §2.8; see
+         * ParseStrict.RejectsMalformedXmlDeclaration. */
     };
     for (const auto& c : cases) {
         LeptrisDocument d = leptris_parse_string(c.xml, std::strlen(c.xml), nullptr);
@@ -2558,5 +2579,558 @@ TEST(WfcStrict2545, InplaceAndEncodingLanesRejectTheSameWay) {
         EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << cases[i];
         const char* ee = leptris_last_error();
         EXPECT_NE(std::strstr(ee ? ee : "", msgs[i]), nullptr) << cases[i];
+    }
+}
+
+/* #2537 (libxml2 differential): strict well-formedness checks for
+ * two XML 1.0 WFCs the parser used to accept — "--" inside a comment
+ * (§2.5) and an XML declaration outside the very start of the
+ * content / a reserved "xml" PI target (§2.8). */
+TEST(ParseStrict, RejectsDoubleHyphenInComment) {
+    const char* bad[] = {
+        "<r><!-- a -- b --></r>",
+        "<r><!-- a ---></r>",
+        "<r><!-- -- --></r>",
+        "<!-- a -- b --><r/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<r><!-- a - b --></r>",
+        "<r><!----></r>",
+        "<r><!-- a - --></r>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+    /* RECOVER keeps the comment tree (libxml2 recover parity). */
+    const char* rec = "<r><!-- a -- b --></r>";
+    LeptrisDocument d = leptris_parse_string_flags(
+        rec, std::strlen(rec), LEPTRIS_PARSE_RECOVER, nullptr);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    LeptrisNodeRef c = leptris_node_first_child(leptris_element_as_node(root));
+    ASSERT_NE(c, nullptr);
+    EXPECT_EQ(leptris_node_get_type(c), LEPTRIS_NODE_TYPE_COMMENT);
+    EXPECT_STREQ(leptris_comment_node_get_content(c), " a -- b ");
+    leptris_document_free(d);
+}
+
+TEST(ParseStrict, XmlDeclarationOnlyAtDocumentStart) {
+    const char* bad[] = {
+        "<r><?xml x?></r>",
+        " <?xml version=\"1.0\"?><r/>",
+        "<?xml version=\"1.0\"?><?xml version=\"1.0\"?><r/>",
+        "<?xml version=\"1.0\"?><r/><?xml version=\"1.0\"?>",
+        "<?XML version=\"1.0\"?><r/>",
+        "<?Xml version=\"1.0\"?><r/>",
+        "<r><?XML x?></r>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<?xml version=\"1.0\"?><r/>",
+        "<?xml version=\"1.0\"?>  <r/>",
+        "<?xml-stylesheet href=\"x\"?><r/>",
+        "\xEF\xBB\xBF<?xml version=\"1.0\"?><r/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+    /* RECOVER keeps a misplaced/reserved declaration as a PI node
+     * (libxml2's recovered tree). */
+    const char* rec = "<r><?xml x?></r>";
+    LeptrisDocument d = leptris_parse_string_flags(
+        rec, std::strlen(rec), LEPTRIS_PARSE_RECOVER, nullptr);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    LeptrisNodeRef c = leptris_node_first_child(leptris_element_as_node(root));
+    ASSERT_NE(c, nullptr);
+    EXPECT_EQ(leptris_node_get_type(c), LEPTRIS_NODE_TYPE_PI);
+    EXPECT_STREQ(leptris_pi_node_get_target(c), "xml");
+    EXPECT_STREQ(leptris_pi_node_get_data(c), "x");
+    leptris_document_free(d);
+}
+
+TEST(ParseStrict, RejectsUnescapedLtInAttributeValue) {
+    const char* bad[] = {
+        "<r a=\"1<2\"/>",
+        "<r a='<'>x</r>",
+        "<r a=\"x\" b=\"<\"/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    /* Escaped and non-'<' forms stay legal. */
+    const char* ok[] = {
+        "<r a=\"1&lt;2\"/>",
+        "<r a=\"1>2\"/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): the XML declaration must match the
+ * XMLDecl grammar (XML 1.0 §2.8) — version first, optional encoding
+ * and standalone after S, nothing else. */
+TEST(ParseStrict, RejectsMalformedXmlDeclaration) {
+    const char* bad[] = {
+        "<?xml?><r/>",
+        "<?xml version=1.0?><r/>",
+        "<?xml version=\"2.0\"?><r/>",
+        "<?xml encoding=\"UTF-8\"?><r/>",
+        "<?xml version=\"1.0\" foo=\"bar\"?><r/>",
+        "<?xml version=\"1.0\" standalone=\"maybe\"?><r/>",
+        "<?xml version=\"1.0\" encoding=\"1bad\"?><r/>",
+        "<?xml version=\"1.0\"encoding=\"UTF-8\"?><r/>",
+        "<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><r/>",
+        "<?xml versionding=\"UTF-8\"?><r/>",
+        "<?xml version='1.0' encoding='UTFr>\n-8'?><r/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<?xml version='1.0'?>  <r/>",
+        "<?xml version = \"1.0\" ?><r/>",
+        "<?xml  version=\"1.1\" encoding='utf-8' standalone=\"yes\"?><r/>",
+        "<?xml version=\"1.91\"?><r/>",
+        "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r/>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>",
+        "<?xml-stylesheet href=\"x\"?><r/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): only <!DOCTYPE, <!-- and <![CDATA[
+ * are markup declarations (XML 1.0 §2.9); any other `<!...` is a
+ * well-formedness error. */
+TEST(ParseStrict, RejectsUnknownMarkupDeclarations) {
+    const char* bad[] = {
+        "<!?a 1?><r/>",
+        "<!FOO><r/>",
+        "<!ENTITY e \"v\"><r/>",
+        "<!DOCTYPEr/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<!DOCTYPE r><r/>",
+        "<!DOCTYPE r [<!ELEMENT r ANY>]><r/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): S is required before every attribute
+ * (XML 1.0 §3.1 [40]) — "a='1'b='2'" is not well-formed. */
+TEST(ParseStrict, RejectsMissingWhitespaceBetweenAttributes) {
+    const char* bad[] = {
+        "<r a=\"1\"b=\"2\"/>",
+        "<r a='1'b='2'/>",
+        "<r a=\"1\" b=\"2\"c=\"3\"/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<r a=\"1\" b=\"2\"/>",
+        "<r\n a=\"1\"\n b=\"2\"/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537: the encoding declaration lookup is bounded to the XML
+ * declaration — an element attribute named `encoding` must neither be
+ * mistaken for the declaration's encoding nor rewritten by the
+ * encoding auto-convert round-trip. */
+TEST(ParseStrict, EncodingTokenOutsideDeclarationIsNotRewritten) {
+    const char* xmls[] = {
+        "<?xml version=\"1.0\"?><r encoding=\"1bad\"/>",
+        "<?xml version=\"1.0\"?><r a=\"encoding='1bad'\"/>",
+    };
+    for (const char* xml : xmls) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        EXPECT_EQ(leptris_document_encoding(d), nullptr) << xml;
+        leptris_document_free(d);
+    }
+    const char* xml = "<?xml version=\"1.0\"?><r encoding=\"1bad\"/>";
+    LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), nullptr);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement r = leptris_document_root(d);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_attribute(r, "encoding"), "1bad");
+    char* out = leptris_document_serialize(d, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(std::strstr(out, "encoding=\"1bad\""), nullptr) << out;
+    leptris_free_string(out);
+    leptris_document_free(d);
+}
+
+/* #2537 (libxml2 differential): an attribute name must start with an
+ * XML NameStartChar — '-', '.', digits are NameChar continuations only
+ * (libxml2 "error parsing attribute name"). */
+TEST(ParseStrict, RejectsInvalidAttributeNameStart) {
+    const char* bad[] = {
+        "<m --=\"20\"/>",
+        "<r 1a=\"x\"/>",
+        "<r .a=\"x\"/>",
+        "<r -a=\"x\"/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<r _a=\"1\" x-y=\"2\" x.y=\"3\" a1=\"4\"/>",
+        "<r xmlns:p=\"urn:x\" p:a=\"1\"/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): PITarget must be followed by S or
+ * '?>' (XML 1.0 §2.6); libxml2 "ParsePI: PI <target> space expected". */
+TEST(ParseStrict, RejectsPiTargetWithoutSeparator) {
+    const char* bad[] = {
+        "<?x\" edconing=\"UTFp-->8\"?><r/>",
+        "<?x/></r>\nml vern='1.0' encoding='UTF-8'?><r><a/></r>",
+        "<?x]ml vers ion=\"1.1\"?><r/>",
+        "<?x></r> <?y data?><r/>",
+        "<?xm? version='1.0'?><r/>",
+        "<?a 1?><?b? 2?><r/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<?pi?><r/>",
+        "<?pi data?><r/>",
+        "<?pi\tdata?><r/>",
+        "<?pi\ndata?><r/>",
+        "<?xml-stylesheet href=\"x\"?><r/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): character/entity references in
+ * attribute values are validated in strict mode — malformed character
+ * references, invalid XML Char values, and unterminated entity
+ * references are well-formedness errors (libxml2 CharRef /
+ * EntityRef errors). */
+TEST(ParseStrict, RejectsMalformedReferencesInAttributeValues) {
+    const char* bad[] = {
+        "<r a=\"&#1&#10;\"/>",
+        "<r a=\"&#xZZ;\"/>",
+        "<r a=\"&#x0;\"/>",
+        "<r a=\"&#1;\"/>",
+        "<r a=\"&amp\"/>",
+        "<r a=\"&ce\"/>",
+        "<r a=\"a&l/t;b\"/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<r a=\"&amp;&lt;&gt;&quot;&apos;\"/>",
+        "<r a=\"&#9;&#10;&#13;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;\"/>",
+        "<r a=\"&unknown;\"/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): character references must denote a
+ * valid XML 1.0 Char (§2.2) — C0 controls other than TAB/LF/CR,
+ * surrogates, U+FFFE/U+FFFF and out-of-range values are errors. */
+TEST(ParseStrict, RejectsInvalidXmlCharsInCharRefs) {
+    const char* bad[] = {
+        "<r>&#1;</r>",
+        "<r>&#25;</r>",
+        "<r>&#xB;</r>",
+        "<r>&#xD800;</r>",
+        "<r>&#xFFFE;</r>",
+        "<r>&#xFFFF;</r>",
+        "<r>&#x110000;</r>",
+        "<r a=\"&#1;\"/>",
+        "<r a=\"&#xD800;\"/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<r>&#9;&#10;&#13;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;</r>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): PI data may contain '?' as long as it
+ * is not followed by '>' (`<?pi a?b?>`), and the XML 1.0 §2.6 S run
+ * after PITarget is the separator — not part of the data. */
+TEST(ParseMisc, PiDataQuestionMarkAndLeadingWhitespace) {
+    struct { const char* xml; const char* target; const char* data; } ok[] = {
+        {"<?pi a?b?><r/>", "pi", "a?b"},
+        {"<?pi a??b?><r/>", "pi", "a??b"},
+        {"<?pi   a?><r/>", "pi", "a"},
+        {"<?pi \ta?><r/>", "pi", "a"},
+        {"<?pi a ?><r/>", "pi", "a "},
+        {"<?pi?><r/>", "pi", ""},
+        {"<?pi   ?><r/>", "pi", ""},
+    };
+    for (const auto& c : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(c.xml, std::strlen(c.xml), &st);
+        ASSERT_NE(doc, nullptr) << c.xml << " status " << (int)st;
+        ASSERT_EQ(leptris_document_pi_count(doc), 1u) << c.xml;
+        EXPECT_STREQ(leptris_document_pi_target(doc, 0), c.target) << c.xml;
+        EXPECT_STREQ(leptris_document_pi_data(doc, 0), c.data) << c.xml;
+        leptris_document_free(doc);
+    }
+}
+
+/* #2537 (libxml2 differential): an entity reference name must start
+ * with an XML NameStartChar — `&1lt;`, `&99;`, `&-lt;` are not entity
+ * references (libxml2 "xmlParseEntityRef: no name"). */
+TEST(ParseStrict, RejectsNonNameEntityReference) {
+    const char* bad[] = {
+        "<r>&1lt;</r>",
+        "<r>&99;</r>",
+        "<r>a&0pos;b</r>",
+        "<r>a&-lt;b</r>",
+        "<r a=\"&1lt;\"/>",
+        "<r a=\"&99;\"/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<r>&amp;&unknown;</r>",
+        "<r a=\"&amp;&unknown;\"/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): only exactly `xmlns` or `xmlns:prefix`
+ * is a namespace declaration — `xmlns9` / `xmlnsfoo` are ordinary
+ * attributes (the old prefix check treated them as declarations). */
+TEST(ParseMisc, XmlnsPrefixLookalikeIsOrdinaryAttribute) {
+    const char xml[] =
+        "<r xmlns9=\"urn:d\" xmlnsfoo=\"v\"><a><b/></a><c xmlns=\"\"/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement r = leptris_document_root(doc);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_attribute(r, "xmlns9"), "urn:d");
+    EXPECT_STREQ(leptris_element_attribute(r, "xmlnsfoo"), "v");
+    EXPECT_EQ(leptris_element_namespace_count(r), 0u);
+    LeptrisXPathResult xr = leptris_xpath_eval(doc, NULL, "count(//@*)");
+    ASSERT_NE(xr, nullptr);
+    EXPECT_DOUBLE_EQ(leptris_xpath_result_number(xr), 2.0);
+    leptris_xpath_result_free(xr);
+    /* C14N keeps the lookalike attributes and drops the superfluous
+     * xmlns="" (no default namespace is in scope). */
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+        "<r xmlns9=\"urn:d\" xmlnsfoo=\"v\"><a><b></b></a><c></c></r>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+/* #2537 (libxml2 differential): SystemLiteral may contain '<', '>'
+ * or '[' — only the matching quote ends it (XML 1.0 §2.3 [11]);
+ * PubidLiteral is limited to PubidChar (no '<'/'>'), while its
+ * SystemLiteral may still carry them. The DOCTYPE scan used to stop
+ * at the first '>' or '['. */
+TEST(ParseMisc, DoctypeExternalIdLiteralAllowsBrackets) {
+    struct { const char* xml; const char* want; } cases[] = {
+        {"<!DOCTYPE r SYSTEM \"x.d<p:a>\"><r/>", "SYSTEM \"x.d<p:a>\""},
+        {"<!DOCTYPE r SYSTEM \"x>y\"><r/>", "SYSTEM \"x>y\""},
+        {"<!DOCTYPE r PUBLIC \"-//X//EN\" \"s>t\"><r/>",
+         "PUBLIC \"-//X//EN\" \"s>t\""},
+        {"<!DOCTYPE r SYSTEM \"a[b]c\"><r/>", "SYSTEM \"a[b]c\""},
+    };
+    for (const auto& c : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(c.xml, std::strlen(c.xml),
+                                                   &st);
+        ASSERT_NE(doc, nullptr) << c.xml << " status " << (int)st;
+        char* out = leptris_document_serialize(doc, NULL);
+        ASSERT_NE(out, nullptr);
+        EXPECT_NE(std::strstr(out, c.want), nullptr) << c.xml << " => " << out;
+        leptris_free_string(out);
+        leptris_document_free(doc);
+    }
+}
+
+/* #2537 (libxml2 differential): DOCTYPE may appear only once, in the
+ * prolog before the root element (XML 1.0 §2.8). libxml2 rejects a
+ * DOCTYPE after the root or a second DOCTYPE; the parser used to
+ * accept both. */
+TEST(ParseStrict, RejectsMisplacedOrDuplicateDoctype) {
+    const char* bad[] = {
+        "<r/><!DOCTYPE r>",
+        "<!DOCTYPE r><!DOCTYPE r><r/>",
+        "<r><!DOCTYPE r></r>",
+        "<!DOCTYPE r><r/><!DOCTYPE s>",
+        "<r>>>t2<b>x</b>t3</r><!DOCTYPE r [<!ENTITY e 'v'>]>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<!DOCTYPE r><!--c--><r/>",
+        "<?xml version=\"1.0\"?><!DOCTYPE r><r/>",
+        "<!DOCTYPE r [<!ENTITY e 'v'>]><r>&e;</r>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): WFC No < in Attribute Values — the
+ * replacement text of an entity referenced in an attribute value must
+ * not contain '<' (raw or via a character reference); direct
+ * references and &lt; remain allowed. */
+TEST(ParseStrict, RejectsEntityReplacementLtInAttributeValue) {
+    const char* bad[] = {
+        "<!DOCTYPE r [<!ENTITY e \"<!--v\">]><r a=\"&e;\"/>",
+        "<!DOCTYPE r [<!ENTITY e \"&#60;\">]><r a=\"&e;\"/>",
+        "<!DOCTYPE r [<!ENTITY e \"&#x3c;\">]><r a=\"&e;\"/>",
+        "<!DOCTYPE r [<!ENTITY e \"a<b\">]><r a=\"&e;\"/>",
+        "<!DOCTYPE r [<!ENTITY f \"&#60;\"><!ENTITY e \"&f;\">]>"
+        "<r a=\"&e;\"/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<!DOCTYPE r [<!ENTITY e \"&lt;\">]><r a=\"&e;\"/>",
+        "<!DOCTYPE r [<!ENTITY e \"&amp;#60;\">]><r a=\"&e;\"/>",
+        "<r a=\"&lt;\"/>",
+        "<r a=\"&#60;\"/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
+    }
+}
+
+/* #2537 (libxml2 differential): a PI whose target merely starts with
+ * `xml` (`<?xmlxml ...?>`, `<?xml-stylesheet ...?>`) is not an XML
+ * declaration — the encoding-token scan must not mistake an
+ * `encoding=` inside its data for a declaration. */
+TEST(ParseMisc, PiTargetBeginningWithXmlIsNotDeclaration) {
+    const char* ok[] = {
+        "<?xmlxml v?><r/>",
+        "<?xml-stylesheet encoding=\"UTF-8\" href=\"x\"?><r/>",
+        "<?xmlxml v>ersion=\"1.0\" encoding=\"UTF version=\\\"1.0\\\" "
+        "en&foo;ing=\\\"UTF-8\\\"?><r lang=\"ja\">caf\xC3\xA9</r>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        EXPECT_EQ(leptris_document_encoding(d), nullptr) << xml;
+        leptris_document_free(d);
     }
 }

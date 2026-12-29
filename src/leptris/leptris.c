@@ -469,9 +469,11 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
                     * past leading whitespace, so an absolute-length
                     * check read d[i+4] one past the buffer
                     * (nightly-fuzz crash-aac3c9bb) */
-                   (!(length - i >= 5 && d[i + 1] == '?' &&
+                   (!(length - i >= 6 && d[i + 1] == '?' &&
                       d[i + 2] == 'x' && d[i + 3] == 'm' &&
-                      d[i + 4] == 'l') ||
+                      d[i + 4] == 'l' &&
+                      (d[i + 5] == ' ' || d[i + 5] == '\t' ||
+                       d[i + 5] == '\n' || d[i + 5] == '\r')) ||
                     /* #2279 wave 3: the UTF-8 declaration rides the
                      * direct lane too — auto_convert copies "UTF-8" /
                      * "utf-8" VERBATIM, so the detour only added a

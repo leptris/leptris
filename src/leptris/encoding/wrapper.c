@@ -35,14 +35,32 @@ char* leptris_encoding_parse_declaration(const char* xml, size_t len) {
     if (strncmp(xml, "<?xml", 5) != 0) {
         return NULL;
     }
+    /* Only `<?xml` followed by XML S begins an XML declaration
+     * (XML 1.0 §2.8); `<?xml-stylesheet ...?>` and `<?xmlfoo ...?>`
+     * are processing instructions whose data may mention `encoding`
+     * (#2537). */
+    if (len <= 5 || !(xml[5] == ' ' || xml[5] == '\t' || xml[5] == '\r' ||
+                      xml[5] == '\n')) {
+        return NULL;
+    }
 
-    /* Find encoding= — BOUNDED: the buffer is NOT NUL-terminated on
-     * every caller (the fuzz harness passes exact-size buffers; the
-     * unbounded strstr read past the end — SOTA C1 finding 9,
-     * fx-art-crash-653f55991b38). */
+    /* The encoding token must sit INSIDE the XML declaration — bound
+     * the search at the declaration's `?>` (#2537: the unbounded scan
+     * found an element attribute named encoding, and the auto-convert
+     * declaration rewrite then clobbered that attribute). */
     const char* limit = xml + len;
+    const char* decl_end = NULL;
+    for (const char* p = xml + 5; p + 1 < limit; p++) {
+        if (p[0] == '?' && p[1] == '>') {
+            decl_end = p;
+            break;
+        }
+    }
+    if (!decl_end) {
+        return NULL;
+    }
     const char* encoding_start = NULL;
-    for (const char* p = xml; p + 8 <= limit; p++) {
+    for (const char* p = xml; p + 8 <= decl_end; p++) {
         if (memcmp(p, "encoding", 8) == 0) {
             encoding_start = p;
             break;
@@ -52,25 +70,29 @@ char* leptris_encoding_parse_declaration(const char* xml, size_t len) {
         return NULL;
     }
 
-    /* Skip "encoding" and whitespace */
+    /* Skip "encoding" and XML S whitespace */
     encoding_start += 8;
-    while (encoding_start - xml < (long)len && (*encoding_start == ' ' || *encoding_start == '\t')) {
+    while (encoding_start < decl_end &&
+           (*encoding_start == ' ' || *encoding_start == '\t' ||
+            *encoding_start == '\r' || *encoding_start == '\n')) {
         encoding_start++;
     }
 
     /* Expect '=' */
-    if (encoding_start - xml >= (long)len || *encoding_start != '=') {
+    if (encoding_start >= decl_end || *encoding_start != '=') {
         return NULL;
     }
     encoding_start++;
 
     /* Skip whitespace after '=' */
-    while (encoding_start - xml < (long)len && (*encoding_start == ' ' || *encoding_start == '\t')) {
+    while (encoding_start < decl_end &&
+           (*encoding_start == ' ' || *encoding_start == '\t' ||
+            *encoding_start == '\r' || *encoding_start == '\n')) {
         encoding_start++;
     }
 
     /* Expect quote (single or double) */
-    if (encoding_start - xml >= (long)len) {
+    if (encoding_start >= decl_end) {
         return NULL;
     }
     char quote = *encoding_start;
@@ -81,11 +103,11 @@ char* leptris_encoding_parse_declaration(const char* xml, size_t len) {
 
     /* Find closing quote */
     const char* encoding_end = encoding_start;
-    while (encoding_end - xml < (long)len && *encoding_end != quote) {
+    while (encoding_end < decl_end && *encoding_end != quote) {
         encoding_end++;
     }
 
-    if (encoding_end - xml >= (long)len) {
+    if (encoding_end >= decl_end) {
         return NULL;
     }
 
@@ -131,6 +153,13 @@ int leptris_encoding_declaration_is_utf8(const char* xml, size_t len) {
         return 0;
     }
     if (memcmp(xml, "<?xml", 5) != 0) {
+        return 0;
+    }
+    /* XML declaration boundary (#2537): `<?xml-stylesheet` / an
+     * `<?xmlfoo` PI is not a declaration even if its data carries an
+     * `encoding=` token. */
+    if (len <= 5 || !(xml[5] == ' ' || xml[5] == '\t' || xml[5] == '\r' ||
+                      xml[5] == '\n')) {
         return 0;
     }
     /* Declaration extent: [5, decl_end). parse_declaration searches the

@@ -1,0 +1,117 @@
+name: libxml2 differential oracle
+
+# Issue #2537 — differential fuzzing against libxml2 (strict parse
+# verdict, recover tree shape, XPath 1.0 results, C14N output).
+#
+# Pull requests / pushes run the deterministic bundled seed corpus
+# (seed=1, 4 mutants per seed). The nightly schedule (and manual
+# dispatch) additionally generates fresh grammar seeds with
+# test/fuzz/generators/gen_xml_seeds.py and mutates them harder.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/diff-libxml2.yml"
+      - "test/differential/libxml2/**"
+      - "src/**"
+      - "CMakeLists.txt"
+      - "test/CMakeLists.txt"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/diff-libxml2.yml"
+      - "test/differential/libxml2/**"
+      - "src/**"
+      - "CMakeLists.txt"
+      - "test/CMakeLists.txt"
+  schedule:
+    - cron: "0 3 * * *"   # 03:00 UTC daily, before the 04:00 fuzz lane
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "PRNG seed (PR lane; nightly defaults to the run number)"
+        default: "1"
+      mutants:
+        description: "Mutants per seed input (PR lane)"
+        default: "4"
+      nightly_mutants:
+        description: "Mutants per seed input (nightly lane)"
+        default: "16"
+      nightly_count:
+        description: "Fresh grammar seeds for the nightly lane"
+        default: "200"
+      nightly_time:
+        description: "Time cap in seconds for the nightly lane (0 = off)"
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  libxml2-oracle:
+    name: libxml2 differential oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libutf8proc-dev libxml2-dev
+
+      - name: Configure
+        run: |
+          cmake -B build -S . -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DLEPTRIS_BUILD_LIBXML2_DIFF=ON \
+            -DLEPTRIS_BUILD_CLI=OFF
+
+      - name: Build harness
+        run: cmake --build build --target leptris_diff_libxml2 -j 4
+
+      - name: Deterministic seed corpus (PR gate)
+        env:
+          DIFF_SEED: ${{ github.event.inputs.seed || '1' }}
+          DIFF_MUTANTS: ${{ github.event.inputs.mutants || '4' }}
+        run: |
+          set -euo pipefail
+          ./build/test/differential/libxml2/leptris_diff_libxml2 \
+            --seed "$DIFF_SEED" \
+            --mutants "$DIFF_MUTANTS" \
+            --report-dir diff-report/seed
+
+      - name: Nightly fresh-seed lane
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          NIGHTLY_SEED: ${{ github.event_name == 'schedule' && github.run_number || github.event.inputs.seed || github.run_number }}
+          NIGHTLY_MUTANTS: ${{ github.event.inputs.nightly_mutants || '16' }}
+          NIGHTLY_COUNT: ${{ github.event.inputs.nightly_count || '200' }}
+          NIGHTLY_TIME: ${{ github.event.inputs.nightly_time || '0' }}
+        run: |
+          set -euo pipefail
+          python3 test/fuzz/generators/gen_xml_seeds.py \
+            build/libxml2-diff-corpus/gen \
+            --seed "$NIGHTLY_SEED" --count "$NIGHTLY_COUNT"
+          ./build/test/differential/libxml2/leptris_diff_libxml2 \
+            --corpus test/differential/libxml2/corpus \
+            --corpus build/libxml2-diff-corpus/gen \
+            --seed "$NIGHTLY_SEED" \
+            --mutants "$NIGHTLY_MUTANTS" \
+            --time "$NIGHTLY_TIME" \
+            --report-dir diff-report/nightly
+
+      - name: Upload mismatch reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libxml2-diff-report
+          path: diff-report/
+          if-no-files-found: ignore
+          retention-days: 30

@@ -467,6 +467,24 @@ TEST(PublicSurface, VersionedXPathEval) {
     leptris_document_free(d);
 }
 
+/* #2537 (libxml2 differential): the LEPTRIS_XPATH_10 3.x-syntax
+ * gate must not reject the XPath 1.0 `!=` operator — only a bare
+ * `!` (the 3.x simple-map operator) is 3.x-only. */
+TEST(PublicSurface, VersionedXPath10AcceptsNotEqual) {
+    LeptrisDocument d = parse_doc();
+    ASSERT_NE(d, nullptr);
+    const char* exprs[] = {"1 != 2", "'a' != 'b'", "count(//a) != 0"};
+    for (const char* e : exprs) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisXPathResult r = leptris_xpath_eval_versioned(
+            d, nullptr, e, LEPTRIS_XPATH_10, &st);
+        ASSERT_NE(r, nullptr) << e;
+        EXPECT_EQ(st, LEPTRIS_OK) << e;
+        leptris_xpath_result_free(r);
+    }
+    leptris_document_free(d);
+}
+
 /* ---- document URI (#2278): leptris_document_uri / _set_uri ---- */
 
 TEST(PublicSurface, DocumentUriContracts) {

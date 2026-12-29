@@ -3,7 +3,7 @@
            elementFormDefault="qualified" attributeFormDefault="unqualified">
 
   <!-- #2183 positive control: a $value-only assertion keeps working
-       while the focus is absent (§3.16.4 -- assertions operate on
+       while the focus is absent (§3.16.4; assertions operate on
        the typed value alone). -->
 
   <xs:element name="date">

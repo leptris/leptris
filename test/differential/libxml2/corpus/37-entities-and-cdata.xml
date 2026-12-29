@@ -1,0 +1,1 @@
+<!DOCTYPE r [<!ENTITY e "E">]><r>a&amp;b&e;c<![CDATA[<&>]]>&#65;</r>

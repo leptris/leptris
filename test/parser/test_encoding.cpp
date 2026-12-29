@@ -548,28 +548,26 @@ TEST(EncodingDeclarationDirectLane, DeclarationWithoutEncodingParses) {
     leptris_document_free(doc);
 }
 
-TEST(EncodingDeclarationDirectLane, LeadingWhitespaceKeepsTheSlowPath) {
-    /* The declaration must sit at offset 0 for the direct-lane verdict;
-     * leading whitespace hands the document to the detector as before. */
+TEST(EncodingDeclarationDirectLane, LeadingWhitespaceDeclarationIsRejected) {
+    /* #2537 (libxml2 differential): XML 1.0 §2.8 requires the XML
+     * declaration to sit at the very start of the document (after an
+     * optional BOM). Leading whitespace is a well-formedness error in
+     * libxml2 ("XML declaration allowed only at the start of the
+     * document") and is now rejected in strict mode. */
     const char xml[] =
         "\n<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>";
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument doc = leptris_parse_string(xml, sizeof(xml) - 1, &st);
-    ASSERT_NE(doc, nullptr) << "status " << (int)st;
-    LeptrisElement r = leptris_document_root(doc);
-    ASSERT_NE(r, nullptr);
-    EXPECT_STREQ(leptris_element_name(r), "r");
-    leptris_document_free(doc);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
 }
 
 TEST(EncodingDeclarationDirectLane, EncodingTokenOutsideTheDeclaration) {
     /* An `encoding` attribute on the ROOT is not a declaration: the
      * bounded verdict declines (the table above), so the slow path keeps
-     * its own behaviour — which is quirky: its UNBOUNDED token search
-     * reads the root's attribute as the declared encoding and runs the
-     * ISO-8859-1 conversion (rewriting the attribute value to UTF-8 in
-     * the bargain). Pre-existing on main; the direct lane must not
-     * change it, so this pins the tree, not a rewrite of the quirk. */
+     * its own behaviour. #2537 bounded the declaration-token search to
+     * the XML declaration itself: the root's attribute is no longer read
+     * as the declared encoding and its value is not rewritten. */
     const char xml[] =
         "<?xml version=\"1.0\"?><r encoding=\"ISO-8859-1\"><a>x</a></r>";
     LeptrisStatus st = LEPTRIS_OK;
@@ -578,6 +576,7 @@ TEST(EncodingDeclarationDirectLane, EncodingTokenOutsideTheDeclaration) {
     LeptrisElement r = leptris_document_root(doc);
     ASSERT_NE(r, nullptr);
     EXPECT_STREQ(leptris_element_name(r), "r");
+    EXPECT_STREQ(leptris_element_attribute(r, "encoding"), "ISO-8859-1");
     LeptrisElement a = leptris_element_first_child_any(r);
     ASSERT_NE(a, nullptr);
     EXPECT_STREQ(leptris_element_name(a), "a");
@@ -762,5 +761,35 @@ TEST(EncodingEdgeCases, DetectedEncodingIsNotTheDocumentEncoding) {
             << xml;
         leptris_document_free(recovered);
         leptris_document_free(strict);
+    }
+}
+
+/* #2537 (libxml2 differential): a declared encoding the processor
+ * cannot decode is a fatal error (XML 1.0 §4.3.3; libxml2
+ * "Unsupported encoding <name>" / "Document labelled UTF-16 but has
+ * UTF-8 content"). The heuristic fallback used to reinterpret the
+ * bytes as UTF-8 and rewrite the declaration. */
+TEST(EncodingDeclarationDirectLane, UnsupportedDeclaredEncodingFails) {
+    const char* bad[] = {
+        "<?xml version=\"1.0\" encoding=\"UTF-2\"?><r/>",
+        "<?xml version=\"1.0\" encoding=\"FOOBAR\"?><r/>",
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?><r/>",
+    };
+    for (const char* xml : bad) {
+        LeptrisStatus st = LEPTRIS_OK;
+        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
+            << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+    }
+    const char* ok[] = {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>",
+        "<?xml version=\"1.0\" encoding=\"UTF8\"?><r/>",
+        "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r/>",
+    };
+    for (const char* xml : ok) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " status " << (int)st;
+        leptris_document_free(d);
     }
 }

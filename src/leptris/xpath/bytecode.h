@@ -201,6 +201,7 @@ typedef enum {
     XPATH_BC_BINARY_OP,        /* u8 operand: XPathOperatorType */
     XPATH_BC_FUNC_CALL,        /* u16 operand: const-pool index (FUNC AST) */
     XPATH_BC_FALLBACK_EVAL,    /* u16 operand: const-pool index (AST) */
+    XPATH_BC_ABSOLUTE_DOCUMENT_NODE, /* bare `/` — the document node (#2537) */
     XPATH_BC_RETURN
 } XPathOpcode;
 
