@@ -2126,7 +2126,12 @@ fast_exit:
              * so a no-DTD xmlns="foo&#38;bar" kept the literal
              * reference. */
             if (has_ws || has_amp) {
-                const char* ns_raw = val_start;
+                /* char*: ns->uri borrows these scratch bytes (char*),
+                 * so the raw pointer stays non-const here — a const
+                 * source made the ns->uri assigns below an
+                 * incompatible-pointer-types warning on the wasm32
+                 * emcc build (#2510 follow-up). */
+                char* ns_raw = val_start;
                 size_t ns_raw_len = val_len;
                 if (has_ws) {
                     /* §2.11 + §3.3.3 (mirror of the regular attr
