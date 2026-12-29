@@ -262,13 +262,27 @@ static __inline uint32_t leptris_port_bswap32(uint32_t w) {
 
 /* ---- Mutex (TODO.concurrency/08) -------------------------------------- */
 /* SRWLock (MSVC) and pthread_mutex both have static initializers, so
- * a process-global guarded by these needs no runtime init. */
+ * a process-global guarded by these needs no runtime init.
+ *
+ * mingw/gnullvm cross toolchains (the aarch64 Windows gem builds) carry
+ * neither a pthread runtime nor winpthreads: a cross build defines
+ * _WIN32 but not _MSC_VER, so the pthread branch failed to link
+ * ("undefined symbol: pthread_mutex_lock"). The guarded sections are
+ * short, so a CAS spinlock on the same __sync builtins arena.c uses
+ * off MSVC stands in. */
 #if defined(_MSC_VER)
 #  include <windows.h>
 typedef SRWLOCK leptris_mutex_t;
 #  define LEPTRIS_MUTEX_INIT SRWLOCK_INIT
 #  define LEPTRIS_MUTEX_LOCK(m) AcquireSRWLockExclusive(m)
 #  define LEPTRIS_MUTEX_UNLOCK(m) ReleaseSRWLockExclusive(m)
+#elif defined(_WIN32)
+typedef int leptris_mutex_t;
+#  define LEPTRIS_MUTEX_INIT 0
+#  define LEPTRIS_MUTEX_LOCK(m) do { \
+       while (!__sync_bool_compare_and_swap((volatile int*)(m), 0, 1)) {} \
+   } while (0)
+#  define LEPTRIS_MUTEX_UNLOCK(m) __sync_lock_release((volatile int*)(m))
 #else
 #  include <pthread.h>
 typedef pthread_mutex_t leptris_mutex_t;
