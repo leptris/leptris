@@ -128,6 +128,12 @@ typedef struct {
      * the most recently wired child of open_stack[i], or NULL when
      * no child has been wired yet at that depth. */
     LeptrisNode* last_child_stack_buf[DP_MAX_DEPTH];
+    /* #2511: per-depth DROP_WS_TEXT mixed-content state — 1 once
+     * non-blank character data has been attached to the open element
+     * at that depth (libxml2 XML_PARSE_NOBLANKS' `space == -2`
+     * state: a blank run in a mixed-content element is content, not
+     * ignorable whitespace). */
+    unsigned char drop_mixed_buf[DP_MAX_DEPTH];
     /* Depth-stack indirection (leptris#1577): the in-struct buffers
      * serve the default DP_MAX_DEPTH cap; a configured max depth
      * above that (public leptris_set_max_depth / parse options)
@@ -137,6 +143,7 @@ typedef struct {
     LeptrisElement* open_stack;
     int* pos_slot_stack;
     LeptrisNode** last_child_stack;
+    unsigned char* drop_mixed;
     size_t stack_cap;
     void* stack_heap;
     int depth;
@@ -294,6 +301,7 @@ static int dp_stacks_init(DParser* p, size_t cap) {
         p->open_stack = p->open_stack_buf;
         p->pos_slot_stack = p->pos_slot_stack_buf;
         p->last_child_stack = p->last_child_stack_buf;
+        p->drop_mixed = p->drop_mixed_buf;
         p->stack_cap = DP_MAX_DEPTH;
         p->stack_heap = NULL;
         return 1;
@@ -301,11 +309,13 @@ static int dp_stacks_init(DParser* p, size_t cap) {
     size_t a = (cap * sizeof(LeptrisElement) + 15u) & ~(size_t)15u;
     size_t b = (cap * sizeof(int) + 15u) & ~(size_t)15u;
     size_t c = cap * sizeof(LeptrisNode*);
-    unsigned char* blk = (unsigned char*)malloc(a + b + c);
+    size_t d = cap;  /* #2511 drop_mixed bytes */
+    unsigned char* blk = (unsigned char*)malloc(a + b + c + d);
     if (!blk) return 0;
     p->open_stack = (LeptrisElement*)blk;
     p->pos_slot_stack = (int*)(blk + a);
     p->last_child_stack = (LeptrisNode**)(blk + a + b);
+    p->drop_mixed = (unsigned char*)(blk + a + b + c);
     p->stack_cap = cap;
     p->stack_heap = blk;
     return 1;
@@ -3806,7 +3816,17 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * (libxml2 XML_PARSE_NOBLANKS parity). The run is
              * dropped only when every byte up to the next markup
              * delimiter is whitespace; otherwise the text path sees
-             * the leading whitespace untouched. */
+             * the leading whitespace untouched.
+             *
+             * #2511: libxml2's blank classification is per-ELEMENT,
+             * not per-run. A blank run is ignorable only while the
+             * parent element is element-only content: once the
+             * element has emitted character data (libxml2 areBlanks'
+             * `space == -2` mixed-content state) blank runs are
+             * content and survive. A whitespace-only element — no
+             * children yet and the markup is its closing tag — keeps
+             * its blanks too (areBlanks' children==NULL && "</"
+             * rule). */
             if (ho_drop_ws_text &&
                 (*p.pos == ' ' || *p.pos == '\t' || *p.pos == '\n' ||
                  *p.pos == '\r')) {
@@ -3818,7 +3838,25 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     q++;
                 }
                 if (q >= p.end) break;
-                if (*q == '<') { p.pos = q; continue; }
+                if (*q == '<') {
+                    int keep = 0;
+                    if (p.depth > 0) {
+                        const int d = p.depth - 1;
+                        if (p.drop_mixed[d]) {
+                            keep = 1;   /* mixed content */
+                        } else {
+                            LeptrisNode* last = p.last_child_stack[d];
+                            if (!last)
+                                keep = (q + 1 < p.end && q[1] == '/');
+                            else
+                                keep = (last->type ==
+                                        LEPTRIS_NODE_TYPE_TEXT);
+                        }
+                    }
+                    if (!keep) { p.pos = q; continue; }
+                    /* keep: fall through to the text path so the run
+                     * becomes a text node. */
+                }
             }
             /* #2255 pretty-ws lane: in keep-ws mode (the default —
              * pugixml DOM parity), a whitespace-only run between two
@@ -4055,6 +4093,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                         if (!rt->base.frozen) rt->base.frozen = 1;
                         dp_wire_child(&p, p.open_stack[p.depth - 1],
                                       (LeptrisNode*)rt);
+                        if (ho_drop_ws_text)
+                            p.drop_mixed[p.depth - 1] = 1;
                     }
                     LeptrisEntityRefNode* er = leptris_entity_ref_create(
                         tq + 1, (size_t)(nm - tq - 1), pool);
@@ -4087,6 +4127,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     if (!rt->base.frozen) rt->base.frozen = 1;
                     dp_wire_text(&p, p.open_stack[p.depth - 1],
                                    rt);
+                    if (ho_drop_ws_text)
+                        p.drop_mixed[p.depth - 1] = 1;
                 }
                 continue;
             }
@@ -4169,6 +4211,8 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
              * dp_text_create_pool) — the per-node test is gone (#2279
              * wave 3). */
             dp_wire_text(&p, p.open_stack[p.depth - 1], tn);
+            if (ho_drop_ws_text)
+                p.drop_mixed[p.depth - 1] = 1;
             continue;
         }
 
@@ -4344,6 +4388,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 p.open_stack[p.depth++] = elem;
                 /* Initialize last_child_stack for the new depth. */
                 p.last_child_stack[p.depth - 1] = NULL;
+                /* #2511: the new element starts outside mixed content
+                 * (libxml2 pushes a fresh space state for the child of
+                 * a mixed parent). */
+                p.drop_mixed[p.depth - 1] = 0;
             }
         }
         else if (next == '/') {
@@ -5036,14 +5084,16 @@ static int il_stacks_init(IlCtx* c, size_t cap) {
     if (cap <= LEPTRIS_IL_MAX_DEPTH) {
         c->open = c->open_buf;
         c->last_child = c->last_child_buf;
+        c->mixed = c->mixed_buf;
         c->stack_heap = NULL;
         return 1;
     }
     unsigned char* blk = (unsigned char*)malloc(
-        2u * cap * sizeof(uint32_t));
+        2u * cap * sizeof(uint32_t) + cap);
     if (!blk) return 0;
     c->open = (uint32_t*)blk;
     c->last_child = (uint32_t*)(blk + cap * sizeof(uint32_t));
+    c->mixed = (unsigned char*)(blk + 2u * cap * sizeof(uint32_t));
     c->stack_heap = blk;
     return 1;
 }
@@ -5191,6 +5241,7 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
             if (c->depth >= max_depth) return 0;
             c->open[c->depth] = ri;
             c->last_child[c->depth] = IL_NONE;
+            c->mixed[c->depth] = 0;   /* #2511: fresh element state */
             c->depth++;
         } else if (c->depth == 0) {
             *root_out = ri;
@@ -5225,7 +5276,24 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
             ;
             size_t tl = (size_t)(tend - (s + t0));
             j = (size_t)(tend - s);
-            if (tl > 0 && !(drop_ws && il_ws_only(s + t0, tl))) {
+            int keep_text = 1;
+            if (tl > 0 && drop_ws && il_ws_only(s + t0, tl)) {
+                /* #2511: libxml2 areBlanks per-element classification —
+                 * a blank run is ignorable only while the parent is
+                 * element-only content; once it has emitted character
+                 * data (mixed), a blank run survives, and a
+                 * whitespace-only element (no children yet, markup is
+                 * the closing tag) keeps its blanks. */
+                int d = c->depth - 1;
+                if (c->mixed[d]) {
+                    keep_text = 1;
+                } else if (c->last_child[d] == IL_NONE) {
+                    keep_text = (j + 1 < len && s[j + 1] == '/');
+                } else {
+                    keep_text = (c->recs[c->last_child[d]].kind == 1);
+                }
+            }
+            if (tl > 0 && keep_text) {
                 IlRec tr;
                 tr.kind = 1;
                 tr.self_closing = 0;
@@ -5245,6 +5313,7 @@ static int il_scan_body(char* s, size_t len, int drop_ws, IlCtx* c,
                 if (c->last_child[c->depth - 1] != IL_NONE)
                     c->recs[c->last_child[c->depth - 1]].next_sib = ti;
                 c->last_child[c->depth - 1] = ti;
+                if (drop_ws) c->mixed[c->depth - 1] = 1;
             }
             if (j + 1 >= len) return 0;
             char ck = s[j + 1];

@@ -154,6 +154,9 @@ leptris_add_test(test_map_lifecycle dom/test_map_lifecycle.cpp)
 leptris_add_test(test_simd_count parser/test_simd_count.cpp)
 leptris_add_test(test_census_copy parser/test_census_copy.cpp)
 leptris_add_test(test_ws_shape    parser/test_whitespace_shape.cpp)
+# #2511: DROP_WS_TEXT / noblanks keeps whitespace-only text nodes in
+# mixed content (libxml2/Nokogiri blank classification).
+leptris_add_test(test_noblanks_mixed_content parser/test_noblanks_mixed_content.cpp)
 leptris_add_test(test_descriptor abi/test_descriptor.cpp)
 leptris_add_test(test_capabilities abi/test_capabilities.cpp)
 # The capability descriptor's build-conditional bits follow the
