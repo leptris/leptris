@@ -382,9 +382,8 @@ static void merge_start(RngGrammar* g, RngPattern* body) {
  * include reachable through TWO paths (relaton's basicdoc: direct
  * AND via biblio) leaves both grammars' define entries pointing at
  * ONE shared tree; the second path's merge then mutates/frees nodes
- * the first path still walks (leptris#1709). Name-based ref
- * resolution (find_define at validate time) makes the copy safe —
- * REF patterns carry only their name. */
+ * the first path still walks (leptris#1709). References are linked
+ * by name after the last merge. */
 static char* rng_strdup_or_null(const char* s) {
     return s ? leptris_strdup(s) : NULL;
 }
@@ -398,9 +397,7 @@ static RngPattern* rng_pattern_deep_copy(const RngPattern* p) {
     c->datatype = rng_strdup_or_null(p->datatype);
     c->datatype_lib = rng_strdup_or_null(p->datatype_lib);
     c->value = rng_strdup_or_null(p->value);
-    /* define: name-based resolution at validate time relinks; the
-     * copied subtree must not share the source grammar's (freed)
-     * define entries. */
+    /* Never share the source grammar's (freed) define entries. */
     c->define = NULL;
     c->name_class = rng_pattern_deep_copy(p->name_class);
     return c;
@@ -416,6 +413,17 @@ static void rng_flatten_combinator(RngPattern* wrap) {
     RngPattern** link = &wrap->first_child;
     while (*link) {
         RngPattern* c = *link;
+        /* A merge wraps each whole definition in an implicit group.
+         * Unwrap only a singleton combinator. A real sequence must
+         * stay together as one branch (#2088). */
+        if (c->kind == RNG_GROUP && c->first_child &&
+            !c->first_child->next && c->first_child->kind == wrap->kind) {
+            *link = c->first_child;
+            (*link)->next = c->next;
+            c->first_child = c->next = NULL;
+            rng_pattern_free(c);
+            continue;
+        }
         if (c->kind == wrap->kind && c->first_child) {
             RngPattern* tail = c->first_child;
             while (tail->next) tail = tail->next;
@@ -929,8 +937,33 @@ static int resolve_external_refs(RngGrammar* g, RngPattern** slot,
     return 1;
 }
 
+/* Bind once, after includes, overrides and external references have all
+ * transferred ownership. A missing target stays NULL for the validator. */
+static void link_refs(RngGrammar* g, RngPattern* p) {
+    for (; p; p = p->next) {
+        if (p->kind == RNG_REF) {
+            RngDefine* d = g->defines;
+            while (d && strcmp(d->name, p->name) != 0) d = d->next;
+            p->define = d;
+        }
+        link_refs(g, p->first_child);
+    }
+}
+
+static struct leptris_relaxng* parse_and_link(LeptrisDocument doc,
+                                               const char* base_dir) {
+    struct leptris_relaxng* rng = rng_parse_doc(doc, base_dir);
+    if (rng && !rng->error) {
+        RngGrammar* g = rng->grammar;
+        link_refs(g, g->start);
+        for (RngDefine* d = g->defines; d; d = d->next)
+            link_refs(g, d->body);
+    }
+    return rng;
+}
+
 struct leptris_relaxng* rng_parse_document(LeptrisDocument doc) {
-    return rng_parse_doc(doc, NULL);
+    return parse_and_link(doc, NULL);
 }
 
 static struct leptris_relaxng* rng_parse_doc(LeptrisDocument doc,
@@ -1095,7 +1128,7 @@ struct leptris_relaxng* rng_parse_file(const char* path) {
     if (!rng_dir_of(base)) snprintf(base, sizeof(base), ".");
 
     struct leptris_relaxng* rng =
-        rng_parse_doc(doc, base[0] ? base : NULL);
+        parse_and_link(doc, base[0] ? base : NULL);
     leptris_document_free(doc);
     return rng;
 }

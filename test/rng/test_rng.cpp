@@ -78,6 +78,7 @@ TEST(RngParse, RefsAndDefines) {
 
     const RngDefine* d = g->defines;
     ASSERT_NE(d, nullptr);
+    EXPECT_EQ(ref->define, d);
     EXPECT_STREQ(d->name, "content");
     ASSERT_NE(d->body, nullptr);
     EXPECT_EQ(d->body->kind, RNG_ELEMENT);
@@ -2986,6 +2987,379 @@ static int rng2093_check(LeptrisRelaxNG rng, const char* doc,
     }
     leptris_document_free(d);
     return ok;
+}
+
+TEST(RngMetanorma, RiceValidatesAgainstUnifiedGrammar) {
+    LeptrisRelaxNG rng = parse_file("rice/standoc-compile.rng");
+    ASSERT_NE(rng, nullptr) << leptris_last_error();
+    LeptrisDocument doc = leptris_parse_file(
+        LEPTRIS_RNG_INCLUDE_DIR "/rice/iso-semantic.xml", nullptr);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, doc), 1) << leptris_rng_error(rng);
+    EXPECT_EQ(leptris_rng_error_count(rng), 0u);
+    leptris_document_free(doc);
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, TermExpressionDoesNotRequireBilingualAttributes) {
+    // The other branch requires language. Checking the entire sibling
+    // list for the first ref used to require it for plain expressions too.
+    const char schema[] = SCHEMA(
+        "<start><element name='preferred'><choice><ref name='Designation'/>"
+        "<ref name='BilingualDesignation'/></choice></element></start>"
+        "<define name='Designation'><optional><attribute name='absent'/>"
+        "</optional><element name='expression'><oneOrMore>"
+        "<element name='name'><text/></element></oneOrMore></element></define>"
+        "<define name='BilingualDesignation'><attribute name='language'/>"
+        "<text/></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<preferred><expression><name>paddy</name>"
+                            "</expression></preferred>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<preferred language='en'>rice</preferred>",
+                            &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<preferred><expression/></preferred>", &msgs), 0);
+    for (const char* doc : {
+            "<preferred>rice</preferred>",
+            "<preferred language='en'><expression><name>rice</name>"
+            "</expression></preferred>",
+            "<preferred>stray<expression><name>rice</name></expression></preferred>"}) {
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+        EXPECT_FALSE(msgs.empty()) << doc;
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, ReferencedDesignationChoiceKeepsAttributesAndContentTogether) {
+    const char schema[] = SCHEMA(
+        "<start><element name='preferred'><attribute name='id'/>"
+        "<ref name='designation'/></element></start>"
+        "<define name='designation'><element name='expression'><text/></element>"
+        "</define><define name='designation' combine='choice'>"
+        "<attribute name='language'/><oneOrMore><choice><text/>"
+        "<element name='em'><text/></element></choice></oneOrMore></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    for (const char* doc : {
+            "<preferred id='a'><expression>rice</expression></preferred>",
+            "<preferred id='b' language='en'>rough <em>rice</em></preferred>"})
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+    for (const char* doc : {
+            "<preferred id='a'>rice</preferred>",
+            "<preferred id='a'><em>rice</em></preferred>",
+            "<preferred id='b' language='en'><expression>rice</expression></preferred>"}) {
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+        EXPECT_FALSE(msgs.empty()) << doc;
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(RngInterleave, ReportsAttributeChoiceInsideInterleave) {
+    const char* schemas[] = {
+        SCHEMA("<start><element name='r'><ref name='x'/></element></start>"
+               "<define name='x'><element name='g'><empty/></element></define>"
+               "<define name='x' combine='interleave'><choice><attribute name='p'/>"
+               "<element name='a'><empty/></element></choice></define>"),
+        SCHEMA("<start><element name='r'><interleave><element name='g'><empty/>"
+               "</element><choice><attribute name='p'/><element name='a'>"
+               "<empty/></element></choice></interleave></element></start>"),
+        SCHEMA("<start><element name='r'><interleave><element name='g'><empty/>"
+               "</element><choice><attribute name='p'/><mixed><element name='a'>"
+               "<empty/></element></mixed></choice></interleave></element></start>"),
+        SCHEMA("<start><element name='r'><interleave><element name='g'><empty/>"
+               "</element><choice><attribute name='p'/><ref name='y'/></choice>"
+               "</interleave></element></start><define name='y'><optional>"
+               "<element name='b'><empty/></element></optional>"
+               "<element name='a'><empty/></element></define>"),
+    };
+    for (const char* schema : schemas) {
+        SCOPED_TRACE(schema);
+        LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+        ASSERT_NE(rng, nullptr);
+        std::string msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r><g/></r>", &msgs), 0);
+        EXPECT_NE(msgs.find("missing required element \"a\""), std::string::npos) << msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r p='1'><g/><a/></r>", &msgs), 0);
+        EXPECT_NE(msgs.find("element \"a\" not allowed here"), std::string::npos) << msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r p='1'><g/></r>", &msgs), 1) << msgs;
+        EXPECT_EQ(rng2093_check(rng, "<r><a/><g/></r>", &msgs), 1) << msgs;
+        leptris_rng_free(rng);
+    }
+}
+
+TEST(RngInterleave, ReportsIncompleteIterationInSelectedChoice) {
+    const char schema[] = SCHEMA(
+        "<start><element name='r'><choice><zeroOrMore><interleave>"
+        "<element name='e'><empty/></element><element name='g'><empty/></element>"
+        "</interleave></zeroOrMore><group><attribute name='p'/>"
+        "<element name='f'><empty/></element></group></choice></element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<r><g/><g/></r>", &msgs), 0);
+    EXPECT_NE(msgs.find("element \"g\" not allowed"), std::string::npos) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<r><g/></r>", &msgs), 0);
+    EXPECT_NE(msgs.find("missing required element \"e\""), std::string::npos) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<r><g/><e/><e/><g/></r>", &msgs), 1) << msgs;
+    leptris_rng_free(rng);
+}
+
+TEST(RngInterleave, LongAlternatingRunsDoNotExhaustTheCallStack) {
+    const char schema[] = SCHEMA(
+        "<start><element name='r'><interleave><zeroOrMore>"
+        "<element name='p'><empty/></element></zeroOrMore><zeroOrMore>"
+        "<element name='q'><empty/></element></zeroOrMore></interleave>"
+        "</element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string xml = "<r>", msgs;
+    for (int i = 0; i < 40000; ++i) xml += "<p/><q/>";
+    xml += "</r>";
+    EXPECT_EQ(rng2093_check(rng, xml.c_str(), &msgs), 1) << msgs;
+    EXPECT_TRUE(msgs.empty());
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, AllRequiredInterleaveChildrenReachTheMatcher) {
+    std::string schema = "<element xmlns='" RNGNS "' name='ext'><interleave>";
+    std::string children;
+    for (int i = 0; i < 65; ++i) {
+        std::string name = "field" + std::to_string(i);
+        schema += "<element name='" + name + "'><empty/></element>";
+        children = "<" + name + "/>" + children;
+    }
+    schema += "</interleave></element>";
+    LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    std::string doc = "<ext>" + children + "</ext>";
+    EXPECT_EQ(rng2093_check(rng, doc.c_str(), &msgs), 1) << msgs;
+    EXPECT_TRUE(msgs.empty());
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, ReportsUnexpectedChildrenBeyondTheInlineBuffer) {
+    const char schema[] = SCHEMA(
+        "<start><element name='ext'><zeroOrMore><element name='item'>"
+        "<empty/></element></zeroOrMore></element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs, children;
+    for (int i = 1; i <= 130; ++i) {
+        children += "<item/>";
+        if (i != 64 && i != 130) continue;
+        std::string doc = "<ext>" + children + "<unexpected/></ext>";
+        EXPECT_EQ(rng2093_check(rng, doc.c_str(), &msgs), 0) << i;
+        EXPECT_NE(msgs.find("unexpected"), std::string::npos) << msgs;
+        EXPECT_EQ(leptris_rng_error_count(rng), 1u);
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(RngErrors, ReportsIndependentAttributeAndTextErrors) {
+    const char schema[] = SCHEMA(
+        "<start><element name='amount'><attribute name='unit'/>"
+        "<data type='integer'/></element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<amount>bad</amount>", &msgs), 0);
+    EXPECT_EQ(leptris_rng_error_count(rng), 2u) << msgs;
+    EXPECT_NE(msgs.find("missing required attribute"), std::string::npos) << msgs;
+    EXPECT_NE(msgs.find("must be an integer"), std::string::npos) << msgs;
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, TextPatternsMatchAsWholeChoiceAlternatives) {
+    struct Row {
+        const char* pattern;
+        const char* valid;
+        const char* invalid;
+    };
+    const Row rows[] = {
+        {"<value>yes</value>", "<on>yes</on>", "<on>maybe</on>"},
+        {"<data type='integer'/>", "<on>42</on>", "<on>bad</on>"},
+        {"<list><value>a</value><value>b</value></list>",
+         "<on>a b</on>", "<on>a c</on>"},
+        {"<list><value>a</value><value>b</value></list>",
+         "<on>a b</on>", "<on>a</on>"},
+        {"<oneOrMore><attribute name='unit'/><value>kg</value></oneOrMore>",
+         "<on unit='1'>kg</on>", "<on unit='1'>lb</on>"},
+        {"<oneOrMore><value>yes</value></oneOrMore>", "<on>yes</on>", "<on/>"},
+        {"<zeroOrMore><value>yes</value></zeroOrMore>", "<on>yes</on>", "<on>bad</on>"},
+        {"<zeroOrMore><attribute name='mark'/><value>yes</value></zeroOrMore>",
+         "<on/>", "<on mark='1'/>"},
+        {"<optional><value>yes</value></optional>", "<on>yes</on>", "<on>bad</on>"},
+        {"<mixed><empty/></mixed>", "<on>free</on>", "<on><stray/></on>"},
+        {"<mixed><attribute name='lang'/></mixed>",
+         "<on lang='en'>free</on>", "<on>free</on>"},
+        {"<text/>", "<on>free</on>", "<on><stray/></on>"},
+        {"<notAllowed/>", nullptr, "<on/>"},
+    };
+    for (const auto& row : rows) {
+        const std::string pattern = row.pattern;
+        const std::string choice = "<choice>" + pattern +
+            "<value>none</value><group><attribute name='unknown'/>"
+            "<value>--</value></group></choice>";
+        struct Model {
+            std::string content, definitions;
+            bool choice;
+        };
+        const Model models[] = {
+            {pattern, "", false},
+            {"<ref name='body'/>", "<define name='body'>" + pattern + "</define>", false},
+            {choice, "", true},
+            {"<ref name='body'/>", "<define name='body'>" + choice + "</define>", true},
+            {"<ref name='body'/>", "<define name='body'>" + pattern + "</define>"
+             "<define name='body' combine='choice'><value>none</value></define>"
+             "<define name='body' combine='choice'><attribute name='unknown'/>"
+             "<value>--</value></define>", true},
+        };
+        for (const auto& model : models) {
+            std::string schema = "<grammar xmlns='" RNGNS "' "
+                "datatypeLibrary='http://www.w3.org/2001/XMLSchema-datatypes'>"
+                "<start><element name='on'>" + model.content +
+                "</element></start>" + model.definitions + "</grammar>";
+            SCOPED_TRACE(schema);
+            LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+            ASSERT_NE(rng, nullptr);
+            auto check = [&](const char* xml, int expected) {
+                SCOPED_TRACE(xml);
+                std::string messages;
+                EXPECT_EQ(rng2093_check(rng, xml, &messages), expected) << messages;
+                EXPECT_EQ(leptris_rng_error_count(rng), expected ? 0u : 1u) << messages;
+                EXPECT_EQ(messages.empty(), expected != 0) << messages;
+                EXPECT_EQ(leptris_rng_error(rng) == nullptr, expected != 0);
+            };
+            if (row.valid) check(row.valid, 1);
+            check(row.invalid, 0);
+            if (model.choice) {
+                // A failed list trial must leave the next alternative clean.
+                check("<on>none</on>", 1);
+                check("<on unknown='yes'>--</on>", 1);
+                check("<on unknown='yes'>none</on>", 0);
+            }
+            leptris_rng_free(rng);
+        }
+    }
+}
+
+TEST(RngMetanorma, DateChoiceChecksReferencedDatatypeAndLiterals) {
+    const char schema[] = SCHEMA(
+        "<start><element name='on'><choice><ref name='date'/>"
+        "<value>--</value></choice></element></start>"
+        "<define name='date'><data type='string'>"
+        "<param name='pattern'>[0-9]{4}-[0-9]{2}-[0-9]{2}</param>"
+        "</data></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<on>2024-09-17</on>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<on>--</on>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<on>bad</on>", &msgs), 0);
+    EXPECT_NE(msgs.find("character content"), std::string::npos) << msgs;
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, ReferencedTextChoiceAllowsAnOptionalValue) {
+    const char schema[] = SCHEMA(
+        "<start><element name='on'><ref name='answer'/></element></start>"
+        "<define name='answer'><choice><optional><value>yes</value></optional>"
+        "<value>no</value></choice></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    for (const char* doc : {"<on>yes</on>", "<on/>", "<on>no</on>"}) {
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+        EXPECT_TRUE(msgs.empty()) << msgs;
+    }
+    EXPECT_EQ(rng2093_check(rng, "<on>maybe</on>", &msgs), 0);
+    EXPECT_NE(msgs.find("character content"), std::string::npos) << msgs;
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, OptionalTextBranchRequiresItsWholeGroupWhenPresent) {
+    const char schema[] = SCHEMA(
+        "<start><element name='on'><ref name='answer'/></element></start>"
+        "<define name='answer'><choice><optional><attribute name='marked'/>"
+        "<value>yes</value></optional><value>no</value></choice></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    for (const char* doc : {"<on/>", "<on marked='1'>yes</on>", "<on>no</on>"})
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+    for (const char* doc : {"<on marked='1'/>", "<on>yes</on>",
+                            "<on marked='1'>no</on>"})
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, DateAndUnknownMarkerMustMatchTheSameAlternative) {
+    const char* models[] = {
+        "<choice><ref name='date'/><group><attribute name='unknown'/>"
+        "<value>--</value></group></choice>",
+        "<ref name='combined'/>",
+        "<ref name='alias'/>",
+    };
+    for (const char* model : models) {
+        SCOPED_TRACE(model);
+        std::string schema = "<grammar xmlns='" RNGNS "'>"
+            "<start><element name='on'><optional><attribute name='source'/>"
+            "</optional>";
+        schema += model;
+        schema += "</element></start>"
+            "<define name='date'><data type='string'>"
+            "<param name='pattern'>[0-9]{4}-[0-9]{2}-[0-9]{2}</param>"
+            "</data></define>"
+            "<define name='alias'><ref name='combined'/></define>"
+            "<define name='combined'><ref name='date'/></define>"
+            "<define name='combined' combine='choice'>"
+            "<attribute name='unknown'/><value>--</value></define></grammar>";
+        LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+        ASSERT_NE(rng, nullptr);
+        std::string msgs;
+        for (const char* doc : {"<on>2024-09-17</on>",
+                                "<on source='iso'>2024-09-17</on>",
+                                "<on unknown='yes'>--</on>"}) {
+            EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+        }
+        for (const char* doc : {"<on unknown='yes'>2024-09-17</on>",
+                                "<on>--</on>", "<on unknown='yes'>bad</on>"}) {
+            EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+            EXPECT_NE(msgs.find("character content"), std::string::npos) << doc;
+        }
+        leptris_rng_free(rng);
+    }
+}
+
+TEST(RngMetanorma, InterleavedExtensionsCanInterruptTheBaseSequence) {
+    std::string schema = "<grammar xmlns='" RNGNS "'>"
+        "<start><element name='ext'><ref name='base'/></element></start>"
+        "<define name='base'><oneOrMore><element name='doctype'><empty/>"
+        "</element></oneOrMore>"
+        "<element name='flavor'><empty/></element></define>";
+    // Enough independent optional branches to exceed the old cursor
+    // array and exhaust a search that enumerates orders of empty skips.
+    for (int i = 0; i < 70; ++i) {
+        schema += "<define name='base' combine='interleave'>"
+                  "<optional><element name='field" + std::to_string(i) +
+                  "'><empty/></element></optional></define>";
+    }
+    schema += "</grammar>";
+    LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng,
+        "<ext><doctype/><field69/><field0/><flavor/></ext>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng,
+        "<ext><doctype/><field1/><doctype/><flavor/></ext>", &msgs), 1) << msgs;
+    EXPECT_EQ(rng2093_check(rng, "<ext><field1/><flavor/></ext>", &msgs), 0);
+    EXPECT_EQ(rng2093_check(rng, "<ext><doctype/><field69/></ext>", &msgs), 0);
+    EXPECT_EQ(rng2093_check(rng,
+        "<ext><doctype/><flavor/><unknown/></ext>", &msgs), 0);
+    leptris_rng_free(rng);
 }
 
 TEST(Rng2093InterleaveIntoGroup, AddedBodyGoesBetweenBaseMembers) {
