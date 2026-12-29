@@ -287,9 +287,15 @@ char* leptris_decode_entities_with_dtd(const char* input, LeptrisDTD* dtd) {
  * @return Newly allocated string with entities decoded, or NULL on error.
  *         If pool is non-NULL, memory is allocated from the pool.
  */
-char* leptris_decode_entities_view_with_dtd(const struct leptris_string_view* sv,
+char* leptris_decode_entities_view_with_dtd_ctx(
+                                          const struct leptris_string_view* sv,
                                           LeptrisDTD* dtd,
-                                          LeptrisMemoryPool* pool) {
+                                          LeptrisMemoryPool* pool,
+                                          unsigned flags,
+                                          const char** offending_entity,
+                                          int* cycle) {
+    if (offending_entity) *offending_entity = NULL;
+    if (cycle) *cycle = 0;
     if (!sv || leptris_sv_is_empty(sv)) {
         if (pool) {
             char* empty = (char*)leptris_pool_alloc(pool, 1);
@@ -311,7 +317,9 @@ char* leptris_decode_entities_view_with_dtd(const struct leptris_string_view* sv
 
         /* Expand entities using DTD */
         size_t result_len = 0;
-        char* result = leptris_dtd_expand_entities(dtd, temp_buf, sv->length, &result_len);
+        char* result = leptris_dtd_expand_entities_ex(
+            dtd, temp_buf, sv->length, &result_len, flags,
+            offending_entity, cycle);
         free(temp_buf);
 
         if (result && pool) {
@@ -331,4 +339,11 @@ char* leptris_decode_entities_view_with_dtd(const struct leptris_string_view* sv
 
     /* Otherwise, fall back to predefined entities only */
     return leptris_decode_entities_view(sv, pool);
+}
+
+char* leptris_decode_entities_view_with_dtd(const struct leptris_string_view* sv,
+                                          LeptrisDTD* dtd,
+                                          LeptrisMemoryPool* pool) {
+    return leptris_decode_entities_view_with_dtd_ctx(sv, dtd, pool, 0u,
+                                                     NULL, NULL);
 }

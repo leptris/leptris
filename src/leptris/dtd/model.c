@@ -213,6 +213,7 @@ DTDEntityDecl* ttdtd_entity_create(const char* name, LeptrisMemoryPool* pool) {
     entity->system_id = NULL;
     entity->public_id = NULL;
     entity->notation_name = NULL;
+    entity->frame_class = 0;
 
     return entity;
 }

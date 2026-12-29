@@ -526,4 +526,33 @@ TEST(ParsePolicy, RejectDoctypeRefusesSubsetlessDoctype) {
         << leptris_last_error();
 }
 
+/* ---- #2544: markup-bearing entities share the expansion budget ------ */
+
+/* e0 = "<x/>ha", ek = "<x>&e(k-1);&e(k-1);</x>" — the classic doubling
+ * attack through entities whose replacement text is parsed as content
+ * (the frame path). */
+std::string markup_doubling(unsigned levels) {
+    std::string dtd = "<!ENTITY e0 \"<x/>ha\">";
+    for (unsigned k = 1; k <= levels; k++) {
+        dtd += "<!ENTITY e" + std::to_string(k) + " \"<x>&e" +
+               std::to_string(k - 1) + ";&e" + std::to_string(k - 1) +
+               ";</x>\">";
+    }
+    return "<!DOCTYPE r [" + dtd + "]><r>&e" + std::to_string(levels) +
+           ";</r>";
+}
+
+TEST(EntityLimits, MarkupEntityExpansionIsBounded) {
+    const std::string xml = markup_doubling(16);
+    hang_guard::Report r;
+    hang_guard::Outcome oc = guarded_parse(xml, 0, nullptr, &r);
+    ASSERT_TERMINATED(oc, "markup doubling");
+    EXPECT_EQ(r.parsed, 0) << r.message;
+    EXPECT_EQ(r.status, (int)LEPTRIS_ERROR_PARSE);
+    ASSERT_NE(std::strstr(r.message, "entity expansion limit exceeded"),
+              nullptr) << r.message;
+    EXPECT_NE(std::strstr(r.message, "LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION"),
+              nullptr) << r.message;
+}
+
 }  // namespace

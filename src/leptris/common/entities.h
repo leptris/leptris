@@ -82,4 +82,19 @@ char* leptris_decode_entities_view_with_dtd(const struct leptris_string_view* sv
                                           LeptrisDTD* dtd,
                                           LeptrisMemoryPool* pool);
 
+/**
+ * Context-carrying variant of leptris_decode_entities_view_with_dtd
+ * (#2544). `flags` are LEPTRIS_ENTITY_EXPAND_* (see dtd/model.h).
+ * On failure *offending_entity names the entity that broke the
+ * attribute-value WFC (or NULL) and *cycle is set to 1 when the
+ * failure was a circular reference.
+ */
+char* leptris_decode_entities_view_with_dtd_ctx(
+                                          const struct leptris_string_view* sv,
+                                          LeptrisDTD* dtd,
+                                          LeptrisMemoryPool* pool,
+                                          unsigned flags,
+                                          const char** offending_entity,
+                                          int* cycle);
+
 #endif /* LEPTRIS_COMMON_ENTITIES_H */

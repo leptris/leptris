@@ -115,6 +115,67 @@ static char* dtd_parse_quoted_string(DTDParser* p) {
     return result;
 }
 
+/* #2544: XML 1.0 §4.5 — an internal entity's replacement text is its
+ * declared value after character-reference inclusion. Expand valid
+ * &#...; references here, at declaration time, so `<!ENTITY e
+ * "&#60;a/>">` stores the literal markup "<a/>" for the content parse
+ * at use. A reference to a character reference (`&#38;#60;`) is a
+ * single pass: it becomes the literal "&#60;", decoded as character
+ * data when the entity is referenced. Invalid references stay
+ * byte-exact. Output never exceeds the input (each valid reference is
+ * at least 4 bytes and emits at most 4 UTF-8 bytes). Pool-allocated. */
+static char* dtd_expand_value_charrefs(LeptrisMemoryPool* pool,
+                                       const char* v, size_t len) {
+    char* out = (char*)leptris_pool_alloc(pool, len + 1);
+    if (!out) return NULL;
+    size_t i = 0, o = 0;
+    while (i < len) {
+        if (v[i] == '&' && i + 1 < len && v[i + 1] == '#') {
+            size_t j = i + 2;
+            int hex = (j < len && (v[j] == 'x' || v[j] == 'X'));
+            if (hex) j++;
+            size_t dstart = j;
+            unsigned long cp = 0;
+            while (j < len) {
+                char c = v[j];
+                unsigned d;
+                if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+                else if (hex && c >= 'a' && c <= 'f')
+                    d = (unsigned)(c - 'a' + 10);
+                else if (hex && c >= 'A' && c <= 'F')
+                    d = (unsigned)(c - 'A' + 10);
+                else break;
+                cp = cp <= 0x10FFFFul ? cp * (hex ? 16ul : 10ul) + d
+                                      : 0x110000ul;
+                j++;
+            }
+            if (j > dstart && j < len && v[j] == ';' && cp > 0 &&
+                cp <= 0x10FFFFul) {
+                if (cp <= 0x7Ful) {
+                    out[o++] = (char)cp;
+                } else if (cp <= 0x7FFul) {
+                    out[o++] = (char)(0xC0u | (cp >> 6));
+                    out[o++] = (char)(0x80u | (cp & 0x3Fu));
+                } else if (cp <= 0xFFFFul) {
+                    out[o++] = (char)(0xE0u | (cp >> 12));
+                    out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    out[o++] = (char)(0x80u | (cp & 0x3Fu));
+                } else {
+                    out[o++] = (char)(0xF0u | (cp >> 18));
+                    out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+                    out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    out[o++] = (char)(0x80u | (cp & 0x3Fu));
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out[o++] = v[i++];
+    }
+    out[o] = '\0';
+    return out;
+}
+
 /**
  * Parse <!ENTITY name "value"> or <!ENTITY name SYSTEM "uri">.
  * Also handles parameter entities: <!ENTITY % name "value"> — these
@@ -181,6 +242,14 @@ static DTDEntityDecl* dtd_parse_entity(DTDParser* p) {
         /* Internal entity - parse entity value */
         entity->type = DTD_ENTITY_INTERNAL;
         entity->value = dtd_parse_quoted_string(p);
+        if (entity->value) {
+            /* #2544: character references are included in the
+             * replacement text at declaration (XML 1.0 §4.5). */
+            char* expanded = dtd_expand_value_charrefs(
+                p->pool, entity->value, strlen(entity->value));
+            if (!expanded) return NULL;
+            entity->value = expanded;
+        }
     }
 
     /* Check for NDATA notation (unparsed entities) */

@@ -122,10 +122,11 @@ typedef struct LeptrisEntityLimits {
 typedef struct DTDEntityDecl {
     char* name;                 /* Entity name */
     DTDEntityType type;         /* INTERNAL or EXTERNAL */
-    char* value;                /* Internal entity value */
+    char* value;                /* Internal entity replacement text (char refs expanded at declaration, #2544) */
     char* system_id;            /* External entity system ID */
     char* public_id;            /* External entity public ID */
     char* notation_name;        /* For unparsed entities */
+    signed char frame_class;    /* #2544: 0 unknown, 1 text-only, 2 content-parse, 3 classifying */
 } DTDEntityDecl;
 
 /**
@@ -412,6 +413,41 @@ char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
                                   const char* text,
                                   size_t len,
                                   size_t* result_len);
+
+/* Context flags for leptris_dtd_expand_entities_ex (#2544). */
+#define LEPTRIS_ENTITY_EXPAND_ATTR_WFC    1u  /* WFC: No < in Attribute Values */
+#define LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS 2u  /* §3.3.3 whitespace normalization */
+
+/**
+ * Context-carrying variant of leptris_dtd_expand_entities (#2544).
+ *
+ * `flags` selects attribute-value context rules:
+ *   LEPTRIS_ENTITY_EXPAND_ATTR_WFC    — reject a custom internal
+ *       entity whose replacement text contains a literal '<'
+ *       (WFC: No < in Attribute Values); *offending_entity names it.
+ *   LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS — §3.3.3: literal tab/LF/CR in
+ *       an entity's replacement text become a space (CRLF one space).
+ *
+ * On failure, *offending_entity (when non-NULL) receives the entity
+ * that broke the WFC (or NULL) and *cycle (when non-NULL) is set to 1
+ * when the failure was a circular reference.
+ */
+char* leptris_dtd_expand_entities_ex(LeptrisDTD* dtd,
+                                     const char* text,
+                                     size_t len,
+                                     size_t* result_len,
+                                     unsigned flags,
+                                     const char** offending_entity,
+                                     int* cycle);
+
+/**
+ * Charge one content-frame expansion (#2544): a general-entity
+ * reference at `depth` (entity input frames currently open) whose
+ * replacement text is `bytes` long. Returns 1 when within the armed
+ * limits, 0 on a breach (recorded on the DTD; sticky for the parse).
+ */
+int leptris_dtd_limits_charge_frame(LeptrisDTD* dtd,
+                                    size_t depth, size_t bytes);
 
 /* ---- Entity-expansion limits (leptris#2281) ----------------------- */
 

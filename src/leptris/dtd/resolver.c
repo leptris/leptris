@@ -136,6 +136,9 @@ typedef struct {
     char* out;               /* Growable output buffer */
     size_t out_len;          /* Bytes written */
     size_t out_cap;          /* Allocated bytes (>= out_len + 1 on success) */
+    unsigned flags;          /* LEPTRIS_ENTITY_EXPAND_* context (#2544) */
+    const char* offending_entity; /* attr WFC: entity whose replacement text has '<' */
+    int cycle;               /* 1 when a circular reference was hit */
 } EntityExpansionState;
 
 /**
@@ -284,6 +287,13 @@ static int ex_put(EntityExpansionState* st, const char* src, size_t n) {
  * allocation failure.
  */
 static int ex_put_codepoint(EntityExpansionState* st, unsigned long cp) {
+    /* #2544: §3.3.3 — a whitespace character in an entity's replacement
+     * text becomes a space inside an attribute value (libxml2). */
+    if (st->depth > 0 &&
+        (st->flags & LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS) &&
+        (cp == 0x9ul || cp == 0xAul || cp == 0xDul)) {
+        return ex_put(st, " ", 1);
+    }
     char buf[4];
     size_t n;
     if (cp <= 0x7Ful) {
@@ -306,6 +316,39 @@ static int ex_put_codepoint(EntityExpansionState* st, unsigned long cp) {
         n = 4;
     }
     return ex_put(st, buf, n);
+}
+
+/**
+ * Emit a literal run of an entity's replacement text (#2544).
+ *
+ * The document entity's own text reaches this walk already
+ * end-of-line-normalized by the parser (§2.11), so only a run from
+ * inside an entity value (`depth > 0`) is normalized here — matching
+ * libxml2, which normalizes replacement text when it is parsed as
+ * content:
+ *   - attribute context (LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS): literal
+ *     tab/LF/CR become one space each (CRLF one space), §3.3.3;
+ *   - content context: CRLF and lone CR collapse to LF, §2.11.
+ * Characters produced by character references are never passed here
+ * (except through ex_put_codepoint's attribute rule), so a document's
+ * own `&#13;` keeps its CR.
+ */
+static int ex_put_entity_literal(EntityExpansionState* st,
+                                 const char* src, size_t n) {
+    if (st->depth == 0 || n == 0) return ex_put(st, src, n);
+    const int attr = (st->flags & LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS) != 0;
+    size_t i = 0;
+    while (i < n) {
+        char c = src[i];
+        if (c == '\r' || c == '\n' || (attr && c == '\t')) {
+            if (!ex_put(st, attr ? " " : "\n", 1)) return 0;
+            if (c == '\r' && i + 1 < n && src[i + 1] == '\n') i++;
+        } else {
+            if (!ex_put(st, &c, 1)) return 0;
+        }
+        i++;
+    }
+    return 1;
 }
 
 /**
@@ -391,7 +434,9 @@ static int expand_into(EntityExpansionState* st, LeptrisDTD* dtd,
                 q++;
             }
             if (q > digits && *q == ';' && cp > 0 && cp <= 0x10FFFFul) {
-                if (p > run && !ex_put(st, run, (size_t)(p - run))) return 0;
+                if (p > run &&
+                    !ex_put_entity_literal(st, run, (size_t)(p - run)))
+                    return 0;
                 if (!ex_put_codepoint(st, cp)) return 0;
                 p = q + 1;
                 run = p;
@@ -405,7 +450,9 @@ static int expand_into(EntityExpansionState* st, LeptrisDTD* dtd,
             const char* end = strchr(p, ';');
             if (end) {
                 /* Flush the literal run ahead of the reference. */
-                if (p > run && !ex_put(st, run, (size_t)(p - run))) return 0;
+                if (p > run &&
+                    !ex_put_entity_literal(st, run, (size_t)(p - run)))
+                    return 0;
 
                 const char* name = p + 1;
                 size_t name_len = (size_t)(end - name);
@@ -419,9 +466,24 @@ static int expand_into(EntityExpansionState* st, LeptrisDTD* dtd,
                         ? ttdtd_lookup_entity_n(dtd, name, name_len) : NULL;
                     if (entity && entity->type == DTD_ENTITY_INTERNAL &&
                         entity->value) {
+                        /* #2544: WFC: No < in Attribute Values — the
+                         * replacement text of any entity referred to
+                         * directly or indirectly in an attribute value
+                         * must not contain a literal '<'. `value` is
+                         * the replacement text after declaration-time
+                         * character-reference expansion, so `&#60;`
+                         * is caught too. */
+                        if ((st->flags & LEPTRIS_ENTITY_EXPAND_ATTR_WFC) &&
+                            strchr(entity->value, '<') != NULL) {
+                            st->offending_entity = entity->name;
+                            return 0;
+                        }
                         /* Circular reference: fails the expansion (NULL),
                          * not a limit breach — the pre-#2281 behavior. */
-                        if (expansion_state_contains(st, name, name_len)) return 0;
+                        if (expansion_state_contains(st, name, name_len)) {
+                            st->cycle = 1;
+                            return 0;
+                        }
                         if (!ex_charge_reference(st)) return 0;
                         if (!expansion_state_push(st, entity->name)) return 0;
                         int ok = expand_into(st, dtd, entity->value);
@@ -441,7 +503,9 @@ static int expand_into(EntityExpansionState* st, LeptrisDTD* dtd,
     }
 
     /* Tail run. */
-    if (p > run && !ex_put(st, run, (size_t)(p - run))) return 0;
+    if (p > run &&
+        !ex_put_entity_literal(st, run, (size_t)(p - run)))
+        return 0;
     return 1;
 }
 
@@ -463,10 +527,15 @@ static int expand_into(EntityExpansionState* st, LeptrisDTD* dtd,
  *   DTD:    <!ENTITY world "Earth">
  *   Output: "Hello Earth!"
  */
-char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
-                                  const char* text,
-                                  size_t len,
-                                  size_t* result_len) {
+char* leptris_dtd_expand_entities_ex(LeptrisDTD* dtd,
+                                     const char* text,
+                                     size_t len,
+                                     size_t* result_len,
+                                     unsigned flags,
+                                     const char** offending_entity,
+                                     int* cycle) {
+    if (offending_entity) *offending_entity = NULL;
+    if (cycle) *cycle = 0;
     if (!text || len == 0) return NULL;
 
     LeptrisEntityLimits* limits = dtd ? &dtd->limits : NULL;
@@ -475,8 +544,13 @@ char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
 
     EntityExpansionState st;
     if (!expansion_state_init(&st, limits, len)) return NULL;
+    st.flags = flags;
 
     int ok = expand_into(&st, dtd, text);
+    if (!ok) {
+        if (offending_entity) *offending_entity = st.offending_entity;
+        if (cycle) *cycle = st.cycle;
+    }
 
     char* result = NULL;
     if (ok && ex_grow(&st, st.out_len + 1)) {
@@ -492,6 +566,47 @@ char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
 
     expansion_state_release(&st);
     return result;
+}
+
+char* leptris_dtd_expand_entities(LeptrisDTD* dtd,
+                                  const char* text,
+                                  size_t len,
+                                  size_t* result_len) {
+    return leptris_dtd_expand_entities_ex(dtd, text, len, result_len,
+                                          0u, NULL, NULL);
+}
+
+int leptris_dtd_limits_charge_frame(LeptrisDTD* dtd,
+                                    size_t depth, size_t bytes) {
+    if (!dtd) return 1;
+    LeptrisEntityLimits* l = &dtd->limits;
+    if (l->breached != LEPTRIS_ENTITY_LIMIT_NONE) return 0;
+    l->expansions++;
+    if (depth >= l->max_depth) {
+        limits_breach(l, LEPTRIS_ENTITY_LIMIT_DEPTH,
+                      "entity expansion limit exceeded: nesting depth %zu "
+                      "exceeds the maximum of %zu "
+                      "(LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION raises it to %u)",
+                      depth + 1, l->max_depth,
+                      (unsigned)LEPTRIS_ENTITY_MAX_DEPTH_HUGE);
+        return 0;
+    }
+    if (limits_over_budget(l, bytes)) {
+        limits_breach(l, LEPTRIS_ENTITY_LIMIT_AMPLIFICATION,
+                      "entity expansion limit exceeded: amplification of "
+                      "%zu bytes from a %zu-byte input exceeds the "
+                      "%zu-byte budget (%s; "
+                      "LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION lifts it)",
+                      sat_add(sat_add(l->expanded_bytes, bytes),
+                              l->expansions * LEPTRIS_ENTITY_FIXED_COST),
+                      l->consumed, l->allowed_expansion,
+                      l->caller_budget
+                          ? "configured by max_entity_expansion"
+                          : "5x the input, at least 1000000");
+        return 0;
+    }
+    l->expanded_bytes = sat_add(l->expanded_bytes, bytes);
+    return 1;
 }
 
 /**
