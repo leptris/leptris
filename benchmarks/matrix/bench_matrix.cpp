@@ -470,7 +470,25 @@ static void bench_serialize(Library& lib, const SerShape* shapes,
 
 void bench_mutation_fused_row(Library& lib, int iters);
 
+// #2535: the set-attr-2k inputs are formatted ONCE outside the timed
+// lambda. The row used to snprintf both strings per attribute inside
+// the timed region: 4000 libc printf calls (~190-215 us) were ~90% of
+// the row and identical in every column, so the row measured the
+// harness's own formatting and a 2x engine change moved its ratio
+// from 1.00x to 1.08x. With the inputs precomputed — the same 2000
+// "a%d"/"v%d" pairs — the timed region is the document create +
+// 2000 attribute writes + free, the same basis the append rows use
+// (literal / precomputed names; see bench_append_attr_pugixml's
+// append-uniq row). Every library column rides the same arrays.
+#define MUTATION_SET_ATTR_N 2000
+
 static void bench_mutation(Library& lib, int iters) {
+    char sa_names[MUTATION_SET_ATTR_N][16];
+    char sa_values[MUTATION_SET_ATTR_N][16];
+    for (int i = 0; i < MUTATION_SET_ATTR_N; i++) {
+        snprintf(sa_names[i], sizeof(sa_names[i]), "a%d", i);
+        snprintf(sa_values[i], sizeof(sa_values[i]), "v%d", i);
+    }
     if (lib.name == "leptris") {
         bench_mutation_fused_row(lib, iters);
         lib.add(run_bench("mutation_append_10k_twocall", "mutation", "append-10k", 0, iters,
@@ -489,11 +507,9 @@ static void bench_mutation(Library& lib, int iters) {
                 LeptrisStatus st = (LeptrisStatus)0;
                 LeptrisDocument d = leptris_parse_string("<r/>", 4, &st);
                 LeptrisElement root = leptris_document_root(d);
-                char n[16], v[16];
-                for (int i = 0; i < 2000; i++) {
-                    snprintf(n, 16, "a%d", i);
-                    snprintf(v, 16, "v%d", i);
-                    leptris_element_set_attribute(root, n, v);
+                for (int i = 0; i < MUTATION_SET_ATTR_N; i++) {
+                    leptris_element_set_attribute(root, sa_names[i],
+                                                  sa_values[i]);
                 }
                 leptris_document_free(d);
             }));
@@ -510,11 +526,8 @@ static void bench_mutation(Library& lib, int iters) {
             [&]() {
                 pugi::xml_document d;
                 pugi::xml_node root = d.append_child("r");
-                char n[16], v[16];
-                for (int i = 0; i < 2000; i++) {
-                    snprintf(n, 16, "a%d", i);
-                    snprintf(v, 16, "v%d", i);
-                    root.append_attribute(n).set_value(v);
+                for (int i = 0; i < MUTATION_SET_ATTR_N; i++) {
+                    root.append_attribute(sa_names[i]).set_value(sa_values[i]);
                 }
             }));
     }
@@ -536,11 +549,9 @@ static void bench_mutation(Library& lib, int iters) {
                 xmlDocPtr d = xmlNewDoc(NULL);
                 xmlNodePtr root = xmlNewNode(NULL, (const xmlChar*)"r");
                 xmlDocSetRootElement(d, root);
-                char n[16], v[16];
-                for (int i = 0; i < 2000; i++) {
-                    snprintf(n, 16, "a%d", i);
-                    snprintf(v, 16, "v%d", i);
-                    xmlSetProp(root, (const xmlChar*)n, (const xmlChar*)v);
+                for (int i = 0; i < MUTATION_SET_ATTR_N; i++) {
+                    xmlSetProp(root, (const xmlChar*)sa_names[i],
+                               (const xmlChar*)sa_values[i]);
                 }
                 xmlFreeDoc(d);
             }));
