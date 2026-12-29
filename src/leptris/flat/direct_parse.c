@@ -544,11 +544,22 @@ static LEPTRIS_ALWAYS_INLINE unsigned dp_class_after_ws(DParser* p) {
  * register (the delimiter byte after the name is whitespace or '=';
  * its class is already in hand from the scan's table load — a
  * dp_class_after_ws re-load of the same byte is pure overhead). */
-#define DP_CT_NAME_CHAR (CT_NAME | CT_NAME_START | CT_UTF8)
+#define DP_CT_NAME_CHAR (CT_NAME | CT_NAME_START | CT_SAFE)
+/* #2533: the fast attr loop's name-scan predicate — name chars EXCEPT
+ * ':' (the shared CT_SAFE bit). The fast loop owns no prefixed-attr
+ * machinery, so a ':' anywhere in the name must abort to the general
+ * loop; folding ':' into the stop predicate removes the per-byte
+ * `*s == ':'` compare + branch from the scan (one `tst` per byte). */
+#define DP_CT_FAST_NAME_CHAR CT_SAFE
 /* Round 6: value-scan stop tables. One table load + one test per
  * byte replaces the three-compare chain - pugixml's ct_parse_attr
  * loop shape. 0 = boring, 1 = this value's quote, 2 = '&', 3 = ws.
  * Two tables because the closing quote matches the OPENING one.
+ *
+ * #2533: row 0 is the double-quote table ('"' = 34, even), row 1 the
+ * single-quote table ('\'' = 39, odd), so the attr loops select the
+ * row with `quote & 1` (and+add on the fast path instead of two
+ * adrp+add materialisations + csel per attribute).
  *
  * #2132: NUL is now stop class 4 — the slack probe drops its
  * per-byte window bound and runs the bare
@@ -564,13 +575,11 @@ static LEPTRIS_ALWAYS_INLINE unsigned dp_class_after_ws(DParser* p) {
  * slack path (the scratch allocation extends to len+1 and the
  * sentinel byte stops the scan); the no-slack path keeps its
  * explicit bound. */
-static const unsigned char dp_val_stop_dq[256] = {
-    [0] = 4, ['"'] = 1, ['&'] = 2,
-    ['\t'] = 3, ['\n'] = 3, ['\r'] = 3,
-};
-static const unsigned char dp_val_stop_sq[256] = {
-    [0] = 4, ['\''] = 1, ['&'] = 2,
-    ['\t'] = 3, ['\n'] = 3, ['\r'] = 3,
+static const unsigned char dp_val_stop[2][256] = {
+    { [0] = 4, ['"'] = 1, ['&'] = 2,
+      ['\t'] = 3, ['\n'] = 3, ['\r'] = 3 },
+    { [0] = 4, ['\''] = 1, ['&'] = 2,
+      ['\t'] = 3, ['\n'] = 3, ['\r'] = 3 },
 };
 
 static LEPTRIS_ALWAYS_INLINE void dp_scan_name_p(char** pos) {
@@ -943,13 +952,19 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
  * Returns 1 when dh is already present; the caller confirms with the
  * memcmp chain walk (a hash collision is safe, just slower). On OOM
  * returns 0 (dup detection is best-effort, first-wins unchanged). */
-static int dp_dup_seen_or_add(DParser* p, uint32_t dh) {
+/* #2533: allocate the duplicate table (16 slots) or double it when the
+ * generation's live load reached the probe limit. Reads p->attr_dup_used
+ * as the live count (callers sync it first). Returns 1 when the table
+ * changed, 0 when it already has room, -1 on allocation failure. Does
+ * NOT probe/insert — the fast attr loop's resource-budget slow path
+ * calls this directly, and dp_dup_seen_or_add rides it below. */
+static int dp_dup_ensure_capacity(DParser* p) {
     if (DP_UNLIKELY(!p->attr_dup_slots)) {
         /* One block: slot words first, generation bytes after — the
          * probe touch pattern is slot+gen adjacent per probe step. */
         uint8_t* blk = (uint8_t*)leptris_pool_alloc(
             p->pool, 16 * (sizeof(uint32_t) + 1));
-        if (!blk) return 0;
+        if (!blk) return -1;
         p->attr_dup_slots = (uint32_t*)(void*)blk;
         p->attr_dup_gens = blk + 16 * sizeof(uint32_t);
         memset(blk, 0, 16 * (sizeof(uint32_t) + 1));
@@ -959,35 +974,42 @@ static int dp_dup_seen_or_add(DParser* p, uint32_t dh) {
         /* attr_dup_gen was already bumped for this element by
          * dp_parse_attrs (starts at 1, never 0 mid-element); the
          * zeroed gens make every slot stale. */
-    } else if (p->attr_dup_used >= p->attr_dup_limit) {
-        /* ×2 growth (was ×8): a 16-attr element hit the 14-slot
-         * threshold inside a 16-slot table, so EVERY such doc paid a
-         * 512B alloc + memset + full rehash on its first element, and
-         * every later element memset 512B. 32 slots (load ≤50% at 16
-         * attrs) keeps the probe at ~1 step; wide elements still grow
-         * geometrically. Only THIS generation's entries rehash —
-         * stale generations drop, keeping the table at the widest
-         * element. */
-        size_t ncap = (p->attr_dup_mask + 1) * 2;
-        uint8_t* blk = (uint8_t*)leptris_pool_alloc(
-            p->pool, ncap * (sizeof(uint32_t) + 1));
-        if (!blk) return 0;
-        uint32_t* nt = (uint32_t*)(void*)blk;
-        uint8_t* ng = blk + ncap * sizeof(uint32_t);
-        memset(blk, 0, ncap * (sizeof(uint32_t) + 1));
-        for (size_t j = 0; j <= p->attr_dup_mask; j++) {
-            if (p->attr_dup_gens[j] != p->attr_dup_gen) continue;
-            uint32_t h = p->attr_dup_slots[j];
-            size_t k = h & (ncap - 1);
-            while (ng[k]) k = (k + 1) & (ncap - 1);
-            nt[k] = h;
-            ng[k] = p->attr_dup_gen;
-        }
-        p->attr_dup_slots = nt;
-        p->attr_dup_gens = ng;
-        p->attr_dup_mask = ncap - 1;
-        p->attr_dup_limit = ncap * 7 / 8 - 1;
+        return 1;
     }
+    if (DP_LIKELY(p->attr_dup_used < p->attr_dup_limit)) return 0;
+    /* ×2 growth (was ×8): a 16-attr element hit the 14-slot
+     * threshold inside a 16-slot table, so EVERY such doc paid a
+     * 512B alloc + memset + full rehash on its first element, and
+     * every later element memset 512B. 32 slots (load ≤50% at 16
+     * attrs) keeps the probe at ~1 step; wide elements still grow
+     * geometrically. Only THIS generation's entries rehash —
+     * stale generations drop, keeping the table at the widest
+     * element. */
+    size_t ncap = (p->attr_dup_mask + 1) * 2;
+    uint8_t* blk = (uint8_t*)leptris_pool_alloc(
+        p->pool, ncap * (sizeof(uint32_t) + 1));
+    if (!blk) return -1;
+    uint32_t* nt = (uint32_t*)(void*)blk;
+    uint8_t* ng = blk + ncap * sizeof(uint32_t);
+    memset(blk, 0, ncap * (sizeof(uint32_t) + 1));
+    for (size_t j = 0; j <= p->attr_dup_mask; j++) {
+        if (p->attr_dup_gens[j] != p->attr_dup_gen) continue;
+        uint32_t h = p->attr_dup_slots[j];
+        size_t k = h & (ncap - 1);
+        while (ng[k]) k = (k + 1) & (ncap - 1);
+        nt[k] = h;
+        ng[k] = p->attr_dup_gen;
+    }
+    p->attr_dup_slots = nt;
+    p->attr_dup_gens = ng;
+    p->attr_dup_mask = ncap - 1;
+    p->attr_dup_limit = ncap * 7 / 8 - 1;
+    return 1;
+}
+
+static int dp_dup_seen_or_add(DParser* p, uint32_t dh) {
+    if (dp_dup_ensure_capacity(p) < 0) return 0;   /* OOM: best-effort */
+    if (DP_UNLIKELY(!p->attr_dup_slots)) return 0;
     if (dh == 0) dh = 1;
     size_t i = dh & p->attr_dup_mask;
     while (p->attr_dup_gens[i] == p->attr_dup_gen) {
@@ -1093,15 +1115,18 @@ static LEPTRIS_NOINLINE int dp_ns_dup_confirm(DParser* p,
 }
 
 /* Raw-view journal (#635) refill: one pool chunk (128 entries, 32 in the
- * sub-KB class — #2473); returns the first entry with p->raw_cursor past
- * it, or NULL on OOM. Shared by dp_add_attr_inline and the fast loop. */
+ * sub-KB class — #2473); returns the first slot of the fresh chunk
+ * (cursor NOT advanced; callers write the slot and bump p->raw_cursor
+ * past it — #2533: the fast loop's budget slow path refills capacity
+ * before the attribute is committed), or NULL on OOM. Shared by
+ * dp_add_attr_inline, dp_raw_attr and the fast loop. */
 static LEPTRIS_NOINLINE struct leptris_raw_attr* dp_raw_refill(DParser* p) {
     size_t n = p->tiny_pages ? DP_TINY_RAW_CHUNK : 128u;
     struct leptris_raw_attr* ra = (struct leptris_raw_attr*)leptris_pool_alloc(
         p->pool, n * sizeof(struct leptris_raw_attr));
     if (!ra) return NULL;
     p->raw_end = ra + n;
-    p->raw_cursor = ra + 1;
+    p->raw_cursor = ra;
     return ra;
 }
 
@@ -1145,7 +1170,13 @@ static LEPTRIS_NOINLINE struct leptris_attribute* dp_attr_refill(DParser* p) {
 static LEPTRIS_ALWAYS_INLINE void dp_wire_attr_next(
     struct leptris_attribute* tail, struct leptris_attribute* attr) {
     ptrdiff_t d = (char*)attr - (char*)tail;
-    if (DP_LIKELY(d >= -262136 && d <= 262136)) {
+    /* One unsigned compare covers both ends (a negative delta wraps
+     * above the bound). d < 2^18 is exactly the int16 cp16 range for a
+     * positive d: (d >> 3) <= 32767 iff d < 262144, and 2^18 is a
+     * single cmp immediate on every target (the 262137 form needed a
+     * second movk on AArch64). Attribute slots are 40-byte structs, so
+     * d is always a multiple of 8 and the low bits never matter. */
+    if (DP_LIKELY((size_t)d < (1u << 18))) {
         tail->next_cp = (int16_t)(d >> 3);
     } else {
         leptris_attr_set_next(tail, attr);
@@ -1436,13 +1467,12 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
      * plain elements keep the head in ns_cache_off (bit0-tagged); a
      * full cache (xmlns/prefix) receives it in cache->raw_attrs. */
     {
-        struct leptris_raw_attr* ra;
-        if (DP_LIKELY(p->raw_cursor < p->raw_end)) {
-            ra = p->raw_cursor++;
-        } else {
+        struct leptris_raw_attr* ra = p->raw_cursor;
+        if (DP_UNLIKELY(ra >= p->raw_end)) {
             ra = dp_raw_refill(p);
             if (!ra) return -1;
         }
+        p->raw_cursor = ra + 1;
         ra->qname = name;
         ra->value = raw_val;
         ra->next = NULL;
@@ -2525,6 +2555,26 @@ static int dp_raw_attr(DParser* p, LeptrisElement elem,
 static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
                                                 LeptrisElement elem);
 
+/* #2533: fast attr-loop resource budget — min(remaining attribute
+ * slots, remaining raw-journal slots, remaining duplicate-table slots
+ * when dup detection is on). The cursors satisfy cursor <= end by
+ * construction (refills leave n >= 1 slots and the fast path only
+ * advances one slot per processed attribute). */
+static LEPTRIS_ALWAYS_INLINE size_t dp_fast_budget(
+    const struct leptris_attribute* cur, const struct leptris_attribute* end,
+    const struct leptris_raw_attr* rcur, const struct leptris_raw_attr* rend,
+    const uint32_t* slots, size_t used, size_t limit, int dup_on) {
+    size_t b = (size_t)(end - cur);
+    size_t r = (size_t)(rend - rcur);
+    if (r < b) b = r;
+    if (dup_on) {
+        if (!slots || used >= limit) return 0;
+        size_t d = limit - used;
+        if (d < b) b = d;
+    }
+    return b;
+}
+
 /* Deliberately noinline (the dp_parse_doctype pattern): under LTO
  * gcc-13 folded this into direct_parse_internal's mega-frame, and the
  * arm64 register allocator spilled the attr loop's state into a ~7KB
@@ -2619,6 +2669,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
     struct leptris_raw_attr* f_raw_last = NULL;
     unsigned f_count = 0;
     char* pos = p->pos;
+    /* #2533: resource budget — see the slow-path block below. */
+    size_t f_budget = dp_fast_budget(f_cursor, f_end, f_raw_cursor, f_raw_end,
+                                     f_slots, f_used, f_limit, f_dup_on);
     for (;;) {
         /* Head: skip the separator/leading whitespace inline (the
          * caller enters with p->pos on the space after '<e', and the
@@ -2627,57 +2680,62 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
          * one load + one test on the name byte itself. */
         char* a0 = pos;
         unsigned k0 = leptris_chartype_table[(unsigned char)a0[0]];
-        if (DP_UNLIKELY(k0 & CT_WS)) {
-            do {
-                a0++;
-                k0 = leptris_chartype_table[(unsigned char)a0[0]];
-            } while (k0 & CT_WS);
+        if (DP_LIKELY(k0 & CT_WS)) {
+            /* One-space unroll: the steady-state separator is a single
+             * space; a branchy first step lets the next-byte load issue
+             * speculatively (an if-converted address select would chain
+             * load->csel->load). */
+            a0++;
+            k0 = leptris_chartype_table[(unsigned char)a0[0]];
+            if (DP_UNLIKELY(k0 & CT_WS)) {
+                do {
+                    a0++;
+                    k0 = leptris_chartype_table[(unsigned char)a0[0]];
+                } while (k0 & CT_WS);
+            }
         }
-        if (DP_UNLIKELY(!(k0 & DP_CT_NAME_CHAR))) {
+        if (DP_UNLIKELY(!(k0 & DP_CT_FAST_NAME_CHAR))) {
             break; /* element end / ws / malformed: general dispatch */
         }
-        /* Name scan + dup-hash fold + ':' probe in ONE pass (wave 2).
+        /* Name scan + dup-hash fold in ONE pass (wave 2).
          * The attr-heavy profile put the extent walk and the post-scan
          * FNV fold at 14.5% + 13.5% of the row: two loads of every name
-         * byte and two loop controls, for names of 2-6 bytes. The head
-         * already classified a0[0], so the fold starts there and the
-         * loop classifies each NEXT byte as it consumes the current
-         * one. The fold is byte-for-byte the general loop's (seed ^ b0,
-         * *M, ^ b1, *M ...) so the dup table stays consistent when the
-         * fast path and the general loop share an element. The ':'
-         * compare rides the same byte load; a colon at ANY position
-         * aborts to the general loop's prefixed-attr machinery — here
-         * before any NUL is written, so the abort is a plain goto
-         * (p->pos never moved). The fold chain (eor → mul) is
-         * independent of the classification chain the loop exit waits
-         * on; the OOO window overlaps it with the value scan.
-         * SKIP_DUP_DETECTION (the ablation lane) keeps the ':' probe
-         * and skips the multiply chain. The sentinel NUL fails
-         * DP_CT_NAME_CHAR, so an input that ends mid-name lands here
-         * with a non-'=' class and aborts below. */
+         * byte and two loop controls, for names of 2-6 bytes. The fold
+         * is byte-for-byte the general loop's (seed ^ b0, *M, ^ b1, *M
+         * ...) so the dup table stays consistent when the fast path and
+         * the general loop share an element. #2533: the scan walks a
+         * bare pointer and derives name_len from the extent afterwards
+         * (the old loop-carried name_len counter + indexed load added a
+         * mov chain to every byte).
+         * #2533: the scan tests DP_CT_FAST_NAME_CHAR (CT_SAFE) — the
+         * shared name-char class WITHOUT ':' — so a colon anywhere ends
+         * the scan with a non-'=' class and the EQ test below aborts to
+         * the general loop's prefixed-attr machinery (before any NUL is
+         * written, so the abort is a plain break with p->pos unmoved).
+         * The head check uses the same mask, so a leading ':' aborts
+         * there. SKIP_DUP_DETECTION (the ablation lane) skips the
+         * multiply chain. The sentinel NUL fails the predicate, so an
+         * input that ends mid-name lands here with a non-'=' class and
+         * aborts below. */
         uint32_t dh = 2166136261u;
         char* s = a0;
-        size_t name_len = 0;
-        unsigned k = k0;
+        unsigned k;
         if (DP_LIKELY(f_dup_on)) {
             for (;;) {
-                if (DP_UNLIKELY(*s == ':')) goto fast_exit;
                 dh ^= (unsigned char)*s;
                 dh *= 16777619u;
-                name_len++;
                 s++;
                 k = leptris_chartype_table[(unsigned char)*s];
-                if (DP_UNLIKELY(!(k & DP_CT_NAME_CHAR))) break;
+                if (DP_UNLIKELY(!(k & DP_CT_FAST_NAME_CHAR))) break;
             }
         } else {
             for (;;) {
-                if (DP_UNLIKELY(*s == ':')) goto fast_exit;
-                name_len++;
                 s++;
                 k = leptris_chartype_table[(unsigned char)*s];
-                if (DP_UNLIKELY(!(k & DP_CT_NAME_CHAR))) break;
+                if (DP_UNLIKELY(!(k & DP_CT_FAST_NAME_CHAR))) break;
             }
         }
+        size_t name_len = (size_t)(s - a0);
         /* '=' must IMMEDIATELY follow the name. Whitespace around
          * '=', '>' , '/' and every malformed delimiter abort to the
          * general loop, which owns those shapes. */
@@ -2691,8 +2749,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
             break;
         }
         char quote = s[0];
-        const unsigned char* vtab =
-            (quote == '"') ? dp_val_stop_dq : dp_val_stop_sq;
+        const unsigned char* vtab = dp_val_stop[(unsigned char)quote & 1];
         char* v0 = s + 1;
         char* v = v0;
         /* Value scan — the same stop tables as the general probe,
@@ -2720,15 +2777,67 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
             *val_end = quote;
             break;
         }
-        struct leptris_attribute* attr = f_cursor;
-        if (DP_UNLIKELY(attr >= f_end)) {
-            attr = dp_attr_refill(p);
-            if (!attr) return -1;
-            f_cursor = p->attr_cursor;
-            f_end = p->attr_end;
-        } else {
-            f_cursor = attr + 1;
+        /* #2533: resource budget — the hot path carries ONE countdown
+         * instead of three per-attribute bounds checks (attribute slot,
+         * raw-journal slot, duplicate-table slot), and f_end / f_raw_end
+         * / f_limit stay on the slow path. f_budget is the minimum of
+         * the three remaining capacities and is decremented once per
+         * processed attribute; duplicates consume only the attribute
+         * slot, so the countdown is conservative (never larger than any
+         * true remaining capacity) and every fast-path write below is
+         * provably in bounds. When it reaches zero this slow path
+         * refills/grows what ran out, recomputes, and continues; an
+         * allocation failure hands the rest of the element to the
+         * general loop with the two NULs restored. */
+        if (DP_UNLIKELY(f_budget == 0)) {
+            p->attr_cursor = f_cursor;
+            p->attr_end = f_end;
+            p->raw_cursor = f_raw_cursor;
+            p->raw_end = f_raw_end;
+            p->attr_dup_used = f_used;
+            if (f_cursor >= f_end) {
+                struct leptris_attribute* blk = dp_attr_refill(p);
+                if (!blk) {
+                    *name_end = '=';
+                    *val_end = quote;
+                    return -1;
+                }
+                f_cursor = blk;
+                f_end = p->attr_end;
+            }
+            if (f_raw_cursor >= f_raw_end) {
+                if (!dp_raw_refill(p)) {
+                    *name_end = '=';
+                    *val_end = quote;
+                    return -1;
+                }
+                f_raw_cursor = p->raw_cursor;
+                f_raw_end = p->raw_end;
+            }
+            if (f_dup_on && (!f_slots || f_used >= f_limit)) {
+                if (dp_dup_ensure_capacity(p) < 0) {
+                    *name_end = '=';
+                    *val_end = quote;
+                    break;
+                }
+                f_slots = p->attr_dup_slots;
+                f_gens = p->attr_dup_gens;
+                f_mask = p->attr_dup_mask;
+                f_limit = p->attr_dup_limit;
+                f_used = p->attr_dup_used;
+            }
+            f_budget = dp_fast_budget(f_cursor, f_end,
+                                      f_raw_cursor, f_raw_end,
+                                      f_slots, f_used, f_limit, f_dup_on);
+            if (DP_UNLIKELY(f_budget == 0)) {
+                *name_end = '=';
+                *val_end = quote;
+                break;
+            }
         }
+        f_budget--;
+        struct leptris_attribute* attr = f_cursor;
+        f_cursor = attr + 1;
         attr->name_view = leptris_sv_from_ptr(a0, name_len);
         leptris_attr_value_set_heap(attr,
             leptris_sv_from_ptr(v0, (size_t)(val_end - v0)));
@@ -2737,33 +2846,19 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
         attr->next_cp = 0;
         if (f_dup_on) {
             int seen = 0;
-            if (DP_LIKELY(f_slots) && DP_LIKELY(f_used < f_limit)) {
-                /* Same probe as the shared add: generation-stamped
-                 * open addressing, 0 hash remapped to 1. */
-                uint32_t dh1 = dh ? dh : 1;
-                size_t i = dh1 & f_mask;
-                while (f_gens[i] == f_gen) {
-                    if (f_slots[i] == dh1) { seen = 1; break; }
-                    i = (i + 1) & f_mask;
-                }
-                if (!seen) {
-                    f_slots[i] = dh1;
-                    f_gens[i] = f_gen;
-                    f_used++;
-                }
-            } else {
-                /* No table yet / at the load ceiling: the shared
-                 * function may allocate or grow — it decides on
-                 * p->attr_dup_used, so hand it the live count first,
-                 * then refresh every hoisted table field it may have
-                 * moved. */
-                p->attr_dup_used = f_used;
-                seen = dp_dup_seen_or_add(p, dh);
-                f_slots = p->attr_dup_slots;
-                f_gens = p->attr_dup_gens;
-                f_mask = p->attr_dup_mask;
-                f_limit = p->attr_dup_limit;
-                f_used = p->attr_dup_used;
+            /* Same probe as the shared add: generation-stamped open
+             * addressing, 0 hash remapped to 1. The budget guarantees
+             * f_slots is non-NULL and f_used < f_limit here. */
+            uint32_t dh1 = dh ? dh : 1;
+            size_t i = dh1 & f_mask;
+            while (f_gens[i] == f_gen) {
+                if (f_slots[i] == dh1) { seen = 1; break; }
+                i = (i + 1) & f_mask;
+            }
+            if (!seen) {
+                f_slots[i] = dh1;
+                f_gens[i] = f_gen;
+                f_used++;
             }
             /* Hash hit: the real chain decides (collision vs genuine
              * duplicate). #2545: strict records the WFC Unique Att Spec
@@ -2792,17 +2887,12 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
         /* Raw-view journal (#635) — eager by contract (#1431). #2536:
          * plain elements allocate no ns_cache: the first entry becomes
          * the bit0-tagged journal head in ns_cache_off, a full cache
-         * receives it in raw_attrs. */
+         * receives it in raw_attrs. #2533: the budget guarantees a raw
+         * slot is available here (the countdown is conservative when a
+         * duplicate skips the write), so the slot fetch is a bare
+         * cursor bump. */
         {
-            struct leptris_raw_attr* ra;
-            if (DP_LIKELY(f_raw_cursor < f_raw_end)) {
-                ra = f_raw_cursor++;
-            } else {
-                ra = dp_raw_refill(p);
-                if (!ra) return -1;
-                f_raw_cursor = p->raw_cursor;
-                f_raw_end = p->raw_end;
-            }
+            struct leptris_raw_attr* ra = f_raw_cursor++;
             ra->qname = a0;
             ra->value = v0;
             ra->next = NULL;
@@ -2822,7 +2912,6 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
          * return. */
         pos = v;
     }
-fast_exit:
     /* Sync the register-resident per-element state for the general
      * loop (p->pos is the start of the attribute that ended the run:
      * pos was only ever advanced past COMMITTED attributes). */
@@ -2851,7 +2940,7 @@ fast_exit:
          * per-attribute path. The next-attribute case dispatches on
          * the first test; close-tag bytes pay one predicted miss. */
         unsigned ch = dp_class_after_ws(p);
-        if (!(ch & (CT_NAME_START | CT_UTF8))) {
+        if (!(ch & CT_NAME_START)) {
             if (ch & CT_ATTR_GT) {
                 /* #2545: a strict duplicate attribute fails at the
                  * tag's closing '>' (libxml2's position). */
@@ -3031,8 +3120,7 @@ fast_exit:
             const char* probe_end = probe_slack
                 ? q + 48
                 : ((p->end - q > 48) ? q + 48 : p->end);
-            const unsigned char* vtab =
-                (quote == '"') ? dp_val_stop_dq : dp_val_stop_sq;
+            const unsigned char* vtab = dp_val_stop[(unsigned char)quote & 1];
             if (probe_slack) {
                 /* Sentinel-bounded probe (#2132): no window compare
                  * per byte — the scratch NUL (class 4) ends the run
@@ -3309,17 +3397,12 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
 static int dp_raw_attr(DParser* p, LeptrisElement elem,
                        const char* qname, size_t qname_len,
                        const char* value, size_t value_len) {
-    struct leptris_raw_attr* ra;
-    if (p->raw_cursor < p->raw_end) {
-        ra = p->raw_cursor++;
-    } else {
-        size_t n = p->tiny_pages ? DP_TINY_RAW_CHUNK : 128u;
-        ra = (struct leptris_raw_attr*)leptris_pool_alloc(
-            p->pool, n * sizeof(struct leptris_raw_attr));
+    struct leptris_raw_attr* ra = p->raw_cursor;
+    if (DP_UNLIKELY(ra >= p->raw_end)) {
+        ra = dp_raw_refill(p);
         if (!ra) return -1;
-        p->raw_end = ra + n;
-        p->raw_cursor = ra + 1;
     }
+    p->raw_cursor = ra + 1;
     ra->qname = qname;
     ra->value = value;
     ra->next = NULL;
@@ -4443,7 +4526,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
             continue;
         }
 
-        if (DP_LIKELY(ct[(unsigned char)next] & (CT_NAME_START | CT_UTF8))) {
+        if (DP_LIKELY(ct[(unsigned char)next] & CT_NAME_START)) {
             char* tag_lt = pos;
             char* name_start = pos + 1;
             unsigned delim;
@@ -4632,7 +4715,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 char* a0 = name_end + 1;
                 while (*a0 == ' ') a0++;
                 unsigned ak = ct[(unsigned char)*a0];
-                if (DP_UNLIKELY(!(ak & (CT_NAME_START | CT_UTF8))))
+                if (DP_UNLIKELY(!(ak & CT_NAME_START)))
                     goto multi_attr;
                 char* s = a0;
                 for (;;) {
@@ -4648,8 +4731,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                     goto multi_attr;
                 char q = s[1];
                 if (DP_UNLIKELY(q != '"' && q != '\'')) goto multi_attr;
-                const unsigned char* vtab =
-                    (q == '"') ? dp_val_stop_dq : dp_val_stop_sq;
+                const unsigned char* vtab = dp_val_stop[(unsigned char)q & 1];
                 char* v0 = s + 2;
                 char* v = v0;
                 while (!vtab[(unsigned char)*v]) v++;

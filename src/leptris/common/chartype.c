@@ -9,46 +9,54 @@
 #include "chartype.h"
 
 /* Fully static, const, and complete — no load-time initializer.
- * Issue #626: a previous version OR'd CT_UTF8 into the high half at
+ * Issue #626: a previous version OR'd a UTF-8 bit into the high half at
  * load time via LEPTRIS_CONSTRUCTOR, and the MSVC .CRT$XCU slot did
  * not run in the leptris-ruby extension, silently rejecting every
  * non-ASCII element name on Windows. Static entries cannot fail to
  * initialize. */
+/* #2533: CT_ALPHA = name-start + name-char + CT_SAFE (letters, '_', and
+ * every byte >= 0x80 — the lenient UTF-8 name range, <café>);
+ * CT_NAMEC = name-char + CT_SAFE (digits, '-', '.'). ':' is the lone
+ * CT_NAME_START byte WITHOUT CT_SAFE, which is what lets the fast attr
+ * loop's name scan treat a colon as an abort-to-general stop byte with
+ * the same single bit test that ends the name on '='. */
+#define CT_ALPHA (CT_NAME_START | CT_NAME | CT_SAFE)
+#define CT_NAMEC (CT_NAME | CT_SAFE)
 const uint8_t leptris_chartype_table[256] = {
     /* ASCII letters */
-    ['a']=CT_NAME_START|CT_NAME, ['b']=CT_NAME_START|CT_NAME,
-    ['c']=CT_NAME_START|CT_NAME, ['d']=CT_NAME_START|CT_NAME,
-    ['e']=CT_NAME_START|CT_NAME, ['f']=CT_NAME_START|CT_NAME,
-    ['g']=CT_NAME_START|CT_NAME, ['h']=CT_NAME_START|CT_NAME,
-    ['i']=CT_NAME_START|CT_NAME, ['j']=CT_NAME_START|CT_NAME,
-    ['k']=CT_NAME_START|CT_NAME, ['l']=CT_NAME_START|CT_NAME,
-    ['m']=CT_NAME_START|CT_NAME, ['n']=CT_NAME_START|CT_NAME,
-    ['o']=CT_NAME_START|CT_NAME, ['p']=CT_NAME_START|CT_NAME,
-    ['q']=CT_NAME_START|CT_NAME, ['r']=CT_NAME_START|CT_NAME,
-    ['s']=CT_NAME_START|CT_NAME, ['t']=CT_NAME_START|CT_NAME,
-    ['u']=CT_NAME_START|CT_NAME, ['v']=CT_NAME_START|CT_NAME,
-    ['w']=CT_NAME_START|CT_NAME, ['x']=CT_NAME_START|CT_NAME,
-    ['y']=CT_NAME_START|CT_NAME, ['z']=CT_NAME_START|CT_NAME,
-    ['A']=CT_NAME_START|CT_NAME, ['B']=CT_NAME_START|CT_NAME,
-    ['C']=CT_NAME_START|CT_NAME, ['D']=CT_NAME_START|CT_NAME,
-    ['E']=CT_NAME_START|CT_NAME, ['F']=CT_NAME_START|CT_NAME,
-    ['G']=CT_NAME_START|CT_NAME, ['H']=CT_NAME_START|CT_NAME,
-    ['I']=CT_NAME_START|CT_NAME, ['J']=CT_NAME_START|CT_NAME,
-    ['K']=CT_NAME_START|CT_NAME, ['L']=CT_NAME_START|CT_NAME,
-    ['M']=CT_NAME_START|CT_NAME, ['N']=CT_NAME_START|CT_NAME,
-    ['O']=CT_NAME_START|CT_NAME, ['P']=CT_NAME_START|CT_NAME,
-    ['Q']=CT_NAME_START|CT_NAME, ['R']=CT_NAME_START|CT_NAME,
-    ['S']=CT_NAME_START|CT_NAME, ['T']=CT_NAME_START|CT_NAME,
-    ['U']=CT_NAME_START|CT_NAME, ['V']=CT_NAME_START|CT_NAME,
-    ['W']=CT_NAME_START|CT_NAME, ['X']=CT_NAME_START|CT_NAME,
-    ['Y']=CT_NAME_START|CT_NAME, ['Z']=CT_NAME_START|CT_NAME,
+    ['a']=CT_ALPHA, ['b']=CT_ALPHA,
+    ['c']=CT_ALPHA, ['d']=CT_ALPHA,
+    ['e']=CT_ALPHA, ['f']=CT_ALPHA,
+    ['g']=CT_ALPHA, ['h']=CT_ALPHA,
+    ['i']=CT_ALPHA, ['j']=CT_ALPHA,
+    ['k']=CT_ALPHA, ['l']=CT_ALPHA,
+    ['m']=CT_ALPHA, ['n']=CT_ALPHA,
+    ['o']=CT_ALPHA, ['p']=CT_ALPHA,
+    ['q']=CT_ALPHA, ['r']=CT_ALPHA,
+    ['s']=CT_ALPHA, ['t']=CT_ALPHA,
+    ['u']=CT_ALPHA, ['v']=CT_ALPHA,
+    ['w']=CT_ALPHA, ['x']=CT_ALPHA,
+    ['y']=CT_ALPHA, ['z']=CT_ALPHA,
+    ['A']=CT_ALPHA, ['B']=CT_ALPHA,
+    ['C']=CT_ALPHA, ['D']=CT_ALPHA,
+    ['E']=CT_ALPHA, ['F']=CT_ALPHA,
+    ['G']=CT_ALPHA, ['H']=CT_ALPHA,
+    ['I']=CT_ALPHA, ['J']=CT_ALPHA,
+    ['K']=CT_ALPHA, ['L']=CT_ALPHA,
+    ['M']=CT_ALPHA, ['N']=CT_ALPHA,
+    ['O']=CT_ALPHA, ['P']=CT_ALPHA,
+    ['Q']=CT_ALPHA, ['R']=CT_ALPHA,
+    ['S']=CT_ALPHA, ['T']=CT_ALPHA,
+    ['U']=CT_ALPHA, ['V']=CT_ALPHA,
+    ['W']=CT_ALPHA, ['X']=CT_ALPHA,
+    ['Y']=CT_ALPHA, ['Z']=CT_ALPHA,
     /* Digits — name chars but not name-start */
-    ['0']=CT_NAME, ['1']=CT_NAME, ['2']=CT_NAME, ['3']=CT_NAME,
-    ['4']=CT_NAME, ['5']=CT_NAME, ['6']=CT_NAME, ['7']=CT_NAME,
-    ['8']=CT_NAME, ['9']=CT_NAME,
+    ['0']=CT_NAMEC, ['1']=CT_NAMEC, ['2']=CT_NAMEC, ['3']=CT_NAMEC,
+    ['4']=CT_NAMEC, ['5']=CT_NAMEC, ['6']=CT_NAMEC, ['7']=CT_NAMEC,
+    ['8']=CT_NAMEC, ['9']=CT_NAMEC,
     /* Name punctuation */
-    ['_']=CT_NAME_START|CT_NAME, [':']=CT_NAME_START|CT_NAME,
-    ['-']=CT_NAME, ['.']=CT_NAME,
+    ['_']=CT_ALPHA, [':']=CT_NAME_START,
+    ['-']=CT_NAMEC, ['.']=CT_NAMEC,
     /* Whitespace */
     [' ']=CT_WS, ['\t']=CT_WS, ['\n']=CT_WS, ['\r']=CT_WS,
     /* Attr-loop delimiters (#1436 fused scanner; see chartype.h) */
@@ -56,8 +64,9 @@ const uint8_t leptris_chartype_table[256] = {
     ['=']=CT_ATTR_EQ,
     ['"']=CT_ATTR_QUOTE, ['\'']=CT_ATTR_QUOTE,
     /* UTF-8 multibyte lead and continuation bytes — every byte
-     * >= 0x80 is CT_UTF8 (lenient name scanning, <café>). */
-#define CT_U8(n) [n]=CT_UTF8
+     * >= 0x80 is a lenient name byte (name-start + name-char +
+     * CT_SAFE, <café>), same class as ASCII letters. */
+#define CT_U8(n) [n]=CT_ALPHA
     CT_U8(0x80), CT_U8(0x81), CT_U8(0x82), CT_U8(0x83),
     CT_U8(0x84), CT_U8(0x85), CT_U8(0x86), CT_U8(0x87),
     CT_U8(0x88), CT_U8(0x89), CT_U8(0x8a), CT_U8(0x8b),

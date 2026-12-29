@@ -2723,6 +2723,118 @@ TEST(DomBasics, RawAttributesSurviveNamespaceUpgradePaths) {
     leptris_document_free(doc);
 }
 
+TEST(DomBasics, RawAttributesSurviveJournalChunkRefills) {
+    /* #2533: raw-view entries carve from 128-entry journal chunks. A
+     * 300-attr element crosses the chunk boundary twice (the journal is
+     * a linked chain across chunk refills); the raw view must stay
+     * complete and source-ordered. */
+    std::string xml = "<e";
+    const int n = 300;
+    for (int i = 0; i < n; i++) {
+        xml += " a" + std::to_string(i) + "='v" + std::to_string(i) + "'";
+    }
+    xml += "/>";
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), nullptr);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e = leptris_document_root(doc);
+    const char* q[300]; const char* v[300];
+    ASSERT_EQ(leptris_element_attributes_raw(e, q, v, 300), (size_t)n);
+    for (int i = 0; i < n; i++) {
+        const std::string en = "a" + std::to_string(i);
+        const std::string ev = "v" + std::to_string(i);
+        EXPECT_STREQ(q[i], en.c_str()) << i;
+        EXPECT_STREQ(v[i], ev.c_str()) << i;
+    }
+    leptris_document_free(doc);
+}
+
+TEST(DomBasics, RawAttributesSurviveFastGeneralHandoff) {
+    /* #2533: the fast attr loop aborts mid-element at the xmlns
+     * declaration; the general loop appends the xmlns + prefixed attr
+     * + the remaining attrs to the SAME element journal across another
+     * chunk boundary — source order preserved throughout. */
+    std::string xml = "<e";
+    const int first = 130, tail = 50;
+    for (int i = 0; i < first; i++) {
+        xml += " a" + std::to_string(i) + "='x" + std::to_string(i) + "'";
+    }
+    xml += " xmlns:p='urn:p' p:b='1'";
+    for (int i = first; i < first + tail; i++) {
+        xml += " a" + std::to_string(i) + "='x" + std::to_string(i) + "'";
+    }
+    xml += "/>";
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), nullptr);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e = leptris_document_root(doc);
+    const size_t total = (size_t)(first + tail + 2);
+    std::vector<const char*> q(total);
+    std::vector<const char*> v(total);
+    ASSERT_EQ(leptris_element_attributes_raw(e, q.data(), v.data(), total),
+              total);
+    for (int i = 0; i < first; i++) {
+        const std::string en = "a" + std::to_string(i);
+        const std::string ev = "x" + std::to_string(i);
+        EXPECT_STREQ(q[(size_t)i], en.c_str()) << i;
+        EXPECT_STREQ(v[(size_t)i], ev.c_str()) << i;
+    }
+    EXPECT_STREQ(q[(size_t)first], "xmlns:p");
+    EXPECT_STREQ(v[(size_t)first], "urn:p");
+    EXPECT_STREQ(q[(size_t)first + 1], "p:b");
+    EXPECT_STREQ(v[(size_t)first + 1], "1");
+    for (int i = first; i < first + tail; i++) {
+        const size_t at = (size_t)(i + 2);
+        const std::string en = "a" + std::to_string(i);
+        const std::string ev = "x" + std::to_string(i);
+        EXPECT_STREQ(q[at], en.c_str()) << i;
+        EXPECT_STREQ(v[at], ev.c_str()) << i;
+    }
+    leptris_document_free(doc);
+}
+
+TEST(DomBasics, FastAttrLoopUtf8NamesAndPrefixedHandoff) {
+    /* #2533: the fast attr loop's name predicate is the CT_SAFE chartype
+     * bit — every lenient UTF-8 name byte and ASCII name char except
+     * ':'. Non-ASCII attribute names must scan on the fast path, and a
+     * prefixed attribute must stop the name at ':' and hand the element
+     * to the general loop without losing or mis-ordering attributes. */
+    {
+        const std::string xml =
+            "<r><e caf\xc3\xa9='1' na\xc3\xafve='2' \xe6\x97\xa5\xe6\x9c\xac='3' x='4'/></r>";
+        LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), nullptr);
+        ASSERT_NE(doc, nullptr);
+        LeptrisElement e = leptris_element_first_child_any(
+            leptris_document_root(doc));
+        ASSERT_NE(e, nullptr);
+        const char* q[4]; const char* v[4];
+        ASSERT_EQ(leptris_element_attributes_raw(e, q, v, 4), (size_t)4);
+        EXPECT_STREQ(q[0], "caf\xc3\xa9");
+        EXPECT_STREQ(v[0], "1");
+        EXPECT_STREQ(q[1], "na\xc3\xafve");
+        EXPECT_STREQ(v[1], "2");
+        EXPECT_STREQ(q[2], "\xe6\x97\xa5\xe6\x9c\xac");
+        EXPECT_STREQ(v[2], "3");
+        EXPECT_STREQ(q[3], "x");
+        EXPECT_STREQ(v[3], "4");
+        leptris_document_free(doc);
+    }
+    {
+        const std::string xml =
+            "<r xmlns:p='urn:p'><e a0='v0' a1='v1' p:b='2' c='3'/></r>";
+        LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), nullptr);
+        ASSERT_NE(doc, nullptr);
+        LeptrisElement r = leptris_document_root(doc);
+        LeptrisElement e = leptris_element_first_child_any(r);
+        ASSERT_NE(e, nullptr);
+        const char* q[4]; const char* v[4];
+        ASSERT_EQ(leptris_element_attributes_raw(e, q, v, 4), (size_t)4);
+        EXPECT_STREQ(q[0], "a0"); EXPECT_STREQ(v[0], "v0");
+        EXPECT_STREQ(q[1], "a1"); EXPECT_STREQ(v[1], "v1");
+        EXPECT_STREQ(q[2], "p:b"); EXPECT_STREQ(v[2], "2");
+        EXPECT_STREQ(q[3], "c"); EXPECT_STREQ(v[3], "3");
+        leptris_document_free(doc);
+    }
+}
+
 /* Lane-18 round 18 (leptris#1436 Door A): the SKIP_ parse flags let
  * performance-critical callers drop diagnostics features pugixml
  * does not carry. Defaults keep every feature ON. #2545: the strict
