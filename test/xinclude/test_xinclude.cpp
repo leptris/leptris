@@ -1425,4 +1425,670 @@ TEST(XIncludeParseXml, DepthGuardBoundsRecursiveChain) {
     for (int k = 1; k <= kChain; k++) remove(paths[k].c_str());
 }
 
+// ---- XInclude 1.0 §4.5.5: base URI fixup, catalog + file policy -----
+//
+// Every include result carries the base URI it had in the included
+// document: the retrieval URI merged through the source element's
+// xml:base chain (including ancestor xml:base for an xpointer()
+// fragment). Relative references inside the included content keep
+// resolving to the same URIs after the splice.
+//
+// The policy specs complete TODO.assemble 04: <system systemId>
+// catalog mappings, catalog-relative targets, local file:// loads,
+// remote file:// refusal, and the resolver-only network face.
+
+static std::string xi_attr(LeptrisElement e, const char* name) {
+    const char* v = leptris_element_attribute(e, name);
+    return v ? std::string(v) : std::string();
+}
+
+static std::string xi_eval_str(LeptrisDocument doc, const char* expr) {
+    LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, expr);
+    if (!r) return std::string("<null>");
+    char* s = leptris_xpath_result_string(r);
+    std::string out = s ? s : "";
+    leptris_free_string(s);
+    leptris_xpath_result_free(r);
+    return out;
+}
+
+struct XiResolverSink {
+    int calls;
+    std::string seen;
+    const char* body;   /* NULL = decline (return 0) */
+};
+
+static int xi_mem_resolver(const char* uri, void* user, char** out_content,
+                           size_t* out_len) {
+    XiResolverSink* sink = static_cast<XiResolverSink*>(user);
+    sink->calls++;
+    sink->seen = uri ? uri : "";
+    if (!sink->body) return 0;
+    size_t n = strlen(sink->body);
+    char* buf = (char*)malloc(n + 1);
+    if (!buf) return -1;
+    memcpy(buf, sink->body, n + 1);
+    *out_content = buf;
+    *out_len = n;
+    return 1;
+}
+
+TEST(XIncludeBaseFixup, IncludedRootGetsXmlBase) {
+    std::string dir = xptr_unique_path("leptris_xi_fix_root", "d");
+    xi_mkdir_p(dir);
+    std::string inner = dir + "/inner.xml";
+    const char kInner[] = "<inner>content</inner>";
+    write_file(inner.c_str(), kInner, sizeof(kInner) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='inner.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement inner_e = leptris_element_first_child_any(root);
+    ASSERT_NE(inner_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(inner_e), "inner");
+    /* The base URI of the included element is the retrieval URI. */
+    EXPECT_EQ(xi_attr(inner_e, "xml:base"), inner);
+    EXPECT_EQ(xi_eval_str(doc, "base-uri(//inner)"), inner);
+
+    /* The added attribute serializes as a plain xml:base attribute
+     * (the xml prefix is predeclared). */
+    char* ser = leptris_document_serialize(doc, nullptr);
+    ASSERT_NE(ser, nullptr);
+    std::string ser_s(ser);
+    leptris_free_string(ser);
+    EXPECT_NE(ser_s.find("xml:base=\"" + inner + "\""), std::string::npos);
+
+    leptris_document_free(doc);
+    remove(inner.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, IncludedRelativeXmlBaseIsRebasedWhenItDrifts) {
+    std::string dir = xptr_unique_path("leptris_xi_fix_rel", "d");
+    xi_mkdir_p(dir);
+    std::string inner = dir + "/inner.xml";
+    const char kInner[] = "<inner xml:base='sub/'><kid/></inner>";
+    write_file(inner.c_str(), kInner, sizeof(kInner) - 1);
+
+    /* The include parent's base is <dir>/other/ — keeping the included
+     * root's relative xml:base="sub/" would resolve to <dir>/other/sub/
+     * instead of its source base <dir>/sub/, so §4.5.5 replaces it
+     * with the absolute base URI. */
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<wrap xml:base='other/'>"
+        "<xi:include href='../inner.xml'/></wrap></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string outer_uri = dir + "/outer.xml";
+    LeptrisStatus urc = leptris_document_set_uri(doc, outer_uri.c_str());
+    ASSERT_EQ(urc, LEPTRIS_OK);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement wrap = leptris_element_first_child_any(root);
+    ASSERT_NE(wrap, nullptr);
+    LeptrisElement inner_e = leptris_element_first_child_any(wrap);
+    ASSERT_NE(inner_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(inner_e), "inner");
+    EXPECT_EQ(xi_attr(inner_e, "xml:base"), dir + "/sub/");
+    EXPECT_EQ(xi_eval_str(doc, "base-uri(//kid)"), dir + "/sub/");
+
+    leptris_document_free(doc);
+    remove(inner.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, EquivalentRelativeXmlBaseIsKept) {
+    /* The included root's relative xml:base="sub/" resolves against
+     * the include parent's base to the same base URI it had in the
+     * included document: no rewrite is needed. */
+    std::string dir = xptr_unique_path("leptris_xi_fix_kept", "d");
+    xi_mkdir_p(dir);
+    std::string inner = dir + "/inner.xml";
+    const char kInner[] = "<inner xml:base='sub/'><kid/></inner>";
+    write_file(inner.c_str(), kInner, sizeof(kInner) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='inner.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string outer_uri = dir + "/outer.xml";
+    ASSERT_EQ(leptris_document_set_uri(doc, outer_uri.c_str()), LEPTRIS_OK);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement inner_e = leptris_element_first_child_any(root);
+    ASSERT_NE(inner_e, nullptr);
+    EXPECT_EQ(xi_attr(inner_e, "xml:base"), "sub/");
+    /* The base URI is the source base: <dir>/sub/. */
+    EXPECT_EQ(xi_eval_str(doc, "base-uri(//kid)"), dir + "/sub/");
+
+    leptris_document_free(doc);
+    remove(inner.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, XPointerFragmentInheritsAncestorXmlBase) {
+    std::string dir = xptr_unique_path("leptris_xi_fix_xptr", "d");
+    xi_mkdir_p(dir);
+    std::string src = dir + "/doc.xml";
+    const char kDoc[] =
+        "<doc xml:base='a/'><wrap xml:base='b/'>"
+        "<section id='frag'>text</section></wrap></doc>";
+    write_file(src.c_str(), kDoc, sizeof(kDoc) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='doc.xml' xpointer='frag'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement frag = leptris_element_first_child_any(root);
+    ASSERT_NE(frag, nullptr);
+    EXPECT_STREQ(leptris_element_name(frag), "section");
+    EXPECT_STREQ(leptris_element_text(frag), "text");
+    /* a/ then b/ over <dir>/doc.xml: the fragment's base URI travels
+     * with it even though both xml:base ancestors stayed behind. */
+    EXPECT_EQ(xi_attr(frag, "xml:base"), dir + "/a/b/");
+    EXPECT_EQ(xi_eval_str(doc, "base-uri(//section)"), dir + "/a/b/");
+
+    leptris_document_free(doc);
+    remove(src.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, XPointerFragmentWithoutXmlBaseGetsResourceUri) {
+    std::string dir = xptr_unique_path("leptris_xi_fix_xptr2", "d");
+    xi_mkdir_p(dir);
+    std::string src = dir + "/doc.xml";
+    const char kDoc[] =
+        "<doc><section id='frag'>x</section></doc>";
+    write_file(src.c_str(), kDoc, sizeof(kDoc) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='doc.xml' xpointer='frag'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement frag = leptris_element_first_child_any(root);
+    ASSERT_NE(frag, nullptr);
+    EXPECT_EQ(xi_attr(frag, "xml:base"), src);
+
+    leptris_document_free(doc);
+    remove(src.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, ExistingRelativeXmlBaseIsReplacedSoBaseSurvives) {
+    /* The included root's base URI (/dir/sub/) EQUALS the include
+     * parent's base URI, but keeping its relative xml:base="sub/"
+     * under that parent would resolve to /dir/sub/sub/. §4.5.5's
+     * invariant is the base URI, so the attribute is rewritten. */
+    std::string dir = xptr_unique_path("leptris_xi_fix_drift", "d");
+    xi_mkdir_p(dir);
+    std::string inner = dir + "/inner.xml";
+    const char kInner[] = "<inner xml:base='sub/'>t</inner>";
+    write_file(inner.c_str(), kInner, sizeof(kInner) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<wrap xml:base='sub/'>"
+        "<xi:include href='../inner.xml'/></wrap></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement wrap = leptris_element_first_child_any(root);
+    ASSERT_NE(wrap, nullptr);
+    LeptrisElement inner_e = leptris_element_first_child_any(wrap);
+    ASSERT_NE(inner_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(inner_e), "inner");
+    EXPECT_EQ(xi_attr(inner_e, "xml:base"), dir + "/sub/");
+    EXPECT_EQ(xi_eval_str(doc, "base-uri(//inner)"), dir + "/sub/");
+
+    leptris_document_free(doc);
+    remove(inner.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, NestedIncludeGetsItsOwnResourceBase) {
+    std::string dir = xptr_unique_path("leptris_xi_fix_nested", "d");
+    xi_mkdir_p(dir);
+    std::string mid = dir + "/mid.xml";
+    std::string peer = dir + "/peer.xml";
+    std::string mid_xml = std::string("<mid xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='peer.xml'/></mid>";
+    const char kPeer[] = "<peer>p</peer>";
+    write_file(mid.c_str(), mid_xml.data(), mid_xml.size());
+    write_file(peer.c_str(), kPeer, sizeof(kPeer) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='mid.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement mid_e = leptris_element_first_child_any(root);
+    ASSERT_NE(mid_e, nullptr);
+    EXPECT_EQ(xi_attr(mid_e, "xml:base"), mid);
+    LeptrisElement peer_e = leptris_element_first_child_any(mid_e);
+    ASSERT_NE(peer_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(peer_e), "peer");
+    EXPECT_EQ(xi_attr(peer_e, "xml:base"), peer);
+
+    leptris_document_free(doc);
+    remove(mid.c_str());
+    remove(peer.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, IncludedDocXmlBaseInformsNestedInclude) {
+    std::string dir = xptr_unique_path("leptris_xi_fix_midbase", "d");
+    std::string sub = dir + "/sub";
+    xi_mkdir_p(sub);
+    std::string mid = dir + "/mid.xml";
+    std::string peer = sub + "/peer.xml";
+    std::string mid_xml = std::string("<mid xmlns:xi='") + kXiNs +
+        "' xml:base='sub/'><xi:include href='peer.xml'/></mid>";
+    const char kPeer[] = "<peer>q</peer>";
+    write_file(mid.c_str(), mid_xml.data(), mid_xml.size());
+    write_file(peer.c_str(), kPeer, sizeof(kPeer) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='mid.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    std::string outer_uri = dir + "/outer.xml";
+    ASSERT_EQ(leptris_document_set_uri(doc, outer_uri.c_str()), LEPTRIS_OK);
+    std::string base = dir + "/";
+    EXPECT_EQ(leptris_xinclude_process(doc, base.c_str()), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement mid_e = leptris_element_first_child_any(root);
+    ASSERT_NE(mid_e, nullptr);
+    /* mid's xml:base="sub/" resolves to the same base URI under the
+     * include parent as it did in mid.xml, so it is kept; the nested
+     * peer resolves through it to <dir>/sub/peer.xml. */
+    EXPECT_EQ(xi_attr(mid_e, "xml:base"), "sub/");
+    EXPECT_EQ(xi_eval_str(doc, "base-uri(//mid)"), sub + "/");
+    LeptrisElement peer_e = leptris_element_first_child_any(mid_e);
+    ASSERT_NE(peer_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(peer_e), "peer");
+    EXPECT_EQ(xi_attr(peer_e, "xml:base"), peer);
+
+    leptris_document_free(doc);
+    remove(mid.c_str());
+    remove(peer.c_str());
+    XI_RMDIR(sub.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludeBaseFixup, NullBaseUrlFallsBackToDocumentUri) {
+    std::string outer = xptr_unique_path("leptris_xi_fix_docuri", "xml");
+    std::string inner = xptr_unique_path("leptris_xi_fix_docuri_in", "xml");
+    std::string outer_dir = outer.substr(0, outer.rfind('/'));
+    std::string inner_name = inner.substr(inner.rfind('/') + 1);
+    std::string outer_xml = std::string("<root xmlns:xi='") + kXiNs +
+        "'><xi:include href='" + inner_name + "'/></root>";
+    const char kInner[] = "<inner>from-doc-uri</inner>";
+    write_file(outer.c_str(), outer_xml.data(), outer_xml.size());
+    write_file(inner.c_str(), kInner, sizeof(kInner) - 1);
+
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_file(outer.c_str(), &st);
+    ASSERT_NE(doc, nullptr);
+    /* base_url NULL: the document URI recorded by parse_file is the
+     * base (XML Base). */
+    EXPECT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement inner_e = leptris_element_first_child_any(root);
+    ASSERT_NE(inner_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(inner_e), "inner");
+    EXPECT_STREQ(leptris_element_text(inner_e), "from-doc-uri");
+    EXPECT_EQ(xi_attr(inner_e, "xml:base"), outer_dir + "/" + inner_name);
+
+    leptris_document_free(doc);
+    remove(outer.c_str());
+    remove(inner.c_str());
+}
+
+TEST(XIncludePolicy, CatalogSystemIdMapsToLocal) {
+    std::string dir = xptr_unique_path("leptris_xi_cat_sys", "d");
+    xi_mkdir_p(dir);
+    std::string target = dir + "/target.xml";
+    std::string cat = dir + "/catalog.xml";
+    const char kTarget[] = "<sys>mapped</sys>";
+    write_file(target.c_str(), kTarget, sizeof(kTarget) - 1);
+    std::string cat_xml =
+        "<?xml version='1.0'?>"
+        "<catalog xmlns='urn:oasis:names:tc:entity:xmlns:xml:catalog'>"
+        "<system systemId='http://example.invalid/sys.xml' uri='target.xml'/>"
+        "</catalog>";
+    write_file(cat.c_str(), cat_xml.data(), cat_xml.size());
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='http://example.invalid/sys.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 1;
+    opts.catalog_path = cat.c_str();
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, nullptr, &opts), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "sys");
+    EXPECT_STREQ(leptris_element_text(got), "mapped");
+    /* The post-catalog target is both loaded and the base URI. */
+    EXPECT_EQ(xi_attr(got, "xml:base"), target);
+
+    leptris_document_free(doc);
+    remove(target.c_str());
+    remove(cat.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludePolicy, CatalogRelativeTargetResolvesAgainstCatalogDir) {
+    std::string dir = xptr_unique_path("leptris_xi_cat_rel", "d");
+    xi_mkdir_p(dir);
+    std::string target = dir + "/target.xml";
+    std::string cat = dir + "/catalog.xml";
+    const char kTarget[] = "<relcat>ok</relcat>";
+    write_file(target.c_str(), kTarget, sizeof(kTarget) - 1);
+    std::string cat_xml =
+        "<?xml version='1.0'?>"
+        "<catalog xmlns='urn:oasis:names:tc:entity:xmlns:xml:catalog'>"
+        "<uri name='urn:example:doc' uri='target.xml'/>"
+        "</catalog>";
+    write_file(cat.c_str(), cat_xml.data(), cat_xml.size());
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='urn:example:doc'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 1;
+    opts.catalog_path = cat.c_str();
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, nullptr, &opts), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "relcat");
+    EXPECT_EQ(xi_attr(got, "xml:base"), target);
+    EXPECT_EQ(xi_eval_str(doc, "base-uri(//relcat)"), target);
+
+    leptris_document_free(doc);
+    remove(target.c_str());
+    remove(cat.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludePolicy, CatalogDecodesEntitiesInName) {
+    /* A URI carrying '&' is written &amp; in the XML catalog; the
+     * catalog lookup decodes the predefined entities before comparing. */
+    std::string dir = xptr_unique_path("leptris_xi_cat_ent", "d");
+    xi_mkdir_p(dir);
+    std::string target = dir + "/target.xml";
+    std::string cat = dir + "/catalog.xml";
+    const char kTarget[] = "<entcat>ok</entcat>";
+    write_file(target.c_str(), kTarget, sizeof(kTarget) - 1);
+    std::string cat_xml =
+        "<?xml version='1.0'?>"
+        "<catalog xmlns='urn:oasis:names:tc:entity:xmlns:xml:catalog'>"
+        "<uri name='http://example.invalid/q?a=1&amp;b=2'"
+        " uri='target.xml'/>"
+        "</catalog>";
+    write_file(cat.c_str(), cat_xml.data(), cat_xml.size());
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='http://example.invalid/q?a=1&amp;b=2'/>"
+        "</root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 1;
+    opts.catalog_path = cat.c_str();
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, nullptr, &opts), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "entcat");
+
+    leptris_document_free(doc);
+    remove(target.c_str());
+    remove(cat.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludePolicy, CatalogRewrittenBaseDrivesNestedInclude) {
+    std::string dir = xptr_unique_path("leptris_xi_cat_nest", "d");
+    xi_mkdir_p(dir);
+    std::string mid = dir + "/mid.xml";
+    std::string peer = dir + "/peer.xml";
+    std::string cat = dir + "/catalog.xml";
+    std::string mid_xml = std::string("<mid xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='peer.xml'/></mid>";
+    const char kPeer[] = "<peer>near-local</peer>";
+    write_file(mid.c_str(), mid_xml.data(), mid_xml.size());
+    write_file(peer.c_str(), kPeer, sizeof(kPeer) - 1);
+    std::string cat_xml =
+        "<?xml version='1.0'?>"
+        "<catalog xmlns='urn:oasis:names:tc:entity:xmlns:xml:catalog'>"
+        "<uri name='http://example.invalid/pkg/mid.xml' uri='mid.xml'/>"
+        "</catalog>";
+    write_file(cat.c_str(), cat_xml.data(), cat_xml.size());
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='http://example.invalid/pkg/mid.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 1;
+    opts.catalog_path = cat.c_str();
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, nullptr, &opts), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement mid_e = leptris_element_first_child_any(root);
+    ASSERT_NE(mid_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(mid_e), "mid");
+    LeptrisElement peer_e = leptris_element_first_child_any(mid_e);
+    ASSERT_NE(peer_e, nullptr);
+    EXPECT_STREQ(leptris_element_name(peer_e), "peer");
+    EXPECT_STREQ(leptris_element_text(peer_e), "near-local");
+
+    leptris_document_free(doc);
+    remove(mid.c_str());
+    remove(peer.c_str());
+    remove(cat.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludePolicy, FileUriLoadsLocalFile) {
+    std::string dir = xptr_unique_path("leptris_xi_fileuri", "d");
+    xi_mkdir_p(dir);
+    std::string target = dir + "/f.xml";
+    const char kTarget[] = "<fromfile>ok</fromfile>";
+    write_file(target.c_str(), kTarget, sizeof(kTarget) - 1);
+
+    std::string href = "file://" + target;
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='" + href + "'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    /* no_network=1 (the default) still loads a LOCAL file:// URL. */
+    EXPECT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "fromfile");
+    EXPECT_EQ(xi_attr(got, "xml:base"), href);
+
+    leptris_document_free(doc);
+    remove(target.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludePolicy, RemoteFileUriRefusedWithFallback) {
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='file://remotehost/share/x.xml'>"
+        "<xi:fallback><offline/></xi:fallback></xi:include></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "offline");
+
+    leptris_document_free(doc);
+}
+
+TEST(XIncludePolicy, ResolverReceivesRemoteUriOnlyWhenNetworkEnabled) {
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='http://example.invalid/doc.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    XiResolverSink sink = {0, "", "<remote>yes</remote>"};
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 0;    /* explicit opt-in */
+    opts.resolver = xi_mem_resolver;
+    opts.resolver_user = &sink;
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, nullptr, &opts), LEPTRIS_OK);
+
+    EXPECT_EQ(sink.calls, 1);
+    EXPECT_EQ(sink.seen, "http://example.invalid/doc.xml");
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "remote");
+    EXPECT_STREQ(leptris_element_text(got), "yes");
+
+    leptris_document_free(doc);
+}
+
+TEST(XIncludePolicy, NoNetworkGateRunsBeforeResolver) {
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='http://example.invalid/doc.xml'>"
+        "<xi:fallback><offline/></xi:fallback></xi:include></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    XiResolverSink sink = {0, "", "<shouldnot/>"};
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 1;
+    opts.resolver = xi_mem_resolver;
+    opts.resolver_user = &sink;
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, nullptr, &opts), LEPTRIS_OK);
+
+    /* The policy gate refuses the remote URI before the resolver. */
+    EXPECT_EQ(sink.calls, 0);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "offline");
+
+    leptris_document_free(doc);
+}
+
+TEST(XIncludePolicy, ResolverDecliningFallsThroughToFileLoader) {
+    std::string dir = xptr_unique_path("leptris_xi_res_exit", "d");
+    xi_mkdir_p(dir);
+    std::string target = dir + "/t.xml";
+    const char kTarget[] = "<fromfallthrough/>";
+    write_file(target.c_str(), kTarget, sizeof(kTarget) - 1);
+
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='" + target + "'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    XiResolverSink sink = {0, "", nullptr};   /* return 0 = decline */
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 1;
+    opts.resolver = xi_mem_resolver;
+    opts.resolver_user = &sink;
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, nullptr, &opts), LEPTRIS_OK);
+
+    EXPECT_EQ(sink.calls, 1);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "fromfallthrough");
+
+    leptris_document_free(doc);
+    remove(target.c_str());
+    XI_RMDIR(dir.c_str());
+}
+
+TEST(XIncludePolicy, AuthorityOnlyHttpBaseMergesUnderSlash) {
+    /* RFC 3986 §5.3: base "http://host" (empty path) + "doc.xml" is
+     * "http://host/doc.xml", not "http://hostdoc.xml". */
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='doc.xml'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    XiResolverSink sink = {0, "", "<ok/>"};
+    leptris_xinclude_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.no_network = 0;
+    opts.resolver = xi_mem_resolver;
+    opts.resolver_user = &sink;
+    EXPECT_EQ(leptris_xinclude_process_opts(doc, "http://example.invalid",
+                                            &opts),
+              LEPTRIS_OK);
+
+    EXPECT_EQ(sink.calls, 1);
+    EXPECT_EQ(sink.seen, "http://example.invalid/doc.xml");
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement got = leptris_element_first_child_any(root);
+    ASSERT_NE(got, nullptr);
+    EXPECT_STREQ(leptris_element_name(got), "ok");
+
+    leptris_document_free(doc);
+}
+
 }  // namespace\n

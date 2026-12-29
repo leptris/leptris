@@ -4327,8 +4327,18 @@ LEPTRIS_API LeptrisStatus leptris_document_set_allocators(
  * Follows W3C XInclude 1.0 specification (https://www.w3.org/TR/xinclude/).
  *
  * @param doc Document to process
- * @param base_url Base URL for resolving relative hrefs (can be NULL)
+ * @param base_url Base URL for resolving relative hrefs; NULL or ""
+ *        falls back to the document URI (leptris_document_uri) when
+ *        one is set
  * @return LEPTRIS_OK on success, error code on failure
+ *
+ * Relative hrefs resolve through the XML Base chain (nearest
+ * xml:base ancestor merged over the document base), nested includes
+ * resolve against the included document's own URI, and included
+ * elements keep their base URI per XInclude 1.0 §4.5.5 (an xml:base
+ * attribute is added or rewritten when needed). Remote schemes are
+ * refused (no_network = 1); see leptris_xinclude_process_opts for the
+ * resolver/catalog policy.
  *
  * XInclude namespace: http://www.w3.org/2001/XInclude
  *
@@ -4349,8 +4359,11 @@ LEPTRIS_API LeptrisStatus leptris_xinclude_process(LeptrisDocument doc, const ch
  * Return 0 to fall through to the default file loader. Return -1 to
  * force a resource error (the xi:fallback applies).
  *
- * The uri is the resolved include target (no fragment). It is never a
- * network scheme while no_network is set (the default).
+ * The uri is the resolved include target (no fragment), after any
+ * XML Catalog rewrite. It is never a network scheme while no_network
+ * is set (the default). Remote schemes reach this hook only when the
+ * caller sets no_network = 0 — the engine ships no network stack, so
+ * the resolver is the network face.
  */
 typedef int (*leptris_xinclude_resolver_fn)(const char* uri, void* user,
                                             char** out_content,
@@ -4358,8 +4371,11 @@ typedef int (*leptris_xinclude_resolver_fn)(const char* uri, void* user,
 
 /**
  * Per-call options for XInclude processing (TODO.assemble 03/04).
- * Zero-initialize for the defaults: no resolver, no catalog,
- * no_network = 1 (remote schemes refuse with a resource error).
+ * Pass NULL to leptris_xinclude_process_opts for the defaults: no
+ * resolver, no catalog, no_network = 1 (remote schemes refuse with a
+ * resource error). A zero-initialized struct has no_network = 0 —
+ * set it to 1 for the SSRF-safe posture unless the resolver is
+ * meant to receive remote-scheme URIs.
  *
  * Memory: the strings and the resolver are borrowed for the duration
  * of the call; nothing here is freed by the engine.
@@ -4368,7 +4384,7 @@ typedef struct leptris_xinclude_opts {
     leptris_xinclude_resolver_fn resolver; /**< NULL = file loader only */
     void* resolver_user;                   /**< passed to the resolver   */
     const char* catalog_path;              /**< XML catalog file or NULL */
-    int no_network;                        /**< default 1 (SSRF posture) */
+    int no_network;                        /**< 1 = refuse remote schemes */
 } leptris_xinclude_opts;
 
 /**
@@ -4378,13 +4394,26 @@ typedef struct leptris_xinclude_opts {
  *   - xml:base inheritance: relative hrefs resolve against the
  *     nearest xml:base ancestor (RFC 3986 merge), and nested
  *     includes inside an included document resolve against that
- *     document's own location;
+ *     document's own URI;
+ *   - XInclude 1.0 §4.5.5 base URI fixup: a top-level included
+ *     element whose base URI differs from its include parent's gets
+ *     an xml:base attribute carrying its source base URI (an existing
+ *     attribute is rewritten when keeping it would change the base
+ *     URI); an xpointer() fragment carries the xml:base chain of its
+ *     source ancestors;
  *   - an optional resolver hook (see leptris_xinclude_resolver_fn);
- *   - an optional XML Catalog file (<uri name= uri=> exact mappings);
- *     catalog lookups rewrite the URI before the resolver/loader runs;
- *   - the network policy: with no_network (the default), hrefs whose
- *     resolved URI carries http/https/ftp(s)/file-remote schemes are
- *     resource errors (xi:fallback applies).
+ *   - an optional OASIS XML Catalog file: exact
+ *     <uri name="..." uri="..."/> and
+ *     <system systemId="..." uri="..."/> mappings, with relative
+ *     targets resolved against the catalog's own directory; catalog
+ *     lookups rewrite the URI before the resolver/loader runs;
+ *   - the network policy: with no_network = 1, hrefs whose resolved
+ *     URI carries http/https/ftp(s) schemes or a remote file://
+ *     authority are resource errors (xi:fallback applies). Local
+ *     file:/// paths and plain filesystem paths load from disk. There
+ *     is no built-in network stack: with no_network = 0, remote
+ *     schemes are handed to the resolver hook, and without a resolver
+ *     they remain resource errors.
  *
  * Memory: opts is borrowed for the call; pass NULL for the defaults.
  */

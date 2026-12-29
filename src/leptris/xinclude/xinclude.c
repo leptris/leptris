@@ -57,11 +57,12 @@ static int element_is_in_xinclude_namespace(LeptrisElement elem) {
     return strcmp(ns_uri, XINCLUDE_NAMESPACE) == 0;
 }
 
+/* Attribute value with entity references expanded: href/xml:base/
+ * xpointer values are URIs and expressions, so `&amp;` written in the
+ * source is the literal '&' here (attr_cvalue is the raw view). */
 static const char* get_attr_value(LeptrisElement elem, const char* name) {
     if (!elem || !name) return NULL;
-    struct leptris_attribute* attr = leptris_element_get_attribute_by_name(elem, name);
-    if (!attr) return NULL;
-    return attr_cvalue(attr);
+    return leptris_element_attribute(elem, name);
 }
 
 LEPTRIS_API int leptris_xinclude_is_include_element(LeptrisElement elem) {
@@ -116,6 +117,60 @@ static char* load_file_content(const char* path, size_t* out_len) {
     buf[rd] = '\0';
     if (out_len) *out_len = rd;
     return buf;
+}
+
+/* ASCII case-insensitive prefix compare (schemes and host names are
+ * case-insensitive; C99 has no strncasecmp). */
+static int xinc_prefix_ci(const char* s, const char* prefix, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char a = s[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* Network schemes the engine never fetches itself: remote schemes are
+ * refused under no_network (the default) and, when the caller enables
+ * no_network = 0, are handed to the resolver hook — there is no
+ * built-in HTTP/FTP client. */
+static int uri_has_network_scheme(const char* uri) {
+    if (!uri) return 0;
+    return xinc_prefix_ci(uri, "http://", 7) ||
+           xinc_prefix_ci(uri, "https://", 8) ||
+           xinc_prefix_ci(uri, "ftp://", 6) ||
+           xinc_prefix_ci(uri, "ftps://", 7);
+}
+
+/* file:// URL with a non-local authority ("file://host/share") — a
+ * network file system reference. The empty authority (file:///path)
+ * and localhost are local. */
+static int uri_is_remote_file(const char* uri) {
+    if (!uri || !xinc_prefix_ci(uri, "file://", 7)) return 0;
+    const char* p = uri + 7;
+    if (*p == '/') return 0;                 /* file:///path */
+    if (xinc_prefix_ci(p, "localhost", 9) &&
+        (p[9] == '/' || p[9] == '\0'))
+        return 0;                            /* file://localhost/path */
+    return 1;
+}
+
+/* Load a resource through the default loader: plain filesystem paths
+ * and local file:// URLs. Remote schemes and remote file authorities
+ * are never fetched here (the resolver hook is the network face). */
+static char* load_resource_content(const char* uri, size_t* out_len) {
+    if (!uri || uri_has_network_scheme(uri)) return NULL;
+    if (xinc_prefix_ci(uri, "file://", 7)) {
+        const char* p = uri + 7;
+        if (xinc_prefix_ci(p, "localhost", 9) &&
+            (p[9] == '/' || p[9] == '\0'))
+            p += 9;                          /* keep the '/' (or empty) */
+        if (*p != '/') return NULL;          /* remote authority */
+        return load_file_content(p, out_len);
+    }
+    return load_file_content(uri, out_len);
 }
 
 /* ---- cross-document deep copy ---- */
@@ -210,21 +265,6 @@ static LeptrisNode* deep_copy_node(const LeptrisNode* src,
              * content; nothing to copy. */
             return NULL;
     }
-}
-
-/* Build the full path to an xi:include href relative to base_url.
- * Writes into out (fixed buffer) and returns out on success, NULL on
- * overflow.  No dynamic allocation — keeps the call site simple. */
-static char* join_path(char* out, size_t out_size,
-                       const char* base_url, const char* href) {
-    if (!href) return NULL;
-    int n;
-    if (base_url && base_url[0]) {
-        n = snprintf(out, out_size, "%s/%s", base_url, href);
-    } else {
-        n = snprintf(out, out_size, "%s", href);
-    }
-    return (n < 0 || (size_t)n >= out_size) ? NULL : out;
 }
 
 /* Find the xi:fallback child of an xi:include element, if any. */
@@ -551,8 +591,9 @@ static CycleNode* cycle_new(const char* path, CycleNode* next) {
  * #2278 — the XPath function library resolves fn:base-uri()/fn:doc()
  * against the same merge. */
 
-/* The element's effective base: nearest xml:base (this element or
- * nearest ancestor carrying one), merged over the inherited base. */
+/* The element's effective base: this element's own xml:base merged
+ * over the base inherited from its parent (the walker passes the
+ * parent's effective base down). */
 static void effective_xml_base(LeptrisElement elem, const char* inherited,
                                char* out, size_t out_size) {
     const char* xb = get_attr_value(elem, "xml:base");
@@ -564,6 +605,91 @@ static void effective_xml_base(LeptrisElement elem, const char* inherited,
     } else {
         snprintf(out, out_size, "%s", inherited ? inherited : "");
     }
+}
+
+/* One XML Base step: resolve xb over base (absolute replaces; an
+ * empty inherited base leaves a relative xb as-is). */
+static void xinc_base_over(const char* base, const char* xb,
+                           char* out, size_t out_size) {
+    if (!xb || !xb[0]) {
+        snprintf(out, out_size, "%s", base ? base : "");
+    } else if (leptris_uri_is_absolute(xb) || !base || !base[0]) {
+        snprintf(out, out_size, "%s", xb);
+    } else {
+        leptris_uri_merge(base, xb, out, out_size);
+    }
+}
+
+/* The base URI of `target` inside an included document whose retrieval
+ * URI is `resource_uri`: the document base is resource_uri, and every
+ * element from the document root down to (and including) target
+ * contributes its xml:base (XML Base §4). Used by the XInclude 1.0
+ * §4.5.5 fixup for an xpointer()-selected fragment, whose ancestors
+ * are left behind when the fragment moves into the including tree. */
+static void included_element_base(LeptrisElement target,
+                                  const char* resource_uri,
+                                  char* out, size_t out_size) {
+    char base[4096];
+    snprintf(base, sizeof(base), "%s", resource_uri ? resource_uri : "");
+    if (!target) {
+        snprintf(out, out_size, "%s", base);
+        return;
+    }
+    size_t depth = 0;
+    for (LeptrisElement e = target; e; e = leptris_element_get_parent(e))
+        depth++;
+    /* The chain root-first (target's ancestors are still the included
+     * document's — the fixup runs before the splice). */
+    LeptrisElement* chain =
+        (LeptrisElement*)malloc(depth * sizeof(LeptrisElement));
+    if (!chain) {
+        snprintf(out, out_size, "%s", base);
+        return;
+    }
+    size_t i = depth;
+    for (LeptrisElement e = target; e; e = leptris_element_get_parent(e))
+        chain[--i] = e;
+    for (size_t k = 0; k < depth; k++) {
+        const char* xb = get_attr_value(chain[k], "xml:base");
+        if (!xb || !xb[0]) continue;
+        char merged[4096];
+        xinc_base_over(base, xb, merged, sizeof(merged));
+        snprintf(base, sizeof(base), "%s", merged);
+    }
+    free(chain);
+    snprintf(out, out_size, "%s", base);
+}
+
+/* XInclude 1.0 §4.5.5 base URI fixup for a top-level included item.
+ *
+ * The acquired infoset's base URI must survive the merge: relative
+ * references inside the included content keep resolving to the same
+ * URIs. An element whose base URI differs from its include parent's
+ * base URI gets an xml:base attribute carrying its own base URI (an
+ * absolute one — always an equivalent URI reference per §4.5.5); an
+ * existing xml:base attribute is replaced when keeping it would make
+ * the element's base URI drift once re-parented. */
+static void xinc_apply_base_fixup(LeptrisElement target,
+                                  const char* resource_uri,
+                                  const char* include_parent_base) {
+    if (!target || !resource_uri || !resource_uri[0]) return;
+    char target_base[4096];
+    included_element_base(target, resource_uri, target_base,
+                          sizeof(target_base));
+    char parent_base[4096];
+    snprintf(parent_base, sizeof(parent_base), "%s",
+             include_parent_base ? include_parent_base : "");
+    const char* existing = get_attr_value(target, "xml:base");
+    if (existing && existing[0]) {
+        /* Base the element would have if the attribute were kept:
+         * in the new tree it is read against the include parent. */
+        char kept[4096];
+        xinc_base_over(parent_base, existing, kept, sizeof(kept));
+        if (strcmp(kept, target_base) == 0) return;
+    } else if (strcmp(parent_base, target_base) == 0) {
+        return;   /* same base URI: §4.5.5 adds nothing */
+    }
+    leptris_element_set_attribute(target, "xml:base", target_base);
 }
 
 /* ---- issue #1821: explicit nesting work stack --------------------------
@@ -594,7 +720,8 @@ typedef struct XincFrame {
     struct leptris_document* included_doc; /* parsed href content */
     CycleNode* ancestors;                  /* chain for the included walk */
     CycleNode* own_cycle;                  /* this include's path node */
-    char inc_dir[4096];                    /* included doc's href base */
+    char resource_uri[4096];               /* resolved target (post-catalog) */
+    char parent_base[4096];                /* base URI of include_elem's parent */
     int depth;                             /* nesting depth of included_doc */
     int state;                             /* XINC_WALK, then XINC_SPLICE */
     int walk_failed;                       /* hard failure during WALK */
@@ -624,15 +751,21 @@ static XincFrame* xinc_stack_push(XincStack* s) {
 
 /* Queue one deferred include: after this, `included_doc` belongs to
  * the stack. Returns 0 on allocation failure (the caller still owns
- * included_doc and degrades to a resource error). */
+ * included_doc and degrades to a resource error).
+ *
+ * resource_uri is the URI the resource was actually retrieved from
+ * (post-catalog): the base for nested hrefs inside the included
+ * document and for the §4.5.5 base URI fixup. parent_base is the base
+ * URI of the xi:include element's parent, saved for that fixup. */
 static int xinc_defer(XincStack* s,
                       struct leptris_document* parent_doc,
                       LeptrisElement include_elem,
                       struct leptris_document* included_doc,
-                      const char* full_path,
+                      const char* resource_uri,
+                      const char* parent_base,
                       CycleNode* ancestors,
                       int child_depth) {
-    CycleNode* own = cycle_new(full_path, ancestors);
+    CycleNode* own = cycle_new(resource_uri ? resource_uri : "", ancestors);
     XincFrame* f = xinc_stack_push(s);
     if (!f) {
         if (own) { free(own->path); free(own); }
@@ -644,16 +777,13 @@ static int xinc_defer(XincStack* s,
     f->own_cycle = own;
     f->ancestors = own ? own : ancestors;
     /* Nested hrefs inside the included document resolve against the
-     * INCLUDED document's own location (TODO.assemble 03). */
-    leptris_uri_dir_of(f->inc_dir, sizeof(f->inc_dir), full_path);
-    {
-        size_t dl = strlen(f->inc_dir);
-        if (dl + 1 < sizeof(f->inc_dir) && (dl == 0 ||
-                                            f->inc_dir[dl - 1] != '/')) {
-            f->inc_dir[dl++] = '/';
-            f->inc_dir[dl] = 0;
-        }
-    }
+     * INCLUDED document's own location (TODO.assemble 03) — the
+     * document base is the retrieval URI, so xml:base children merge
+     * over it exactly as during a normal parse. */
+    snprintf(f->resource_uri, sizeof(f->resource_uri), "%s",
+             resource_uri ? resource_uri : "");
+    snprintf(f->parent_base, sizeof(f->parent_base), "%s",
+             parent_base ? parent_base : "");
     f->depth = child_depth;
     f->state = XINC_WALK;
     return 1;
@@ -681,12 +811,10 @@ static int finish_include(LeptrisElement elem,
             LeptrisNodeRef fbchild =
                 leptris_node_first_child(leptris_element_as_node(fb));
             LeptrisNodeRef fb_elem_child = NULL;
-            int fb_elem_count = 0;
             for (LeptrisNodeRef c = fbchild; c;
                  c = leptris_node_next_sibling(c)) {
                 if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT) {
                     if (!fb_elem_child) fb_elem_child = c;
-                    fb_elem_count++;
                 }
             }
             if (fb_elem_child) {
@@ -761,6 +889,12 @@ static void xinc_frame_splice(XincFrame* f) {
         if (xp && xp[0]) {
             LeptrisElement first = xptr_select(included_doc, xp);
             if (first) {
+                /* §4.5.5: preserve the selected fragment's base URI —
+                 * for an xpointer() target that is the source
+                 * element's own xml:base chain over the retrieval
+                 * URI, which its ancestors carried until now. */
+                xinc_apply_base_fixup(first, f->resource_uri,
+                                      f->parent_base);
                 /* Move: the fragment still lives in included_doc's
                  * pool, so adopt included_doc into the includer's
                  * lifecycle to keep the pool alive. */
@@ -775,8 +909,13 @@ static void xinc_frame_splice(XincFrame* f) {
             /* No pointer: the whole resource is the inclusion target
              * (§4.2).
              *
+             * §4.5.5 base URI fixup: the included root's base URI is
+             * the retrieval URI merged through the document's own
+             * xml:base.
+             *
              * TODO 117 Phase A: pool ownership transfer — move (don't
              * copy) the included root into the includer's tree. */
+            xinc_apply_base_fixup(inc_root, f->resource_uri, f->parent_base);
             included_doc->root = NULL;
             if (included_doc->new_dom_root == (void*)inc_root) {
                 included_doc->new_dom_root = NULL;
@@ -800,16 +939,21 @@ static int process_element_xinclude(LeptrisElement elem,
                                      XincStack* stack) {
     if (!elem) return 1;
 
+    /* base_url is the base URI of this element's parent — for an
+     * xi:include element that is the §4.5.5 "include parent".
+     * subtree_base adds THIS element's own xml:base (XML Base) and
+     * is what hrefs resolve against; keep both. */
+    const char* parent_base = base_url;
     char subtree_base[4096];
-    effective_xml_base(elem, base_url, subtree_base, sizeof(subtree_base));
-    base_url = subtree_base;
+    effective_xml_base(elem, parent_base, subtree_base, sizeof(subtree_base));
+    const char* elem_base = subtree_base;
 
     LeptrisNodeRef child = leptris_node_first_child((LeptrisNodeRef)elem);
     while (child) {
         LeptrisNodeRef next = leptris_node_next_sibling(child);
         if (leptris_node_get_type(child) == LEPTRIS_NODE_TYPE_ELEMENT) {
             int rc = process_element_xinclude((LeptrisElement)child, doc,
-                                              base_url, opts, depth,
+                                              elem_base, opts, depth,
                                               ancestors, stack);
             if (!rc) return 0;
         }
@@ -850,15 +994,15 @@ static int process_element_xinclude(LeptrisElement elem,
     char full_path[4096];
     if (!resource_error) {
         int rv;
-        if (base_url && base_url[0])
-            rv = leptris_uri_merge(base_url, href_base, full_path, sizeof(full_path));
+        if (elem_base && elem_base[0])
+            rv = leptris_uri_merge(elem_base, href_base, full_path, sizeof(full_path));
         else
             rv = leptris_uri_merge(NULL, href_base, full_path, sizeof(full_path));
         if (rv) return 1;
     }
-    /* XML Catalog lookup (exact <uri name=...> mappings) rewrites
-     * the URI before the policy gate — catalogs exist precisely to
-     * map remote names onto local resources. */
+    /* XML Catalog lookup: exact <uri name=...> / <system systemId=...>
+     * mappings rewrite the URI before the policy gate — catalogs
+     * exist precisely to map remote names onto local resources. */
     char catalog_hit[4096];
     catalog_hit[0] = 0;
     if (!resource_error && opts && opts->catalog_path && opts->catalog_path[0]) {
@@ -869,19 +1013,22 @@ static int process_element_xinclude(LeptrisElement elem,
         catalog_hit[0] ? catalog_hit : full_path;
     /* TODO.assemble 04: network policy — remote schemes are resource
      * errors unless the caller explicitly enables them; the gate runs
-     * on the POST-catalog URI (a catalog mapping may localize it). */
+     * on the POST-catalog URI (a catalog mapping may localize it).
+     * file:// URLs resolve to the local filesystem only (the empty /
+     * localhost authority form); a remote file:// authority is
+     * network access and refused under the same policy. */
     int no_network = opts ? opts->no_network : 1;
     if (!resource_error && no_network && leptris_uri_is_absolute(fetch_uri) &&
-        (strncmp(fetch_uri, "http://", 7) == 0 ||
-         strncmp(fetch_uri, "https://", 8) == 0 ||
-         strncmp(fetch_uri, "ftp://", 6) == 0 ||
-         strncmp(fetch_uri, "ftps://", 7) == 0))
+        (uri_has_network_scheme(fetch_uri) ||
+         uri_is_remote_file(fetch_uri)))
         resource_error = 1;
 
-    /* TODO 117 Phase C: cycle detection.  If `full_path` is already in
-     * the ancestor chain, we'd be re-including something we're
-     * currently processing -- treat as failure (fallback below). */
-    if (cycle_contains(ancestors, full_path)) {
+    /* TODO 117 Phase C: cycle detection.  If the resolved target URI
+     * is already in the ancestor chain, we'd be re-including something
+     * we're currently processing -- treat as failure (fallback below).
+     * Keyed on the acquired target (post-catalog) so two hrefs
+     * rewritten onto the same resource still form a cycle. */
+    if (cycle_contains(ancestors, fetch_uri)) {
         return 0;  /* signal failure so caller (or fallback) handles it */
     }
 
@@ -900,7 +1047,7 @@ static int process_element_xinclude(LeptrisElement elem,
         }
     }
     if (!resource_error && !resolver_handled && !content)
-        content = load_file_content(fetch_uri, &content_len);
+        content = load_resource_content(fetch_uri, &content_len);
 
     /* The substitute node — element for parse="xml", text for parse="text",
      * NULL on failure (fallback path below). */
@@ -921,8 +1068,8 @@ static int process_element_xinclude(LeptrisElement elem,
                                           ? leptris_document_root(included_doc)
                                           : NULL;
             if (inc_root && depth + 1 <= XINCLUDE_MAX_DEPTH &&
-                xinc_defer(stack, doc, elem, included_doc, full_path,
-                           ancestors, depth + 1)) {
+                xinc_defer(stack, doc, elem, included_doc, fetch_uri,
+                           parent_base, ancestors, depth + 1)) {
                 free(content);
                 return 1;   /* walk + splice happen from the work stack */
             }
@@ -973,46 +1120,92 @@ static int process_element_xinclude(LeptrisElement elem,
 
 /* ---- TODO.assemble 04: XML Catalog (minimal) ----------------------------
  *
- * Parses an XML Catalog file and answers EXACT <uri name="..." uri=
- * "..."/> mappings. The file is re-read per lookup (catalogs are
- * small, XInclude counts are depth-bounded); a missing or malformed
- * catalog simply yields no rewrite. */
+ * Parses an XML Catalog file and answers EXACT mappings:
+ *   <uri name="..." uri="..."/>            URI resolution
+ *   <system systemId="..." uri="..."/>     system identifier
+ * Attribute order is free. A relative uri= target is resolved against
+ * the catalog file's own location (the OASIS catalog base URI). The
+ * file is re-read per lookup (catalogs are small, XInclude counts are
+ * depth-bounded); a missing or malformed catalog simply yields no
+ * rewrite. */
+
+static int catalog_attr_eq(const char* key, size_t kl, const char* want) {
+    size_t wl = strlen(want);
+    return kl == wl && memcmp(key, want, wl) == 0;
+}
+
+static int catalog_is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/* Copy a catalog attribute value, decoding the five XML predefined
+ * entities (catalog files are XML; names may carry &amp; etc.). */
+static int catalog_copy_value(const char* v, size_t n, char* out,
+                              size_t out_size) {
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = v[i];
+        if (c == '&') {
+            const char* rep = NULL;
+            size_t rl = 0;
+            if (i + 5 <= n && memcmp(v + i, "&amp;", 5) == 0) {
+                rep = "&"; rl = 5;
+            } else if (i + 4 <= n && memcmp(v + i, "&lt;", 4) == 0) {
+                rep = "<"; rl = 4;
+            } else if (i + 4 <= n && memcmp(v + i, "&gt;", 4) == 0) {
+                rep = ">"; rl = 4;
+            } else if (i + 6 <= n && memcmp(v + i, "&quot;", 6) == 0) {
+                rep = "\""; rl = 6;
+            } else if (i + 6 <= n && memcmp(v + i, "&apos;", 6) == 0) {
+                rep = "'"; rl = 6;
+            }
+            if (rep) {
+                if (o + 1 >= out_size) return 0;
+                out[o++] = rep[0];
+                i += rl - 1;
+                continue;
+            }
+        }
+        if (o + 1 >= out_size) return 0;
+        out[o++] = c;
+    }
+    out[o] = 0;
+    return 1;
+}
+
 static void xinclude_catalog_lookup(const char* catalog_path,
                                     const char* uri, char* out,
                                     size_t out_size) {
     out[0] = 0;
+    if (!catalog_path || !uri) return;
     size_t clen = 0;
     char* text = load_file_content(catalog_path, &clen);
     if (!text) return;
-    /* Exact <uri name="..." uri="..."/> mappings; attribute order is
-     * free. Malformed input simply yields no rewrite. */
     const char* p = text;
     while ((p = strchr(p, '<')) != NULL) {
         p++;
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-            p++;
-        if (strncmp(p, "uri", 3) != 0 ||
-            (p[3] != ' ' && p[3] != '\t' && p[3] != '\n' && p[3] != '\r' &&
-             p[3] != '/' && p[3] != '>')) {
-            continue;
-        }
+        while (catalog_is_ws(*p)) p++;
+        int is_uri = strncmp(p, "uri", 3) == 0 &&
+                     (catalog_is_ws(p[3]) || p[3] == '/' || p[3] == '>');
+        int is_system = strncmp(p, "system", 6) == 0 &&
+                        (catalog_is_ws(p[6]) || p[6] == '/' || p[6] == '>');
+        if (!is_uri && !is_system) continue;
         const char* tag_end = strchr(p, '>');
         if (!tag_end) break;
-        const char* name_v = NULL;
+        const char* key_attr = is_uri ? "name" : "systemId";
+        size_t key_len = is_uri ? 4 : 8;
+        int matched = 0;
         const char* uri_v = NULL;
-        const char* uri_v_end = NULL;
-        const char* q = p + 3;
+        size_t uri_v_len = 0;
+        const char* q = p + (is_uri ? 3 : 6);
         while (q < tag_end) {
             const char* eq = strchr(q, '=');
             if (!eq || eq >= tag_end) break;
             const char* key = eq;
-            while (key > p && key[-1] != ' ' && key[-1] != '\t' &&
-                   key[-1] != '\n' && key[-1] != '\r')
-                key--;
+            while (key > q && !catalog_is_ws(key[-1])) key--;
             size_t kl = (size_t)(eq - key);
             const char* vq = eq + 1;
-            while (vq < tag_end && (*vq == ' ' || *vq == '\t'))
-                vq++;
+            while (vq < tag_end && catalog_is_ws(*vq)) vq++;
             if (vq >= tag_end || (*vq != '"' && *vq != '\'')) {
                 q = eq + 1;
                 continue;
@@ -1020,23 +1213,30 @@ static void xinclude_catalog_lookup(const char* catalog_path,
             char quote = *vq++;
             const char* vend = memchr(vq, quote, (size_t)(tag_end - vq));
             if (!vend) break;
-            if ((kl == 4 && strncmp(key, "name", 4) == 0) &&
-                (size_t)(vend - vq) == strlen(uri) &&
-                strncmp(vq, uri, vend - vq) == 0)
-                name_v = vq;
-            if (kl == 3 && strncmp(key, "uri", 3) == 0) {
+            size_t vl = (size_t)(vend - vq);
+            char decoded[4096];
+            int ok = catalog_copy_value(vq, vl, decoded, sizeof(decoded));
+            if (ok && kl == key_len && catalog_attr_eq(key, kl, key_attr) &&
+                strcmp(decoded, uri) == 0)
+                matched = 1;
+            if (ok && catalog_attr_eq(key, kl, "uri")) {
                 uri_v = vq;
-                uri_v_end = vend;
+                uri_v_len = vl;
             }
-            if (name_v && uri_v) {
-                size_t urlen = (size_t)(uri_v_end - uri_v);
-                if (urlen >= out_size) urlen = out_size - 1;
-                memcpy(out, uri_v, urlen);
-                out[urlen] = 0;
+            q = vend + 1;
+        }
+        if (matched && uri_v) {
+            char raw[4096];
+            if (catalog_copy_value(uri_v, uri_v_len, raw, sizeof(raw))) {
+                if (leptris_uri_is_absolute(raw) || raw[0] == '/') {
+                    snprintf(out, out_size, "%s", raw);
+                } else if (leptris_uri_merge(catalog_path, raw, out,
+                                             out_size) != 0) {
+                    snprintf(out, out_size, "%s", raw);
+                }
                 free(text);
                 return;
             }
-            q = vend + 1;
         }
         p = tag_end + 1;
     }
@@ -1060,6 +1260,15 @@ static LeptrisStatus xinclude_process_internal(struct leptris_document* doc,
     LeptrisElement root = leptris_document_root(doc);
     if (!root) return LEPTRIS_OK;
 
+    /* An explicit base_url wins; otherwise the document URI recorded
+     * by leptris_parse_file() / leptris_document_set_uri() is the
+     * document's base (XML Base) — relative hrefs then resolve
+     * against the file the document came from. */
+    if (!base_url || !base_url[0]) {
+        const char* doc_uri = leptris_document_uri(doc);
+        if (doc_uri && doc_uri[0]) base_url = doc_uri;
+    }
+
     /* TODO 117 Phase C: the seed walk starts with an empty ancestor
      * list. The first include carries its own URI in its frame, so a
      * second visit to the same URI is detected as a cycle. */
@@ -1079,12 +1288,16 @@ static LeptrisStatus xinclude_process_internal(struct leptris_document* doc,
             f->state = XINC_SPLICE;
             LeptrisElement inc_root =
                 leptris_document_root(f->included_doc);
-            /* The walk queues deeper frames, which reallocs the
-             * array — only touch the frame through `idx` after the
-             * call. */
+            /* Copy the base out of the frame: the walk queues deeper
+             * frames, which reallocs the array and would invalidate a
+             * pointer into it. The frame itself is only touched
+             * through `idx` after the call. */
+            char resource_uri[4096];
+            snprintf(resource_uri, sizeof(resource_uri), "%s",
+                     f->resource_uri);
             int rc = inc_root &&
                      process_element_xinclude(inc_root, f->included_doc,
-                                              f->inc_dir, opts, f->depth,
+                                              resource_uri, opts, f->depth,
                                               f->ancestors, &stack);
             if (!rc) stack.v[idx].walk_failed = 1;
         } else {
