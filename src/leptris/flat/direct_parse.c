@@ -1297,6 +1297,837 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
     return 0;
 }
 
+/* ---- Strict DOCTYPE / internal-subset syntax (#2547) ----------------
+ *
+ * XML 1.0 §2.8 doctypedecl and §3.2–§3.4 markup declarations. The
+ * DOCTYPE branch below used to skip the declaration's external ID and
+ * internal subset without validating the grammar, so malformed subsets
+ * ("<!ELEMENTITY ...>", missing S after a name, a newline inside the
+ * ENTITY keyword, unterminated literals, trailing garbage after ']')
+ * parsed cleanly on the strict lane while libxml2 rejects them.
+ *
+ * The validator runs ONLY on the strict lane (!recover) and is
+ * read-only over [start, end): on failure it reports the offending
+ * buffer position and a static message; on success it hands back the
+ * name / external-ID / subset spans so the DOCTYPE extraction uses
+ * the grammar's own boundaries (a '>' or '[' inside a literal, or a
+ * ']' inside a PI, no longer mis-terminates the superset). Recover
+ * mode keeps its best-effort scan. */
+
+#define DP_DTD_MAX_NEST 64
+
+typedef struct {
+    char* name;
+    size_t name_len;
+    char* public_id;
+    size_t public_id_len;
+    char* system_id;
+    size_t system_id_len;
+    char* subset_start;
+    char* subset_end;
+    char* after;             /* first byte past the DOCTYPE's '>' */
+} DpDtdInfo;
+
+typedef struct {
+    char* pos;
+    char* end;
+    char* err_pos;
+    const char* err_msg;
+} DpDtdSyn;
+
+static int dp_dtd_fail(DpDtdSyn* s, char* at, const char* msg) {
+    s->err_pos = at;
+    s->err_msg = msg;
+    return 0;
+}
+
+static void dp_dtd_s_opt(DpDtdSyn* s) {
+    while (s->pos < s->end && IS_WS(*s->pos)) s->pos++;
+}
+
+/* Required S: at least one XML whitespace byte, skipped. */
+static int dp_dtd_s_req(DpDtdSyn* s, const char* msg) {
+    char* q = s->pos;
+    while (q < s->end && IS_WS(*q)) q++;
+    if (q == s->pos)
+        return dp_dtd_fail(s, s->pos, msg);
+    s->pos = q;
+    return 1;
+}
+
+static int dp_dtd_name(DpDtdSyn* s, const char* msg) {
+    if (s->pos >= s->end || !IS_NAME_START(*s->pos))
+        return dp_dtd_fail(s, s->pos, msg);
+    s->pos++;
+    while (s->pos < s->end && IS_NAME_CHAR(*s->pos)) s->pos++;
+    return 1;
+}
+
+static int dp_dtd_nmtoken(DpDtdSyn* s, const char* msg) {
+    char* start = s->pos;
+    while (s->pos < s->end && IS_NAME_CHAR(*s->pos)) s->pos++;
+    if (s->pos == start)
+        return dp_dtd_fail(s, start, msg);
+    return 1;
+}
+
+static int dp_dtd_has(const DpDtdSyn* s, const char* lit, size_t len) {
+    return (size_t)(s->end - s->pos) >= len &&
+           memcmp(s->pos, lit, len) == 0;
+}
+
+/* XML 1.0 [2] Char. */
+static int dp_dtd_xml_char(unsigned long v) {
+    return v == 0x9u || v == 0xAu || v == 0xDu ||
+           (v >= 0x20u && v <= 0xD7FFu) ||
+           (v >= 0xE000u && v <= 0xFFFDu) ||
+           (v >= 0x10000u && v <= 0x10FFFFu);
+}
+
+/* Reference ::= EntityRef | CharRef (XML 1.0 [67]/[66]). */
+static int dp_dtd_reference(DpDtdSyn* s, const char* msg) {
+    char* start = s->pos; /* '&' */
+    char* q = s->pos + 1;
+    if (q >= s->end) return dp_dtd_fail(s, start, msg);
+    if (*q == '#') {
+        q++;
+        unsigned long v = 0;
+        int digits = 0;
+        if (q < s->end && *q == 'x') {
+            q++;
+            while (q < s->end) {
+                char c = *q;
+                unsigned d;
+                if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+                else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
+                else break;
+                if (v <= 0x10FFFFu) v = v * 16u + d;
+                digits++;
+                q++;
+            }
+        } else {
+            while (q < s->end && *q >= '0' && *q <= '9') {
+                if (v <= 0x10FFFFu) v = v * 10u + (unsigned)(*q - '0');
+                digits++;
+                q++;
+            }
+        }
+        if (digits == 0 || q >= s->end || *q != ';')
+            return dp_dtd_fail(s, start, msg);
+        if (v > 0x10FFFFu || !dp_dtd_xml_char(v))
+            return dp_dtd_fail(s, start,
+                "character reference out of bounds");
+        s->pos = q + 1;
+        return 1;
+    }
+    if (q >= s->end || !IS_NAME_START(*q))
+        return dp_dtd_fail(s, start, msg);
+    q++;
+    while (q < s->end && IS_NAME_CHAR(*q)) q++;
+    if (q >= s->end || *q != ';')
+        return dp_dtd_fail(s, start, msg);
+    s->pos = q + 1;
+    return 1;
+}
+
+/* SystemLiteral ::= ('"' [^"]* '"') | ("'" [^']* "'"). */
+static int dp_dtd_system_literal(DpDtdSyn* s, char** out,
+                                 size_t* out_len) {
+    if (s->pos >= s->end || (*s->pos != '"' && *s->pos != '\''))
+        return dp_dtd_fail(s, s->pos, "quoted system literal expected");
+    char q = *s->pos++;
+    char* start = s->pos;
+    while (s->pos < s->end && *s->pos != q) s->pos++;
+    if (s->pos >= s->end)
+        return dp_dtd_fail(s, start, "system literal not terminated");
+    if (out) *out = start;
+    if (out_len) *out_len = (size_t)(s->pos - start);
+    s->pos++;
+    return 1;
+}
+
+/* XML 1.0 [13] PubidChar. */
+static int dp_dtd_pubid_char(unsigned char c) {
+    if (c == 0) return 0;
+    if (c == ' ' || c == '\r' || c == '\n') return 1;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9'))
+        return 1;
+    switch (c) {
+    case '-': case '\'': case '(': case ')': case '+': case ',':
+    case '.': case '/': case ':': case '=': case '?': case ';':
+    case '!': case '*': case '#': case '@': case '$': case '_':
+    case '%':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* PubidLiteral ::= '"' PubidChar* '"' | "'" (PubidChar - "'")* "'". */
+static int dp_dtd_pubid_literal(DpDtdSyn* s, char** out,
+                                size_t* out_len) {
+    if (s->pos >= s->end || (*s->pos != '"' && *s->pos != '\''))
+        return dp_dtd_fail(s, s->pos, "quoted public identifier expected");
+    char q = *s->pos++;
+    char* start = s->pos;
+    while (s->pos < s->end && *s->pos != q) {
+        if (!dp_dtd_pubid_char((unsigned char)*s->pos))
+            return dp_dtd_fail(s, s->pos,
+                "invalid character in public identifier");
+        s->pos++;
+    }
+    if (s->pos >= s->end)
+        return dp_dtd_fail(s, start, "public identifier not terminated");
+    if (out) *out = start;
+    if (out_len) *out_len = (size_t)(s->pos - start);
+    s->pos++;
+    return 1;
+}
+
+/* EntityValue in the internal subset: '%' is forbidden (WFC: PEs in
+ * Internal Subset — libxml2: "PEReferences forbidden in internal
+ * subset"), and '&' must open a well-formed Reference. */
+static int dp_dtd_entity_value(DpDtdSyn* s) {
+    if (s->pos >= s->end || (*s->pos != '"' && *s->pos != '\''))
+        return dp_dtd_fail(s, s->pos, "entity value expected");
+    char* start = s->pos;
+    char q = *s->pos++;
+    while (s->pos < s->end) {
+        char c = *s->pos;
+        if (c == q) {
+            s->pos++;
+            return 1;
+        }
+        if (c == '&') {
+            if (!dp_dtd_reference(s, "invalid reference in entity value"))
+                return 0;
+            continue;
+        }
+        if (c == '%')
+            return dp_dtd_fail(s, s->pos,
+                "PEReferences forbidden in internal subset");
+        s->pos++;
+    }
+    return dp_dtd_fail(s, start, "entity value not terminated");
+}
+
+/* AttValue ::= '"' ([^<&"] | Reference)* '"' | "'" ([^<&'] | Reference)* "'". */
+static int dp_dtd_att_value(DpDtdSyn* s) {
+    if (s->pos >= s->end || (*s->pos != '"' && *s->pos != '\''))
+        return dp_dtd_fail(s, s->pos,
+            "quoted attribute default value expected");
+    char* start = s->pos;
+    char q = *s->pos++;
+    while (s->pos < s->end) {
+        char c = *s->pos;
+        if (c == q) {
+            s->pos++;
+            return 1;
+        }
+        if (c == '<')
+            return dp_dtd_fail(s, s->pos,
+                "Unescaped '<' not allowed in attributes values");
+        if (c == '&') {
+            if (!dp_dtd_reference(s,
+                    "invalid reference in attribute default value"))
+                return 0;
+            continue;
+        }
+        s->pos++;
+    }
+    return dp_dtd_fail(s, start, "attribute default value not terminated");
+}
+
+/* Comment ::= '<!--' ((Char - '-') | ('-' (Char - '-')))* '-->'. */
+static int dp_dtd_comment(DpDtdSyn* s) {
+    char* start = s->pos;
+    s->pos += 4; /* "<!--" */
+    while (s->pos < s->end) {
+        if (*s->pos == '-' && s->pos + 1 < s->end && s->pos[1] == '-') {
+            if (s->pos + 2 < s->end && s->pos[2] == '>') {
+                s->pos += 3;
+                return 1;
+            }
+            return dp_dtd_fail(s, s->pos, "Double hyphen within comment");
+        }
+        s->pos++;
+    }
+    return dp_dtd_fail(s, start, "Comment not terminated");
+}
+
+/* PI ::= '<?' PITarget (S (Char* - (Char* '?>' Char*)))? '?>'. */
+static int dp_dtd_pi(DpDtdSyn* s) {
+    char* start = s->pos;
+    s->pos += 2; /* "<?" */
+    char* target = s->pos;
+    if (s->pos >= s->end || !IS_NAME_START(*s->pos))
+        return dp_dtd_fail(s, start, "invalid processing instruction target");
+    s->pos++;
+    while (s->pos < s->end && IS_NAME_CHAR(*s->pos)) s->pos++;
+    size_t tlen = (size_t)(s->pos - target);
+    if (tlen == 3 && (target[0] == 'x' || target[0] == 'X') &&
+        (target[1] == 'm' || target[1] == 'M') &&
+        (target[2] == 'l' || target[2] == 'L'))
+        return dp_dtd_fail(s, start,
+            "XML declaration allowed only at the start of the document");
+    if (s->pos < s->end && *s->pos == '?') {
+        if (s->pos + 1 < s->end && s->pos[1] == '>') {
+            s->pos += 2;
+            return 1;
+        }
+        return dp_dtd_fail(s, s->pos, "ParsePI: PI need space or '?>'");
+    }
+    if (!dp_dtd_s_req(s, "ParsePI: PI target space expected")) return 0;
+    while (s->pos < s->end) {
+        if (*s->pos == '?' && s->pos + 1 < s->end && s->pos[1] == '>') {
+            s->pos += 2;
+            return 1;
+        }
+        s->pos++;
+    }
+    return dp_dtd_fail(s, start, "Processing instruction not terminated");
+}
+
+/* PEReference ::= '%' Name ';' (DeclSep position). */
+static int dp_dtd_pe_ref(DpDtdSyn* s) {
+    char* start = s->pos;
+    s->pos++; /* '%' */
+    if (s->pos >= s->end || !IS_NAME_START(*s->pos))
+        return dp_dtd_fail(s, start, "invalid parameter entity reference");
+    s->pos++;
+    while (s->pos < s->end && IS_NAME_CHAR(*s->pos)) s->pos++;
+    if (s->pos >= s->end || *s->pos != ';')
+        return dp_dtd_fail(s, start,
+            "parameter entity reference: expecting ';'");
+    s->pos++;
+    return 1;
+}
+
+/* cp ::= (Name | choice | seq) ('?' | '*' | '+')? */
+static int dp_dtd_cp(DpDtdSyn* s, int depth) {
+    if (depth > DP_DTD_MAX_NEST)
+        return dp_dtd_fail(s, s->pos, "content model nested too deeply");
+    if (s->pos >= s->end)
+        return dp_dtd_fail(s, s->pos,
+            "ContentDecl : Name or '(' expected");
+    if (*s->pos == '(') {
+        s->pos++; /* '(' */
+        dp_dtd_s_opt(s);
+        if (!dp_dtd_cp(s, depth + 1)) return 0;
+        dp_dtd_s_opt(s);
+        int sep = 0;
+        if (s->pos < s->end && (*s->pos == '|' || *s->pos == ',')) {
+            sep = *s->pos;
+            while (s->pos < s->end && *s->pos == sep) {
+                s->pos++;
+                dp_dtd_s_opt(s);
+                if (!dp_dtd_cp(s, depth + 1)) return 0;
+                dp_dtd_s_opt(s);
+            }
+            if (s->pos < s->end &&
+                (*s->pos == '|' || *s->pos == ',')) {
+                /* mixing ',' and '|' at one level: grammar picks one */
+                return dp_dtd_fail(s, s->pos,
+                    sep == '|' ? "xmlParseElementChildrenContentDecl : '|' expected"
+                               : "xmlParseElementChildrenContentDecl : ',' expected");
+            }
+        }
+        if (s->pos >= s->end || *s->pos != ')')
+            return dp_dtd_fail(s, s->pos, "ContentDecl : ')' expected");
+        s->pos++;
+    } else if (IS_NAME_START(*s->pos)) {
+        if (!dp_dtd_name(s, "ContentDecl : Name expected")) return 0;
+    } else {
+        return dp_dtd_fail(s, s->pos,
+            "ContentDecl : Name or '(' expected");
+    }
+    if (s->pos < s->end &&
+        (*s->pos == '?' || *s->pos == '*' || *s->pos == '+'))
+        s->pos++;
+    return 1;
+}
+
+/* contentspec ::= 'EMPTY' | 'ANY' | Mixed | children */
+static int dp_dtd_contentspec(DpDtdSyn* s) {
+    if (s->pos >= s->end)
+        return dp_dtd_fail(s, s->pos, "Content model expected");
+    if (*s->pos == '(') {
+        char* q = s->pos + 1;
+        while (q < s->end && IS_WS(*q)) q++;
+        if ((size_t)(s->end - q) >= 7 &&
+            memcmp(q, "#PCDATA", 7) == 0) {
+            /* Mixed ::= '(' S? '#PCDATA' (S? '|' S? Name)* S? ')*'
+             *         | '(' S? '#PCDATA' S? ')' */
+            s->pos = q + 7;
+            dp_dtd_s_opt(s);
+            if (s->pos < s->end && *s->pos == ')') {
+                s->pos++;
+                /* the lone form has no '*'; (#PCDATA)* also matches */
+                if (s->pos < s->end && *s->pos == '*') s->pos++;
+                return 1;
+            }
+            if (s->pos >= s->end || *s->pos != '|')
+                return dp_dtd_fail(s, s->pos,
+                    "MixedContentDecl : '|' or ')*' expected");
+            while (s->pos < s->end && *s->pos == '|') {
+                s->pos++;
+                dp_dtd_s_opt(s);
+                if (!dp_dtd_name(s,
+                        "MixedContentDecl : Name expected"))
+                    return 0;
+                dp_dtd_s_opt(s);
+            }
+            if (s->pos >= s->end || *s->pos != ')' ||
+                s->pos + 1 >= s->end || s->pos[1] != '*')
+                return dp_dtd_fail(s, s->pos,
+                    "MixedContentDecl : '|' or ')*' expected");
+            s->pos += 2;
+            return 1;
+        }
+        return dp_dtd_cp(s, 0);
+    }
+    if ((size_t)(s->end - s->pos) >= 5 &&
+        memcmp(s->pos, "EMPTY", 5) == 0) {
+        s->pos += 5;
+        return 1;
+    }
+    if ((size_t)(s->end - s->pos) >= 3 &&
+        memcmp(s->pos, "ANY", 3) == 0) {
+        s->pos += 3;
+        return 1;
+    }
+    return dp_dtd_fail(s, s->pos, "Content model expected");
+}
+
+/* elementdecl ::= '<!ELEMENT' S Name S contentspec S? '>' */
+static int dp_dtd_element_decl(DpDtdSyn* s) {
+    s->pos += 9; /* "<!ELEMENT" */
+    if (!dp_dtd_s_req(s, "Space required after 'ELEMENT'")) return 0;
+    if (!dp_dtd_name(s, "xmlParseElementDecl: element name expected"))
+        return 0;
+    if (!dp_dtd_s_req(s, "Space required after the element name"))
+        return 0;
+    if (!dp_dtd_contentspec(s)) return 0;
+    dp_dtd_s_opt(s);
+    if (s->pos >= s->end || *s->pos != '>')
+        return dp_dtd_fail(s, s->pos, "expected '>'");
+    s->pos++;
+    return 1;
+}
+
+/* AttType ::= StringType | TokenizedType | EnumeratedType. Leaves the
+ * trailing S for the caller (AttType S DefaultDecl). */
+static int dp_dtd_att_type(DpDtdSyn* s) {
+    static const char* const kws[] = {
+        "CDATA", "IDREFS", "IDREF", "ID", "ENTITIES", "ENTITY",
+        "NMTOKENS", "NMTOKEN"
+    };
+    if (s->pos < s->end && *s->pos == '(') {
+        /* Enumeration ::= '(' S? Nmtoken (S? '|' S? Nmtoken)* S? ')' */
+        s->pos++;
+        dp_dtd_s_opt(s);
+        if (!dp_dtd_nmtoken(s, "NmToken expected in ATTLIST enumeration"))
+            return 0;
+        dp_dtd_s_opt(s);
+        while (s->pos < s->end && *s->pos == '|') {
+            s->pos++;
+            dp_dtd_s_opt(s);
+            if (!dp_dtd_nmtoken(s,
+                    "NmToken expected in ATTLIST enumeration"))
+                return 0;
+            dp_dtd_s_opt(s);
+        }
+        if (s->pos >= s->end || *s->pos != ')')
+            return dp_dtd_fail(s, s->pos,
+                "')' expected in ATTLIST enumeration");
+        s->pos++;
+        return 1;
+    }
+    if (dp_dtd_has(s, "NOTATION", 8)) {
+        s->pos += 8;
+        if (!dp_dtd_s_req(s, "Space required after 'NOTATION'"))
+            return 0;
+        if (s->pos >= s->end || *s->pos != '(')
+            return dp_dtd_fail(s, s->pos,
+                "'(' expected after NOTATION");
+        s->pos++;
+        dp_dtd_s_opt(s);
+        if (!dp_dtd_name(s, "Name expected in NOTATION type"))
+            return 0;
+        dp_dtd_s_opt(s);
+        while (s->pos < s->end && *s->pos == '|') {
+            s->pos++;
+            dp_dtd_s_opt(s);
+            if (!dp_dtd_name(s, "Name expected in NOTATION type"))
+                return 0;
+            dp_dtd_s_opt(s);
+        }
+        if (s->pos >= s->end || *s->pos != ')')
+            return dp_dtd_fail(s, s->pos,
+                "')' expected in NOTATION type");
+        s->pos++;
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
+        size_t len = strlen(kws[i]);
+        if (dp_dtd_has(s, kws[i], len)) {
+            s->pos += len;
+            return 1;
+        }
+    }
+    return dp_dtd_fail(s, s->pos, "invalid attribute type");
+}
+
+/* DefaultDecl ::= '#REQUIRED' | '#IMPLIED' | (('#FIXED' S)? AttValue) */
+static int dp_dtd_default_decl(DpDtdSyn* s) {
+    if (s->pos >= s->end)
+        return dp_dtd_fail(s, s->pos,
+            "attribute default declaration expected");
+    if (*s->pos == '#') {
+        if (dp_dtd_has(s, "#REQUIRED", 9)) {
+            s->pos += 9;
+            return 1;
+        }
+        if (dp_dtd_has(s, "#IMPLIED", 8)) {
+            s->pos += 8;
+            return 1;
+        }
+        if (dp_dtd_has(s, "#FIXED", 6)) {
+            s->pos += 6;
+            if (!dp_dtd_s_req(s, "Space required after '#FIXED'"))
+                return 0;
+            return dp_dtd_att_value(s);
+        }
+        return dp_dtd_fail(s, s->pos,
+            "invalid attribute default declaration");
+    }
+    return dp_dtd_att_value(s);
+}
+
+/* AttlistDecl ::= '<!ATTLIST' S Name AttDef* S? '>'
+ * AttDef ::= S Name S AttType S DefaultDecl */
+static int dp_dtd_attlist_decl(DpDtdSyn* s) {
+    s->pos += 9; /* "<!ATTLIST" */
+    if (!dp_dtd_s_req(s, "Space required after 'ATTLIST'")) return 0;
+    if (!dp_dtd_name(s, "xmlParseAttlistDecl: element name expected"))
+        return 0;
+    for (;;) {
+        char* q = s->pos;
+        int had_ws = 0;
+        while (q < s->end && IS_WS(*q)) {
+            q++;
+            had_ws = 1;
+        }
+        if (q >= s->end)
+            return dp_dtd_fail(s, q,
+                "'>' required to close ATTLIST declaration");
+        if (*q == '>') {
+            s->pos = q + 1;
+            return 1;
+        }
+        if (!had_ws)
+            return dp_dtd_fail(s, q,
+                "Space required after the attribute name");
+        s->pos = q;
+        if (!dp_dtd_name(s, "ATTLIST: no name for Attribute")) return 0;
+        if (!dp_dtd_s_req(s, "Space required after the attribute name"))
+            return 0;
+        if (!dp_dtd_att_type(s)) return 0;
+        if (!dp_dtd_s_req(s, "Space required after the attribute type"))
+            return 0;
+        if (!dp_dtd_default_decl(s)) return 0;
+        if (s->pos < s->end && !IS_WS(*s->pos) && *s->pos != '>')
+            return dp_dtd_fail(s, s->pos,
+                "Space required after the attribute default value");
+    }
+}
+
+/* GEDecl ::= '<!ENTITY' S Name S EntityDef S? '>'
+ * PEDecl ::= '<!ENTITY' S '%' S Name S PEDef S? '>'
+ * NDataDecl ::= S 'NDATA' S Name (external general entities only). */
+static int dp_dtd_entity_decl(DpDtdSyn* s) {
+    s->pos += 8; /* "<!ENTITY" */
+    if (!dp_dtd_s_req(s, "Space required after '<!ENTITY'")) return 0;
+    int is_pe = 0;
+    if (s->pos < s->end && *s->pos == '%') {
+        is_pe = 1;
+        s->pos++;
+        if (!dp_dtd_s_req(s, "Space required after '%'")) return 0;
+    }
+    if (!dp_dtd_name(s, "xmlParseEntityDecl: entity name expected"))
+        return 0;
+    if (!dp_dtd_s_req(s, "Space required after the entity name"))
+        return 0;
+    if (s->pos >= s->end)
+        return dp_dtd_fail(s, s->pos,
+            "entity value or external ID expected");
+    int is_external = 0;
+    if (*s->pos == '"' || *s->pos == '\'') {
+        if (!dp_dtd_entity_value(s)) return 0;
+    } else if (dp_dtd_has(s, "SYSTEM", 6)) {
+        is_external = 1;
+        s->pos += 6;
+        if (!dp_dtd_s_req(s, "Space required after 'SYSTEM'")) return 0;
+        if (!dp_dtd_system_literal(s, NULL, NULL)) return 0;
+    } else if (dp_dtd_has(s, "PUBLIC", 6)) {
+        is_external = 1;
+        s->pos += 6;
+        if (!dp_dtd_s_req(s, "Space required after 'PUBLIC'")) return 0;
+        if (!dp_dtd_pubid_literal(s, NULL, NULL)) return 0;
+        if (!dp_dtd_s_req(s,
+                "Space required after the Public Identifier"))
+            return 0;
+        if (!dp_dtd_system_literal(s, NULL, NULL)) return 0;
+    } else {
+        return dp_dtd_fail(s, s->pos,
+            "entity value or external ID expected");
+    }
+    {
+        char* q = s->pos;
+        while (q < s->end && IS_WS(*q)) q++;
+        if (q > s->pos && (size_t)(s->end - q) >= 5 &&
+            memcmp(q, "NDATA", 5) == 0) {
+            if (is_pe || !is_external)
+                return dp_dtd_fail(s, q,
+                    "NDATA not allowed on parameter or internal entity");
+            s->pos = q + 5;
+            if (!dp_dtd_s_req(s, "Space required after 'NDATA'"))
+                return 0;
+            if (!dp_dtd_name(s, "NDATA notation name expected")) return 0;
+            dp_dtd_s_opt(s);
+        } else {
+            dp_dtd_s_opt(s);
+        }
+    }
+    if (s->pos >= s->end || *s->pos != '>')
+        return dp_dtd_fail(s, s->pos,
+            "entity declaration not terminated");
+    s->pos++;
+    return 1;
+}
+
+/* NotationDecl ::= '<!NOTATION' S Name S (ExternalID | PublicID) S? '>'
+ * PublicID ::= 'PUBLIC' S PubidLiteral (system literal optional). */
+static int dp_dtd_notation_decl(DpDtdSyn* s) {
+    s->pos += 10; /* "<!NOTATION" */
+    if (!dp_dtd_s_req(s, "Space required after 'NOTATION'")) return 0;
+    if (!dp_dtd_name(s, "xmlParseNotationDecl: notation name expected"))
+        return 0;
+    if (!dp_dtd_s_req(s, "Space required after the NOTATION name"))
+        return 0;
+    if (dp_dtd_has(s, "SYSTEM", 6)) {
+        s->pos += 6;
+        if (!dp_dtd_s_req(s, "Space required after 'SYSTEM'")) return 0;
+        if (!dp_dtd_system_literal(s, NULL, NULL)) return 0;
+    } else if (dp_dtd_has(s, "PUBLIC", 6)) {
+        s->pos += 6;
+        if (!dp_dtd_s_req(s, "Space required after 'PUBLIC'")) return 0;
+        if (!dp_dtd_pubid_literal(s, NULL, NULL)) return 0;
+        char* q = s->pos;
+        while (q < s->end && IS_WS(*q)) q++;
+        if (q > s->pos && q < s->end && (*q == '"' || *q == '\'')) {
+            s->pos = q;
+            if (!dp_dtd_system_literal(s, NULL, NULL)) return 0;
+        } else {
+            s->pos = q;
+        }
+    } else {
+        return dp_dtd_fail(s, s->pos,
+            "SYSTEM or PUBLIC keyword expected in NOTATION declaration");
+    }
+    dp_dtd_s_opt(s);
+    if (s->pos >= s->end || *s->pos != '>')
+        return dp_dtd_fail(s, s->pos,
+            "'>' required to close NOTATION declaration");
+    s->pos++;
+    return 1;
+}
+
+/* intSubset ::= (markupdecl | DeclSep)* */
+static int dp_dtd_int_subset(DpDtdSyn* s, char** subset_end_out) {
+    for (;;) {
+        dp_dtd_s_opt(s);
+        if (s->pos >= s->end)
+            return dp_dtd_fail(s, s->pos,
+                "internal subset not terminated");
+        char c = *s->pos;
+        if (c == ']') {
+            *subset_end_out = s->pos;
+            s->pos++;
+            return 1;
+        }
+        if (c == '%') {
+            if (!dp_dtd_pe_ref(s)) return 0;
+            continue;
+        }
+        if (c != '<')
+            return dp_dtd_fail(s, s->pos,
+                "invalid content in internal subset");
+        if (dp_dtd_has(s, "<!--", 4)) {
+            if (!dp_dtd_comment(s)) return 0;
+            continue;
+        }
+        if (dp_dtd_has(s, "<?", 2)) {
+            if (!dp_dtd_pi(s)) return 0;
+            continue;
+        }
+        if (dp_dtd_has(s, "<!ELEMENT", 9)) {
+            if (!dp_dtd_element_decl(s)) return 0;
+            continue;
+        }
+        if (dp_dtd_has(s, "<!ATTLIST", 9)) {
+            if (!dp_dtd_attlist_decl(s)) return 0;
+            continue;
+        }
+        if (dp_dtd_has(s, "<!ENTITY", 8)) {
+            if (!dp_dtd_entity_decl(s)) return 0;
+            continue;
+        }
+        if (dp_dtd_has(s, "<!NOTATION", 10)) {
+            if (!dp_dtd_notation_decl(s)) return 0;
+            continue;
+        }
+        return dp_dtd_fail(s, s->pos, "invalid markup declaration");
+    }
+}
+
+/* doctypedecl ::= '<!DOCTYPE' S Name (S ExternalID)? S?
+ *                 ('[' intSubset ']' S?)? '>' */
+static int dp_dtd_validate_doctype(char* start, char* end, DpDtdInfo* info,
+                                   char** err_pos_out,
+                                   const char** err_msg_out) {
+    DpDtdSyn s;
+    s.pos = start;
+    s.end = end;
+    s.err_pos = start;
+    s.err_msg = "malformed DOCTYPE";
+    memset(info, 0, sizeof(*info));
+    /* The caller's text-run flusher NUL-terminated the '<' at
+     * start[0] before dispatch (#1285), so match "!DOCTYPE" from
+     * start[1] — the grammar proper begins after the keyword. */
+    if ((size_t)(end - start) < 9 ||
+        memcmp(start + 1, "!DOCTYPE", 8) != 0) {
+        dp_dtd_fail(&s, start, "invalid markup declaration");
+        goto bad;
+    }
+    s.pos = start + 9;
+    if (!dp_dtd_s_req(&s, "Space required after 'DOCTYPE'")) goto bad;
+    if (s.pos >= s.end || !IS_NAME_START(*s.pos)) {
+        dp_dtd_fail(&s, s.pos, "xmlParseDocTypeDecl : no DOCTYPE name !");
+        goto bad;
+    }
+    info->name = s.pos;
+    s.pos++;
+    while (s.pos < s.end && IS_NAME_CHAR(*s.pos)) s.pos++;
+    info->name_len = (size_t)(s.pos - info->name);
+    {
+        char* q = s.pos;
+        while (q < s.end && IS_WS(*q)) q++;
+        if (q > s.pos) {
+            s.pos = q;
+            if (dp_dtd_has(&s, "SYSTEM", 6)) {
+                s.pos += 6;
+                if (!dp_dtd_s_req(&s, "Space required after 'SYSTEM'"))
+                    goto bad;
+                if (!dp_dtd_system_literal(&s, &info->system_id,
+                                           &info->system_id_len))
+                    goto bad;
+            } else if (dp_dtd_has(&s, "PUBLIC", 6)) {
+                s.pos += 6;
+                if (!dp_dtd_s_req(&s, "Space required after 'PUBLIC'"))
+                    goto bad;
+                if (!dp_dtd_pubid_literal(&s, &info->public_id,
+                                          &info->public_id_len))
+                    goto bad;
+                if (!dp_dtd_s_req(&s,
+                        "Space required after the Public Identifier"))
+                    goto bad;
+                if (!dp_dtd_system_literal(&s, &info->system_id,
+                                           &info->system_id_len))
+                    goto bad;
+            }
+        }
+    }
+    dp_dtd_s_opt(&s);
+    if (s.pos < s.end && *s.pos == '[') {
+        s.pos++;
+        info->subset_start = s.pos;
+        if (!dp_dtd_int_subset(&s, &info->subset_end)) goto bad;
+        dp_dtd_s_opt(&s);
+    }
+    if (s.pos >= s.end || *s.pos != '>') {
+        dp_dtd_fail(&s, s.pos, "DOCTYPE improperly terminated");
+        goto bad;
+    }
+    s.pos++;
+    info->after = s.pos;
+    *err_pos_out = NULL;
+    *err_msg_out = NULL;
+    return 1;
+bad:
+    *err_pos_out = s.err_pos;
+    *err_msg_out = s.err_msg;
+    return 0;
+}
+
+/* Create the DOCTYPE node, attach the external identifiers and parse
+ * the internal subset into the DTD model. Shared by the strict lane
+ * (validator spans) and the recover lane (best-effort scan spans). */
+static void dp_doctype_commit(char* dt_name_start, size_t dt_name_len,
+                              char* public_id, size_t public_id_len,
+                              char* system_id, size_t system_id_len,
+                              char* subset_start, char* subset_end,
+                              LeptrisMemoryPool* pool,
+                              struct leptris_document* doc,
+                              LeptrisDTD** dtd_io) {
+    LeptrisDTD* dtd = *dtd_io;
+    LeptrisDoctypeNode* dt = NULL;
+    if (dt_name_len > 0) {
+        dt = leptris_doctype_create(dt_name_start, dt_name_len, pool);
+        if (dt) {
+            doc->doctype = dt;
+        }
+    }
+    /* NUL-terminate and set on the DOCTYPE node. The values point into
+     * the mutable buffer copy. */
+    if (dt) {
+        if (public_id && public_id_len > 0) {
+            public_id[public_id_len] = '\0';
+            leptris_doctype_set_public_id(dt, public_id, pool);
+        }
+        if (system_id && system_id_len > 0) {
+            system_id[system_id_len] = '\0';
+            leptris_doctype_set_system_id(dt, system_id, pool);
+        }
+    }
+    /* Parse internal subset if non-empty — builds the entity table for
+     * custom entity expansion, and stores the raw text on the DOCTYPE
+     * node so the public API (leptris_doctype_get_internal_subset)
+     * returns it (#253). */
+    if (subset_start && subset_end > subset_start) {
+        *subset_end = '\0';
+        if (dt) {
+            leptris_doctype_set_internal_subset(dt, subset_start, pool);
+        }
+        LeptrisDTD* parsed = leptris_dtd_parse_internal_subset(
+            subset_start, (size_t)(subset_end - subset_start), pool);
+        if (parsed) {
+            if (dtd) {
+                /* a second <!DOCTYPE: the first model wins (the
+                 * duplicate-attribute keep-first rule); the
+                 * replacement's heap default_decls array would leak
+                 * otherwise (nightly-fuzz leak-168da36a) */
+                leptris_dtd_free(parsed);
+            } else {
+                dtd = parsed;
+            }
+        }
+    }
+    *dtd_io = dtd;
+}
+
 /* Handle `<!DOCTYPE ...>` markup. Extracted as a cold path
  * (TODO 166 Phase A): runs 0–1 times per document, but the body is
  * ~140 lines including PUBLIC/SYSTEM re-scan, internal-subset
@@ -1315,9 +2146,30 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
 static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
                                              LeptrisMemoryPool* pool,
                                              struct leptris_document* doc,
-                                             LeptrisDTD** dtd_io) {
+                                             LeptrisDTD** dtd_io,
+                                             int strict,
+                                             char** fail_pos,
+                                             const char** fail_msg) {
     char* pos = *pos_io;
     LeptrisDTD* dtd = *dtd_io;
+    if (strict) {
+        DpDtdInfo info;
+        char* epos = NULL;
+        const char* emsg = NULL;
+        if (!dp_dtd_validate_doctype(pos, end, &info, &epos, &emsg)) {
+            if (fail_pos) *fail_pos = epos;
+            if (fail_msg) *fail_msg = emsg;
+            return -1;
+        }
+        dp_doctype_commit(info.name, info.name_len,
+                          info.public_id, info.public_id_len,
+                          info.system_id, info.system_id_len,
+                          info.subset_start, info.subset_end,
+                          pool, doc, &dtd);
+        *pos_io = info.after;
+        *dtd_io = dtd;
+        return 0;
+    }
     pos += 2; /* skip "<!" */
     /* Match "DOCTYPE" keyword (case-sensitive per XML spec). */
     if (end - pos < 7 ||
@@ -1385,16 +2237,6 @@ static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
         if (pos < end) pos++; /* skip '>' */
     }
 
-    /* Create DOCTYPE node with the extracted name. */
-    LeptrisDoctypeNode* dt = NULL;
-    if (dt_name_len > 0) {
-        dt = leptris_doctype_create(
-            dt_name_start, dt_name_len, pool);
-        if (dt) {
-            doc->doctype = dt;
-        }
-    }
-
     /* Parse PUBLIC/SYSTEM identifiers (issue #253).
      * DOCTYPE grammar (XML 1.0 §2.8):
      *   <!DOCTYPE name (SYSTEM quoted | PUBLIC quoted quoted)? subset?>
@@ -1441,46 +2283,11 @@ static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
             if (scan < end) scan++; /* skip closing quote */
         }
     }
-    /* NUL-terminate and set on the DOCTYPE node. The
-     * values point into the mutable buffer copy. */
-    if (dt) {
-        if (public_id && public_id_len > 0) {
-            public_id[public_id_len] = '\0';
-            leptris_doctype_set_public_id(dt, public_id, pool);
-        }
-        if (system_id && system_id_len > 0) {
-            system_id[system_id_len] = '\0';
-            leptris_doctype_set_system_id(dt, system_id, pool);
-        }
-    }
-
-    /* Parse internal subset if non-empty — builds the
-     * entity table for custom entity expansion, and
-     * stores the raw text on the DOCTYPE node so the
-     * public API (leptris_doctype_get_internal_subset)
-     * returns it (#253). */
-    if (subset_start && subset_end > subset_start) {
-        /* NUL-terminate the subset text in the buffer. */
-        *subset_end = '\0';
-        if (dt) {
-            leptris_doctype_set_internal_subset(
-                dt, subset_start, pool);
-        }
-        LeptrisDTD* parsed = leptris_dtd_parse_internal_subset(
-            subset_start, (size_t)(subset_end - subset_start),
-            pool);
-        if (parsed) {
-            if (dtd) {
-                /* a second <!DOCTYPE: the first model wins (the
-                 * duplicate-attribute keep-first rule); the
-                 * replacement's heap default_decls array would
-                 * leak otherwise (nightly-fuzz leak-168da36a) */
-                leptris_dtd_free(parsed);
-            } else {
-                dtd = parsed;
-            }
-        }
-    }
+    dp_doctype_commit(dt_name_start, dt_name_len,
+                      public_id, public_id_len,
+                      system_id, system_id_len,
+                      subset_start, subset_end,
+                      pool, doc, &dtd);
     *pos_io = pos;
     *dtd_io = dtd;
     return 0;
@@ -4751,9 +5558,18 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                  * (keeps the hot fields register-promoted). */
                 char* dpos = p.pos;
                 LeptrisDTD* ddtd = p.dtd;
+                char* dfail_pos = NULL;
+                const char* dfail_msg = NULL;
                 if (dp_parse_doctype(&dpos, p.end, p.pool, p.doc,
-                                     &ddtd) != 0)
+                                     &ddtd, !p.recover,
+                                     &dfail_pos, &dfail_msg) != 0) {
+                    if (dfail_pos) p.pos = dfail_pos;
+                    if (dfail_msg)
+                        snprintf(p.strict_fail_msg,
+                                 sizeof(p.strict_fail_msg), "%s",
+                                 dfail_msg);
                     goto fail;
+                }
                 p.pos = dpos;
                 p.dtd = ddtd;
                 /* leptris#2281: arm the entity-expansion budget for

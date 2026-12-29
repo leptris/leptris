@@ -1018,6 +1018,234 @@ TEST(ParseDoctype, SecondDoctypeKeepsFirstModel) {
     leptris_document_free(d);
 }
 
+/* #2547: the strict lane validates the XML 1.0 §2.8 doctypedecl grammar
+ * and the §3.2–§3.4 internal-subset markup declarations. Every listed
+ * malformed shape parsed cleanly before; libxml2 rejects them all. */
+TEST(ParseDoctype, StrictRejectsMalformedDoctypeAndSubsetSyntax) {
+    const char* cases[] = {
+        /* missing whitespace after ELEMENT */
+        "<!DOCTYPE r [<!ELEMENTITY nbsp \"&#160;\">]><r/>",
+        /* missing whitespace after the element name */
+        "<!DOCTYPE r [<!ELEMENT r&e; ANY>]><r/>",
+        /* malformed ATTLIST: missing whitespace after the attribute name */
+        "<!DOCTYPE r [<!ATTLIST r a9CDATA<a b='1'> \"dv\">]><r/>",
+        /* newline inside the ENTITY keyword */
+        "<!DOCTYPE r [<!ENTIT\nY e \"E\">]><r/>",
+        /* missing whitespace between the SystemLiteral and PUBLIC */
+        "<!DOCTYPE r \"-//X//Y\"PUBLIC \"-//X//Y\" \"r.dtd\"><r/>",
+        /* unterminated entity value */
+        "<!DOCTYPE r [<!ENTITY mdash \"cus\"om\">]><r/>",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char* xml = cases[i];
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        EXPECT_EQ(d, nullptr) << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+        if (d) leptris_document_free(d);
+        const char* err = leptris_last_error();
+        ASSERT_NE(err, nullptr) << xml;
+        EXPECT_NE(*err, '\0') << xml;
+        int line = -1, column = -1;
+        leptris_last_error_position(&line, &column);
+        EXPECT_GE(line, 1) << xml;
+        EXPECT_GE(column, 1) << xml;
+        if (i == 0) {
+            /* the error is located inside the DOCTYPE declaration */
+            EXPECT_EQ(line, 1) << xml;
+            EXPECT_GT(column, 1) << xml;
+        }
+    }
+}
+
+TEST(ParseDoctype, StrictRejectsDtdGrammarViolations) {
+    const char* cases[] = {
+        /* DOCTYPE external-ID / terminator grammar */
+        "<!DOCTYPE r SYSTEM\"x\"><r/>",
+        "<!DOCTYPE r PUBLIC\"p\" \"s\"><r/>",
+        "<!DOCTYPE r PUBLIC \"p\"><r/>",
+        "<!DOCTYPE r PUBLIC \"p\"\"s\"><r/>",
+        "<!DOCTYPE r PUBLIC \"p~q\" \"s\"><r/>",
+        "<!DOCTYPE r SYSTEM \"x\"y><r/>",
+        "<!DOCTYPE r SYSTEM \"x\" foo><r/>",
+        "<!DOCTYPE r [] foo><r/>",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY>] garb><r/>",
+        "<!DOCTYPE r",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY>",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY>]",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY>",
+        "<!DOCTYPE r SYSTEM \"unterminated><r/>",
+        "<!DOCTYPE r [",
+        /* internal subset: unknown / malformed declarations */
+        "<!DOCTYPE r [<!FOO>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY>foo]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY foo>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r EMPTYX>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r(a)>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r ()>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (a|)>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (a,b|c)>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (#PCDATA|a)>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (#PCDATA,a)>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT e \"x\">]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r %c;>]><r/>",
+        /* ATTLIST grammar */
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"v\"b CDATA \"w\">]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a CDATA>]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"v< \">]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"v&x\">]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a CDATA #FIXED\"v\">]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a NOTATION(n) #IMPLIED>]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a () \"x\">]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a CDATA #REQUIREDx>]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"v\" <!ELEMENT x EMPTY>]><r/>",
+        /* ENTITY grammar */
+        "<!DOCTYPE r [<!ENTITY e>]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"v\" NDATA n>]><r/>",
+        "<!DOCTYPE r [<!ENTITY e PUBLIC \"p\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY %p \"x\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY % p \"x\"><!ENTITY e \"%p;\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"a%bx\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"a&#X41;b\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"a&#0;b\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"a&#x110000;b\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"a&#;b\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"a&#x;b\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"a\"b\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY % p SYSTEM \"x\" NDATA n>]><r/>",
+        /* NOTATION grammar */
+        "<!DOCTYPE r [<!NOTATION n>]><r/>",
+        "<!DOCTYPE r [<!NOTATION n \"s\">]><r/>",
+        "<!DOCTYPE r [<!NOTATION n PUBLIC \"p\" \"s\" \"t\">]><r/>",
+        "<!DOCTYPE r [<!NOTATION n PUBLIC \"p\"\"s\">]><r/>",
+        /* comments / PIs / PE refs */
+        "<!DOCTYPE r [<!-- a -- b -->]><r/>",
+        "<!DOCTYPE r [<!--->]><r/>",
+        "<!DOCTYPE r [<!-- unterminated ]><r/>",
+        "<!DOCTYPE r [<?pi!?>]><r/>",
+        "<!DOCTYPE r [<?xml version=\"1.0\"?>]><r/>",
+        "<!DOCTYPE r [<?pi unterminated ]><r/>",
+        "<!DOCTYPE r [%p]><r/>",
+        "<!DOCTYPE r [% p;]><r/>",
+        "<!DOCTYPE r [<!ENTITY % p \"x\">%p]><r/>",
+    };
+    for (const char* xml : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        EXPECT_EQ(d, nullptr) << xml;
+        EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+        if (d) leptris_document_free(d);
+        const char* err = leptris_last_error();
+        ASSERT_NE(err, nullptr) << xml;
+        EXPECT_NE(*err, '\0') << xml;
+    }
+}
+
+TEST(ParseDoctype, StrictAcceptsValidDoctypeAndSubsetSyntax) {
+    const char* cases[] = {
+        "<!DOCTYPE r><r/>",
+        "<!DOCTYPE r ><r/>",
+        "<!DOCTYPE r SYSTEM \"r.dtd\"><r/>",
+        "<!DOCTYPE r SYSTEM 'r.dtd'><r/>",
+        "<!DOCTYPE r PUBLIC \"-//X//Y//EN\" \"r.dtd\"><r/>",
+        "<!DOCTYPE r PUBLIC '-//X//Y//EN' 'r.dtd'><r/>",
+        "<!DOCTYPE r PUBLIC \"-//X//Y//EN\" 'r.dtd'><r/>",
+        "<!DOCTYPE r SYSTEM \"a>b[c\"><r/>",
+        "<!DOCTYPE r SYSTEM \"r.dtd\" [<!ELEMENT r EMPTY>]><r/>",
+        "<!DOCTYPE r SYSTEM \"r.dtd\"[<!ELEMENT r EMPTY>]><r/>",
+        "<!DOCTYPE r PUBLIC \"p\" \"s\" [<!ELEMENT r EMPTY>]><r/>",
+        "<!DOCTYPE r [ ]><r/>",
+        "<!DOCTYPE r []><r/>",
+        "<!DOCTYPE r[<!ELEMENT r EMPTY>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY>] ><r/>",
+        "<!DOCTYPE r [<!ELEMENT r EMPTY><!ELEMENT a ANY>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (a|b)*>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r ((a|b),c)+>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (#PCDATA)>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (#PCDATA)*>]><r/>",
+        "<!DOCTYPE r [<!ELEMENT r (#PCDATA | a | b)*>]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r>]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r >]><r/>",
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"default\" b ID #REQUIRED"
+        " c (x|y) #IMPLIED d NOTATION (n1|n2) \"n1\" e CDATA #FIXED \"v\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e \"hello\"><!ENTITY e2 'a\"b'>]><r/>",
+        "<!DOCTYPE r [<!ENTITY e SYSTEM \"x\"><!ENTITY f PUBLIC \"p\" \"s\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY e SYSTEM \"x\" NDATA n>]><r/>",
+        "<!DOCTYPE r [<!ENTITY % p \"x\">]><r/>",
+        "<!DOCTYPE r [<!ENTITY % p \"<!ELEMENT r EMPTY>\">%p;]><r/>",
+        "<!DOCTYPE r [<!NOTATION n SYSTEM \"s\">"
+        "<!NOTATION m PUBLIC \"p\">"
+        "<!NOTATION o PUBLIC \"p\" \"s\">]><r/>",
+        "<!DOCTYPE r [<!-- comment ] > --><?pi x>y?>]><r/>",
+        "<!DOCTYPE r [<?pi ] ?>]><r/>",
+    };
+    for (const char* xml : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << xml << " :: " << leptris_last_error();
+        EXPECT_EQ(st, LEPTRIS_OK) << xml;
+        leptris_document_free(d);
+    }
+}
+
+TEST(ParseDoctype, StrictPreservesExternalIdsAndPiBracketSubset) {
+    {
+        const char xml[] = "<!DOCTYPE r PUBLIC \"-//X//Y//EN\" \"r.dtd\"><r/>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << leptris_last_error();
+        LeptrisDoctype dt = leptris_document_internal_subset(d);
+        ASSERT_NE(dt, nullptr);
+        EXPECT_STREQ(leptris_doctype_get_root_name(dt), "r");
+        EXPECT_STREQ(leptris_doctype_get_public_id(dt), "-//X//Y//EN");
+        EXPECT_STREQ(leptris_doctype_get_system_id(dt), "r.dtd");
+        leptris_document_free(d);
+    }
+    {
+        /* a '>' and '[' inside the SystemLiteral must not end the
+         * DOCTYPE or open the internal subset */
+        const char xml[] = "<!DOCTYPE r SYSTEM \"a>b[c\"><r/>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << leptris_last_error();
+        LeptrisDoctype dt = leptris_document_internal_subset(d);
+        ASSERT_NE(dt, nullptr);
+        EXPECT_STREQ(leptris_doctype_get_system_id(dt), "a>b[c");
+        EXPECT_EQ(leptris_doctype_get_internal_subset(dt), nullptr);
+        leptris_document_free(d);
+    }
+    {
+        /* a ']' inside a PI in the internal subset is not the subset
+         * terminator, and the subset text survives intact */
+        const char xml[] =
+            "<!DOCTYPE r [<?pi ] ?><!ELEMENT r ANY>]><r/>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        ASSERT_NE(d, nullptr) << leptris_last_error();
+        LeptrisDoctype dt = leptris_document_internal_subset(d);
+        ASSERT_NE(dt, nullptr);
+        const char* subset = leptris_doctype_get_internal_subset(dt);
+        ASSERT_NE(subset, nullptr);
+        EXPECT_NE(std::strstr(subset, "<!ELEMENT r ANY>"), nullptr) << subset;
+        leptris_document_free(d);
+    }
+}
+
+TEST(ParseDoctype, RecoverKeepsBestEffortDtdSyntax) {
+    const char* cases[] = {
+        "<!DOCTYPE r [<!ELEMENT r&e; ANY>]><r/>",
+        "<!DOCTYPE r SYSTEM\"x\"><r/>",
+        "<!DOCTYPE r [<!ELEMENTITY nbsp \"x\">]><r/>",
+    };
+    for (const char* xml : cases) {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument d = leptris_parse_string_flags(
+            xml, std::strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+        ASSERT_NE(d, nullptr) << xml << " :: " << leptris_last_error();
+        leptris_document_free(d);
+    }
+}
+
 /* leptris#1660: XML_PARSE_RECOVER parity — structural errors keep
  * the best-effort tree instead of an empty document. leptris#2428:
  * libxml2 XML_PARSE_RECOVER semantics — on a mismatched end tag,
