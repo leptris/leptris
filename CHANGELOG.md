@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.24] - 2026-12-29
+
+### Fixed
+
+- keep the ns URI scratch pointer non-const — clears the wasm32 emcc warning (#2510 follow-up) (#2526) (parse)
+
+
+
 ## [1.10.23] - 2026-12-29
 
 The unabsorb borrow-probe follow-up (walk the whole absorb chain), the
