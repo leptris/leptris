@@ -230,6 +230,11 @@ leptris_add_test(test_xsd_2344_unit_growth xsd/test_xsd_2344_unit_growth.cpp)
 leptris_add_test(test_rs716_group_cycle xsd/test_rs716_group_cycle.cpp)
 target_compile_definitions(test_rs716_group_cycle PRIVATE
     LEPTRIS_RS716_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/rs716")
+# #2509: an imported substitution-group member sharing a local name
+# with a local member is selected by namespace, not local name only.
+leptris_add_test(test_substgroup_import_locals xsd/test_substgroup_import_locals.cpp)
+target_compile_definitions(test_substgroup_import_locals PRIVATE
+    LEPTRIS_SUBST_IMPORT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/subst-import")
 # leptris-ruby#713: the list builtins (NMTOKENS/IDREFS/ENTITIES)
 # validate their items instead of reporting -1 (unknown).
 leptris_add_test(test_xsd_713_list_builtins xsd/test_xsd_713_list_builtins.cpp)

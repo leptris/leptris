@@ -1,0 +1,7 @@
+<schema xmlns="http://www.w3.org/2001/XMLSchema"
+        xmlns:a="urn:a"
+        targetNamespace="urn:b"
+        elementFormDefault="qualified">
+  <import namespace="urn:a" schemaLocation="a.xsd"/>
+  <element name="local" type="string" substitutionGroup="a:head"/>
+</schema>
