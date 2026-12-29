@@ -100,25 +100,42 @@ ran=0 missing=0
 for name in $bins; do
   bin="$bench_dir/$name"
   if [ ! -x "$bin" ]; then
+    # Multi-config generators (Visual Studio / Xcode) land the binaries
+    # in a per-configuration subdirectory (#2483: the Windows USE leg
+    # looked only at $bench_dir/<name>, read all 12 battery binaries as
+    # "not built", and trained on the CLI loop alone — leaving the
+    # parse path as the only profile signal).
+    for cfg in Release RelWithDebInfo MinSizeRel Debug; do
+      for cand in "$bench_dir/$cfg/$name.exe" "$bench_dir/$cfg/$name"; do
+        if [ -x "$cand" ]; then bin="$cand"; break 2; fi
+      done
+    done
+  fi
+  if [ ! -x "$bin" ]; then
     missing=$((missing + 1))
     echo "pgo_battery: $name not built — skipped"
     continue
   fi
+  rel="${bin#"$bench_dir"/}"
   if [ "$mode" = "train" ]; then
     # A deliberately malformed corpus file must not kill training.
-    (cd "$bench_dir" && $train_wrap "./$name" > /dev/null 2>&1) \
+    (cd "$bench_dir" && $train_wrap "./$rel" > /dev/null 2>&1) \
       || echo "pgo_battery: $name exited nonzero (training tolerates)"
   else
-    (cd "$bench_dir" && "./$name" > "$out/$name.txt" 2>&1) \
+    (cd "$bench_dir" && "./$rel" > "$out/$name.txt" 2>&1) \
       || echo "pgo_battery: $name failed — see $out/$name.txt"
   fi
   ran=$((ran + 1))
 done
 
-if [ "$mode" = "rows" ] && [ "$allow_missing" != "1" ] && [ "$missing" != "0" ]; then
-  echo "pgo_battery: $missing row binaries missing — the promise set must \
-build for a row measurement (install pugixml/libxml2, or pass --allow-missing \
-on the windows leg)" >&2
+# Fail loud in EVERY mode: a missing binary makes a row measurement wrong
+# and a training run silently void — a USE build from an empty profile
+# must never compile (#2483: the Windows leg trained on the CLI loop
+# alone because the battery binaries read as "not built").
+if [ "$allow_missing" != "1" ] && [ "$missing" != "0" ]; then
+  echo "pgo_battery: $missing $mode binaries missing — the promise set must \
+build for a row measurement or a training profile (install pugixml/libxml2, \
+or pass --allow-missing on the windows leg)" >&2
   exit 1
 fi
 
