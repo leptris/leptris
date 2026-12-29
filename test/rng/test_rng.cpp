@@ -2844,6 +2844,89 @@ TEST(RngMetanorma, TermExpressionDoesNotRequireBilingualAttributes) {
     EXPECT_EQ(rng2093_check(rng, "<preferred language='en'>rice</preferred>",
                             &msgs), 1) << msgs;
     EXPECT_EQ(rng2093_check(rng, "<preferred><expression/></preferred>", &msgs), 0);
+    for (const char* doc : {
+            "<preferred>rice</preferred>",
+            "<preferred language='en'><expression><name>rice</name>"
+            "</expression></preferred>",
+            "<preferred>stray<expression><name>rice</name></expression></preferred>"}) {
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+        EXPECT_FALSE(msgs.empty()) << doc;
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, ReferencedDesignationChoiceKeepsAttributesAndContentTogether) {
+    const char schema[] = SCHEMA(
+        "<start><element name='preferred'><attribute name='id'/>"
+        "<ref name='designation'/></element></start>"
+        "<define name='designation'><element name='expression'><text/></element>"
+        "</define><define name='designation' combine='choice'>"
+        "<attribute name='language'/><oneOrMore><choice><text/>"
+        "<element name='em'><text/></element></choice></oneOrMore></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    for (const char* doc : {
+            "<preferred id='a'><expression>rice</expression></preferred>",
+            "<preferred id='b' language='en'>rough <em>rice</em></preferred>"})
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+    for (const char* doc : {
+            "<preferred id='a'>rice</preferred>",
+            "<preferred id='a'><em>rice</em></preferred>",
+            "<preferred id='b' language='en'><expression>rice</expression></preferred>"}) {
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+        EXPECT_FALSE(msgs.empty()) << doc;
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, AllRequiredInterleaveChildrenReachTheMatcher) {
+    std::string schema = "<element xmlns='" RNGNS "' name='ext'><interleave>";
+    std::string children;
+    for (int i = 0; i < 65; ++i) {
+        std::string name = "field" + std::to_string(i);
+        schema += "<element name='" + name + "'><empty/></element>";
+        children = "<" + name + "/>" + children;
+    }
+    schema += "</interleave></element>";
+    LeptrisRelaxNG rng = leptris_rng_parse(schema.data(), schema.size(), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    std::string doc = "<ext>" + children + "</ext>";
+    EXPECT_EQ(rng2093_check(rng, doc.c_str(), &msgs), 1) << msgs;
+    EXPECT_TRUE(msgs.empty());
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, ReportsUnexpectedChildrenBeyondTheInlineBuffer) {
+    const char schema[] = SCHEMA(
+        "<start><element name='ext'><zeroOrMore><element name='item'>"
+        "<empty/></element></zeroOrMore></element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs, children;
+    for (int i = 1; i <= 130; ++i) {
+        children += "<item/>";
+        if (i != 64 && i != 130) continue;
+        std::string doc = "<ext>" + children + "<unexpected/></ext>";
+        EXPECT_EQ(rng2093_check(rng, doc.c_str(), &msgs), 0) << i;
+        EXPECT_NE(msgs.find("unexpected"), std::string::npos) << msgs;
+        EXPECT_EQ(leptris_rng_error_count(rng), 1u);
+    }
+    leptris_rng_free(rng);
+}
+
+TEST(RngErrors, ReportsIndependentAttributeAndTextErrors) {
+    const char schema[] = SCHEMA(
+        "<start><element name='amount'><attribute name='unit'/>"
+        "<data type='integer'/></element></start>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    EXPECT_EQ(rng2093_check(rng, "<amount>bad</amount>", &msgs), 0);
+    EXPECT_EQ(leptris_rng_error_count(rng), 2u) << msgs;
+    EXPECT_NE(msgs.find("missing required attribute"), std::string::npos) << msgs;
+    EXPECT_NE(msgs.find("must be an integer"), std::string::npos) << msgs;
     leptris_rng_free(rng);
 }
 
