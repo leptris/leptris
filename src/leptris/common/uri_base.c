@@ -136,10 +136,20 @@ int leptris_uri_merge(const char* base, const char* ref, char* out,
         const char* p = colon + 1;
         if (p[0] == '/' && p[1] == '/') {
             const char* ps = strchr(p + 2, '/');
-            p = ps ? ps : p + strlen(p);
+            if (ps) {
+                plen = (size_t)(ps - base);
+                bpath = ps;
+            } else {
+                /* Authority with an EMPTY path ("http://host"): RFC
+                 * 3986 §5.3 merges the reference under "/" — not
+                 * concatenated onto the host. */
+                plen = (size_t)(p + strlen(p) - base);
+                bpath = "/";
+            }
+        } else {
+            plen = (size_t)(p - base);
+            bpath = p;
         }
-        plen = (size_t)(p - base);
-        bpath = p;
     }
     char base_path[4096];
     snprintf(base_path, sizeof(base_path), "%s", bpath);

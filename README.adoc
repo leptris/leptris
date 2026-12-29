@@ -53,7 +53,9 @@ numbers everywhere.
   legacy recursive parser has been removed (~840 lines deleted).
 * **XInclude 1.0** with ownership-transfer splice — included documents
   are moved (not deep-copied) into the parent tree. Cycle detection
-  via ancestor-URI tracking (TODO 117).
+  via ancestor-URI tracking (TODO 117); XML Base chains, §4.5.5 base
+  URI fixup, and a pluggable resolver / XML Catalog / no-network
+  policy (`TODO.assemble` 03/04).
 * **DTD validation** with content-model memoization — repeated element
   types with the same children signature skip the matcher on
   subsequent calls (TODO 119). Parameter entities, INCLUDE/IGNORE
@@ -603,6 +605,75 @@ putchar('\n');  /* canonical output may not end with newline */
 leptris_free_string(canonical);
 leptris_free_string(canonical);
 ----
+
+=== XInclude
+
+`leptris_xinclude_process(doc, base_url)` replaces every
+`<xi:include>` with the acquired content (`parse="xml"` splices the
+selected element; `parse="text"` splices a text node), honours
+`xi:fallback`, supports the `element()` / `xpointer()` / `xmlns()`
+XPointer schemes plus `href` fragments, and detects include cycles.
+
+Base URIs follow XML Base and XInclude 1.0 §4.5.5:
+
+* A relative `href` resolves against the `xi:include` element's
+  effective base — its nearest `xml:base` ancestor merged per RFC 3986
+  over the document base (`base_url`, or `leptris_document_uri(doc)`
+  when `base_url` is NULL/empty, so a `leptris_parse_file` document
+  resolves relative to its own file).
+* Nested includes inside an included document resolve against that
+  document's retrieval URI (merged through its own `xml:base` chain),
+  not the includer's directory.
+* Every top-level included element keeps the base URI it had in the
+  source document: an `xml:base` attribute is added when the base URI
+  differs from the include parent's, and an existing attribute is
+  rewritten when keeping it would drift. An `xpointer()` fragment
+  carries the `xml:base` chain of its source ancestors, which stay
+  behind when the fragment is moved. `fn:base-uri()` reflects the
+  fixup on the merged tree.
+
+[source,c]
+----
+/* Resolve relative hrefs against the document's URI (parse_file) or an
+ * explicit base; remote schemes stay refused. */
+LeptrisStatus st = leptris_xinclude_process(doc, "/srv/docs/");
+----
+
+The resolver / catalog policy (`TODO.assemble 04`) rides
+`leptris_xinclude_process_opts`:
+
+[source,c]
+----
+leptris_xinclude_opts opts;
+memset(&opts, 0, sizeof(opts));
+opts.no_network = 1;                 /* the safe default: refuse remote */
+opts.resolver = my_resolver;         /* serve resources yourself */
+opts.resolver_user = &my_state;
+opts.catalog_path = "/etc/xml/catalog.xml";
+LeptrisStatus st = leptris_xinclude_process_opts(doc, base_url, &opts);
+----
+
+* **Resolver hook** — `leptris_xinclude_resolver_fn` receives the
+  resolved target URI (post-catalog, no fragment) and returns `1` with
+  a `malloc`'d buffer (ownership passes to the engine), `0` to fall
+  through to the default file loader, or `-1` to force a resource
+  error (`xi:fallback` applies). See `leptris.h` for the exact
+  contract.
+* **XML Catalog** — `catalog_path` names an OASIS XML Catalog file.
+  Exact `<uri name="..." uri="..."/>` and
+  `<system systemId="..." uri="..."/>` entries rewrite the URI before
+  the resolver/loader and before the network gate; relative `uri`
+  targets resolve against the catalog file's own directory.
+* **Network policy** — `no_network` defaults to `1` in
+  `leptris_xinclude_process` and when `opts` is `NULL`: resolved URIs
+  with `http`/`https`/`ftp`/`ftps` schemes or a remote `file://host/`
+  authority are resource errors and `xi:fallback` answers. Local
+  `file:///path` URLs and plain paths load from disk. The engine has
+  no built-in network stack: with `no_network = 0` remote-scheme URIs
+  reach the resolver hook (the network face), and without a resolver
+  they remain resource errors. A zero-initialized options struct has
+  `no_network = 0`, so set it to `1` explicitly for the SSRF-safe
+  posture.
 
 === Compiled XPath expressions
 
