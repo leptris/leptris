@@ -99,6 +99,13 @@ size_t leptris_name_intern_distinct(struct leptris_document* doc);
 char* leptris_dom_name_slot_carve(struct leptris_document* doc,
                                   const char* name, size_t name_len);
 
+/* The mut_str_slot stride rule (leptris-ts#154): [8B unused header]
+ * [string][NUL], rounded up to the 8-byte word store at slot+8.
+ * Exposed for the layout gate so the ILP32 lanes can pin it
+ * (sizeof(void*) rounding left 12-byte slots there and the word
+ * store overran the 4 KB name block by 4 bytes). */
+size_t leptris_mut_str_slot_need(size_t len);
+
 #ifdef __cplusplus
 }
 #endif
