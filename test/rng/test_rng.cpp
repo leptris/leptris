@@ -2864,6 +2864,39 @@ TEST(RngMetanorma, DateChoiceChecksReferencedDatatypeAndLiterals) {
     leptris_rng_free(rng);
 }
 
+TEST(RngMetanorma, ReferencedTextChoiceAllowsAnOptionalValue) {
+    const char schema[] = SCHEMA(
+        "<start><element name='on'><ref name='answer'/></element></start>"
+        "<define name='answer'><choice><optional><value>yes</value></optional>"
+        "<value>no</value></choice></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    for (const char* doc : {"<on>yes</on>", "<on/>", "<on>no</on>"}) {
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+        EXPECT_TRUE(msgs.empty()) << msgs;
+    }
+    EXPECT_EQ(rng2093_check(rng, "<on>maybe</on>", &msgs), 0);
+    EXPECT_NE(msgs.find("character content"), std::string::npos) << msgs;
+    leptris_rng_free(rng);
+}
+
+TEST(RngMetanorma, OptionalTextBranchRequiresItsWholeGroupWhenPresent) {
+    const char schema[] = SCHEMA(
+        "<start><element name='on'><ref name='answer'/></element></start>"
+        "<define name='answer'><choice><optional><attribute name='marked'/>"
+        "<value>yes</value></optional><value>no</value></choice></define>");
+    LeptrisRelaxNG rng = leptris_rng_parse(schema, strlen(schema), nullptr);
+    ASSERT_NE(rng, nullptr);
+    std::string msgs;
+    for (const char* doc : {"<on/>", "<on marked='1'>yes</on>", "<on>no</on>"})
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 1) << doc << msgs;
+    for (const char* doc : {"<on marked='1'/>", "<on>yes</on>",
+                            "<on marked='1'>no</on>"})
+        EXPECT_EQ(rng2093_check(rng, doc, &msgs), 0) << doc;
+    leptris_rng_free(rng);
+}
+
 TEST(RngMetanorma, DateAndUnknownMarkerMustMatchTheSameAlternative) {
     const char* models[] = {
         "<choice><ref name='date'/><group><attribute name='unknown'/>"

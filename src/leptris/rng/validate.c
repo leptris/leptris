@@ -823,6 +823,14 @@ static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
                            const char* t, int depth) {
     if (!p || depth > 32) return 0;
     switch (p->kind) {
+        case RNG_OPTIONAL:
+            /* optional is a choice between empty and the whole body.
+             * Either text or an attribute can select the body. */
+            if (ws_only(t) && !optional_attrs_present(v, p->first_child, e))
+                return 1;
+            if (!check_required_list(v, p->first_child, e, ATTR_REQUIRED))
+                return 0;
+            /* fall through */
         case RNG_REF: case RNG_GROUP: case RNG_INTERLEAVE: {
             RngPattern* body = p->first_child;
             if (p->kind == RNG_REF) {
