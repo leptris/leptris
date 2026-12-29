@@ -462,6 +462,33 @@ typedef enum {
     LEPTRIS_C14N_MODE_EXCLUSIVE  = 1
 } LeptrisC14NMode;
 
+/* Node kinds reported to a C14N node-set visibility callback
+ * (leptris_c14n_canonicalize_nodeset, issue #2499). */
+typedef enum {
+    LEPTRIS_C14N_NODE_ELEMENT = 0,
+    LEPTRIS_C14N_NODE_ATTRIBUTE,
+    LEPTRIS_C14N_NODE_TEXT, /* text and CDATA nodes */
+    LEPTRIS_C14N_NODE_COMMENT,
+    LEPTRIS_C14N_NODE_PI,
+    LEPTRIS_C14N_NODE_NAMESPACE /* in-scope namespace node */
+} LeptrisC14nNodeKind;
+
+/* Visibility callback for a C14N document subset: return non-zero to
+ * include the node, 0 to omit it.
+ *
+ * `node` is:
+ *   - ELEMENT: the element node handle (LeptrisNodeRef, castable to
+ *     LeptrisElement with leptris_node_as_element)
+ *   - ATTRIBUTE: a LeptrisAttribute handle (leptris_attribute_*)
+ *   - TEXT / COMMENT / PI: the node handle (LeptrisNodeRef)
+ *   - NAMESPACE: the owning element node handle (LeptrisNodeRef)
+ * `namespace_prefix` is the prefix name for NAMESPACE (NULL for the
+ * default namespace) and the qualified-name prefix for ELEMENT /
+ * ATTRIBUTE (NULL when unprefixed); NULL for the other kinds.
+ * `user_data` is the caller's opaque context pointer. */
+typedef int (*LeptrisC14nNodeFilterFn)(LeptrisC14nNodeKind kind, const void *node,
+                                       const char *namespace_prefix, void *user_data);
+
 /* ============================================================================
  * XPath Variable Types
  * ============================================================================ */

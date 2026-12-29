@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Exclusive C14N: InclusiveNamespaces PrefixList semantics and a C14N
+  node-set entry (#2499).** `leptris_c14n_canonicalize_ex` /
+  `_subtree_ex` now apply the W3C REC xml-exc-c14n PrefixList: bare
+  prefix tokens and the `#default` token (whitespace-separated
+  NMTOKENS), handled as in Canonical XML with the inclusive-list union,
+  redundant-declaration suppression and rebinding rules; tokens not in
+  scope are no-ops and prefix rebindings render the new binding.
+  `leptris_c14n_canonicalize_nodeset` adds a visibility-callback seam
+  over elements, attributes, text/CDATA, comments, PIs and namespace
+  nodes for document-subset canonicalization (orphan/apex semantics),
+  the native entry for the W3C Exc-C14N suite's selection idiom.
+
 ## [1.10.22] - 2026-12-29
 
 The 1.10.21 regression fixes plus the parser/XPath correctness batch: the
