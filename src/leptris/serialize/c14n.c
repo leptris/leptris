@@ -364,10 +364,22 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 if (in_scope && ns->uri && in_scope->uri &&
                     strcmp(in_scope->uri, ns->uri) == 0)
                     continue;
-                /* #2507: the inclusive C14N 1.1 canonical form renders
-                 * an explicit xmlns="" verbatim. The empty-default
-                 * omission rule (#2498/#2504) belongs to the exclusive
-                 * serializer only (see c14n_serialize_element_excl). */
+                /* #2498 / #2507: REC-xml-c14n11 section 2.3 — the XPath
+                 * data model has no namespace node for an empty default
+                 * namespace (XPath 1.0 section 5.4). An explicit
+                 * xmlns="" renders ONLY to undeclare a non-empty
+                 * inherited default; when the in-scope default is
+                 * already empty or absent the declaration is
+                 * superfluous and omitted (W3C C14N 1.1 example 3.3's
+                 * canonical form: e6 renders xmlns:a only, e8 keeps
+                 * the undeclaration under e7's default; libxml2 agrees).
+                 * #2516's revert read the example's INPUT document as
+                 * the canonical form; the spec, libxml2 and canon's
+                 * canonical form (moxml/canon#420) all drop it. */
+                if ((!ns->prefix || !ns->prefix[0]) && ns->uri && ns->uri[0] == '\0') {
+                    if (!in_scope || !in_scope->uri || in_scope->uri[0] == '\0')
+                        continue;
+                }
                 /* Serialize namespace as xmlns:prefix="uri" or xmlns="uri" for default */
                 if (ns->prefix) {
                     if (c14n_appendf(buffer, size, capacity,

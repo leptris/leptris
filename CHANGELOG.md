@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Fixed
+
+- **C14N: the inclusive C14N 1.1 canonical form omits a superfluous
+  `xmlns=""` again (leptris/leptris#2507, moxml/canon#420).** #2516
+  reverted #2504's empty-default omission for the inclusive serializer,
+  reading W3C C14N 1.1 §3.3's INPUT document as the canonical form.
+  REC-xml-c14n11 §2.3 (XPath 1.0 §5.4) gives an explicit `xmlns=""` no
+  namespace node: it renders only to undeclare a non-empty inherited
+  default, and the spec's own canonical output for example 3.3 drops
+  e6's superfluous `xmlns=""` (e6 renders `xmlns:a` only; e8 keeps the
+  undeclaration under e7's default). libxml2 (`xmllint --c14n11`) and
+  canon's canonical form (moxml/canon#429) drop it too. The inclusive
+  serializer omits a superfluous empty default again — the exclusive
+  serializer's empty-default law from #2516 stays unchanged.
+
 ## [1.10.24] - 2026-12-29
 
 ### Fixed

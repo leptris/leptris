@@ -619,41 +619,42 @@ TEST(C14nLongNames, LongAttributeCommentAndPI) {
     leptris_document_free(doc);
 }
 
-/* ---- #2507: the inclusive C14N 1.1 canonical form renders an
- * explicit xmlns="" verbatim (canon 0.3.146:
- *   Canon::Xml::C14n.canonicalize('<root><e xmlns=""/></root>')
- *   => "<root><e xmlns=\"\"></e></root>"
- * moxml/canon#412 confined the empty-default rule to the exclusive
- * lane). The exclusive serializer omits a superfluous empty default
- * (the XPath data model has no namespace node for an empty default,
- * XPath 1.0 §5.4) and renders xmlns="" only to undeclare a non-empty
- * binding an output ancestor rendered. */
+/* ---- #2498 / #2507: REC-xml-c14n11 §2.3 — an explicit xmlns="" is
+ * not a namespace node unless it undeclares a NON-EMPTY inherited
+ * default namespace (XPath 1.0 §5.4: no namespace node for an empty
+ * default). Both the inclusive and the exclusive serializer omit a
+ * superfluous empty default and render xmlns="" only as the
+ * undeclaration of a non-empty binding an output ancestor rendered.
+ * W3C C14N 1.1 §3.3 canonical form: e6 renders xmlns:a only; e8 keeps
+ * the undeclaration under e7's default; libxml2 agrees. */
 
-TEST(C14n2507, ExplicitEmptyDefaultKeptInclusiveOmittedExclusive) {
+TEST(C14n2507, ExplicitEmptyDefaultOmittedInclusive) {
     const char xml[] = "<r xmlns=\"\"><a/></r>";
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
     ASSERT_NE(doc, nullptr);
-    const char inclusive_expected[] = "<r xmlns=\"\"><a></a></r>";
+    const char expected[] = "<r><a></a></r>";
     char* out = leptris_c14n_canonicalize_ex(
         doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
     ASSERT_NE(out, nullptr);
-    EXPECT_STREQ(out, inclusive_expected);
+    EXPECT_STREQ(out, expected);
     leptris_free_string(out);
     char* plain = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_0, 0);
     ASSERT_NE(plain, nullptr);
-    EXPECT_STREQ(plain, inclusive_expected);
+    EXPECT_STREQ(plain, expected);
     leptris_free_string(plain);
     char* excl = leptris_c14n_canonicalize_ex(
         doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
     ASSERT_NE(excl, nullptr);
-    EXPECT_STREQ(excl, "<r><a></a></r>");
+    EXPECT_STREQ(excl, expected);
     leptris_free_string(excl);
     leptris_document_free(doc);
 }
 
 TEST(C14n2507, CanonInclusiveExample) {
-    /* The exact canon 0.3.146 example quoted in #2507. */
+    /* <root><e xmlns=""/></root>: no ancestor carries a default
+     * binding, so the explicit xmlns="" is superfluous and omitted on
+     * every lane (libxml2 --c14n11 and canon's Canon::Xml::C14n agree). */
     const char xml[] = "<root><e xmlns=\"\"/></root>";
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
@@ -661,7 +662,7 @@ TEST(C14n2507, CanonInclusiveExample) {
     char* out = leptris_c14n_canonicalize_ex(
         doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_CANONICAL, NULL, 0);
     ASSERT_NE(out, nullptr);
-    EXPECT_STREQ(out, "<root><e xmlns=\"\"></e></root>");
+    EXPECT_STREQ(out, "<root><e></e></root>");
     leptris_free_string(out);
     char* excl = leptris_c14n_canonicalize_ex(
         doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_EXCLUSIVE, NULL, 0);
@@ -673,9 +674,9 @@ TEST(C14n2507, CanonInclusiveExample) {
 
 TEST(C14n2507, W3c33E6Example) {
     /* W3C C14N 1.1 §3.3 Start and End Tags example (e6..e9): e6's
-     * explicit xmlns="" is in-scope-empty yet the canonical form
-     * keeps it; e8's undeclares the ietf default and is kept; e9's is
-     * a redundant redeclaration and stays omitted. */
+     * explicit xmlns="" is in-scope-empty and omitted; e8's undeclares
+     * e7's ietf default and is kept; e9's redundant empty default is
+     * omitted while its xmlns:a rebind renders. */
     const char xml[] =
         "<doc>"
         "<e6 xmlns=\"\" xmlns:a=\"http://www.w3.org\">"
@@ -691,7 +692,7 @@ TEST(C14n2507, W3c33E6Example) {
     ASSERT_NE(out, nullptr);
     EXPECT_STREQ(out,
         "<doc>"
-        "<e6 xmlns=\"\" xmlns:a=\"http://www.w3.org\">"
+        "<e6 xmlns:a=\"http://www.w3.org\">"
         "<e7 xmlns=\"http://www.ietf.org\">"
         "<e8 xmlns=\"\">"
         "<e9 xmlns:a=\"http://www.ietf.org\"></e9>"
