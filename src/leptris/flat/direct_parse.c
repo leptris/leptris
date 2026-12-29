@@ -2116,21 +2116,59 @@ fast_exit:
             if (!ns) return -1;
             ns->prefix = (char*)ns_prefix;
             ns->uri = val_start; /* already NUL-terminated */
-            /* Entity-bearing xmlns values (bug-140: xmlns="&svgns;")
-             * expand through the DTD — the raw view must never
-             * become a namespace URI. */
-            if (has_amp && p->dtd) {
-                LeptrisStringView nsv =
-                    leptris_sv_from_ptr(val_start, val_len);
-                char* nuri = leptris_decode_entities_view_with_dtd(
-                    &nsv, p->dtd, p->pool);
-                if (nuri) {
-                    ns->uri = nuri;
-                } else if (leptris_dtd_entity_limit_hit(p->dtd)) {
-                    /* leptris#2281: a breached limit is a parse failure,
-                     * never a raw-URI fallback. */
-                    dp_note_entity_limit(p);
-                    return -1;
+            /* #2510: XML 1.0 §3.3.3 attribute-value normalization
+             * applies to namespace declarations too (Namespaces 1.0
+             * §2.2): literal tab/LF/CR become spaces, then character
+             * and predefined references decode — the same normalized
+             * URI the regular attribute path and the SAX face
+             * deliver. The old code only expanded entity-bearing
+             * values when a DTD was parsed (bug-140: xmlns="&svgns;"),
+             * so a no-DTD xmlns="foo&#38;bar" kept the literal
+             * reference. */
+            if (has_ws || has_amp) {
+                const char* ns_raw = val_start;
+                size_t ns_raw_len = val_len;
+                if (has_ws) {
+                    /* §2.11 + §3.3.3 (mirror of the regular attr
+                     * path): CRLF/CR fold to one space, and every
+                     * literal tab/LF/CR becomes a space. */
+                    char* norm = (char*)leptris_pool_alloc(
+                        p->pool, ns_raw_len + 1);
+                    if (!norm) return -1;
+                    size_t wl = 0;
+                    for (size_t i = 0; i < ns_raw_len; i++) {
+                        char ch = ns_raw[i];
+                        if (ch == '\r' && i + 1 < ns_raw_len &&
+                            ns_raw[i + 1] == '\n')
+                            i++;
+                        norm[wl++] = (ch == '\t' || ch == '\n' ||
+                                      ch == '\r')
+                                         ? ' '
+                                         : ch;
+                    }
+                    norm[wl] = '\0';
+                    ns_raw = norm;
+                    ns_raw_len = wl;
+                }
+                if (has_amp) {
+                    LeptrisStringView nsv =
+                        leptris_sv_from_ptr(ns_raw, ns_raw_len);
+                    char* nuri = leptris_decode_entities_view_with_dtd(
+                        &nsv, p->dtd, p->pool);
+                    if (nuri) {
+                        ns->uri = nuri;
+                    } else if (p->dtd &&
+                               leptris_dtd_entity_limit_hit(p->dtd)) {
+                        /* leptris#2281: a breached limit is a parse
+                         * failure, never a raw-URI fallback. */
+                        dp_note_entity_limit(p);
+                        return -1;
+                    } else {
+                        /* undecodable reference: normalized raw */
+                        ns->uri = ns_raw;
+                    }
+                } else {
+                    ns->uri = ns_raw;
                 }
             }
             /* The URI borrows the attr-value bytes in the scratch

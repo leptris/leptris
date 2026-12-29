@@ -150,6 +150,9 @@ leptris_add_test(test_adopt_move dom/test_adopt_move.cpp)
 leptris_add_test(test_element_children dom/test_element_children.cpp)
 leptris_add_test(test_entity_refs dom/test_entity_refs.cpp)
 leptris_add_test(test_namespace_cache dom/test_namespace_cache.cpp)
+# #2510: the DOM namespace-declaration face decodes character
+# references in xmlns/xmlns:* values (foo&#38;bar -> foo&bar).
+leptris_add_test(test_ns_decl_entity_value dom/test_ns_decl_entity_value.cpp)
 leptris_add_test(test_map_lifecycle dom/test_map_lifecycle.cpp)
 leptris_add_test(test_simd_count parser/test_simd_count.cpp)
 leptris_add_test(test_census_copy parser/test_census_copy.cpp)
