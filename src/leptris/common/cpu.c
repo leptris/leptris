@@ -1,8 +1,10 @@
 /* common/cpu.c — runtime CPU detection (TODO 175).
  *
- * x86: __builtin_cpu_supports dispatch (GCC/Clang). MSVC exposes
- *      CPUID via __cpuid — treated as SSE42 baseline for simplicity
- *      (every x86_64 CPU shipping since 2008 has SSE4.2).
+ * x86: __builtin_cpu_supports dispatch (GCC/Clang); Apple clang does
+ *      not provide the libgcc CPU model symbols those builtins emit,
+ *      so Darwin uses sysctlbyname("hw.optional.*") instead. MSVC
+ *      exposes CPUID via __cpuid — treated as SSE42 baseline for
+ *      simplicity (every x86_64 CPU shipping since 2008 has SSE4.2).
  * arm64: NEON is architectural baseline — constant.
  *
  * #2039: CPUID can claim AVX2 that the execution environment cannot
@@ -16,7 +18,16 @@
 
 #if defined(LEPTRIS_ARCH_X86) && (defined(__GNUC__) || defined(__clang__))
 #  include <immintrin.h>
-#  define LEPTRIS_X86_GCC_BUILTINS 1
+#  if defined(__APPLE__)
+#    include <stddef.h>
+#    define LEPTRIS_X86_APPLE_SYSCTL 1
+/* sys/sysctl.h needs _DARWIN_C_SOURCE for BSD types; the build sets
+ * _POSIX_C_SOURCE=200809L, so declare the single libSystem entry used. */
+extern int sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                        void *newp, size_t newlen);
+#  else
+#    define LEPTRIS_X86_GCC_BUILTINS 1
+#  endif
 #elif defined(_MSC_VER)
 #  include <intrin.h>
 #endif
@@ -24,7 +35,7 @@
 /* POSIX-only: MinGW's GCC defines the builtins but has no
  * sigsetjmp/siglongjmp — the mingw py-probe build died here
  * (leptris-py ride/422 CI). MinGW keeps the CPUID-only verdict. */
-#if defined(LEPTRIS_X86_GCC_BUILTINS) && !defined(_WIN32)
+#if defined(LEPTRIS_ARCH_X86) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 #  define LEPTRIS_CANARY_POSIX 1
 #  include <setjmp.h>
 #  include <signal.h>
@@ -75,9 +86,26 @@ static int leptris_avx2_executable(void) {
 }
 #endif
 
+#if defined(LEPTRIS_X86_APPLE_SYSCTL)
+static int leptris_sysctl_flag(const char *name) {
+    int value = 0;
+    size_t size = sizeof(value);
+    if (sysctlbyname(name, &value, &size, NULL, 0) != 0) {
+        return 0;
+    }
+    return value != 0;
+}
+#endif
+
 leptris_cpu_level leptris_cpu_detect(void) {
 #if defined(LEPTRIS_ARCH_ARM)
     return LEPTRIS_CPU_NEON;
+#elif defined(LEPTRIS_X86_APPLE_SYSCTL)
+    if (leptris_sysctl_flag("hw.optional.avx2_0") && leptris_avx2_executable()) {
+        return LEPTRIS_CPU_AVX2;
+    }
+    if (leptris_sysctl_flag("hw.optional.sse4_2")) return LEPTRIS_CPU_SSE42;
+    return LEPTRIS_CPU_SCALAR;
 #elif defined(LEPTRIS_X86_GCC_BUILTINS)
     __builtin_cpu_init();
 #if defined(LEPTRIS_CANARY_POSIX)
