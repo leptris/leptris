@@ -846,18 +846,17 @@ static LEPTRIS_ALWAYS_INLINE void dp_doc_child(DParser* p, LeptrisNode* n) {
 /* Lane-18 round 9: per-element lazy ns_cache. dp_ensure_cache was
  * called once per ATTRIBUTE (64 non-inlined calls + double compact
  * decode on a 4x16 doc) — the cache is now ensured once per element
- * on first use and parked on the parser. */
+ * on first use and parked on the parser.
+ *
+ * #2536: plain attribute-bearing elements no longer allocate an
+ * ns_cache at all — their raw-attribute journal head rides the
+ * bit0-tagged ns_cache_off (see element.h). This helper allocates a
+ * FULL cache and is called only where namespace state is actually
+ * needed (an xmlns declaration, a prefixed name, child-cache
+ * materialization); a tagged journal head on the element is migrated
+ * into the new cache's raw_attrs before the store. */
 static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
                                                 LeptrisElement elem);
-static LEPTRIS_ALWAYS_INLINE struct leptris_ns_cache* dp_elem_cache(
-    DParser* p, LeptrisElement elem) {
-    struct leptris_ns_cache* c = p->cur_elem_cache;
-    if (DP_UNLIKELY(!c)) {
-        c = dp_ensure_cache(p, elem);
-        p->cur_elem_cache = c;
-    }
-    return c;
-}
 
 /* Lane-18 round 9: O(1) per-attr duplicate probe — open addressing,
  * linear probe, power-of-two slots, 0 = empty (dh 0 remaps to 1).
@@ -1272,27 +1271,32 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
      * (ns_cache_off, stale-zero -> clean early return), while the
      * chain-synthesis path walked the whole freed chain and
      * segfaulted six CI platforms. Restores the 1.9.268 contract;
-     * lazy journaling returns only with a real lifetime contract. */
+     * lazy journaling returns only with a real lifetime contract.
+     *
+     * #2536: the journal no longer forces an ns_cache allocation —
+     * plain elements keep the head in ns_cache_off (bit0-tagged); a
+     * full cache (xmlns/prefix) receives it in cache->raw_attrs. */
     {
-        struct leptris_ns_cache* cache = dp_elem_cache(p, elem);
-        if (cache) {
-            struct leptris_raw_attr* ra;
-            if (DP_LIKELY(p->raw_cursor < p->raw_end)) {
-                ra = p->raw_cursor++;
-            } else {
-                ra = dp_raw_refill(p);
-                if (!ra) return -1;
-            }
-            ra->qname = name;
-            ra->value = raw_val;
-            ra->next = NULL;
-            if (p->raw_last) {
-                p->raw_last->next = ra;
-            } else {
-                cache->raw_attrs = ra;
-            }
-            p->raw_last = ra;
+        struct leptris_raw_attr* ra;
+        if (DP_LIKELY(p->raw_cursor < p->raw_end)) {
+            ra = p->raw_cursor++;
+        } else {
+            ra = dp_raw_refill(p);
+            if (!ra) return -1;
         }
+        ra->qname = name;
+        ra->value = raw_val;
+        ra->next = NULL;
+        if (p->raw_last) {
+            p->raw_last->next = ra;
+        } else {
+            struct leptris_ns_cache* cache = p->cur_elem_cache;
+            if (!cache)
+                cache = elem_get_ns_cache_doc(elem, p->doc);
+            if (cache) cache->raw_attrs = ra;
+            else elem_set_raw_journal_doc(elem, ra, p->doc);
+        }
+        p->raw_last = ra;
     }
     return 0;
 }
@@ -1637,7 +1641,10 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
     size_t f_used = 0;
     size_t f_mask = p->attr_dup_mask;
     size_t f_limit = p->attr_dup_limit;
-    struct leptris_ns_cache* f_cache = NULL;
+    /* #2536: a fresh parse element carries no ns_cache; the journal
+     * head rides ns_cache_off tagged. Pick up an existing full cache
+     * only if one was set before the attrs (none in the parse lanes). */
+    struct leptris_ns_cache* f_cache = elem_get_ns_cache_doc(elem, p->doc);
     struct leptris_raw_attr* f_raw_cursor = p->raw_cursor;
     struct leptris_raw_attr* f_raw_end = p->raw_end;
     struct leptris_raw_attr* f_raw_last = NULL;
@@ -1807,10 +1814,11 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
         }
         f_tail = attr;
         f_count++;
-        /* Raw-view journal (#635) — eager by contract (#1431); the
-         * element's cache is ensured once, here. */
-        if (!f_cache) f_cache = dp_ensure_cache(p, elem);
-        if (f_cache) {
+        /* Raw-view journal (#635) — eager by contract (#1431). #2536:
+         * plain elements allocate no ns_cache: the first entry becomes
+         * the bit0-tagged journal head in ns_cache_off, a full cache
+         * receives it in raw_attrs. */
+        {
             struct leptris_raw_attr* ra;
             if (DP_LIKELY(f_raw_cursor < f_raw_end)) {
                 ra = f_raw_cursor++;
@@ -1825,8 +1833,10 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
             ra->next = NULL;
             if (f_raw_last) {
                 f_raw_last->next = ra;
-            } else {
+            } else if (f_cache) {
                 f_cache->raw_attrs = ra;
+            } else {
+                elem_set_raw_journal_doc(elem, ra, p->doc);
             }
             f_raw_last = ra;
         }
@@ -2225,8 +2235,15 @@ fast_exit:
 }
 static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
                                                 LeptrisElement elem) {
-    if (elem_get_ns_cache_doc(elem, p->doc))
-        return elem_get_ns_cache_doc(elem, p->doc);
+    /* #2536: decode the single field once; an untagged target is a
+     * full cache, a bit0-tagged target is a raw-journal head to be
+     * migrated into the fresh cache below. */
+    void* t = elem_ns_cache_off_target(elem);
+    if (t && !((uintptr_t)t & LEPTRIS_RAW_JOURNAL_TAG)) {
+        struct leptris_ns_cache* c = (struct leptris_ns_cache*)t;
+        p->cur_elem_cache = c;
+        return c;
+    }
     struct leptris_ns_cache* c;
     if (p->nsc_cursor < p->nsc_end) {
         c = p->nsc_cursor++;
@@ -2242,7 +2259,7 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
     c->prefix = NULL;
     c->namespace_uri = NULL;
     c->declarations = NULL;
-    c->raw_attrs = NULL;
+    c->raw_attrs = t ? (struct leptris_raw_attr*)((char*)t - 1) : NULL;
     c->doc_next = NULL;
     c->prefix_heap = 0;
     c->uri_heap = 0;
@@ -2251,6 +2268,7 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
     c->child_idx = 0;
     c->child_node = NULL;
     elem_set_ns_cache_doc(elem, c, p->doc);
+    p->cur_elem_cache = c;
     return c;
 }
 
@@ -2263,8 +2281,6 @@ static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
 static int dp_raw_attr(DParser* p, LeptrisElement elem,
                        const char* qname, size_t qname_len,
                        const char* value, size_t value_len) {
-    struct leptris_ns_cache* cache = dp_elem_cache(p, elem);
-    if (!cache) return 0;
     struct leptris_raw_attr* ra;
     if (p->raw_cursor < p->raw_end) {
         ra = p->raw_cursor++;
@@ -2282,7 +2298,13 @@ static int dp_raw_attr(DParser* p, LeptrisElement elem,
     if (p->raw_last) {
         p->raw_last->next = ra;
     } else {
-        cache->raw_attrs = ra;
+        /* #2536: xmlns entries always have a full cache (dp_ensure_cache
+         * ran first); the IL replay may hit a plain element whose
+         * journal head rides ns_cache_off tagged. */
+        struct leptris_ns_cache* cache = p->cur_elem_cache;
+        if (!cache) cache = elem_get_ns_cache_doc(elem, p->doc);
+        if (cache) cache->raw_attrs = ra;
+        else elem_set_raw_journal_doc(elem, ra, p->doc);
     }
     p->raw_last = ra;
     return 0;
@@ -2887,7 +2909,6 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
         p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_TEXT_PAGE_CAP;
     const size_t attr_refill_cap =
         p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_ATTR_PAGE_CAP;
-    const size_t nsc_chunk = p->tiny_pages ? DP_TINY_NSC_CHUNK : 64u;
     const size_t raw_chunk = p->tiny_pages ? DP_TINY_RAW_CHUNK : 128u;
 
     while (pos < end) {
@@ -2939,10 +2960,10 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
             LeptrisElement open = cur_parent;
             uint8_t olen8 = open->name_len;
             if (DP_UNLIKELY(olen8 == 0xFF)) { rc = 1; goto sync_exit; }
-            if (DP_UNLIKELY(open->ns_cache_off != 0)) {
-                struct leptris_ns_cache* nc = elem_get_ns_cache_doc(open, doc);
-                if (nc && nc->prefix != NULL) { rc = 1; goto sync_exit; }
-                if (nc && nc->declarations != NULL) { rc = 1; goto sync_exit; }
+            struct leptris_ns_cache* open_nc = elem_get_ns_cache_doc(open, doc);
+            if (DP_UNLIKELY(open_nc != NULL)) {
+                if (open_nc->prefix != NULL) { rc = 1; goto sync_exit; }
+                if (open_nc->declarations != NULL) { rc = 1; goto sync_exit; }
             }
             int32_t noff = open->name_off;
             if (DP_UNLIKELY(noff == 0 ||
@@ -3179,7 +3200,13 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                     goto sync_exit;
                 }
 
-                /* Ensure all four arena slots before mutating any scratch byte. */
+                /* Ensure the element/attribute/raw arena slots before
+                 * mutating any scratch byte. #2536: this branch is
+                 * provably namespace-free (the element name and the
+                 * attribute name were both colon-checked above, and
+                 * the xmlns prefilter bailed to multi_attr), so the
+                 * journal head rides ns_cache_off tagged — no ns_cache
+                 * slot is carved for it. */
                 if (DP_UNLIKELY(elem_cur >= elem_end)) {
                     size_t cap = p->elem_page_cap;
                     p->elem_page_cap = elem_refill_cap;
@@ -3200,14 +3227,6 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                     attr_cur = blk;
                     attr_end = blk + cap;
                 }
-                if (DP_UNLIKELY(nsc_cur >= nsc_end)) {
-                    struct leptris_ns_cache* blk =
-                        (struct leptris_ns_cache*)leptris_arena_alloc(
-                            arena, nsc_chunk * sizeof(struct leptris_ns_cache));
-                    if (DP_UNLIKELY(!blk)) { rc = 1; goto sync_exit; }
-                    nsc_cur = blk;
-                    nsc_end = blk + nsc_chunk;
-                }
                 if (DP_UNLIKELY(raw_cur >= raw_end)) {
                     struct leptris_raw_attr* blk =
                         (struct leptris_raw_attr*)leptris_arena_alloc(
@@ -3219,7 +3238,6 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
 
                 struct leptris_element* elem = elem_cur++;
                 struct leptris_attribute* attr = attr_cur++;
-                struct leptris_ns_cache* nc = nsc_cur++;
                 struct leptris_raw_attr* ra = raw_cur++;
                 elem_count++;
                 attr_count++;
@@ -3241,17 +3259,12 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 ra->value = v0;
                 ra->next = NULL;
 
-                memset(nc, 0, sizeof(*nc));
-                nc->raw_attrs = ra;
-
                 dp_pl_init_elem(elem, cur_parent, name_start, name_len,
                                 (uint32_t)(tag_lt - buf) + 1u, doc);
+                elem_set_raw_journal_doc(elem, ra, doc);
                 elem->first_attribute_off =
                     leptris_compact_int32_encode_doc_inline(
                         elem, attr, &elem->first_attribute_off, doc);
-                elem->ns_cache_off =
-                    leptris_compact_int32_encode_doc_inline(
-                        elem, nc, &elem->ns_cache_off, doc);
                 elem->attr_count = 1;
 
                 if (cur_last) {
@@ -4489,7 +4502,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
             const char* open_name = elem_name(open);
             size_t open_len = (open->name_len != 0xFF)
                 ? (size_t)open->name_len : strlen(open_name);
-            const int open_has_cache = open->ns_cache_off != 0;
+            const int open_has_cache = elem_get_ns_cache(open) != NULL;
             const char* open_prefix = NULL;
             const char* close_local = close_start;
             size_t close_local_len = close_len;

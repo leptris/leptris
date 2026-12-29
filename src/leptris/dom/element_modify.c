@@ -972,10 +972,13 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
 
     /* The ns-cache invalidation's inline decode (element.h's
      * leptris_element_invalidate_child_cache): 0 = no cache, the
-     * sentinel = the full form's overflow-table decode. */
+     * sentinel = the full form's overflow-table decode. #2536: a
+     * bit0-tagged offset is a raw-journal head (no ns_cache, no child
+     * cache to invalidate) — only an untagged offset is a cache. */
     int32_t nsoff = parent->ns_cache_off;
     if (nsoff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
         return leptris_element_append_child_fresh_full(doc, parent, child);
+    const int parent_has_nsc = (nsoff != 0) && ((nsoff & 1) == 0);
 
     /* The three edge encodes, range-checked with no call. The bounds are
      * leptris_compact_int32_encode_inline's own (INT32_MIN is the
@@ -998,7 +1001,7 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
     parent->base.aux++;
     s->parent = parent;
     s->child = (LeptrisNode*)child;
-    if (nsoff != 0) {
+    if (parent_has_nsc) {
         struct leptris_ns_cache* nsc =
             (struct leptris_ns_cache*)((char*)parent + nsoff);
         nsc->child_gen++;
@@ -1717,10 +1720,13 @@ static uint32_t attr_index_hash(const char* s, size_t len) {
  * "ab" and "abc" never share a key): one multiply spreads the whole
  * word into the high half — the FNV loop costs a dependent multiply per
  * byte and bought nothing here. */
-static inline uint32_t attr_index_key_word(uint64_t w) {
+static inline uint32_t attr_index_key_word_raw(uint64_t w) {
     uint64_t h = w * 0x9E3779B97F4A7C15ULL;
     h ^= h >> 29;
-    return attr_tbl_key((uint32_t)(h >> 32));
+    return (uint32_t)(h >> 32);
+}
+static inline uint32_t attr_index_key_word(uint64_t w) {
+    return attr_tbl_key(attr_index_key_word_raw(w));
 }
 
 /* The probe key for a name: the word form when the scan holds the
@@ -1911,6 +1917,12 @@ static void attr_tbl_put(struct leptris_document* doc,
         if (f) return;  /* live duplicate: nothing to record */
     }
     if (slot == (size_t)-1 || t->nvals >= t->cap / 2) {
+        /* The memo pair must not keep serving a poisoned table: the
+         * fast lanes read memo_tbl as a live table (slots != NULL). */
+        if (doc->attr_index && doc->attr_index->memo_tbl == t) {
+            doc->attr_index->memo_elem = NULL;
+            doc->attr_index->memo_tbl = NULL;
+        }
         t->slots = NULL;
         t->vals = NULL;
         t->cap = 0;
@@ -2119,7 +2131,167 @@ static inline int attr_value_try_inline_word(struct leptris_attribute* a,
     return 1;
 }
 
-LeptrisStatus leptris_element_set_attribute(LeptrisElement elem, const char* name, const char* value) {
+/* #2535: the set-attribute fast lane — the programmatic-builder
+ * shape (a short colon-free name and short value, a fresh attribute
+ * on an indexed element with the tail cache warm, all mutation-block
+ * cursors in range). The general path below is compiler-visible as a
+ * callee, so every value live across its call was spilled and every
+ * resolver probe, index probe and table put paid its own frame.
+ * This lane reaches the same decisions with plain loads and stores
+ * and no call at all:
+ *   - doc by the call-free mutation resolver (the parse root carries
+ *     its namebp backpointer, the #2535 stamp);
+ *   - one word scan each for name and value (the colon probe rides
+ *     the name word's zero-byte mask: the word is NUL-padded, and a
+ *     padded byte is never ':');
+ *   - the element's memoized attr table probed in place (a hit —
+ *     the overwrite path — takes the general lane);
+ *   - the attribute and name carved by cursor with both bound checks
+ *     made before either cursor moves, the value stored inline, the
+ *     list tail linked, the table slot written.
+ * ANY precondition that does not hold before the first store hands
+ * the whole call to set_attribute_general, which is the
+ * authoritative implementation — the fast lane never leaves partial
+ * state behind. */
+static LEPTRIS_NOINLINE LeptrisStatus set_attribute_general(
+    LeptrisElement elem, const char* name, const char* value);
+
+/* #2535: the fast lane's document resolve — the mutation tier-1
+ * namebp answer (the stateless doc backpointer stamped by the
+ * mutation create path and by the parse-root stamp), folded with the
+ * INDEXED-flag requirement into one base-header read: on
+ * little-endian the header is [type][frozen:1|raw:1|eflags:6], so
+ * type == ELEMENT (0) with NAME_BP (0x40) and ATTR_INDEXED (0x20)
+ * set is (hdr & 0x60FF) == 0x6000. Big-endian builds keep the
+ * fieldwise tests (bitfield order is implementation-defined).
+ * elem is non-NULL by the caller's check. memo_tbl non-NULL implies
+ * the document had a pool (the index directory is pool-carved and
+ * refuses without one), so no separate pool test is needed. */
+static inline struct leptris_document*
+set_attr_fast_doc(LeptrisElement elem) {
+#if LEPTRIS_HOST_BIG_ENDIAN == 0
+    uint16_t hdr;
+    memcpy(&hdr, elem, sizeof hdr);
+    if ((hdr & 0x60FFu) != 0x6000u) return NULL;
+#else
+    if (((LeptrisNodeRef)elem)->type != LEPTRIS_NODE_TYPE_ELEMENT ||
+        !leptris_elem_has_namebp(elem) ||
+        !(elem->base.eflags & LEPTRIS_ATTR_INDEXED_FLAG))
+        return NULL;
+#endif
+    if (elem->parent_off != 0) return NULL;
+    int32_t off = elem->name_off;
+    if (off == 0 || off == LEPTRIS_INT32_OVERFLOW_SENTINEL_H) return NULL;
+    return ((struct leptris_document* const*)((char*)elem + off))[-1];
+}
+
+LeptrisStatus leptris_element_set_attribute(LeptrisElement elem,
+                                            const char* name,
+                                            const char* value) {
+    if (!elem || !name) return LEPTRIS_ERROR_NULL_ARG;
+
+    uint64_t nw;
+    uint64_t vw;
+    if (LEPTRIS_ATTR_VALUE_CAN_INLINE && value &&
+        leptris_cstr_word8(name, &nw) &&
+        !leptris_word8_zero_mask(nw ^ 0x3a3a3a3a3a3a3a3aULL) &&
+        leptris_cstr_word8(value, &vw)) {
+        size_t nlen = leptris_word8_len(nw);
+        size_t vlen = leptris_word8_len(vw);
+        struct leptris_document* doc = set_attr_fast_doc(elem);
+        if (doc) {
+            struct leptris_attr_index* ix = doc->attr_index;
+            struct leptris_attr_table* t =
+                (ix && ix->memo_elem == elem) ? ix->memo_tbl : NULL;
+            if (t) {
+                /* The raw word key; the 2-in-2^32 raw 0/1 keys are the
+                 * EMPTY/TOMBSTONE slot words — the general lane nudges
+                 * them. */
+                uint32_t key = attr_index_key_word_raw(nw);
+                if (key < 2) goto set_attr_slow;
+                /* The attr_tbl_probe walk in place: EMPTY is the new
+                 * name. A key match (duplicate, or a hash collision
+                 * the general lane confirms by string) or a full
+                 * table hands the whole call to the general lane. */
+                size_t cap = t->cap;
+                size_t mask = cap - 1;
+                size_t slot = (size_t)key & mask;
+                uint64_t w = t->slots[slot];
+                if (w != ATTR_TBL_SLOT_EMPTY) {
+                    size_t n;
+                    for (n = 1; n < cap; n++) {
+                        if (attr_slot_key(w) == key) break;
+                        slot = (slot + 1) & mask;
+                        w = t->slots[slot];
+                        if (w == ATTR_TBL_SLOT_EMPTY) break;
+                    }
+                    if (n == cap || attr_slot_key(w) == key)
+                        goto set_attr_slow;
+                }
+                /* The no-rehash half of attr_tbl_put's gate on the
+                 * post-insert count (used + 1), at the default 50%
+                 * load gate written without the multiply. It also
+                 * keeps nvals under cap/2 below: nvals <= used.
+                 * The cursor end tests are integer extents: the
+                 * cursor/end pairs start NULL and are set together,
+                 * so a NULL cursor yields 0 >= need (false). */
+#if ATTR_IDX_LOAD_PCT == 50u
+                if (t->used + 1 < t->cap / 2 &&
+#else
+                if (t->nvals < t->cap / 2 &&
+                    (t->used + 1) * 100u <
+                        t->cap * ATTR_IDX_LOAD_PCT &&
+#endif
+                    (uintptr_t)doc->mut_attr_cursor +
+                            sizeof(struct leptris_attribute) <=
+                        (uintptr_t)doc->mut_attr_end &&
+                    (uintptr_t)doc->mut_name_cursor + 16u <=
+                        (uintptr_t)doc->mut_name_end &&
+                    doc->mut_attr_elem == elem) {
+                    struct leptris_attribute* attr =
+                        doc->mut_attr_cursor;
+                    struct leptris_attribute* last =
+                        doc->mut_attr_tail;
+                    ptrdiff_t d = (char*)attr - (char*)last;
+                    ptrdiff_t scaled = d >> 3;
+                    if ((d & 7) == 0 && scaled > INT16_MIN &&
+                        scaled <= INT16_MAX) {
+                        /* Every precondition holds: no failing step
+                         * from here — only the stores. The word stores
+                         * are NUL-padded (the scan's word carries zero
+                         * bytes past the NUL), so no trailing NUL
+                         * store is needed. */
+                        char* p = doc->mut_name_cursor + 8;
+                        doc->mut_name_cursor += 16;
+                        leptris_word8_store(p, nw);
+                        doc->mut_attr_cursor = attr + 1;
+                        attr->name_view.data = p;
+                        attr->name_view.length = nlen;
+                        attr->name_hash = 0;
+                        attr->ns_cache_off = 0;
+                        attr->next_cp = 0;
+                        leptris_word8_store(attr->value.inline_value, vw);
+                        attr->value.heap.length =
+                            LEPTRIS_ATTR_VALUE_INLINE_BIT | vlen;
+                        last->next_cp = (int16_t)scaled;
+                        elem_attr_count_inc(elem);
+                        doc->mut_attr_tail = attr;
+                        t->vals[t->nvals] = attr;
+                        t->slots[slot] = attr_slot_word(key, t->nvals);
+                        t->nvals++;
+                        t->used++;
+                        return LEPTRIS_OK;
+                    }
+                }
+            }
+        }
+    }
+set_attr_slow:
+    return set_attribute_general(elem, name, value);
+}
+
+static LEPTRIS_NOINLINE LeptrisStatus set_attribute_general(
+        LeptrisElement elem, const char* name, const char* value) {
     if (!elem || !name) return LEPTRIS_ERROR_NULL_ARG;
 
     /* Mutation-path perf: skip the pool's string interning hash table

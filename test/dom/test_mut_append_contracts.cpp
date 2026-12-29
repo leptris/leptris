@@ -575,8 +575,9 @@ TEST(MutAppend, FastPathInvalidatesChildIterationCache) {
     leptris_document_free(d);
 }
 
-// The CI mutation row's shape: a PARSE-BUILT root (no namebp backpointer)
-// resolves through the packed memo tier. The fresh splice must answer
+// The CI mutation row's shape: a PARSE-BUILT root. Since #2535 the
+// root carries a namebp doc backpointer (root_stamp_namebp), so the
+// resolver's tier-1 answers statelessly; the fresh splice must answer
 // for it exactly as for a created root.
 TEST(MutAppend, ParseBuiltRootSplicesFreshChildren) {
     LeptrisStatus st = (LeptrisStatus)0;
@@ -958,6 +959,61 @@ TEST(MutCreateChild, InterningIdenticalToPairFace) {
     ASSERT_EQ(leptris_element_remove_child(root, last), LEPTRIS_OK);
     EXPECT_EQ(leptris_element_get_document(last), d);
     EXPECT_EQ(leptris_element_child_count(root), 50u);
+    leptris_document_free(d);
+}
+
+// #2535: a parse-built document root is stamped with the stateless
+// namebp doc backpointer (a pool copy of the name preceded by the doc
+// pointer — the mutation-name layout), so the mutation resolvers
+// answer tier-1 without the root-map TLS memo. The stamp must be
+// invisible: name readback, serialization, prefix/namespace state,
+// document resolution and the rename path all stay exact.
+TEST(MutationResolver, ParseBuiltRootCarriesDocBackpointer) {
+    LeptrisStatus st = LEPTRIS_OK;
+    const char xml[] = "<r/>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), &st);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_TRUE((root->base.eflags & LEPTRIS_NAMEBP_FLAG) != 0);
+    EXPECT_EQ(leptris_element_get_document(root), d);
+    EXPECT_STREQ(leptris_element_name(root), "r");
+    ASSERT_EQ(leptris_element_set_attribute(root, "k", "v"), LEPTRIS_OK);
+    EXPECT_STREQ(leptris_element_attribute(root, "k"), "v");
+    char* out = leptris_document_serialize(d, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<r k=\"v\"/>");
+    leptris_free_string(out);
+
+    // Rename: the set-name path re-stamps a fresh interned slot; the
+    // root still resolves its document and serializes under the new
+    // name.
+    ASSERT_EQ(leptris_element_set_name(root, "renamed"), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_get_document(root), d);
+    EXPECT_STREQ(leptris_element_name(root), "renamed");
+    out = leptris_document_serialize(d, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, "<renamed k=\"v\"/>");
+    leptris_free_string(out);
+    leptris_document_free(d);
+
+    // Prefixed root: the stamped local name must not disturb the
+    // parser's prefix/namespace cache or resolution.
+    const char pxml[] = "<p:r xmlns:p=\"urn:x\"><p:c/></p:r>";
+    d = leptris_parse_string(pxml, strlen(pxml), &st);
+    ASSERT_NE(d, nullptr);
+    root = leptris_document_root(d);
+    ASSERT_NE(root, nullptr);
+    EXPECT_TRUE((root->base.eflags & LEPTRIS_NAMEBP_FLAG) != 0);
+    EXPECT_EQ(leptris_element_get_document(root), d);
+    EXPECT_STREQ(leptris_element_name(root), "r");
+    EXPECT_STREQ(leptris_element_prefix(root), "p");
+    EXPECT_STREQ(leptris_element_namespace_for_prefix(root, "p"), "urn:x");
+    ASSERT_EQ(leptris_element_set_attribute(root, "k", "v"), LEPTRIS_OK);
+    LeptrisElement child = leptris_element_first_child_any(root);
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(leptris_element_get_document(child), d);
+    EXPECT_STREQ(leptris_element_attribute(root, "k"), "v");
     leptris_document_free(d);
 }
 

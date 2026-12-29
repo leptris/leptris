@@ -188,8 +188,45 @@ static uint64_t rootmap_generation_bump(void) {
 }
 #endif
 
+/* #2535 parse-root doc backpointer: a parse-built root's name lives
+ * in the document buffer and carries no doc pointer, so every
+ * mutation entry point on it (create_child / append_child /
+ * set_attribute) had to resolve its document through the root map's
+ * per-thread memo — a tlv_get_addr call on Darwin (9-17% of the
+ * mutation rows' engine time). Stamp the root's name into a
+ * pool-carved namebp slot (the mutation-name layout: an 8-byte doc
+ * pointer immediately before the name) and set the flag: the
+ * mutation resolvers' tier-1 then answers statelessly with plain
+ * loads. Only the document's own root is stamped — register also
+ * serves temporary copy roots, and those must stay map-resolved.
+ * The slot lives in the document pool and dies with it. */
+static void root_stamp_namebp(LeptrisElement root,
+                              struct leptris_document* doc) {
+    if (!doc || !doc->pool) return;
+    if (((LeptrisNodeRef)root)->type != LEPTRIS_NODE_TYPE_ELEMENT) return;
+    if (leptris_elem_has_namebp(root)) return;
+    if (root->parent_off != 0 || root->name_off == 0) return;
+    char* nm = elem_name(root);
+    if (!nm) return;
+    /* Always measure the bytes: a parse root's name_len is exact or
+     * the 0xFF sentinel, but the copy must never trust a stale field. */
+    size_t len = strlen(nm);
+    const size_t hdr = sizeof(struct leptris_document*);
+    char* slot = (char*)leptris_pool_alloc(doc->pool, hdr + len + 1);
+    if (!slot) return;
+    *(struct leptris_document**)slot = doc;
+    memcpy(slot + hdr, nm, len);
+    slot[hdr + len] = '\0';
+    elem_set_name_doc(root, slot + hdr, doc);
+    root->base.eflags |= LEPTRIS_NAMEBP_FLAG;
+}
+
 void leptris_root_doc_register(LeptrisElement root, struct leptris_document* doc) {
     if (!root || !doc) return;
+    /* The document's own root gets the stateless doc backpointer
+     * (see root_stamp_namebp); temporary copy roots do not. */
+    if (root == doc->root || root == (LeptrisElement)doc->new_dom_root)
+        root_stamp_namebp(root, doc);
     LEPTRIS_MUTEX_LOCK(&g_root_doc_lock);
     rootmap_generation_bump();
     size_t idx = bucket_index(root);
