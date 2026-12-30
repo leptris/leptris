@@ -112,7 +112,8 @@ struct LeptrisSAXHandler {
      *
      * With LEPTRIS_PARSE_DROP_WS_TEXT set (see
      * leptris_sax_parser_set_skip_flags), whitespace-only runs are
-     * omitted following the DOM parse's per-element classification;
+     * omitted following the DOM parse's per-element classification
+     * (including inherited xml:space="preserve"/"default" state);
      * a run containing a character or entity reference is character
      * data and is always delivered.
      *
@@ -341,12 +342,17 @@ LEPTRIS_API void leptris_sax_parser_set_one_shot(LeptrisSAXParser* parser,
  * LEPTRIS_PARSE_DROP_WS_TEXT omits it (per element: blank runs are
  * dropped in element-only content, kept once the element has carried
  * character data, kept in a whitespace-only element that closes
- * immediately). A run containing a character or entity reference
- * (`&#32;`, `&amp;`) is character data and is never classified as
- * blank. An empty CDATA section still emits a cdata("") event so
- * streaming consumers can see the empty CDATA child the DOM keeps.
- * Without this bit the event stream is unchanged (empty CDATA
- * sections produce no event).
+ * immediately, kept after a text child, and kept under
+ * xml:space="preserve"). The xml:space state mirrors the DOM (#2591):
+ * a child inherits its parent's state (a mixed-content parent restarts
+ * the child at unset), the child's own xml:space attribute overrides
+ * it with the exact decoded value "preserve" or "default", and any
+ * other value leaves the inherited state. A run containing a character
+ * or entity reference (`&#32;`, `&amp;`) is character data and is
+ * never classified as blank. An empty CDATA section still emits a
+ * cdata("") event so streaming consumers can see the empty CDATA
+ * child the DOM keeps. Without this bit the event stream is unchanged
+ * (empty CDATA sections produce no event).
  *
  * Thread safety: Not thread-safe. Set once before the first feed().
  */
