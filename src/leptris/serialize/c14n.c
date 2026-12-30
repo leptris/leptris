@@ -83,6 +83,80 @@ static int c14n_appendf(char** buffer, size_t* size, size_t* capacity,
     return 0;
 }
 
+/* Direct buffer appends for the serializer hot path — same contract as
+ * APPEND_STRING / c14n_appendf (on allocation failure *buffer is freed
+ * and NULLed, return -1). The inclusive serializer formats every tag,
+ * namespace declaration, attribute and text node through these instead
+ * of vsnprintf: the format parse cost dominated c14n (#2577). */
+static int c14n_append_n(char** buffer, size_t* size, size_t* capacity,
+                         const char* data, size_t len) {
+    if (!buffer || !*buffer || !size || !capacity) return -1;
+    while (*size + len + 1 > *capacity) {
+        size_t new_cap = *capacity ? *capacity * 2 : 64;
+        char* new_buf = (char*)realloc(*buffer, new_cap);
+        if (!new_buf) {
+            free(*buffer);
+            *buffer = NULL;
+            return -1;
+        }
+        *buffer = new_buf;
+        *capacity = new_cap;
+    }
+    if (len) memcpy(*buffer + *size, data, len);
+    *size += len;
+    (*buffer)[*size] = '\0';
+    return 0;
+}
+
+static int c14n_append_cstr(char** buffer, size_t* size, size_t* capacity,
+                            const char* s) {
+    return c14n_append_n(buffer, size, capacity, s,
+                         s ? strlen(s) : 0);
+}
+
+/* Append text with the C14N escaping rules directly into the output
+ * buffer — no intermediate escaped copy (c14n_escape_text's malloc /
+ * strdup / free per attribute value and text node). Rules match
+ * c14n_escape_text: text escapes < > & CR; attribute values escape
+ * < & " CR TAB LF. */
+static int c14n_append_escaped(char** buffer, size_t* size, size_t* capacity,
+                               const char* text, int is_attribute_value) {
+    if (!text) return 0;
+    if (!buffer || !*buffer || !size || !capacity) return -1;
+    const char* run = text;
+    const char* p = text;
+    for (; *p; p++) {
+        const char* rep = NULL;
+        size_t rep_len = 0;
+        if (*p == '<') {
+            rep = "&lt;"; rep_len = 4;
+        } else if (*p == '&') {
+            rep = "&amp;"; rep_len = 5;
+        } else if (*p == '\r') {
+            rep = "&#xD;"; rep_len = 5;
+        } else if (is_attribute_value) {
+            if (*p == '"') { rep = "&quot;"; rep_len = 6; }
+            else if (*p == '\t') { rep = "&#x9;"; rep_len = 5; }
+            else if (*p == '\n') { rep = "&#xA;"; rep_len = 5; }
+        } else if (*p == '>') {
+            rep = "&gt;"; rep_len = 4;
+        }
+        if (rep) {
+            if (p > run &&
+                c14n_append_n(buffer, size, capacity, run, (size_t)(p - run)) != 0)
+                return -1;
+            if (c14n_append_n(buffer, size, capacity, rep, rep_len) != 0)
+                return -1;
+            run = p + 1;
+        }
+    }
+    if (p > run) {
+        if (c14n_append_n(buffer, size, capacity, run, (size_t)(p - run)) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 /* ============================================================================
  * Canonical XML (C14N) Operations
  * ============================================================================ */
@@ -280,10 +354,18 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     /* Get attribute count using accessor */
     size_t attr_count = leptris_element_attribute_count(elem);
 
-    /* Allocate temporary array for sorting attributes */
+    /* Allocate temporary array for sorting attributes. Small counts
+     * (the common case: 1-3 attributes per element) live on the
+     * stack — no malloc/free per element (#2577); qsort only runs
+     * when there is more than one attribute. */
+    struct leptris_attribute* stack_attrs[8];
     struct leptris_attribute** sorted_attrs = NULL;
     if (attr_count > 0) {
-        sorted_attrs = (struct leptris_attribute**)malloc(attr_count * sizeof(struct leptris_attribute*));
+        if (attr_count <= 8) {
+            sorted_attrs = stack_attrs;
+        } else {
+            sorted_attrs = (struct leptris_attribute**)malloc(attr_count * sizeof(struct leptris_attribute*));
+        }
         if (sorted_attrs) {
             /* Copy attributes — direct walk (TODO 185: indexed access
              * re-walks the list per index, O(K²)). */
@@ -293,7 +375,8 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 sorted_attrs[si++] = a;
             }
             /* Sort attributes lexicographically */
-            qsort(sorted_attrs, si, sizeof(struct leptris_attribute*), compare_attributes);
+            if (si > 1)
+                qsort(sorted_attrs, si, sizeof(struct leptris_attribute*), compare_attributes);
         }
     }
 
@@ -319,12 +402,14 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
 
     /* Start opening tag */
     if (prefix) {
-        if (c14n_appendf(buffer, size, capacity, "<%s:%s", prefix,
-                         name ? name : "element") != 0)
+        if (c14n_append_n(buffer, size, capacity, "<", 1) != 0 ||
+            c14n_append_cstr(buffer, size, capacity, prefix) != 0 ||
+            c14n_append_n(buffer, size, capacity, ":", 1) != 0 ||
+            c14n_append_cstr(buffer, size, capacity, name ? name : "element") != 0)
             goto cleanup;
     } else {
-        if (c14n_appendf(buffer, size, capacity, "<%s",
-                         name ? name : "element") != 0)
+        if (c14n_append_n(buffer, size, capacity, "<", 1) != 0 ||
+            c14n_append_cstr(buffer, size, capacity, name ? name : "element") != 0)
             goto cleanup;
     }
 
@@ -381,14 +466,18 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                         continue;
                 }
                 /* Serialize namespace as xmlns:prefix="uri" or xmlns="uri" for default */
+                const char* ns_uri = ns->uri ? ns->uri : "(null)";
                 if (ns->prefix) {
-                    if (c14n_appendf(buffer, size, capacity,
-                                     " xmlns:%s=\"%s\"", ns->prefix,
-                                     ns->uri) != 0)
+                    if (c14n_append_n(buffer, size, capacity, " xmlns:", 7) != 0 ||
+                        c14n_append_cstr(buffer, size, capacity, ns->prefix) != 0 ||
+                        c14n_append_n(buffer, size, capacity, "=\"", 2) != 0 ||
+                        c14n_append_cstr(buffer, size, capacity, ns_uri) != 0 ||
+                        c14n_append_n(buffer, size, capacity, "\"", 1) != 0)
                         goto cleanup;
                 } else {
-                    if (c14n_appendf(buffer, size, capacity,
-                                     " xmlns=\"%s\"", ns->uri) != 0)
+                    if (c14n_append_n(buffer, size, capacity, " xmlns=\"", 8) != 0 ||
+                        c14n_append_cstr(buffer, size, capacity, ns_uri) != 0 ||
+                        c14n_append_n(buffer, size, capacity, "\"", 1) != 0)
                         goto cleanup;
                 }
             }
@@ -446,17 +535,13 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
 
             if (attr_name && attr_value) {
                 /* Escape attribute value for C14N (<, &, and " need escaping) */
-                char* escaped_value = c14n_escape_text(attr_value, 1);
-                if (escaped_value) {
-                    int rc = c14n_appendf(buffer, size, capacity,
-                                          " %.*s=\"%s\"",
-                                          (int)attr_name_len, attr_name,
-                                          escaped_value);
-                    free(escaped_value);
-                    if (rc != 0) {
-                        if (attr_value_owned) free((void*)attr_value);
-                        goto cleanup;
-                    }
+                if (c14n_append_n(buffer, size, capacity, " ", 1) != 0 ||
+                    c14n_append_n(buffer, size, capacity, attr_name, attr_name_len) != 0 ||
+                    c14n_append_n(buffer, size, capacity, "=\"", 2) != 0 ||
+                    c14n_append_escaped(buffer, size, capacity, attr_value, 1) != 0 ||
+                    c14n_append_n(buffer, size, capacity, "\"", 1) != 0) {
+                    if (attr_value_owned) free((void*)attr_value);
+                    goto cleanup;
                 }
 
                 /* Free temporary value only if we allocated it */
@@ -471,12 +556,16 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     if (!has_children && !has_content) {
         /* Empty element: <tag></tag> (NOT <tag/>) */
         if (prefix) {
-            if (c14n_appendf(buffer, size, capacity, "></%s:%s>", prefix,
-                             name ? name : "element") != 0)
+            if (c14n_append_n(buffer, size, capacity, "></", 3) != 0 ||
+                c14n_append_cstr(buffer, size, capacity, prefix) != 0 ||
+                c14n_append_n(buffer, size, capacity, ":", 1) != 0 ||
+                c14n_append_cstr(buffer, size, capacity, name ? name : "element") != 0 ||
+                c14n_append_n(buffer, size, capacity, ">", 1) != 0)
                 goto cleanup;
         } else {
-            if (c14n_appendf(buffer, size, capacity, "></%s>",
-                             name ? name : "element") != 0)
+            if (c14n_append_n(buffer, size, capacity, "></", 3) != 0 ||
+                c14n_append_cstr(buffer, size, capacity, name ? name : "element") != 0 ||
+                c14n_append_n(buffer, size, capacity, ">", 1) != 0)
                 goto cleanup;
         }
     } else {
@@ -493,11 +582,8 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 const char* text = leptris_text_get_content((LeptrisTextNode*)sub_child);
                 if (text) {
                     /* Escape text content for C14N (only < and & need escaping) */
-                    char* escaped_text = c14n_escape_text(text, 0);
-                    if (escaped_text) {
-                        APPEND_STRING(escaped_text, (int)strlen(escaped_text));
-                        free(escaped_text);
-                    }
+                    if (c14n_append_escaped(buffer, size, capacity, text, 0) != 0)
+                        goto cleanup;
                 }
                 sub_child = leptris_node_get_next_sibling(sub_child);
             } else if (sub_child->type == LEPTRIS_NODE_TYPE_CDATA) {
@@ -505,11 +591,8 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 const char* text = leptris_cdata_get_content((LeptrisCDATANode*)sub_child);
                 if (text) {
                     /* Escape CDATA content for C14N (same rules as text content) */
-                    char* escaped_text = c14n_escape_text(text, 0);
-                    if (escaped_text) {
-                        APPEND_STRING(escaped_text, (int)strlen(escaped_text));
-                        free(escaped_text);
-                    }
+                    if (c14n_append_escaped(buffer, size, capacity, text, 0) != 0)
+                        goto cleanup;
                 }
                 sub_child = leptris_node_get_next_sibling(sub_child);
             } else if (sub_child->type == LEPTRIS_NODE_TYPE_PI) {
@@ -518,14 +601,16 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                 const char* target = leptris_pi_get_target(pi);
                 const char* data = leptris_pi_get_data(pi);
                 if (target) {
-                    if (c14n_appendf(buffer, size, capacity, "<?%s",
-                                     target) != 0)
+                    if (c14n_append_n(buffer, size, capacity, "<?", 2) != 0 ||
+                        c14n_append_cstr(buffer, size, capacity, target) != 0)
                         goto cleanup;
                     if (data && *data) {
-                        APPEND_STRING(" ", 1);
-                        APPEND_STRING(data, (int)strlen(data));
+                        if (c14n_append_n(buffer, size, capacity, " ", 1) != 0 ||
+                            c14n_append_cstr(buffer, size, capacity, data) != 0)
+                            goto cleanup;
                     }
-                    APPEND_STRING("?>", 2);
+                    if (c14n_append_n(buffer, size, capacity, "?>", 2) != 0)
+                        goto cleanup;
                 }
                 sub_child = leptris_node_get_next_sibling(sub_child);
             } else if (sub_child->type == LEPTRIS_NODE_TYPE_COMMENT) {
@@ -534,8 +619,9 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                     const char* text = leptris_comment_get_content(
                         (LeptrisCommentNode*)sub_child);
                     if (text) {
-                        if (c14n_appendf(buffer, size, capacity,
-                                         "<!--%s-->", text) != 0)
+                        if (c14n_append_n(buffer, size, capacity, "<!--", 4) != 0 ||
+                            c14n_append_cstr(buffer, size, capacity, text) != 0 ||
+                            c14n_append_n(buffer, size, capacity, "-->", 3) != 0)
                             goto cleanup;
                     }
                 }
@@ -548,12 +634,16 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
 
         /* Closing tag */
         if (prefix) {
-            if (c14n_appendf(buffer, size, capacity, "</%s:%s>", prefix,
-                             name ? name : "element") != 0)
+            if (c14n_append_n(buffer, size, capacity, "</", 2) != 0 ||
+                c14n_append_cstr(buffer, size, capacity, prefix) != 0 ||
+                c14n_append_n(buffer, size, capacity, ":", 1) != 0 ||
+                c14n_append_cstr(buffer, size, capacity, name ? name : "element") != 0 ||
+                c14n_append_n(buffer, size, capacity, ">", 1) != 0)
                 goto cleanup;
         } else {
-            if (c14n_appendf(buffer, size, capacity, "</%s>",
-                             name ? name : "element") != 0)
+            if (c14n_append_n(buffer, size, capacity, "</", 2) != 0 ||
+                c14n_append_cstr(buffer, size, capacity, name ? name : "element") != 0 ||
+                c14n_append_n(buffer, size, capacity, ">", 1) != 0)
                 goto cleanup;
         }
     }
@@ -567,7 +657,7 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
         pushed = nf;
     }
 
-    if (sorted_attrs) free(sorted_attrs);
+    if (sorted_attrs && sorted_attrs != stack_attrs) free(sorted_attrs);
 
 cleanup:
     return;
@@ -744,12 +834,24 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree(LeptrisElement elem,
  * ============================================================================ */
 
 /* Strip <!-- ... --> from buf in-place. Comments cannot be nested
- * in XML so a single-pass scan is safe. */
+ * in XML so a single-pass scan is safe. A fast memchr scan skips the
+ * whole pass when the output carries no comment node (the common case
+ * under with_comments=0) — the byte-at-a-time copy is only entered
+ * once a comment opener is actually found (#2577). */
 static void c14n_strip_comments(char* buf, size_t* size) {
     if (!buf || !size) return;
-    char* read = buf;
-    char* write = buf;
     const char* end = buf + *size;
+    char* hit = buf;
+    while (hit < end) {
+        hit = (char*)memchr(hit, '<', (size_t)(end - hit));
+        if (!hit) return;
+        if (hit + 3 < end && hit[1] == '!' && hit[2] == '-' && hit[3] == '-')
+            break;
+        hit++;
+    }
+    if (hit >= end) return;
+    char* read = hit;
+    char* write = hit;
     while (read < end) {
         if (read + 3 < end && read[0] == '<' && read[1] == '!' &&
             read[2] == '-' && read[3] == '-') {
@@ -1448,6 +1550,27 @@ LEPTRIS_API char* leptris_c14n_canonicalize_ex(
     if (!body) {
         c14n_include_comments = saved_wc;
         return NULL;
+    }
+
+    /* Fast path: a root-only document (no doc-level PI or included
+     * comment) needs no prolog/epilog splice — skip the two segment
+     * allocations and the walk entirely (#2577). */
+    {
+        int has_doc_level = 0;
+        for (LeptrisNode* c = (LeptrisNode*)doc->doc_children_head; c;
+             c = leptris_node_get_next_sibling(c)) {
+            if (c == (LeptrisNode*)root) continue;
+            if (c->type == LEPTRIS_NODE_TYPE_PI ||
+                (c->type == LEPTRIS_NODE_TYPE_COMMENT &&
+                 c14n_include_comments)) {
+                has_doc_level = 1;
+                break;
+            }
+        }
+        if (!has_doc_level) {
+            c14n_include_comments = saved_wc;
+            return body;
+        }
     }
 
     /* #1096: the WHOLE-document entry keeps document-level PIs in
