@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.31] - 2026-12-30
+
+### Fixed
+
+- honor LEPTRIS_PARSE_DROP_WS_TEXT in the SAX feed (#2593) (#2597) (sax)
+- honor xml:space preserve/default under DROP_WS_TEXT (#2591) (#2596) (parse)
+- no trailing LF after last epilog document-level node (#2592) (#2595) (c14n)
+
+
+
 ## [1.10.30] - 2026-12-30
 
 ### Fixed
