@@ -95,6 +95,9 @@ struct xpath_function_registry {
     XPathFunctionDef* functions;
     size_t count;
     size_t capacity;
+    /* #2572: lazily built open-addressed name index (owned; NULL
+     * until the first lookup, invalidated on register). */
+    void* name_index;
 };
 
 /* ============================================================================

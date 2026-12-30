@@ -17,6 +17,7 @@ extern "C" {
 
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -590,6 +591,117 @@ TEST(SimdText, ScanRunPristineReportsBracket) {
                                                  &a, &b, &rb),
                   -1);
         EXPECT_EQ(rb, 1);
+    }
+}
+
+/* #2569: fused clean-text copy kernel (serializer long-text path). The
+ * scalar oracle and the dispatched ISA kernel must agree on the clean
+ * verdict (no '&' '<' '>' '\r') and produce the exact copy on every
+ * clean input; every special at every chunk position must return 0. */
+static int text_clean_oracle(const char* s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '&' || c == '<' || c == '>' || c == '\r') return 0;
+    }
+    return 1;
+}
+
+TEST(SimdText, CopyTextCleanCleanSpansExact) {
+    for (size_t len = 0; len <= 600; len++) {
+        std::string src(len, 'x');
+        if (len > 200)
+            for (size_t i = 0; i < len; i++)
+                src[i] = (char)('a' + (int)(i % 26));
+        if (len > 61) {
+            src[10] = '\n';
+            src[40] = '\t';
+            src[60] = (char)0xC3;
+            src[61] = (char)0xA9;
+        }
+        std::vector<char> dst(len + 32, (char)0x7F);
+        int clean = leptris_copy_text_clean(dst.data(), src.data(), len);
+        ASSERT_EQ(clean, 1) << "len=" << len;
+        if (len >= 1)
+            EXPECT_EQ(memcmp(dst.data(), src.data(), len), 0) << "len=" << len;
+        std::vector<char> d1(len + 32, (char)0x7F);
+        EXPECT_EQ(leptris_copy_text_clean_scalar(d1.data(), src.data(), len),
+                  1) << "len=" << len;
+        if (len >= 1)
+            EXPECT_EQ(memcmp(d1.data(), src.data(), len), 0) << "len=" << len;
+#if defined(__aarch64__)
+        {
+            std::vector<char> d2(len + 32, (char)0x7F);
+            EXPECT_EQ(leptris_copy_text_clean_neon(d2.data(), src.data(),
+                                                   len), 1) << "len=" << len;
+            if (len >= 1)
+                EXPECT_EQ(memcmp(d2.data(), src.data(), len), 0)
+                    << "len=" << len;
+        }
+#endif
+#if defined(__AVX2__)
+        {
+            std::vector<char> d2(len + 32, (char)0x7F);
+            EXPECT_EQ(leptris_copy_text_clean_avx2(d2.data(), src.data(),
+                                                   len), 1) << "len=" << len;
+            if (len >= 1)
+                EXPECT_EQ(memcmp(d2.data(), src.data(), len), 0)
+                    << "len=" << len;
+        }
+#endif
+    }
+}
+
+TEST(SimdText, CopyTextCleanDetectsEverySpecialAtEveryPosition) {
+    const char specials[] = {'&', '<', '>', '\r'};
+    const size_t lens[] = {1, 15, 16, 17, 31, 32, 33, 47, 64, 257, 259};
+    for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+        size_t len = lens[li];
+        for (size_t si = 0; si < sizeof(specials); si++) {
+            char sp = specials[si];
+            for (size_t pos = 0; pos < len; pos++) {
+                std::string src(len, 'y');
+                src[pos] = sp;
+                std::vector<char> dst(len + 32, 0);
+                EXPECT_EQ(leptris_copy_text_clean(dst.data(), src.data(), len),
+                          0)
+                    << "len=" << len << " pos=" << pos
+                    << " sp=" << (int)sp;
+                std::vector<char> d2(len + 32, 0);
+                EXPECT_EQ(leptris_copy_text_clean_scalar(d2.data(),
+                                                         src.data(), len),
+                          0)
+                    << "len=" << len << " pos=" << pos
+                    << " sp=" << (int)sp;
+            }
+        }
+    }
+}
+
+TEST(SimdText, CopyTextCleanRandomCrossCheck) {
+    uint32_t seed = 0x2569u;
+    const char alphabet[] = "ab&\r<>xy \t\n\xC3\xA9[";
+    const size_t alpha_n = sizeof(alphabet) - 1;
+    for (int iter = 0; iter < 300; iter++) {
+        seed = seed * 1664525u + 1013904223u;
+        size_t len = (size_t)((seed >> 16) % 700u);
+        std::string src(len, 'a');
+        for (size_t i = 0; i < len; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            src[i] = alphabet[(seed >> 16) % alpha_n];
+        }
+        int want = text_clean_oracle(src.data(), len);
+        std::vector<char> d1(len + 32, 0x5A);
+        int got = leptris_copy_text_clean(d1.data(), src.data(), len);
+        ASSERT_EQ(got, want) << "iter=" << iter << " len=" << len;
+        if (got && len)
+            ASSERT_EQ(memcmp(d1.data(), src.data(), len), 0)
+                << "iter=" << iter;
+        std::vector<char> d2(len + 32, 0x5A);
+        int got_s = leptris_copy_text_clean_scalar(d2.data(), src.data(), len);
+        ASSERT_EQ(got_s, want) << "iter=" << iter << " len=" << len;
+        if (got_s && len)
+            ASSERT_EQ(memcmp(d2.data(), src.data(), len), 0)
+                << "iter=" << iter;
     }
 }
 

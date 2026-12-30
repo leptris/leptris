@@ -111,6 +111,16 @@ void leptris_copy_census_cr_scalar(char* dst, const char* src, size_t len,
                                    int* saw_high, int* amp_any, int* ctlws_any,
                                    int* cr_any);
 
+/* #2569: fused clean-text copy for the serializer: copies
+ * [src, src+len) to dst and returns 1 when the span contains none of
+ * the text-mode escape bytes '&' '<' '>' '\r'. Returns 0 when any is
+ * present — dst contents are then unspecified (the scan may stop at
+ * the first special) and the caller re-emits the span with escapes.
+ * One memory pass: the serializer's clean long-text path previously
+ * ran scan_run + memchr('\r') + memcpy — three passes over the span. */
+int leptris_copy_text_clean(char* dst, const char* src, size_t len);
+int leptris_copy_text_clean_scalar(char* dst, const char* src, size_t len);
+
 /* Copy [src, src+len) to dst while counting c0/c1/c2 occurrences —
  * one fused memory pass (falls back to memcpy + count3 where no
  * SIMD path is compiled). The parser's owns-copy path gets its
@@ -224,6 +234,8 @@ void leptris_copy_census_cr_neon(char* dst, const char* src, size_t len,
 void leptris_copy_census_cr_avx2(char* dst, const char* src, size_t len,
                                  int* saw_high, int* amp_any, int* ctlws_any,
                                  int* cr_any);
+int leptris_copy_text_clean_neon(char* dst, const char* src, size_t len);
+int leptris_copy_text_clean_avx2(char* dst, const char* src, size_t len);
 size_t leptris_text_scan_events_neon(const char* buf, size_t len,
                                      LeptrisScanEvent* events, size_t max);
 ptrdiff_t leptris_text_scan_run_avx2(const char* s, size_t len, char term,

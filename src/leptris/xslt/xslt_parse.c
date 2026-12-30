@@ -39,6 +39,40 @@ static const char* leptris_node_text(LeptrisNodeRef n) {
     return NULL;
 }
 
+/* Fast attribute-name gate: true when the element carries an
+ * attribute whose local name equals `local` (bare match or a
+ * prefixed "p:local" spelling). Lets callers skip the ns-resolving
+ * leptris_element_attribute lookup — and its namespace walk — when
+ * no candidate attribute exists, the overwhelmingly common case on
+ * literal result elements and template content. Expanded-name
+ * matching is still done by the real lookup whenever a candidate is
+ * present, so non-xsl prefixes bound to the same URI keep matching. */
+static int elem_has_attr_local(LeptrisElement e, const char* local) {
+    size_t n = leptris_element_attribute_count(e);
+    for (size_t i = 0; i < n; i++) {
+        const char* an = leptris_element_attribute_name_at(e, i);
+        if (!an) continue;
+        if (strcmp(an, local) == 0) return 1;
+        const char* c = strrchr(an, ':');
+        if (c && strcmp(c + 1, local) == 0) return 1;
+    }
+    return 0;
+}
+
+/* True when the element has namespace declarations to walk. The
+ * parser stores declarations on the ns cache; the attribute-list
+ * fallback covers legacy callers that spelled xmlns:* as attributes. */
+static int elem_has_ns_decls(LeptrisElement e) {
+    if (leptris_elem_namespaces(e)) return 1;
+    size_t n = leptris_element_attribute_count(e);
+    for (size_t i = 0; i < n; i++) {
+        const char* an = leptris_element_attribute_name_at(e, i);
+        if (an && strncmp(an, "xmlns", 5) == 0 &&
+            (an[5] == 0 || an[5] == ':')) return 1;
+    }
+    return 0;
+}
+
 #define XSLT_NS "http://www.w3.org/1999/XSL/Transform"
 
 typedef struct {
@@ -170,6 +204,7 @@ static char* resolve_set_uri(LeptrisElement e, const char* qname);
  * whitespace ignored). Stores copy of each name on the
  * instruction. Returns count. */
 static size_t collect_attr_sets(XsltInstr* in, LeptrisElement e) {
+    if (!elem_has_attr_local(e, "use-attribute-sets")) return 0;
     const char* v = leptris_element_attribute(e, "use-attribute-sets");
     if (!v || !*v)
         v = leptris_element_attribute(e, "xsl:use-attribute-sets");
@@ -236,9 +271,13 @@ static LeptrisXPathNsSet build_ns_context(LeptrisElement e) {
     LeptrisXPathNsSet set = NULL;
     for (LeptrisElement a = e; a;
          a = leptris_node_parent((LeptrisNodeRef)a)) {
+        if (!elem_has_ns_decls(a)) continue;
         for (int i = 0;; i++) {
-            const char* pfx = leptris_element_namespace_decl_prefix(a, i);
-            const char* uri = leptris_element_namespace_decl_uri(a, i);
+            const char* pfx = NULL;
+            const char* uri = NULL;
+            if (!leptris_element_ns_decl_at_internal(a, (size_t)i, &pfx,
+                                                     &uri))
+                break;
             /* A NULL PREFIX is the default namespace declaration —
              * it does NOT end the list (only a missing URI does);
              * bug-50-: the default on the stylesheet root stopped
@@ -285,6 +324,7 @@ static int prefix_excluded(SheetParser* sp, LeptrisElement e,
     for (size_t i = 0; i < sp->sheet->exclude_count; i++)
 
 if (xs_ns_strcmp(sp->sheet->exclude_pfx[i], pfx) == 0) return 1;
+    if (!elem_has_attr_local(e, "exclude-result-prefixes")) return 0;
     const char* loc = leptris_element_attribute(e,
                                                 "xsl:exclude-result-"
                                                 "prefixes");
@@ -317,9 +357,12 @@ static void build_ns_copy(SheetParser* sp, LeptrisElement e,
     size_t dpos = (size_t)-1;
         for (LeptrisElement a = e; a;
          a = leptris_node_parent((LeptrisNodeRef)a)) {
+        if (!elem_has_ns_decls(a)) continue;
         for (int i = 0;; i++) {
-            const char* p = leptris_element_namespace_decl_prefix(a, i);
-            const char* u = leptris_element_namespace_decl_uri(a, i);
+            const char* p = NULL;
+            const char* u = NULL;
+            if (!leptris_element_ns_decl_at_internal(a, (size_t)i, &p, &u))
+                break;
             /* End of declarations: accessor returns no URI. A NULL
              * PREFIX is the default namespace. */
             if (!u) break;
@@ -428,15 +471,25 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         XsltInstr* in = instr_new(XSLT_INSTR_RESULT_ELEM);
         if (!in) return NULL;
         const char* pfx = leptris_element_prefix(e);
+        const char* nm = name ? name : "";
         char qname[256];
-        if (pfx && pfx[0])
-            snprintf(qname, sizeof(qname), "%s:%s", pfx,
-                     name ? name : "");
-        else
-            snprintf(qname, sizeof(qname), "%s", name ? name : "");
-        in->name = leptris_strdup(qname);
-        in->ns_uri = leptris_strdup(
-            leptris_element_get_namespace_uri(e) ? leptris_element_get_namespace_uri(e) : "");
+        const char* full;
+        if (pfx && pfx[0]) {
+            size_t pl = strlen(pfx), nl = strlen(nm);
+            if (pl + 1 + nl < sizeof(qname)) {
+                memcpy(qname, pfx, pl);
+                qname[pl] = ':';
+                memcpy(qname + pl + 1, nm, nl + 1);
+            } else {
+                snprintf(qname, sizeof(qname), "%s:%s", pfx, nm);
+            }
+            full = qname;
+        } else {
+            full = nm;
+        }
+        in->name = leptris_strdup(full);
+        const char* ns_uri = leptris_element_get_namespace_uri(e);
+        in->ns_uri = leptris_strdup(ns_uri ? ns_uri : "");
         XsltLAttr** atail = &in->attrs;
         size_t na = leptris_element_attribute_count(e);
         for (size_t i = 0; i < na; i++) {
@@ -825,6 +878,25 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         XsltInstr* in = instr_new(XSLT_INSTR_APPLY_TEMPLATES);
         if (!in) return NULL;
         in->select = compile_attr_sp(sp, e, "select");
+        /* select="*" fast path (#2572): xsl:apply-templates select='*'
+         * over an element is child::* — the exec enumerates child
+         * elements directly (the generic path pays an XPath eval and
+         * a nodeset per call on every element of a large tree). */
+        {
+            const char* sel = leptris_element_attribute(e, "select");
+            if (sel) {
+                const char* q = sel;
+                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')
+                    q++;
+                if (*q == '*') {
+                    const char* end = q + 1;
+                    while (*end == ' ' || *end == '\t' || *end == '\r' ||
+                           *end == '\n')
+                        end++;
+                    if (!*end) in->select_is_star = 1;
+                }
+            }
+        }
         in->name = leptris_strdup(leptris_element_attribute(e, "mode"));
         in->sorts = parse_sorts(sp, e);
         in->child = parse_content(sp, e);   /* with-params */
@@ -962,6 +1034,7 @@ static XsltInstr* parse_content_ws(SheetParser* sp, LeptrisElement list,
     if (!preserve_ws)
         for (LeptrisElement a = list; a;
              a = leptris_node_parent((LeptrisNodeRef)a)) {
+            if (!elem_has_attr_local(a, "space")) continue;
             const char* xs = leptris_element_attribute(a, "xml:space");
             if (xs && strcmp(xs, "preserve") == 0) { preserve_ws = 1; break; }
             if (xs && strcmp(xs, "default") == 0) break;

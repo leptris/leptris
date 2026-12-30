@@ -208,6 +208,10 @@ typedef struct xslt_instr {
     int select_is_dot;              /* VALUE_OF @select is exactly "."
                                        — the string-value fast path
                                        skips the eval machinery (#682). */
+    int select_is_star;             /* APPLY_TEMPLATES @select is exactly
+                                       "*" — child::* enumerates the
+                                       child elements directly without
+                                       an XPath evaluation (#2572). */
     const char* select_attr_name;  /* VALUE_OF @select is exactly
                                       "@name" (unprefixed) — direct
                                       lookup, no eval machinery (#682);

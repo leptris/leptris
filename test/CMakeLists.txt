@@ -94,7 +94,10 @@ function(leptris_add_cli_test name)
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         PROPERTIES RUN_SERIAL TRUE
     )
-    add_dependencies(check_all ${name} leptris-cli)
+    add_dependencies(check_all ${name})
+    if(TARGET leptris-cli)
+        add_dependencies(check_all leptris-cli)
+    endif()
 endfunction()
 
 leptris_add_test(test_smoke      smoke/test_smoke.cpp)
@@ -417,6 +420,9 @@ leptris_add_test(test_xpath      xpath/test_xpath.cpp)
 leptris_add_test(test_exslt       xpath/test_exslt.cpp)
 leptris_add_test(test_compiled   xpath/test_compiled.cpp)
 leptris_add_test(test_xpath_conf xpath/test_xpath_conformance.cpp)
+# #2572: XSLT/XPath fast paths — apply-templates select='*', AVT
+# {@attr}, scalar-function comparison lowering, registry index.
+leptris_add_test(test_xslt_2572 xpath/test_xslt_2572.cpp)
 # #2278: documents carry a base/document URI — leptris_parse_file
 # stamps it, leptris_document_set_uri supplies it, and fn:base-uri()/
 # fn:document-uri()/fn:static-base-uri() answer from it (the xml:base

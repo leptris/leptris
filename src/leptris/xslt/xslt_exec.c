@@ -413,34 +413,50 @@ static void xslt_append_fragment_node(XsltExec* ex, LeptrisNodeRef n);
  * the streaming win on first measurement. */
 static void stream_emit_text(struct SerializeBuffer* b, const char* t) {
     if (!t) return;
-    for (const char* p = t; *p; ) {
-        size_t run = strcspn(p, "&<>\r");
-        if (run) buffer_append_len(b, p, run);
-        if (!p[run]) break;
-        buffer_append(b, p[run] == '&' ? "&amp;"
-                        : p[run] == '<' ? "&lt;"
-                        : p[run] == '>' ? "&gt;" : "&#13;");
-        p += run + 1;
+    /* #2572: inline byte scan — most emitted strings are tiny (values
+     * of short text nodes); a strcspn call's SIMD setup per string
+     * dwarfed the scan. Spans still bulk-append through
+     * buffer_append_len. */
+    const char* run = t;
+    const char* p = t;
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '&' || c == '<' || c == '>' || c == '\r') {
+            if (p > run) buffer_append_len(b, run, (size_t)(p - run));
+            buffer_append(b, c == '&' ? "&amp;"
+                            : c == '<' ? "&lt;"
+                            : c == '>' ? "&gt;" : "&#13;");
+            run = p + 1;
+        }
+        p++;
     }
+    if (p > run) buffer_append_len(b, run, (size_t)(p - run));
 }
 
 static void stream_emit_attr_value(struct SerializeBuffer* b, const char* t) {
     if (!t) return;
-    for (const char* p = t; *p; ) {
-        size_t run = strcspn(p, "&<>\"\t\n\r");
-        if (run) buffer_append_len(b, p, run);
-        if (!p[run]) break;
-        switch (p[run]) {
-            case '&': buffer_append(b, "&amp;"); break;
-            case '<': buffer_append(b, "&lt;"); break;
-            case '>': buffer_append(b, "&gt;"); break;
-            case '"': buffer_append(b, "&quot;"); break;
-            case '\t': buffer_append(b, "&#9;"); break;
-            case '\n': buffer_append(b, "&#10;"); break;
-            default: buffer_append(b, "&#13;"); break;
+    /* #2572: inline byte scan (see stream_emit_text). */
+    const char* run = t;
+    const char* p = t;
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '&' || c == '<' || c == '>' || c == '"' || c == '\t' ||
+            c == '\n' || c == '\r') {
+            if (p > run) buffer_append_len(b, run, (size_t)(p - run));
+            switch (c) {
+                case '&': buffer_append(b, "&amp;"); break;
+                case '<': buffer_append(b, "&lt;"); break;
+                case '>': buffer_append(b, "&gt;"); break;
+                case '"': buffer_append(b, "&quot;"); break;
+                case '\t': buffer_append(b, "&#9;"); break;
+                case '\n': buffer_append(b, "&#10;"); break;
+                default: buffer_append(b, "&#13;"); break;
+            }
+            run = p + 1;
         }
-        p += run + 1;
+        p++;
     }
+    if (p > run) buffer_append_len(b, run, (size_t)(p - run));
 }
 
 static void out_append_text(XsltExec* ex, LeptrisElement parent,
@@ -619,6 +635,48 @@ static void xslt_compiled_cache_free(XsltExec* ex) {
  * concatenated; {{ and }} are literal braces (§7.1.1). */
 static char* eval_avt(XsltExec* ex, const char* tmpl, LeptrisElement node) {
     if (!tmpl) return leptris_strdup("");
+    /* #2572: "{@name}" — a whole-body unprefixed attribute reference
+     * gets the attribute value directly (the bare-name rule is the
+     * XPath unprefixed attribute name test, #542). The generic path
+     * compiles/evaluates an expression per attribute (AVTs like
+     * id="{@id}" are the common case on every result element). */
+    if (tmpl[0] == '{' && tmpl[1] == '@') {
+        const char* nm = tmpl + 2;
+        const char* q = nm;
+        int ok = (*q == '_' || (*q >= 'a' && *q <= 'z') ||
+                  (*q >= 'A' && *q <= 'Z'));
+        for (const char* c = q + ok; ok && *c && *c != '}'; c++) {
+            if (!(*c == '_' || *c == '-' || *c == '.' ||
+                  (*c >= 'a' && *c <= 'z') ||
+                  (*c >= 'A' && *c <= 'Z') ||
+                  (*c >= '0' && *c <= '9')))
+                { ok = 0; break; }
+        }
+        if (ok) {
+            while (*q && *q != '}') q++;
+            size_t nl = (size_t)(q - nm);
+            if (*q == '}' && !q[1] && nl > 0 && nl < 96) {
+                char nb[96];
+                memcpy(nb, nm, nl);
+                nb[nl] = 0;
+                const char* v = NULL;
+                if (((LeptrisNode*)node)->type ==
+                    LEPTRIS_NODE_TYPE_ELEMENT) {
+                    struct leptris_attribute* a =
+                        leptris_dom_attr_find(node, nb, nl);
+                    if (a) {
+                        if (attr_has_entities(a)) {
+                            v = leptris_element_attribute(node, nb);
+                        } else {
+                            LeptrisStringView vs = leptris_attr_value_sv(a);
+                            v = vs.length ? vs.data : "";
+                        }
+                    }
+                }
+                return leptris_strdup(v ? v : "");
+            }
+        }
+    }
     /* #682 Phase 2: brace-free templates are the common literal
      * case (every literal attribute on every result element) — one
      * strpbrk replaces the per-char grow loop + malloc churn. */
@@ -3757,12 +3815,33 @@ static int op_unknown_xsl(XsltExec* ex, const XsltInstr* in,
 static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
                               LeptrisElement node) {
     int rc = 0;
-    struct leptris_xpath_result* r = in->select
-        ? xslt_eval(ex, in->select, node)
-        : NULL;
+    struct leptris_xpath_result* r = NULL;
     size_t n = 0;
     LeptrisElement* items = NULL;
-    if (r) {
+    const int star_fast = in->select_is_star && !in->sorts && node &&
+        ((LeptrisNode*)node)->type == LEPTRIS_NODE_TYPE_ELEMENT;
+    if (star_fast) {
+        /* #2572: select='*' is child::* on an element — enumerate the
+         * child elements directly; the generic path evaluates XPath
+         * and allocates a nodeset per call. */
+        size_t cnt = 0;
+        for (LeptrisNodeRef c =
+                 leptris_node_first_child(leptris_element_as_node(node));
+             c; c = leptris_node_next_sibling(c))
+            if (c->type == LEPTRIS_NODE_TYPE_ELEMENT) cnt++;
+        n = cnt;
+        if (cnt) {
+            items = (LeptrisElement*)calloc(cnt, sizeof(LeptrisElement));
+            if (items) {
+                size_t k = 0;
+                for (LeptrisNodeRef c = leptris_node_first_child(
+                         leptris_element_as_node(node));
+                     c; c = leptris_node_next_sibling(c))
+                    if (c->type == LEPTRIS_NODE_TYPE_ELEMENT)
+                        items[k++] = (LeptrisElement)c;
+            }
+        }
+    } else if ((r = in->select ? xslt_eval(ex, in->select, node) : NULL)) {
         n = leptris_xpath_result_count(r);
         if (n) {
             items = (LeptrisElement*)calloc(n, sizeof(LeptrisElement));

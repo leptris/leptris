@@ -142,11 +142,11 @@ counts past the 256K element cap). Other rows unchanged.
 | sax_parse_attr-heavy-5k | 820.0 | — | — | 2334.0 | 2.85x |
 | sax_parse_pretty-ws-1MB | 2076.0 | — | — | 5986.0 | 2.88x |
 | sax_parse_catalog-5000 | 471.0 | — | — | 1160.0 | 2.46x |
-| serialize_attr | 352.4 | 624.7 | 1.77x | 2458.1 | 6.98x |
-| serialize_text | 295.1 | 513.8 | 1.74x | 2618.8 | 8.87x |
-| serialize_escape | 132.3 | 329.3 | 2.49x | 771.9 | 5.83x |
-| serialize_ns | 282.3 | 490.2 | 1.74x | 2567.0 | 9.09x |
-| serialize_pretty | 170.4 | 303.0 | 1.78x | 1298.1 | 7.62x |
+| serialize_attr | 336.2 | 646.9 | 1.92x | 2541.4 | 7.56x |
+| serialize_text | 197.2 | 540.5 | 2.74x | 2663.1 | 13.50x |
+| serialize_escape | 131.4 | 330.7 | 2.52x | 802.1 | 6.10x |
+| serialize_ns | 263.4 | 514.2 | 1.95x | 2618.4 | 9.94x |
+| serialize_pretty | 177.0 | 316.1 | 1.79x | 1362.4 | 7.70x |
 | mutation_append_10k | 99.1 | 117.4 | 1.18x | 536.6 | 5.41x |
 | mutation_append_10k_twocall | 86.0 | — | — | — | — |
 | mutation_set_attr_2k | 17.0 | 36.5 | 2.15x | 8839.7 | 519.98x |
@@ -159,6 +159,16 @@ generator emits `cat='c0'..'c9'`; before #2574 the query asked for a
 bare `@cat='3'` and matched nothing). Re-measured 2026-12-30 on main
 984ec986 + #2574: leptris 5.0 µs vs pugixml 189.0 and libxml2 1685.0 µs
 (min of 3 runs x 120 iterations; result 500 nodes verified).
+
+`serialize` rows re-measured 2026-12-30 on main + #2569 (fused
+clean-text copy kernel with NEON/AVX2/scalar dispatch, fused
+short-attribute emitter, close-tag qualified-name reuse, ns-cache and
+whitespace-table fast paths). Paired interleaved CPU-time A/B
+(mod/base, 12 reps x 250 iterations, median pair ratio): attr **0.942**,
+text **0.675**, escape **0.994** (neutral — already 2.49x), ns
+**0.920**, pretty **1.006** (the pretty-tree row is unchanged; the
+indent=2 fixed-overhead penalty on small documents fell from the 1.95x
+baseline to **1.33x** on `small.xml` and **1.48x** on a 12-element doc).
 
 ### Lane benches (CPU time, min of 5 interleaved reps)
 
@@ -187,12 +197,12 @@ parse+read every attribute **1226.3 vs 1230.7 ns/doc (1.00x parity)**
 
 | row | leptris | libxslt | ratio |
 |---|---:|---:|---:|
-| dispatch 2000 books | 1.36 ms | 2.77 ms | 2.04x |
-| dispatch-heavy 120 templates / 2400 elements | 1.57 ms | 3.28 ms | 2.09x |
-| pred-pattern dispatch 120 templates / 2400 items | 1.37 ms | 35.22 ms | 25.8x |
-| value-of x50000 | 1.20 ms | 8.91 ms | 7.45x |
-| transform `//book[@price>100]` fan | 28.3 µs | 214.4 µs | 7.58x |
-| subtree copy 100 books | 0.031 ms/copy | 0.096 ms/copy | 3.10x |
+| dispatch 2000 books | 0.90 ms | 2.91 ms | 3.23x |
+| dispatch-heavy 120 templates / 2400 elements | 1.27 ms | 3.23 ms | 2.54x |
+| pred-pattern dispatch 120 templates / 2400 items | 1.33 ms | 34.02 ms | 25.6x |
+| value-of x50000 | 0.94 ms | 9.12 ms | 9.69x |
+| transform `//book[@price>100]` fan | 26.1 µs | 217.6 µs | 8.32x |
+| subtree copy 100 books | 0.025 ms/copy | 0.100 ms/copy | 4.00x |
 
 ### serialbench-c xml + xslt legs (CPU-time twin, min of 5 interleaved reps)
 
@@ -208,12 +218,13 @@ configuration); libxml2 2.9.13 SDK, libxslt 1.1.35 SDK, pugixml 1.16.
 | xpath medium (3 queries) | 0.562 ms | 3.17 ms | 5.64x | 0.812 ms | 1.45x |
 | xpath large (3 queries) | 8.494 ms | 47.75 ms | 5.62x | 13.283 ms | 1.56x |
 
-XSLT leg (`transform.xsl`, compile+apply per iteration): small **0.220
-vs 0.388 ms (1.76x)**, medium **3.722 vs 11.236 ms (3.02x)**, large
-**17.474 vs 57.738 ms (3.30x)**. `xslt30` (`transform30.xsl`,
-`xsl:iterate`; libxslt cannot run it): leptris parse+compile+apply
-**0.290 / 7.97 / 32.4 ms** on small/medium/large (large was 8800 ms
-before #2475/#2490).
+XSLT leg (`transform.xsl`, compile+apply; samples are 10/3/1
+iterations): small **0.149 vs 0.421 ms (2.83x)**, medium **3.297 vs
+11.647 ms (3.53x)**, large **16.609 vs 60.022 ms (3.61x)**. `xslt30`
+(`transform30.xsl`, `xsl:iterate`; libxslt cannot run it): leptris
+parse+compile+apply **0.233 / 6.597 / 27.491 ms** on small/medium/large
+(was 0.290 / 7.97 / 32.4 before #2572; large was 8800 ms before
+#2475/#2490).
 
 ### Binding rows at 1.10.27
 

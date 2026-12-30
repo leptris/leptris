@@ -868,6 +868,21 @@ cleanup:
     return result;
 }
 
+/* Register the document's custom functions OLDEST first, so the
+ * latest registration of a name wins (the registry's last-wins
+ * contract). register_ud sets the entry's user_data in place; the
+ * previous register + patch-last-entry approach wrote a duplicate
+ * name's state onto an unrelated entry. (#2572) */
+static void register_custom_xpath_fns(XPathFunctionRegistry* reg,
+                                      struct leptris_custom_xpath_fn* e) {
+    if (!e) return;
+    register_custom_xpath_fns(reg, e->next);
+    /* min=0 max=32: the user callback is responsible for validating
+     * its own arity. */
+    xpath_function_registry_register_ud(reg, e->name, custom_xpath_thunk,
+                                        0, 32, e->user_data);
+}
+
 /* Defined below (registry cache invalidation). */
 void leptris_xpath_invalidate_fn_registry(struct leptris_document* doc);
 
@@ -1094,18 +1109,7 @@ XPathFunctionRegistry* leptris_xpath_build_custom_registry(struct leptris_docume
         leptris_sch_register_key_bridge(reg, doc->sch_state);
     }
 
-    for (struct leptris_custom_xpath_fn* e = doc->custom_xpath_fns;
-         e; e = e->next) {
-        /* min=0 max=32: the user callback is responsible for
-         * validating its own arity. */
-        xpath_function_registry_register(reg, e->name, custom_xpath_thunk, 0, 32);
-        /* Patch the just-added entry's user_data. The standard
-         * register helper doesn't take user_data; walk to the
-         * last entry and set it. */
-        if (reg->count > 0) {
-            reg->functions[reg->count - 1].user_data = e->user_data;
-        }
-    }
+    register_custom_xpath_fns(reg, doc->custom_xpath_fns);
     doc->cached_fn_registry = reg;
     return reg;
 }

@@ -1639,6 +1639,17 @@ static int element_namespace_decl_at(LeptrisElement elem, size_t index,
     return 0;
 }
 
+/* Internal pair accessor (dom/element.h): one scan yields both the
+ * prefix and the URI of the N-th namespace declaration. The XSLT
+ * compiler walks in-scope declarations on every literal result
+ * element and every template context; the public prefix/uri
+ * accessors each rescan the list independently. */
+int leptris_element_ns_decl_at_internal(LeptrisElement elem, size_t index,
+                                        const char** out_prefix,
+                                        const char** out_uri) {
+    return element_namespace_decl_at(elem, index, out_prefix, out_uri);
+}
+
 LEPTRIS_API const char* leptris_element_namespace_decl_prefix(
     LeptrisElement elem, size_t index) {
     const char* prefix = NULL;
