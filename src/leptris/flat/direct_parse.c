@@ -8475,10 +8475,22 @@ static struct leptris_document* dp_fail_invalid_utf8(const char* s,
  * RSS — peak-RSS measured DOWN on all three shapes. A document
  * whose real counts exceed the caps overflows the block into the
  * existing in-arena pool fallback — correct, just slower per node.
- * Beyond 1 MB the exact-count path keeps reservations truly lean
- * (multi-MB documents are sparse enough that the pass IS noise
- * again). */
-#define DP_CENSUS_COPY_MAX_LEN (1024u * 1024u)
+ *
+ * #2567: the ceiling rises to 8 MB. The "beyond 1 MB the pass IS
+ * noise" assumption held for element-dense multi-MB documents but not
+ * for text-heavy ones: dom_parse_text-heavy-2MB (2.0 MB, one root,
+ * one text node) spent 73% of its parse CPU in the standalone
+ * count3_high pre-scan (sample profile; the kernel is compute-bound
+ * at ~8 GB/s), and serialbench-c large (4.4 MB) paid ~10%. The bounded
+ * lane's fused copy+census replaces that pass with the copy the parse
+ * already owes: text-heavy-2MB 315-328 us -> 132.6-134.3 us CPU
+ * (2.4x, interleaved LTO A/B), serialbench large 3.63-3.91 ms ->
+ * 2.85-3.20 ms, same-shape element-dense 2 MB docs unchanged (the
+ * heap-fallback path covers counts over the caps). 8 MB is the
+ * largest ceiling that still fits one retained arena span (caps ~55
+ * MB + scratch/pristine/slack <= the 96 MB ARENA_RETAIN_MAX_BYTES),
+ * so the multi-MB parse/free cycle keeps its parked span. */
+#define DP_CENSUS_COPY_MAX_LEN (8u * 1024u * 1024u)
 #define DP_CENSUS_COPY_LT_CAP (256u * 1024u)
 #define DP_CENSUS_COPY_DQ_CAP (256u * 1024u)
 
