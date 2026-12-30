@@ -78,7 +78,7 @@ via lxml 6.0.2).
 | SAX (`bench_sax_*`) vs libxml2 | ahead | **2.29–3.80x** — small 1.70 vs 6.46, medium 6.78 vs 15.52 µs CPU |
 | `bench_matrix` DOM parse vs pugixml / libxml2 | ahead | text-heavy-2MB **131.5 vs 655 (4.98x) / 1008 (7.67x)** (2026-12-30 #2567 follow-up; was 311 vs 520 / 934); attr-heavy-5k **327.3 vs 401.8 (1.23x) / 7978.8 (24.4x)**; pretty-ws-1MB **1423.7 vs 2330.7 (1.64x) / 23647.6 (16.6x)**; catalog-5000 **276.0 vs 341.0 (1.24x) / 3639.5 (13.2x)** µs |
 | `bench_matrix` SAX vs libxml2 | ahead | **2.46–10.03x** — text-heavy 86.0 vs 863.0; attr-heavy 820.0 vs 2334.0 (2.85x, #2568); pretty-ws 2076.0 vs 5986.0 (2.88x); catalog 471.0 vs 1160.0 (2.46x, #2568) µs |
-| `bench_matrix` serialize vs pugixml / libxml2 | ahead | attr 352.4 vs 624.7 (1.77x) / 2458.1 (6.98x); text 295.1 vs 513.8 (1.74x) / 2618.8 (8.87x); escape 132.3 vs 329.3 (2.49x) / 771.9 (5.83x); ns 282.3 vs 490.2 (1.74x) / 2567.0 (9.09x); pretty 170.4 vs 303.0 (1.78x) / 1298.1 (7.62x) µs |
+| `bench_matrix` serialize vs pugixml / libxml2 | ahead | attr 336.2 vs 646.9 (1.92x) / 2541.4 (7.56x); text 197.2 vs 540.5 (2.74x) / 2663.1 (13.5x); escape 131.4 vs 330.7 (2.52x) / 802.1 (6.10x); ns 263.4 vs 514.2 (1.95x) / 2618.4 (9.94x); pretty 177.0 vs 316.1 (1.79x) / 1362.4 (7.70x) µs (#2569: paired CPU A/B mod/base attr 0.942, text 0.675, escape 0.994, ns 0.920, pretty 1.006; small-doc indent=2 penalty 1.95x → 1.33–1.48x) |
 | `bench_matrix` mutation vs pugixml / libxml2 | ahead | append-10k 99.1 vs 117.4 (1.18x) / 536.6 (5.41x); set-attr-2k 17.0 vs 36.5 (2.15x) / 8839.7 (520x); append-10k two-call 86.0 (leptris only) µs |
 | `bench_matrix` XPath vs pugixml / libxml2 | ahead | q0 `//item[@cat='c3']` 5.0 vs 189.0 (37.8x) / 1685.0 (337x) (fixed query, #2574 — 500 matches); q1 `count(//item)` 0.6 vs 117.7 (196x) / 181.2 (302x); q2 `//item[price > 50.00]` 137.0 vs 377.6 (2.76x) / 2355.9 (17.2x) µs |
 | append vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.88x** — 8.7 vs 16.4 ns/child (append-uniq **1.41x**: 13.8 vs 19.4) |
@@ -100,12 +100,19 @@ closed** — the traversal walk-name row is now **1.04x ahead** (0.76 vs
 v1.10.25/#2543). **#2486 closed** — both rows clear the 2x bar
 (predicate-fan **7.58x**, dispatch-2000 **2.04x**). The two SAX rows
 that sat below 2x — attr-heavy 1.85x and catalog 1.99x — cleared the bar
-in #2568 (**2.85x** / **2.46x**; see the SAX row above). Rows still
+in #2568 (**2.85x** / **2.46x**; see the SAX row above). The serialize
+rows moved in #2569: text cleared the 2x bar (295.1 → 197.2 µs,
+**2.74x** vs pugixml) and escape is **2.52x**; attr (1.92x), ns (1.95x)
+and pretty (1.79x) remain wins below 2x (paired CPU-time A/B mod/base:
+attr 0.942, ns 0.920, text 0.675, escape 0.994, pretty 1.006 neutral;
+the indent=2 fixed-overhead penalty on small documents fell from 1.95x
+to 1.33–1.48x). Rows still
 between 1.0x and 2.0x (all wins, none a deficit): `bench_matrix` DOM
 parse vs pugixml (attr-heavy 1.23x, catalog 1.24x, pretty-ws 1.64x —
 text-heavy moved out of the band to 4.98x with the #2567 8 MB
 bounded-lane ceiling),
-serialize vs pugixml (1.74–1.78x), append-10k vs pugixml (1.18x),
+serialize vs pugixml (attr 1.92x, ns 1.95x, pretty 1.79x), append-10k
+vs pugixml (1.18x),
 xpath q2 vs pugixml (2.76x — above 2x), `bench_append_attr_pugixml`
 append/append-uniq/mutcycle (1.88x/1.41x/1.39x) and attr-dense
 parse+read (1.00x parity), serialbench parsing/generation/xpath vs
