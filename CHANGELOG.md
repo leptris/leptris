@@ -4,7 +4,12 @@
 
 ### Fixed
 
-- type the fn-index CAS expected slot as void* (emcc incompatible-pointer-types) (#2590) (xpath)
+- **emcc `-Wincompatible-pointer-types` in the XPath function-index CAS
+  (#2590).** The `__atomic_compare_exchange_n` expected-slot pointer in
+  `src/leptris/xpath/functions.c` is now typed `void*` (the registry
+  cell type) with the return cast, so the wasm build passes the
+  zero-warning gate again and the TypeScript benchmark workflow is
+  unblocked.
 
 
 
