@@ -184,11 +184,16 @@ static XPathFnIndex* fn_index_load(XPathFunctionRegistry* r) {
 }
 static XPathFnIndex* fn_index_publish(XPathFunctionRegistry* r,
                                       XPathFnIndex* ix) {
-    XPathFnIndex* expected = NULL;
+    /* name_index is the registry's void* CAS cell, so the expected slot
+     * is void* as well: the __atomic builtins infer the pointer type
+     * from the first argument and reject a typed XPathFnIndex** here
+     * (emcc -Wincompatible-pointer-types trips the wasm zero-warning
+     * gate). */
+    void* expected = NULL;
     if (__atomic_compare_exchange_n(&r->name_index, &expected, ix, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return ix;
-    return expected;
+    return (XPathFnIndex*)expected;
 }
 #endif
 
