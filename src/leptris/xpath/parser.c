@@ -3430,7 +3430,7 @@ static XPathASTNode* parse_location_path(XPathParser* parser) {
          *
          * Only when NO predicate follows: `//` abbreviates
          * `/descendant-or-self::node()/`, so a predicate binds to the
-         * child::* step (`//*[1]` = first element child per parent).
+         * child::* step (`//` + `*[1]` = first element child per parent).
          * Attaching it to descendant-or-self::* instead filters by
          * global document position (#2537). Predicate-carrying forms
          * take the general two-step expansion below, which the
