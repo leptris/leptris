@@ -336,7 +336,7 @@ static LEPTRIS_ALWAYS_INLINE int mut_append_fresh_fast(struct leptris_document* 
     if (d_link <= INT32_MIN || d_link >= INT32_MAX ||
         d_par <= INT32_MIN || d_par >= INT32_MAX)
         return 0;
-    parent->base.aux++;
+    elem_child_count_inc(parent);
     s->parent = parent;
     s->child = (LeptrisNode*)child;
     if (parent_has_nsc) {
@@ -871,7 +871,7 @@ static LEPTRIS_NOINLINE LeptrisStatus leptris_element_append_child_fresh_full(
         leptris_elem_set_first_child(parent, (LeptrisNode*)child);
     }
     leptris_element_set_parent(child, parent);
-    parent->base.aux++;
+    elem_child_count_inc(parent);
     s->parent = parent;
     s->child = (LeptrisNode*)child;
     leptris_element_invalidate_child_cache(parent);
@@ -1141,7 +1141,7 @@ LeptrisStatus leptris_element_insert_before(LeptrisElement sibling, LeptrisEleme
     /* Issue #213: maintain child_count for element children only,
      * matching leptris_element_append_child_internal. */
     if (((LeptrisNode*)new_node)->type == LEPTRIS_NODE_TYPE_ELEMENT) {
-        parent->base.aux++;
+        elem_child_count_inc(parent);
     }
 
     leptris_element_invalidate_child_cache(parent);
@@ -1261,7 +1261,7 @@ LeptrisStatus leptris_element_insert_after(LeptrisElement sibling, LeptrisElemen
     }
 
     if (((LeptrisNode*)new_node)->type == LEPTRIS_NODE_TYPE_ELEMENT) {
-        parent->base.aux++;
+        elem_child_count_inc(parent);
     }
 
     leptris_element_invalidate_child_cache(parent);
@@ -1326,7 +1326,7 @@ LeptrisStatus leptris_element_remove_child(LeptrisElement parent, LeptrisElement
             leptris_elem_set_parent((LeptrisElement)child, NULL);
             /* Issue #213 semantics: child_count counts ELEMENT
              * children only — removing a leaf must not decrement. */
-            parent->base.aux--;
+            elem_child_count_dec(parent);
             break;
         case LEPTRIS_NODE_TYPE_TEXT:
             leptris_textnode_set_parent((LeptrisTextNode*)child, NULL);
@@ -4384,7 +4384,7 @@ static void mv_detach_source(struct leptris_document* src,
         }
         /* child_count counts ELEMENT children (#213); the moved top
          * is an element. */
-        if (p->base.aux) p->base.aux--;
+        elem_child_count_dec(p);
         leptris_element_invalidate_child_cache(p);
     }
     /* The caller's handle is void per the contract — clear the edges

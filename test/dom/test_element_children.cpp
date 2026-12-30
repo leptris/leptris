@@ -172,3 +172,77 @@ TEST(ElementRemove, RemoveAllChildrenLeavesCleanOrphans) {
     EXPECT_EQ(std::string(leptris_element_name(got[0])), "b");
     leptris_document_free(doc);
 }
+
+TEST(ElementChildCount, ZeroChildrenFastPathFollowsMutations) {
+    /* #2571: first_child_any/last_child_any return early on
+     * child_count == 0; a zero count must mean "no element children"
+     * even when text/comment children are present, and every link or
+     * unlink must move it off/back to zero. */
+    LeptrisStatus st;
+    LeptrisDocument doc = leptris_parse_string(
+        "<r><a>text<!--c--></a></r>", 26, &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    LeptrisElement a = leptris_element_child(root, 0);
+    ASSERT_NE(a, nullptr);
+    EXPECT_EQ(leptris_element_child_count(a), 0u);
+    EXPECT_EQ(leptris_element_first_child_any(a), nullptr);
+    EXPECT_EQ(leptris_element_last_child_any(a), nullptr);
+
+    LeptrisElement b = leptris_element_create(doc, "b");
+    ASSERT_NE(b, nullptr);
+    ASSERT_EQ(leptris_element_append_child(a, b), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(a), 1u);
+    EXPECT_EQ(leptris_element_first_child_any(a), b);
+    EXPECT_EQ(leptris_element_last_child_any(a), b);
+
+    ASSERT_EQ(leptris_element_remove_child(a, b), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(a), 0u);
+    EXPECT_EQ(leptris_element_first_child_any(a), nullptr);
+    EXPECT_EQ(leptris_element_last_child_any(a), nullptr);
+
+    ASSERT_EQ(leptris_element_prepend_child(a, b), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(a), 1u);
+    EXPECT_EQ(leptris_element_first_child_any(a), b);
+    ASSERT_EQ(leptris_element_remove_child(a, b), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(a), 0u);
+    EXPECT_EQ(leptris_element_first_child_any(a), nullptr);
+    leptris_document_free(doc);
+}
+
+TEST(ElementChildCount, SaturatesAt65535AndTraversalSeesAll) {
+    /* #2571: child_count is uint16 and must saturate (not wrap to 0)
+     * at 65535, so the first_child_any fast path never mistakes a
+     * huge child list for an empty one. A removal at saturation
+     * recounts the element children left in the chain. */
+    LeptrisDocument doc = leptris_document_create();
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_element_create(doc, "r");
+    ASSERT_NE(root, nullptr);
+    const int N = 65540;
+    LeptrisElement firsts[8];
+    for (int i = 0; i < N; i++) {
+        LeptrisElement c = leptris_element_create(doc, "a");
+        ASSERT_NE(c, nullptr);
+        ASSERT_EQ(leptris_element_append_child(root, c), LEPTRIS_OK);
+        if (i < 8) firsts[i] = c;
+    }
+    EXPECT_EQ(leptris_element_child_count(root), (size_t)65535);
+
+    size_t walked = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(root); c;
+         c = leptris_element_next_sibling_any(c))
+        walked++;
+    EXPECT_EQ(walked, (size_t)N);
+
+    for (int i = 0; i < 8; i++)
+        ASSERT_EQ(leptris_element_remove_child(root, firsts[i]), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_child_count(root), (size_t)(N - 8));
+    walked = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(root); c;
+         c = leptris_element_next_sibling_any(c))
+        walked++;
+    EXPECT_EQ(walked, (size_t)(N - 8));
+    leptris_document_free(doc);
+}

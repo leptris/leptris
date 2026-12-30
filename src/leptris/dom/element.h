@@ -755,6 +755,50 @@ static inline void elem_set_child_count(struct leptris_element* e,
     e->base.aux = n;
 }
 
+/* #2571: child_count maintenance. aux is uint16, so a plain ++ wraps to
+ * 0 at 65536 element children; `leptris_element_first_child_any` reads
+ * aux == 0 as "no element children" (the walk fast path). Saturate at
+ * 0xFFFF (mirrors attr_count #2394) so zero is a reliable absence
+ * marker; a removal at saturation recounts the element children left in
+ * the chain. */
+#define LEPTRIS_CHILD_COUNT_SAT 0xFFFFu
+
+static inline void elem_child_count_inc(struct leptris_element* e) {
+    uint16_t c = e->base.aux;
+    e->base.aux = (uint16_t)(c + (uint16_t)(c != LEPTRIS_CHILD_COUNT_SAT));
+}
+static inline void elem_child_count_add(struct leptris_element* e,
+                                        uint32_t n) {
+    uint32_t t = (uint32_t)e->base.aux + n;
+    e->base.aux = t >= LEPTRIS_CHILD_COUNT_SAT
+        ? (uint16_t)LEPTRIS_CHILD_COUNT_SAT : (uint16_t)t;
+}
+static inline void elem_child_count_set(struct leptris_element* e,
+                                        uint32_t n) {
+    e->base.aux = n >= LEPTRIS_CHILD_COUNT_SAT
+        ? (uint16_t)LEPTRIS_CHILD_COUNT_SAT : (uint16_t)n;
+}
+static inline void elem_child_count_dec(struct leptris_element* e) {
+    uint16_t c = e->base.aux;
+    if (c == LEPTRIS_CHILD_COUNT_SAT) {
+        uint32_t n = 0;
+        LeptrisNode* child = (LeptrisNode*)leptris_compact_int32_decode_inline(
+            (void*)e, e->first_child_off, &e->first_child_off);
+        while (child) {
+            if (child->type == LEPTRIS_NODE_TYPE_ELEMENT &&
+                n < LEPTRIS_CHILD_COUNT_SAT)
+                n++;
+            int32_t* f = (int32_t*)((char*)child + 12);
+            int32_t off = *f;
+            child = (LeptrisNode*)leptris_compact_int32_decode_inline(
+                (void*)child, off, f);
+        }
+        e->base.aux = (uint16_t)n;
+    } else if (c > 0) {
+        e->base.aux = (uint16_t)(c - 1u);
+    }
+}
+
 /* #1124 source-offset journal (elem_pos.c). Parse lanes append at
  * element open (slot returned for the close-side update) and update
  * by slot at close; the position accessor probes. Absent = unknown

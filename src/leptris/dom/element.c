@@ -898,7 +898,7 @@ void leptris_element_append_child_hint_doc(LeptrisElement elem,
         }
 
         /* Increment child count */
-        elem->base.aux++;
+        elem_child_count_inc(elem);
     } else {
         /* For non-element children (text, cdata, comment, pi), append to linked list */
         LeptrisNode* last =
@@ -996,7 +996,7 @@ void leptris_element_prepend_child_internal(LeptrisElement elem, LeptrisNode* ch
         }
 
         /* Increment child count */
-        elem->base.aux++;
+        elem_child_count_inc(elem);
     } else {
         /* For non-element children (text, cdata, comment, pi), insert at beginning */
         LeptrisNode* first = leptris_elem_first_child(elem);

@@ -75,13 +75,15 @@ static LEPTRIS_ALWAYS_INLINE LeptrisNode* leptris_node_next_sibling_inline(
 }
 
 /* Unchecked sibling read for walkers whose children are guaranteed
- * edge-bearing kinds (element/text/comment/cdata/pi/entity_ref). */
+ * edge-bearing kinds (element/text/comment/cdata/pi/entity_ref).
+ * #2571: hand the raw offset straight to decode_inline — its shifted
+ * reserved-encoding test turns 0 into NULL and sends only INT32_MIN to
+ * the overflow table, one branch instead of an outer `*f` test. */
 static LEPTRIS_ALWAYS_INLINE LeptrisNode* leptris_tree_node_next_sibling(
     LeptrisNodeRef node) {
     const int32_t* f = &((const LeptrisTreeNodeHdr*)node)->next_sibling_off;
-    return *f ? (LeptrisNode*)leptris_compact_int32_decode_inline(
-                    (void*)node, *f, f)
-              : NULL;
+    return (LeptrisNode*)leptris_compact_int32_decode_inline(
+        (void*)node, *f, f);
 }
 
 #endif /* LEPTRIS_DOM_EDGES_H */
