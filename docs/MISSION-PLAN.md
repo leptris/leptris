@@ -15,8 +15,9 @@ leptris-py#424 closed). **Re-baselined again 2026-12-30 at main
 83eccd34 (the v1.10.28 source tree, issue #2492)** after the #2474/#2478/#2484/#2487/
 #2490 wave and the 1.10.20-1.10.27 trains — every Gate B row below is
 the 2026-12-30 measurement unless it says "2026-12-18 record". The line
-is **v1.10.27** (2026-12-30); the ride and manifest records are in the
-scoreboard.
+is **v1.10.31** (2026-12-30); the v1.10.29–1.10.31 rides, manifests
+and post-baseline binding artifacts are in the scoreboard and Gate B
+table.
 
 ---
 
@@ -88,11 +89,11 @@ via lxml 6.0.2).
 | serialbench-c xml legs (CPU-time twin of the serialbench-c ops, min of 5 interleaved reps) | ahead | parsing medium **0.196 ms** vs libxml2 2.057 (10.5x) / pugixml 0.311 (1.59x), large **2.594** vs 31.52 (12.15x) / 5.917 (2.28x) (2026-12-30 #2567 follow-up; was 3.727); generation medium **0.400** vs libxml2 3.14 (7.8x) / pugixml 0.675 (1.69x), large **6.836** vs 46.88 (6.9x) / 11.687 (1.71x); xpath medium **0.562** vs libxml2 3.17 (5.64x) / pugixml 0.812 (1.45x), large **8.494** vs 47.75 (5.62x) / 13.283 (1.56x) |
 | serialbench-c xslt leg (`transform.xsl`, compile+apply; 10/3/1 iterations per sample) | ahead | small **0.149 vs libxslt 0.421 ms (2.83x)**; medium **3.297 vs 11.647 ms (3.53x)**; large **16.609 vs 60.022 ms (3.61x)** (#2572 re-probe; was 0.220 / 3.722 / 17.474) |
 | serialbench-c xslt30 (`transform30.xsl`, leptris parse+compile+apply; libxslt 1.1.x cannot run XSLT 3.0) | record | small **0.233 ms**, medium **6.597 ms**, large **27.491 ms** (was 0.290 / 7.97 / 32.4 before #2572; large was 8800 ms before #2475/#2490) |
-| binding rows (ruby / py / ts) | ahead | **ruby 1.10.27.0 CI artifact** (run 52695774817, nokogiri 1.20.0, x86_64-linux Ruby 3.4.13): all 9 rows win — parse-small 6.52 vs 14.35 µs (2.20x), parse-medium 14.29 vs 207.4 (14.51x), traverse 288.1 vs 486.97 (1.69x), serialize 13.68 vs 79.24 (5.79x), xpath 3.27–16.69x; **python**: dispatched `python-benchmark` run still queued at refresh time (local run self-flagged CONTENDED, not recorded); **ts**: benchmark workflow blocked on an emcc `-Wcomment` warning in v1.10.27 (fixed in #2565) |
+| binding rows (ruby / py / ts) | ahead | 2026-12-30 CI artifacts, all registry-published campaigns: **ruby 1.10.27.0** (run 52695774817, nokogiri 1.20.0, x86_64-linux Ruby 3.4.13): all 9 rows win — parse-small 6.52 vs 14.35 µs (2.20x), parse-medium 14.29 vs 207.4 (14.51x), traverse 288.1 vs 486.97 (1.69x), serialize 13.68 vs 79.24 (5.79x), xpath 3.27–16.69x; **python 1.10.28.0** (site `xml-python-2026-12-30`, ubuntu-latest Python 3.15.3): parse-small 1.43 vs 6.48 lxml (4.53x), parse-medium 13.75 vs 110.05 (8.0x), traversal 2.85 vs 23.23 (8.15x), serialize 7.69 vs 51.40 (6.68x), xpath 2.07–13.75x, c14n 37.69 vs 76.39 (2.03x), html parse 62.12 vs 183.81 (2.96x) — every row win, also ahead of ElementTree/minidom on every row they support; **ts 0.1.137 on libleptris 1.10.30** (run 52789396136, site `xml-ts-2026-12-30`, Node 22.24.0): parse 2.82–171.07 µs vs fast-xml-parser (13.79–19.99x) and libxmljs (1.30–9.99x), serialize 31.95 µs (10.24x / 1.26x), walk+read 58.6 vs 273.73 libxmljs (4.67x) but **0.24x vs fast-xml-parser** (plain JS objects vs DOM wrapper — structural loss recorded in the table and frontier), xpath 16.37x `//book`, 24.32x `@id`, 34.25x union, 1.09x parity `//book[price > 50]` (`count(//book)` 1.36 µs; no comparator) |
 | shape-fair parse (`bench_parse_ab`) vs pugixml | ahead | 2026-12-18 CI record (not re-measured 2026-12-30: wall-clock harness unusable under the 2026-12-30 host load) — attr 713.6/662.7/448.9 vs 388.3/330.6/326.3 MB/s; text 2429.1/2347.3/1488.1 vs 1603.3/1584.1/592.8 MB/s |
 | pipeline shapes vs libxml2 / pugixml | ahead / parity | 2026-12-18 CI record — leptris/libxml2 0.130–0.289; pugixml metanorma 0.667, feed 0.620, extract 0.968 parity, config-validation 0.760 ahead (v1.10.3, #2380) |
 | zero-copy text (#2053) | adopt if it wins any row | **adopted 2026-11-16** — borrowed beats forced-copy: parse 2.66x, walk+read 2.39x |
-| site standing frontier (1.10.27 M1 campaigns) | ≥ 1.00x | refreshed 2026-12-30 (#2492; leptris.github.io PR); no measured loss row — every published row is ahead or parity |
+| site standing frontier | ≥ 1.00x | refreshed 2026-12-30 (#2492 + the #2567–#2577 campaigns): the C C14N/DOM/SAX/serialize/mutation/XSLT campaigns have no loss row — every published C row is ahead or parity. The JavaScript campaign carries one structural loss (walk+read 0.24x vs fast-xml-parser: plain JS objects vs the DOM wrapper) and one parity row (`//book[price > 50]` 1.09x vs libxmljs); the 2026-09-12 ruby ledger rows (moxml expanded-name 0.69x, Ox native-loop 0.50x) remain recorded and #722 is closed as dispositioned |
 
 Residual issues re-checked against the 2026-12-30 baseline: **#2485
 closed** — the traversal walk-name row is now **1.10x ahead** (0.72 vs
@@ -248,7 +249,7 @@ tried levers recorded.
 |---|---|---|
 | C1 | structure-aware fuzzing | **shipped** — libFuzzer harnesses `fuzz_parse`, `fuzz_mutate`, `fuzz_xpath`, `fuzz_xslt`, `fuzz_html` + grammar-seed generators under `test/fuzz/generators`; `fuzz` and `Nightly Fuzzing` are green on main (8ab179a3, 2026-12-18). The Dec-16 nightly `fuzz_xpath` crash (arena-spill `first_attribute_off` truncation) is fixed in v1.10.2 (#2371) with the minimized input pinned as a regression spec |
 | C2 | sanitizer lanes | **green** — ASAN + Leak Check (Linux ASAN, macOS leaks), ThreadSanitizer; ILP32 x86 -m32, s390x big-endian qemu legs green |
-| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.3: rubygems 1.10.3.0, pypi 1.10.3.0, npm 0.1.111, crates_io 1.10.0) |
+| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.31: build-manifest.json + all four PGO tarballs + SHA256SUMS attached; rubygems 1.10.31.0, pypi 1.10.31.0, npm 0.1.138, crates_io 1.10.34 registry-verified) |
 | C4 | security posture | **shipped 2026-10-21** — SECURITY.md (advisory channel, CVE process, hardening inventory) |
 | C5 | the memory story documented | **shipped** — docs/guide/memory-model.md (arena/pool model, leak gates, borrowed-slice lifetime contract) |
 
@@ -258,41 +259,46 @@ tried levers recorded.
 
 | # | Surface | Last known (2026-12-18) |
 |---|---|---|
-| D1 | leptris-ruby / -py / -ts rides | **green** — lockstep; v1.10.3 rides: gem 1.10.3.0, PyPI 1.10.3.0, npm 0.1.111 (registry-verified by installing the published artifacts) |
+| D1 | leptris-ruby / -py / -ts rides | **green** — lockstep; v1.10.31 rides: gem 1.10.31.0, PyPI 1.10.31.0, npm 0.1.138, crates 1.10.34 (registry-verified) |
 | D2 | leptris-rs descriptor crate | **published** — `leptris-descriptor` live on crates.io; crate 1.10.0 |
 | D3 | cross-runtime differential CI (= A6, wired) | **green** — `differential` workflow on main 8ab179a3: ruby == python == wasm == rust byte-identical (30-doc corpus) |
 | D4 | migration surface documented | **shipped** — docs/guide/migrating-from-libxml2.md + nokogiri-compat surface |
 | D5 | Cargo publish lane | **shipped** — OIDC-free trusted publishing (`crates-io-auth-action@v1`) in `.github/workflows/rust-release.yml`; publishes verified |
-| D6 | system packaging | **in-repo, unsubmitted** (owner): homebrew/conan/debian formulas under `packaging/`; vcpkg consumable at the repo root |
+| D6 | system packaging | **in-repo, unsubmitted** (owner): homebrew/conan/debian formulas under `packaging/` (recipes bumped to v1.10.31, 2026-12-30); vcpkg consumable at the repo root; channel submission is an owner decision |
 
 Binding-face candidates: leptris-py#424 **closed** (leptris-py#426/#427
 — CI traversal 3.02 µs vs ElementTree 4.52 µs = 1.50x; site
-leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
-0.69x vs moxml; native-loop traversal 0.5x vs ox).
+leptris.github.io#230); leptris-ruby#722 **closed** as dispositioned
+(expanded-name reads 0.69x vs moxml; native-loop traversal 0.5x vs ox —
+2026-09-12 ledger rows, adapter-layer cost); leptris-ts#163 **closed**
+with the `xml-ts-2026-12-30` campaign published; the walk+read 0.24x
+row vs fast-xml-parser stays visible as the one structural JS loss.
 
 ---
 
 ## Gate E — The seal
 
 - E1 Gate A + B report zero reds (dated scoreboard) — Gate A met; Gate B:
-  all candidates closed (2026-12-19); the two M1 parity rows and the
-  macOS mutation row are recorded with their tried levers.
+  all candidates closed (2026-12-19, re-baselined 2026-12-30 #2492); the
+  two M1 parity rows and the macOS mutation row are recorded with their
+  tried levers, and the one JavaScript structural loss (walk+read 0.24x
+  vs fast-xml-parser) is recorded in the ts campaign and frontier.
 - E2 semver freeze, ABI stability policy, platform matrix doc — the
   export-surface gates (`SymbolExportCheck`, `export_surface_drift`,
   `ffi_mirror_drift`) are green on every push; the platform matrix
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.15** (patch trains only: standing rule — never a new
+  line is **v1.10.31** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
 
-## The scoreboard of record (2026-12-18, v1.10.2; refreshed 2026-12-19, v1.10.3; Gate B re-baselined 2026-12-30, main 83eccd34, #2492)
+## The scoreboard of record (2026-12-18, v1.10.2; refreshed 2026-12-19, v1.10.3; Gate B re-baselined 2026-12-30, main 83eccd34, #2492; line advance v1.10.31, 2026-12-30)
 
 | Gate | Command | Last run | Verdict |
 |------|---------|----------|---------|
-| ctest | `ctest --test-dir build -j4` | 2026-12-17, 8ab179a3 | **green — 2946/2946** (2 skipped: platform-gated) |
+| ctest | `ctest --test-dir build -j4` | 2026-12-30, v1.10.31 tree (after #2599) | **green — 3347/3347** (3 pre-existing skips) |
 | ASAN + Leak Check | `.github/workflows/asan.yml` | 2026-12-17 | **green** (Linux ASAN + macOS leaks) |
 | ThreadSanitizer | `.github/workflows/tsan.yml` | 2026-12-17 | **green** |
 | fuzz | `.github/workflows/fuzz.yml` | 2026-12-18 | **green** |
@@ -322,7 +328,14 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | Build manifest | `v1.10.14/build-manifest.json` | 2026-12-25 | **attached** — live binding pins recorded |
 | Rides v1.10.15 | rubygems / PyPI / npm / crates | 2026-12-26 | **1.10.15.0 / held (PyPI size cap) / 0.1.124 / 1.10.15** (registry-verified) |
 | Build manifest | `v1.10.15/build-manifest.json` | 2026-12-26 | **attached** — live binding pins recorded (rubygems 1.10.15.0 after the post-ride refresh) |
-| Issues | all repos | 2026-12-26 | every user-reported issue closed — leptris-ruby#759 (recover-lane entity-ref diagnostics) fixed in v1.10.15; #2439/#2440/#757/#761 closed; leptris-ruby#764 (stable `ruby:4.1-*` docker tags) and leptris-py#442 (PyPI size cap) open |
+| Rides v1.10.16–v1.10.28 | rubygems / PyPI / npm / crates | 2026-12-29 | **1.10.27.0 / 1.10.27.0 (1.10.28.0 published after the baseline) / 0.1.135 / 1.10.31** — registry state recorded in the v1.10.28 build-manifest.json and the 2026-12-30 site campaigns |
+| Rides v1.10.29 | rubygems / PyPI / npm / crates | 2026-12-30 | **— / — / 0.1.136 / 1.10.32** (ruby/py trains failed on macOS runner starvation and were superseded; ts/rs registry-verified) |
+| Build manifest | `v1.10.29/build-manifest.json` | 2026-12-30 | **attached** — PGO tarballs + SHA256SUMS attached |
+| Rides v1.10.30 | rubygems / PyPI / npm / crates | 2026-12-30 | **— / — / 0.1.137 / 1.10.33** (ruby/py trains cancelled as superseded; ts/rs registry-verified) |
+| Build manifest | `v1.10.30` | 2026-12-30 | PGO tarballs + SHA256SUMS attached; build-manifest.json not attached (its macos-arm64 manifest leg starved, run cancelled to unblock the 1.10.31 dispatch — regenerate with `build-manifests.yml -f tag=v1.10.30`) |
+| Rides v1.10.31 | rubygems / PyPI / npm / crates | 2026-12-30 | **1.10.31.0 / 1.10.31.0 / 0.1.138 / 1.10.34** (registry-verified) |
+| Build manifest | `v1.10.31/build-manifest.json` | 2026-12-30 | **attached** — PGO proof green, all 4 PGO tarballs + SHA256SUMS + all manifests attached |
+| Issues | all repos | 2026-12-30 | every leptris-family issue closed — leptris #2591/#2592/#2593 fixed in v1.10.31 (PRs #2596/#2595/#2597), the SAX xml:space follow-up #2599 merged for the next patch; leptris-ts#163 closed (site campaign #299); site drift #296/#301 closed; #764/#442 closed |
 
 ---
 
