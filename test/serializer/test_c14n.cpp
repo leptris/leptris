@@ -1103,3 +1103,76 @@ TEST(C14n2499Nodeset, RejectsCanonicalModeAndNullDoc) {
               nullptr);
     leptris_document_free(doc);
 }
+
+/* #2577: the inclusive serializer's direct-append / in-place-escape path
+ * replaces vsnprintf + per-value escaped copies. Pin the canonical bytes
+ * across every branch that path touches: default + prefixed namespace
+ * declarations, attribute sort order, entity decode and escaping in
+ * attributes and text, CDATA, empty-element expansion, comments (stripped
+ * and kept), in-element PI, and the document-level PI prolog/epilog
+ * splice. */
+TEST(C14n2577, InclusiveFastPathCanonicalBytes) {
+    const char xml[] =
+        "<?prolog p?>"
+        "<root xmlns=\"urn:d\" xmlns:a=\"urn:a\" b=\"1\" a:x=\"2&amp;3\" z=\"q&quot;w\">"
+        "<a:child id=\"c1\">text &lt; &amp; &gt; &#xD;</a:child>"
+        "<cd><![CDATA[a < b & c > d]]></cd>"
+        "<!-- drop this -->"
+        "<?instr data?>"
+        "<empty c=\"&#9;&#10;\"/>"
+        "</root>"
+        "<?epilog e?>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_CANONICAL, nullptr, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+                 "<?prolog p?>\n"
+                 "<root xmlns=\"urn:d\" xmlns:a=\"urn:a\" b=\"1\" "
+                 "z=\"q&quot;w\" a:x=\"2&amp;3\">"
+                 "<a:child id=\"c1\">text &lt; &amp; &gt; &#xD;</a:child>"
+                 "<cd>a &lt; b &amp; c &gt; d</cd>"
+                 "<?instr data?>"
+                 "<empty c=\"&#x9;&#xA;\"></empty>"
+                 "</root>\n<?epilog e?>");
+    leptris_free_string(out);
+
+    char* withc = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_CANONICAL, nullptr, 1);
+    ASSERT_NE(withc, nullptr);
+    EXPECT_STREQ(withc,
+                 "<?prolog p?>\n"
+                 "<root xmlns=\"urn:d\" xmlns:a=\"urn:a\" b=\"1\" "
+                 "z=\"q&quot;w\" a:x=\"2&amp;3\">"
+                 "<a:child id=\"c1\">text &lt; &amp; &gt; &#xD;</a:child>"
+                 "<cd>a &lt; b &amp; c &gt; d</cd>"
+                 "<!-- drop this -->"
+                 "<?instr data?>"
+                 "<empty c=\"&#x9;&#xA;\"></empty>"
+                 "</root>\n<?epilog e?>");
+    leptris_free_string(withc);
+    leptris_document_free(doc);
+}
+
+/* #2577: the root-only document fast path (no doc-level PI or included
+ * comment) must return the same canonical bytes as the splice path — the
+ * empty prolog/epilog is not a reason to alter the root output. */
+TEST(C14n2577, RootOnlyDocumentFastPath) {
+    const char xml[] =
+        "<catalog version=\"2.0\"><book id=\"1\" lang=\"en\">"
+        "<title>Book &amp; 1</title></book></catalog>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_c14n_canonicalize_ex(
+        doc, LEPTRIS_C14N_1_0, LEPTRIS_C14N_MODE_CANONICAL, nullptr, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out,
+                 "<catalog version=\"2.0\"><book id=\"1\" lang=\"en\">"
+                 "<title>Book &amp; 1</title></book></catalog>");
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
