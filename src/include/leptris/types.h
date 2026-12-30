@@ -375,7 +375,10 @@ typedef struct {
      * document (with the failure recorded via leptris_last_error /
      * leptris_last_error_position) instead of returning NULL. Mirrors
      * the recovery semantics moxml + the libxml2 adapter emulate;
-     * partial-tree recovery lands with a future parser rework. */
+     * #2548: a failure after a root element was parsed salvages the
+     * partial tree instead (status OK). Policy caps stay fatal (empty
+     * document + PARSE): max_depth, max_entity_expansion,
+     * REJECT_DOCTYPE, allocation failure. */
     int recover;
     /* Issue #2386: total expanded-bytes budget for entity expansion.
      * 0 = engine default (max(1,000,000 bytes, 5 x the input size));

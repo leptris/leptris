@@ -6519,7 +6519,16 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                  * when set by the caller; fall back to the
                  * compile-time default otherwise — read once per
                  * parse (ho_max_depth), not once per open tag. */
-                if (p.depth >= ho_max_depth) goto fail;
+                /* #2548: a depth-cap breach is a caller policy limit
+                 * (like the entity-expansion budget, #2281) and is
+                 * never salvaged under RECOVER: the caller asked for
+                 * documents deeper than max_depth to be rejected with
+                 * LEPTris_ERROR_PARSE, so recovery must not turn the
+                 * truncated parse into a successful partial tree. */
+                if (p.depth >= ho_max_depth) {
+                    p.salvage_blocked = 1;
+                    goto fail;
+                }
                 p.open_stack[p.depth++] = elem;
                 /* Initialize last_child_stack for the new depth. */
                 p.last_child_stack[p.depth - 1] = NULL;
@@ -7229,8 +7238,9 @@ fail:
      * leaves a tree (a root element was committed) returns the
      * best-effort tree parsed so far instead of NULL (the #547
      * rootless empty-document fallback downstream). Fatal classes
-     * never salvage: an entity-expansion limit breach (#2281), the
-     * REJECT_DOCTYPE caller policy, and an arena OOM. */
+     * never salvage: an entity-expansion limit breach (#2281), a
+     * max-depth cap breach (options.max_depth / leptris_set_max_depth),
+     * the REJECT_DOCTYPE caller policy, and an arena OOM. */
     if (p.recover && p.root && !p.salvage_blocked && !p.reject_doctype &&
         !(arena && arena->failed)) {
         /* Discard partial entity-expansion chunks the way the frame
