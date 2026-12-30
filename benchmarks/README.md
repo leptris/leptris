@@ -106,6 +106,117 @@ cd build/benchmarks
      address bits from 14 up, so page-level pins move the row from run to
      run (measured: 370 µs in some rounds, ~390 µs in others).
 
+## Scorecard refresh — 2026-12-30, main 83eccd34 (v1.10.28 source, issue #2492)
+
+Re-baseline after the #2474/#2478/#2484/#2487/#2490 wave and the
+1.10.20-1.10.27 trains. The host was under foreign load (load average
+100-240 on 10 cores), so every row is **process CPU time**
+(`CLOCK_PROCESS_CPUTIME_ID`), min of interleaved reps; the
+`bench_matrix` rows are min of 3 runs x 120 iterations (wall-clock
+harness, min reproducible to ~1% run to run). Apple M1 Max (arm64,
+macOS 14.1.1), Release + LTO; pugixml 1.16 (Homebrew; CI pins 1.14),
+libxml2 2.9.13 (SDK), libxslt 1.1.35 (SDK) / 1.1.43 (in-process via
+lxml 6.0.2). The SSOT table is `docs/MISSION-PLAN.md` Gate B.
+
+### `bench_matrix` (min of 3 runs x 120 iterations, min µs)
+
+| row | leptris | pugixml | ratio | libxml2 | ratio |
+|---|---:|---:|---:|---:|---:|
+| dom_parse_text-heavy-2MB | 311.0 | 520.0 | 1.67x | 934.0 | 3.00x |
+| dom_parse_attr-heavy-5k | 327.3 | 401.8 | 1.23x | 7978.8 | 24.38x |
+| dom_parse_pretty-ws-1MB | 1423.7 | 2330.7 | 1.64x | 23647.6 | 16.61x |
+| dom_parse_catalog-5000 | 276.0 | 341.0 | 1.24x | 3639.5 | 13.19x |
+| sax_parse_text-heavy-2MB | 86.4 | — | — | 862.8 | 9.99x |
+| sax_parse_attr-heavy-5k | 1243.5 | — | — | 2299.1 | 1.85x |
+| sax_parse_pretty-ws-1MB | 2172.9 | — | — | 5962.6 | 2.74x |
+| sax_parse_catalog-5000 | 590.9 | — | — | 1174.2 | 1.99x |
+| serialize_attr | 352.4 | 624.7 | 1.77x | 2458.1 | 6.98x |
+| serialize_text | 295.1 | 513.8 | 1.74x | 2618.8 | 8.87x |
+| serialize_escape | 132.3 | 329.3 | 2.49x | 771.9 | 5.83x |
+| serialize_ns | 282.3 | 490.2 | 1.74x | 2567.0 | 9.09x |
+| serialize_pretty | 170.4 | 303.0 | 1.78x | 1298.1 | 7.62x |
+| mutation_append_10k | 99.1 | 117.4 | 1.18x | 536.6 | 5.41x |
+| mutation_append_10k_twocall | 86.0 | — | — | — | — |
+| mutation_set_attr_2k | 17.0 | 36.5 | 2.15x | 8839.7 | 519.98x |
+| xpath_q1 `count(//item)` | 0.6 | 117.7 | 196x | 181.2 | 302x |
+| xpath_q2 `//item[price > 50.00]` | 137.0 | 377.6 | 2.76x | 2355.9 | 17.20x |
+
+`xpath_q0` (`//item[@cat='3']`) is a zero-match lookup on this fixture
+(the catalog generator emits `cat='c0'..'c9'`): leptris 0.041 µs
+(attribute-bucket miss, throughput 8958 MB/s) vs pugixml 160.8 and
+libxml2 1644.0 µs — a harness quirk, not a query row.
+
+### Lane benches (CPU time, min of 5 interleaved reps)
+
+| row | leptris µs | libxml2 µs | ratio |
+|---|---:|---:|---:|
+| DOM Parse + Root (~10 KB medium) | 4.50 | 40.94 | 9.10x |
+| Tree Traversal | 0.76 | 0.79 | 1.04x |
+| Attribute Access (100x) | 0.85 | 2.70 | 3.18x |
+| Text Extraction (100x) | 0.63 | 6.87 | 10.90x |
+| SAX small | 1.70 | 6.46 | 3.80x |
+| SAX medium | 6.78 | 15.52 | 2.29x |
+| XPath simple `//book` | 0.42 | 3.97 | 9.45x |
+| XPath predicate `//book[@id='101']` | 0.34 | 13.43 | 39.50x |
+| XPath `count(//book)` | 0.40 | 3.19 | 7.97x |
+| XPath complex | 2.06 | 14.69 | 7.13x |
+| XPath union `//book \| //magazine` | 0.55 | 3.83 | 6.96x |
+
+### Mutation / append (`bench_append_attr_pugixml` CPU-time twin, LTO)
+
+append **8.7 vs 16.4 ns/child (1.88x)**; append-uniq **13.8 vs 19.4
+(1.41x)**; mutcycle **8.97 vs 12.48 ns/child (1.39x)**; attr-dense
+parse+read every attribute **1226.3 vs 1230.7 ns/doc (1.00x parity)**
+(min of 5 reps of 20k docs; pugixml 1.16).
+
+### XSLT scorecard (CPU best of 9; libxslt 1.1.43 via lxml 6.0.2)
+
+| row | leptris | libxslt | ratio |
+|---|---:|---:|---:|
+| dispatch 2000 books | 1.36 ms | 2.77 ms | 2.04x |
+| dispatch-heavy 120 templates / 2400 elements | 1.57 ms | 3.28 ms | 2.09x |
+| pred-pattern dispatch 120 templates / 2400 items | 1.37 ms | 35.22 ms | 25.8x |
+| value-of x50000 | 1.20 ms | 8.91 ms | 7.45x |
+| transform `//book[@price>100]` fan | 28.3 µs | 214.4 µs | 7.58x |
+| subtree copy 100 books | 0.031 ms/copy | 0.096 ms/copy | 3.10x |
+
+### serialbench-c xml + xslt legs (CPU-time twin, min of 5 interleaved reps)
+
+Leptris is the static no-LTO build (matches the serialbench-c CI
+configuration); libxml2 2.9.13 SDK, libxslt 1.1.35 SDK, pugixml 1.16.
+
+| op | leptris | libxml2 | ratio | pugixml | ratio |
+|---|---:|---:|---:|---:|---:|
+| parsing medium | 0.196 ms | 2.057 ms | 10.5x | 0.311 ms | 1.59x |
+| parsing large | 3.727 ms | 31.52 ms | 8.5x | 5.917 ms | 1.59x |
+| generation medium | 0.400 ms | 3.14 ms | 7.8x | 0.675 ms | 1.69x |
+| generation large | 6.836 ms | 46.88 ms | 6.9x | 11.687 ms | 1.71x |
+| xpath medium (3 queries) | 0.562 ms | 3.17 ms | 5.64x | 0.812 ms | 1.45x |
+| xpath large (3 queries) | 8.494 ms | 47.75 ms | 5.62x | 13.283 ms | 1.56x |
+
+XSLT leg (`transform.xsl`, compile+apply per iteration): small **0.220
+vs 0.388 ms (1.76x)**, medium **3.722 vs 11.236 ms (3.02x)**, large
+**17.474 vs 57.738 ms (3.30x)**. `xslt30` (`transform30.xsl`,
+`xsl:iterate`; libxslt cannot run it): leptris parse+compile+apply
+**0.290 / 7.97 / 32.4 ms** on small/medium/large (large was 8800 ms
+before #2475/#2490).
+
+### Binding rows at 1.10.27
+
+- **Ruby** (CI artifact `ruby-benchmark-results-ubuntu-latest`, run
+  52695774817, gem 1.10.27.0, x86_64-linux, Ruby 3.4.13, nokogiri
+  1.20.0): all nine rows win — parse-small 6.52 vs 14.35 µs (2.20x),
+  parse-medium 14.29 vs 207.4 µs (14.51x), xpath-count 5.32x,
+  xpath-nodeset 3.27x, xpath-predicate 16.69x, xpath-complex 7.00x,
+  xpath-union 6.52x, traverse 288.1 vs 486.97 µs (1.69x), serialize
+  13.68 vs 79.24 µs (5.79x).
+- **Python**: the dispatched `python-benchmark` run was still queued at
+  refresh time; the local matrix run flagged itself `CONTENDED` under
+  the host load and is not recorded.
+- **TypeScript**: the ts benchmark workflow fails the wasm zero-warning
+  gate on a `-Wcomment` warning in `src/leptris/xpath/parser.c:3433`
+  (introduced in v1.10.27; fixed in #2565), so no artifact exists yet.
+
 ## DOM Benchmarks
 
 Tests core DOM operations:
