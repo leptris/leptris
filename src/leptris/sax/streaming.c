@@ -147,18 +147,63 @@ static int sxs_ws_pending_append(LeptrisSAXParser* p, const char* s,
  * element: suppresses the whitespace-only-element keep rule for any
  * later blank run. */
 static inline void sxs_drop_ws_note_child(LeptrisSAXParser* p) {
-    if (p->elem_depth > 0)
-        p->elem_stack[p->elem_depth - 1].has_children = 1;
-}
-
-/* Record emitted character data on the open element: flips the
- * mixed-content state so later blank runs survive. */
-static inline void sxs_drop_ws_note_text(LeptrisSAXParser* p) {
     if (p->elem_depth > 0) {
         SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
         f->has_children = 1;
-        f->drop_mixed = 1;
+        f->last_child_text = 0;
     }
+}
+
+/* Record emitted character data on the open element (libxml2 areBlanks
+ * bookkeeping): the first/last-child text flags feed the heuristic,
+ * and character data emitted in UNSET state flips the element to
+ * MIXED. Explicit xml:space="default" (DEFAULT) and PRESERVE keep
+ * their state. */
+static inline void sxs_drop_ws_note_text(LeptrisSAXParser* p) {
+    if (p->elem_depth > 0) {
+        SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
+        if (!f->has_children) f->first_child_text = 1;
+        f->has_children = 1;
+        f->last_child_text = 1;
+        if (f->space == SXS_SPACE_UNSET) f->space = SXS_SPACE_MIXED;
+    }
+}
+
+/* libxml2 areBlanks: blank runs are content in PRESERVE and MIXED. */
+static inline int sxs_space_keeps_blanks(const SaxElementFrame* f) {
+    return f->space == SXS_SPACE_PRESERVE || f->space == SXS_SPACE_MIXED;
+}
+
+/* #2591: blank-run decision once the element state is known, given
+ * whether the terminating markup starts with "</". Mirrors the DOM
+ * parse's areBlanks heuristic: keep in PRESERVE/MIXED; otherwise keep
+ * for a childless element that closes immediately, or after a text
+ * child (last or first — the explicit xml:space="default" state never
+ * flips to MIXED, so the first-child-text rule is load-bearing). */
+static inline int sxs_blank_keep(const SaxElementFrame* f, int is_closing) {
+    if (sxs_space_keeps_blanks(f)) return 1;
+    if (!f->has_children) return is_closing;
+    if (f->last_child_text) return 1;
+    return f->first_child_text;
+}
+
+/* Immediate blank-run decision while scanning (no closing-tag lookahead
+ * needed): 1 = keep, 0 = undecided (childless UNSET/DEFAULT element —
+ * only a closing tag keeps), -1 = drop (element-only content). */
+static inline int sxs_blank_decision(const SaxElementFrame* f) {
+    if (sxs_space_keeps_blanks(f)) return 1;
+    if (!f->has_children) return 0;
+    if (f->last_child_text || f->first_child_text) return 1;
+    return -1;
+}
+
+/* Space state inherited by a new child element (libxml2 spacePush): a
+ * MIXED parent restarts the child at UNSET; the child's own xml:space
+ * attribute then overrides it when its start tag completes. */
+static inline signed char sxs_space_inherit(LeptrisSAXParser* p) {
+    if (p->elem_depth == 0) return SXS_SPACE_UNSET;
+    signed char sp = p->elem_stack[p->elem_depth - 1].space;
+    return sp == SXS_SPACE_MIXED ? SXS_SPACE_UNSET : sp;
 }
 
 /* ============================================================================
@@ -307,8 +352,10 @@ static int sxs_elem_push(LeptrisSAXParser* p, const char* name, size_t name_len)
     f->attr_count = 0;
     f->attr_cap = SAX_ATTRS_INLINE;
     f->self_closing = 0;
-    f->drop_mixed = 0;
+    f->space = sxs_space_inherit(p);
     f->has_children = 0;
+    f->first_child_text = 0;
+    f->last_child_text = 0;
     p->elem_depth++;
     return 0;
 }
@@ -339,8 +386,10 @@ static int sxs_elem_push_oneshot(LeptrisSAXParser* p, const char* name,
     f->attr_count = 0;
     f->attr_cap   = SAX_ATTRS_INLINE;
     f->self_closing = 0;
-    f->drop_mixed = 0;
+    f->space = sxs_space_inherit(p);
     f->has_children = 0;
+    f->first_child_text = 0;
+    f->last_child_text = 0;
     p->elem_depth++;
     return 0;
 }
@@ -419,7 +468,36 @@ static void sxs_emit_end_document(LeptrisSAXParser* p) {
     p->end_emitted = 1;
 }
 
+/* #2591: the xml:space override carried by an element's attributes,
+ * mirroring the DOM dp_elem_xml_space / libxml2 xmlParseAttribute2:
+ * literal qname "xml:space", exact value "preserve" -> PRESERVE or
+ * "default" -> DEFAULT. The SAX attribute path has already applied
+ * §3.3.3 normalization and reference decoding, so the value seen here
+ * is the same decoded value the handler receives. Any other value is
+ * ignored (the inherited state stands). Returns SXS_SPACE_UNSET when
+ * the element carries no usable xml:space attribute. */
+static int sxs_elem_xml_space(const SaxElementFrame* f) {
+    if (!f->attrs) return SXS_SPACE_UNSET;
+    for (size_t i = 0; i < f->attr_count * 2; i += 2) {
+        const char* name = f->attrs[i];
+        if (!name || strcmp(name, "xml:space") != 0) continue;
+        const char* value = f->attrs[i + 1];
+        if (!value) return SXS_SPACE_UNSET;
+        if (strcmp(value, "preserve") == 0) return SXS_SPACE_PRESERVE;
+        if (strcmp(value, "default") == 0) return SXS_SPACE_DEFAULT;
+        return SXS_SPACE_UNSET;
+    }
+    return SXS_SPACE_UNSET;
+}
+
 static void sxs_emit_start_element(LeptrisSAXParser* p, SaxElementFrame* f) {
+    /* The element's attributes are complete here: apply its own
+     * xml:space override before any content classification can run
+     * (even when no start_element callback is installed). */
+    if (sxs_drop_ws(p)) {
+        int xs = sxs_elem_xml_space(f);
+        if (xs != SXS_SPACE_UNSET) f->space = (signed char)xs;
+    }
     if (!p->handler || !p->handler->start_element) return;
     const char** attrs = f->attrs ? (const char**)f->attrs : NULL;
     static const char* empty[1] = {NULL};
@@ -807,7 +885,7 @@ static void sxs_resolve_pending_ws(LeptrisSAXParser* p, int is_closing) {
     int keep = 0;
     if (p->elem_depth > 0) {
         SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
-        keep = f->drop_mixed || (is_closing && !f->has_children);
+        keep = sxs_blank_keep(f, is_closing);
     }
     if (keep) {
         sxs_emit_characters(p, p->ws_pending, n);
@@ -2031,19 +2109,22 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
  * Scan text content, emit characters() in chunks (no carry for large text).
  * ============================================================================ */
 
-/* #2593: DROP_WS_TEXT-aware text step (see sxs_resolve_pending_ws).
- * Mirrors the DOM lanes' areBlanks classification (#2511):
+/* #2593/#2591: DROP_WS_TEXT-aware text step (see sxs_resolve_pending_ws).
+ * Mirrors the DOM lanes' areBlanks classification:
  *   - a raw run is blank only when every byte is literal XML
  *     whitespace (" \t\n\r"); '&' (character/entity reference) or any
- *     other byte makes it character data, delivered as usual and
- *     flipping the element into mixed content;
- *   - a blank run is emitted only when the element is already mixed,
- *     or when the element has no children yet and its terminating
- *     markup is the closing tag; otherwise it is dropped;
- *   - while undecided, a blank run is held in ws_pending so a chunk
- *     boundary can split neither the run nor the "<" from its kind
- *     byte. Raw bytes are held (not EOL-collapsed) so a CRLF split
- *     across feeds collapses once at emission. */
+ *     other byte makes it character data, delivered as usual (and
+ *     flipping an UNSET element into mixed content);
+ *   - a blank run is content in PRESERVE/MIXED state; otherwise it is
+ *     emitted only when the element has no children yet and its
+ *     terminating markup is the closing tag, or after a text child
+ *     (last or first; the first-child rule is what keeps blanks in the
+ *     explicit xml:space="default" state);
+ *   - while undecided (childless element in UNSET/DEFAULT), a blank
+ *     run is held in ws_pending so a chunk boundary can split neither
+ *     the run nor the "<" from its kind byte. Raw bytes are held (not
+ *     EOL-collapsed) so a CRLF split across feeds collapses once at
+ *     emission. */
 static int sxs_step_text_drop_ws(LeptrisSAXParser* p, int is_final) {
     const char* start = p->pos;
     int saw_amp = 0, saw_cr = 0;
@@ -2061,18 +2142,41 @@ static int sxs_step_text_drop_ws(LeptrisSAXParser* p, int is_final) {
             break;
         }
     }
-    int mixed = p->elem_depth > 0 &&
-                p->elem_stack[p->elem_depth - 1].drop_mixed;
 
     if (len > 0) {
-        if (all_ws && !mixed && p->carry_len == 0) {
-            /* Element-only content, literal blank run: hold it until
-             * the terminating markup is known. */
-            if (sxs_ws_pending_append(p, start, len) < 0) {
-                sxs_set_error(p, "out of memory");
-                return SAX_STEP_ERR;
+        if (all_ws && p->carry_len == 0) {
+            /* Literal blank candidate: classify against the element's
+             * space state / areBlanks heuristic. */
+            int decision = (p->elem_depth > 0)
+                ? sxs_blank_decision(&p->elem_stack[p->elem_depth - 1])
+                : 0;
+            /* A drop verdict needs the raw run to be complete (the scan
+             * stopped at '<'). At a chunk boundary the run may continue
+             * with '&' or non-whitespace and become character data, in
+             * which case the DOM keeps the whole run. */
+            if (decision < 0 && p->pos >= p->end) decision = 0;
+            if (decision == 0) {
+                /* Undecided: childless element in UNSET/DEFAULT (kept
+                 * only by a closing tag), or an element-only run cut
+                 * at a chunk boundary. Hold until the run ends. */
+                if (sxs_ws_pending_append(p, start, len) < 0) {
+                    sxs_set_error(p, "out of memory");
+                    return SAX_STEP_ERR;
+                }
+            } else if (decision > 0) {
+                /* Guaranteed keep (PRESERVE/MIXED or a text child). */
+                if (p->ws_pending_len > 0) {
+                    size_t n = p->ws_pending_len;
+                    p->ws_pending_len = 0;
+                    sxs_emit_characters(p, p->ws_pending, n);
+                }
+                sxs_drop_ws_note_text(p);
+                sxs_emit_text_literal(p, start, len, saw_cr);
             }
+            /* decision < 0: element-only content — drop the run. */
         } else {
+            /* Non-blank run (or whitespace continuing an entity-bearing
+             * run still in carry): character data. */
             if (p->ws_pending_len > 0) {
                 /* The held blank prefix now continues as character
                  * data in the same raw run: the whole run survives. */
@@ -2082,8 +2186,8 @@ static int sxs_step_text_drop_ws(LeptrisSAXParser* p, int is_final) {
             }
             sxs_drop_ws_note_text(p);
             if (p->carry_len == 0 && !saw_amp) {
-                /* Literal non-blank span (or a blank run in an
-                 * already-mixed element): no '&' to decode. */
+                /* Literal non-blank span (or a blank run in a state
+                 * that keeps it): no '&' to decode. */
                 sxs_emit_text_literal(p, start, len, saw_cr);
             } else {
                 /* Entity-bearing run: same complete-reference

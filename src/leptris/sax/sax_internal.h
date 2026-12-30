@@ -36,6 +36,22 @@ typedef struct SaxScratchBlock {
 #define SAX_NAME_INLINE 48u   /* names <= 47 bytes: no allocation */
 #define SAX_ATTRS_INLINE 36u  /* up to 17 attributes + NULL inline */
 
+/* #2591/#2593: DROP_WS_TEXT blank classification space state — the
+ * libxml2 areBlanks `space` stack (spacePush / spacePop), mirroring
+ * the DOM lanes' DP_SPACE_* constants:
+ *   MIXED    character data was emitted in UNSET state: blank runs are
+ *            content; a child element restarts at UNSET.
+ *   UNSET    inherited default: element-content heuristic; the first
+ *            emitted character data flips the state to MIXED.
+ *   DEFAULT  explicit xml:space="default": heuristic, never flips to
+ *            MIXED.
+ *   PRESERVE xml:space="preserve": blank runs are always content;
+ *            descendants inherit it until overridden. */
+#define SXS_SPACE_MIXED    (-2)
+#define SXS_SPACE_UNSET    (-1)
+#define SXS_SPACE_DEFAULT  0
+#define SXS_SPACE_PRESERVE 1
+
 typedef struct SaxElementFrame {
     /* Name storage: inline for the common short-name case (round 14:
      * the per-element malloc+free this replaces measured ~10% of SAX
@@ -55,15 +71,18 @@ typedef struct SaxElementFrame {
     size_t attr_count;
     size_t attr_cap;
     int    self_closing;   /* Already emitted start+end (empty element). */
-    /* #2593: DROP_WS_TEXT classification state (DOM areBlanks parity).
-     * drop_mixed flips to 1 once character data has been emitted for
-     * this element (mixed content — later blank runs survive);
-     * has_children remembers that the element produced any child
-     * (element, comment, PI, CDATA or text), which suppresses the
-     * "whitespace-only element" keep rule except on an empty element
-     * that closes immediately. */
-    unsigned char drop_mixed;
+    /* #2593/#2591: DROP_WS_TEXT classification state (DOM areBlanks
+     * parity). `space` is the libxml2 space state (SXS_SPACE_*):
+     * inherited at element push (MIXED restarts the child at UNSET),
+     * then overridden by the element's own xml:space attribute when
+     * its start tag completes. has_children / first_child_text /
+     * last_child_text carry the areBlanks heuristic: a blank run is
+     * kept only in PRESERVE/MIXED, in a childless element that closes
+     * immediately, or after a text child (last or first). */
+    signed char space;
     unsigned char has_children;
+    unsigned char first_child_text;
+    unsigned char last_child_text;
 } SaxElementFrame;
 
 /* One internal-subset general entity declaration (issue #801):

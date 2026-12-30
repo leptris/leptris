@@ -14,6 +14,12 @@
 //     node (so the blanks around it are dropped); the SAX feed emits
 //     cdata("") for it under DROP_WS_TEXT, and classifies the
 //     surrounding blank runs exactly as the DOM parse does.
+//   - xml:space="preserve" / "default" (#2591): the element stack
+//     carries the same libxml2 space state as the DOM parse (inherited,
+//     child override, MIXED parent restart, exact decoded values);
+//     preserve keeps blank runs even in a childless element, default
+//     keeps the element-content heuristic and its first-text-child
+//     rule.
 //
 // The classification is opt-in through the existing flags slot:
 // LEPTRIS_PARSE_DROP_WS_TEXT passed to
@@ -523,6 +529,185 @@ TEST(DropWsSax, TokenCombinationParity) {
 }
 
 // ---------------------------------------------------------------------------
+// xml:space="preserve" / "default" (#2591 parity on the SAX feed).
+// ---------------------------------------------------------------------------
+
+TEST(DropWsSax, XmlSpacePreserveIssueRepro) {
+    /* SAX recorder with DROP_WS_TEXT must deliver the preserved blanks
+     * around <b>, matching the DOM areBlanks result. */
+    expect_parity("<a xml:space=\"preserve\">\n  <b>x</b>\n</a>",
+                  {{'S', "a", ""},
+                   {'T', "", "\n  "},
+                   {'S', "b", ""},
+                   {'T', "", "x"},
+                   {'E', "b", ""},
+                   {'T', "", "\n"},
+                   {'E', "a", ""}});
+}
+
+TEST(DropWsSax, XmlSpacePreserveWithSelfClosingAndChildren) {
+    expect_parity("<a xml:space=\"preserve\">  <b/>  </a>",
+                  {{'S', "a", ""},
+                   {'T', "", "  "},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "  "},
+                   {'E', "a", ""}});
+    const char* shapes[] = {
+        "<a xml:space=\"preserve\"><b/>  </a>",
+        "<a xml:space=\"preserve\">  </a>",
+        "<a xml:space=\"preserve\">  <b>  </b>  </a>",
+        "<a xml:space=\"preserve\"><b/>\n<c/>\n</a>",
+        "<a xml:space=\"preserve\">\n<b>x</b>\n</a>",
+        "<a xml:space=\"preserve\"/>",
+        "<a xml:space=\"preserve\"><b xml:space=\"preserve\"/>  </a>",
+        "<a xml:space=\"preserve\"><!--c-->  </a>",
+        "<a xml:space=\"preserve\">\n<![CDATA[]]>\n</a>",
+        "<a xml:space=\"preserve\">\r\n<b/>\n</a>",
+        "<a xml:space=\"preserve\"> \r\n </a>",
+        "<a xml:space=\"default\"><b xml:space=\"preserve\"/>  </a>",
+    };
+    for (const char* xml : shapes) {
+        SCOPED_TRACE(xml);
+        expect_parity(xml);
+    }
+}
+
+TEST(DropWsSax, XmlSpaceNestedOverrideAndInheritance) {
+    /* A child inherits the parent's state; its own xml:space overrides.
+     * A MIXED parent restarts a child at UNSET (heuristic). */
+    expect_parity(
+        "<a xml:space=\"preserve\"><b xml:space=\"default\"><c/>  </b>  </a>",
+        {{'S', "a", ""},
+         {'S', "b", ""},
+         {'S', "c", ""},
+         {'E', "c", ""},
+         {'E', "b", ""},
+         {'T', "", "  "},
+         {'E', "a", ""}});
+    const char* shapes[] = {
+        "<a xml:space=\"preserve\"><b xml:space=\"default\"><c/>  </b>  </a>",
+        "<a xml:space=\"default\"><b xml:space=\"preserve\">  <c/>  </b>  </a>",
+        "<a xml:space=\"preserve\"><b>  <c/>  </b>  </a>",
+        "<a xml:space=\"default\"><b><c/>  </b>  </a>",
+        "<a xml:space=\"preserve\"><b xml:space=\"default\">  </b>  </a>",
+        "<a xml:space=\"preserve\"><b>  <c/>  </b>  </a>",
+        "<a xml:space=\"preserve\"><b xml:space=\"default\"><c>  </c>  </b></a>",
+        "<a xml:space=\"default\"><b xml:space=\"preserve\"><c>  </c>  </b></a>",
+    };
+    for (const char* xml : shapes) {
+        SCOPED_TRACE(xml);
+        expect_parity(xml);
+    }
+}
+
+TEST(DropWsSax, XmlSpacePreserveCharacterReferences) {
+    const char* shapes[] = {
+        "<a xml:space=\"preserve\">&#32;<b/>  </a>",
+        "<a xml:space=\"preserve\">&#32;  </a>",
+        "<a xml:space=\"preserve\">\n&#32;\n</a>",
+        "<a xml:space=\"preserve\">&#13;<b/>  </a>",
+        /* Character references in the attribute value decode before
+         * the exact "preserve"/"default" comparison. */
+        "<a xml:space=\"pre&#115;erve\">  <b/>  </a>",
+        "<a xml:space=\"&#112;reserve\"><b/>  </a>",
+        "<a xml:space=\"default\">&#32;<b/>  </a>",
+    };
+    for (const char* xml : shapes) {
+        SCOPED_TRACE(xml);
+        expect_parity(xml);
+    }
+}
+
+TEST(DropWsSax, XmlSpaceInvalidValueInherits) {
+    const char* shapes[] = {
+        "<a xml:space=\"preserve\"><b xml:space=\"bogus\"><c/>  </b></a>",
+        "<a xml:space=\"default\"><b xml:space=\"bogus\"><c/>  </b></a>",
+        "<a xml:space=\"bogus\">  <b/>  </a>",
+        "<a xml:space=\"preserve\"><b xml:space=\"Preserve\"><c/>  </b></a>",
+        "<a xml:space=\"default\"><b xml:space=\"Preserve\"><c/>  </b></a>",
+        "<a xml:space=\"default\"><b xml:space=\"preserve&#x20;\"><c/>  </b></a>",
+        "<a xml:space=\"default\"><b xml:space=\"  preserve\"><c/>  </b></a>",
+    };
+    for (const char* xml : shapes) {
+        SCOPED_TRACE(xml);
+        expect_parity(xml);
+    }
+}
+
+TEST(DropWsSax, XmlSpaceDefaultHeuristicAndFirstChildRule) {
+    expect_parity("<a xml:space=\"default\">\n  <b/>\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'E', "a", ""}});
+    const char* shapes[] = {
+        "<a xml:space=\"default\">\n  <b/>\n</a>",
+        "<a xml:space=\"default\">x<b/>  </a>",
+        "<a xml:space=\"default\"><b/>x<c/>  </a>",
+        "<a xml:space=\"default\"><b/>  </a>",
+        "<a xml:space=\"default\">  </a>",
+        "<a xml:space=\"default\">  <b/></a>",
+        "<a xml:space=\"default\"><!--c-->x<b/>  </a>",
+        "<a xml:space=\"default\">x<!--c--><b/>  </a>",
+        "<a xml:space=\"default\"><b/><![CDATA[]]>  </a>",
+        "<a xml:space=\"default\">x</a>",
+        "<a xml:space=\"default\"><!--c-->  </a>",
+        "<a xml:space=\"default\"><![CDATA[x]]>  </a>",
+        "<a xml:space=\"default\"><b/>\n&#32;\n</a>",
+        "<a xml:space=\"default\">\r\n  <b/>\r\n</a>",
+    };
+    for (const char* xml : shapes) {
+        SCOPED_TRACE(xml);
+        expect_parity(xml);
+    }
+}
+
+TEST(DropWsSax, XmlSpaceTokenCombinationParity) {
+    /* Token pairs inside elements carrying every space state, across all
+     * transports (chunk sizes 1..9 split CRLF pairs, character
+     * references, attributes and CDATA terminators). */
+    const char* tokens[] = {
+        " ", "\n", "\r\n", "x", "&#32;", "&amp;",
+        "<b/>", "<b>  </b>",
+        "<b xml:space=\"preserve\">  </b>",
+        "<b xml:space=\"default\">  </b>",
+        "<![CDATA[]]>", "<![CDATA[y]]>", "<!--c-->", "<?pi?>",
+    };
+    const char* wrappers[] = {
+        "<a xml:space=\"preserve\">",
+        "<a xml:space=\"default\">",
+        "<a>",
+    };
+    const size_t nt = sizeof(tokens) / sizeof(tokens[0]);
+    const size_t nw = sizeof(wrappers) / sizeof(wrappers[0]);
+    for (size_t w = 0; w < nw; w++) {
+        for (size_t i = 0; i < nt; i++) {
+            for (size_t j = 0; j < nt; j++) {
+                std::string xml = std::string(wrappers[w]) + tokens[i] +
+                                  tokens[j] + "</a>";
+                SCOPED_TRACE(xml);
+                expect_parity(xml);
+            }
+        }
+    }
+}
+
+TEST(DropWsSax, XmlSpaceMixedParentRestartsChildAtUnset) {
+    const char* shapes[] = {
+        "<a>t<b>  <c/></b>  </a>",
+        "<a>t<b><c/>  </b>  </a>",
+        "<a>t<b xml:space=\"preserve\">  <c/></b>  </a>",
+        "<a>t<b>  </b>  </a>",
+        "<a>t<b xml:space=\"preserve\">  </b>  </a>",
+    };
+    for (const char* xml : shapes) {
+        SCOPED_TRACE(xml);
+        expect_parity(xml);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Opt-in: without DROP_WS_TEXT the SAX event stream is unchanged.
 // ---------------------------------------------------------------------------
 
@@ -585,6 +770,37 @@ TEST(DropWsSax, WithoutFlagStreamIsUnchanged) {
                                 {'E', "c", ""},
                                 {'E', "a", ""}};
     EXPECT_EQ(render(run_callback(ref_doc, 0, 0, 0)), render(ref_want));
+
+    /* xml:space does not alter the event stream without the flag. */
+    const std::string space_doc =
+        "<a xml:space=\"default\">\n  <b/>\n</a>";
+    std::vector<Ev> space_want = {{'S', "a", ""},
+                                  {'T', "", "\n  "},
+                                  {'S', "b", ""},
+                                  {'E', "b", ""},
+                                  {'T', "", "\n"},
+                                  {'E', "a", ""}};
+    EXPECT_EQ(render(run_callback(space_doc, 0, 0, 0)),
+              render(space_want));
+    EXPECT_EQ(render(run_callback(space_doc, 0, 0, 1)),
+              render(space_want));
+    EXPECT_EQ(render(run_callback(space_doc, skip_only, 0, 0)),
+              render(space_want));
+    EXPECT_EQ(render(run_pull(space_doc, 0)), render(space_want));
+    EXPECT_EQ(render(run_recorder(space_doc, 0, 0)), render(space_want));
+    const std::string preserve_doc =
+        "<a xml:space=\"preserve\">\n  <b>x</b>\n</a>";
+    std::vector<Ev> preserve_want = {{'S', "a", ""},
+                                     {'T', "", "\n  "},
+                                     {'S', "b", ""},
+                                     {'T', "", "x"},
+                                     {'E', "b", ""},
+                                     {'T', "", "\n"},
+                                     {'E', "a", ""}};
+    EXPECT_EQ(render(run_callback(preserve_doc, 0, 0, 0)),
+              render(preserve_want));
+    EXPECT_EQ(render(run_callback(preserve_doc, skip_only, 0, 0)),
+              render(preserve_want));
 }
 
 }  // namespace
