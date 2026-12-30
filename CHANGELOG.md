@@ -58,14 +58,23 @@
   unrecoverable failure after a root element now returns the partial
   tree parsed so far (open elements closed implicitly, failure recorded
   as `LEPTRIS_DIAG_RECOVER`) instead of the #547 rootless empty
-  document; entity-limit breach, `LEPTRIS_PARSE_REJECT_DOCTYPE` and
-  allocation failure stay fatal. Matched libxml2 recover heuristics for
+  document; entity-limit breach, a max-depth cap breach (#2560),
+  `LEPTRIS_PARSE_REJECT_DOCTYPE` and allocation failure stay fatal.
+  Matched libxml2 recover heuristics for
   malformed `/` and close-tag delimiters, missing-whitespace attribute
   stops, valueless attributes followed by another attribute,
   non-whitespace PI separators, invalid `<!` markup as text, trailing
   `<` at EOF, and recover-mode entity/character-reference decoding in
   attribute values and `xmlns` declarations. README.adoc documents the
   full RECOVER contract; strict parsing is unchanged.
+- **Max-depth cap breach stays fatal under RECOVER (leptris/leptris#2560,
+  follow-up to #2548).** A RECOVER parse that exceeds the max-depth cap
+  (`options.max_depth` / `leptris_set_max_depth`) now fails with the
+  #547 rootless empty document + `LEPTRIS_ERROR_PARSE` (flags entry:
+  NULL + `LEPTRIS_ERROR_PARSE`) instead of returning a truncated tree
+  with status OK — the cap joins the entity-expansion budget and
+  `LEPTRIS_PARSE_REJECT_DOCTYPE` among the fatal never-recovered
+  classes.
 
 ### Performance
 
