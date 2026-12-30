@@ -1,5 +1,58 @@
 ## [Unreleased]
 
+## [1.10.29] - 2026-12-30
+
+### Fixed
+
+- **iconv-free test build and release PGO proof (#2580).**
+  `EncodingDeclarationDirectLane.UnsupportedDeclaredEncodingFails` now
+  gates on the `LEPTRIS_CAP_ENCODING_ICONV` capability: the iconv build
+  asserts the XML 1.0 §4.3.3 fatal rejection, the iconv-free build
+  (ThreadSanitizer, PGO proof) asserts the #613 UTF-8 fallback. Clears
+  the red TSAN leg and the PGO proof's full-suite run.
+- **emcc `-Wcomment` in the XPath `//*` comment (#2565).** A nested
+  `/*` in the `//*[1]` block comment tripped the wasm build's
+  zero-warning gate and blocked the TypeScript benchmark workflow.
+- **`bench_matrix` xpath_q0 harness fix (#2574, #2576).** The catalog
+  fixture emits `cat='c0'..'c9'`; q0 now queries `@cat='c3'` (500
+  matches) instead of a zero-match lookup, plus a `--row ID` filter.
+  Re-measured q0: 5.0 µs vs pugixml 189.0 (37.8x) / libxml2 1685 (337x).
+
+### Performance
+
+- **DOM parse (#2567, #2579):** bounded-census lane ceiling raised
+  1 MB → 8 MB (skip the count3_high pre-scan on multi-MB text-heavy
+  docs) — `dom_parse_text-heavy-2MB` 311 → 131 µs (4.98x vs pugixml,
+  was 1.67x); serialbench-c parsing large 1.36x faster (2.28x vs
+  pugixml).
+- **SAX (#2568, #2578):** per-attribute/per-token cost — attr-heavy-5k
+  820 vs libxml2 2334 µs (2.85x, was 1.85x); catalog-5000 471 vs 1160
+  (2.46x, was 1.99x).
+- **Pull/iterparse + SAX recorder (#2573, #2583):** iterparse new+free
+  1233 → 190 ns (6.5x), 2-event walk 1784 → 691 ns (2.58x), pull walk
+  1.15x, recorder reset+feed 1.92x.
+- **Serialize (#2569, #2582):** fused clean-text SIMD copy, short-attr
+  emitter, close-tag reuse, ns/whitespace fast paths — `serialize_text`
+  295 → 197 µs (2.74x vs pugixml, was 1.74x), attr 1.92x, ns 1.95x;
+  indent=2 small-doc penalty 1.95x → 1.33–1.48x.
+- **C14N (#2577, #2584, #2586):** direct buffer appends replace
+  vsnprintf in the inclusive serializer — python matrix c14n 108.47 →
+  37.69 µs vs lxml 76.39 (2.03x win, was 0.71x); engine canonicalize
+  4.65x.
+- **XSLT (#2572, #2585):** child-element `select='*'`, AVT `{@attr}`,
+  XPath compile-cache hit, scalar-function comparison lowering —
+  dispatch-2000 3.23x vs libxslt (was 2.04x), dispatch-heavy 2.54x,
+  value-of x50k 9.69x, serialbench xslt small 2.83x, xslt30 large −14%.
+- **Mutation (#2570, #2588):** memo-fast create + shared fresh splice —
+  append-10k 66.7 µs (1.76x vs pugixml, was 1.18x), twin append 2.11x,
+  mutation cycle 1.58x.
+- **DOM traversal (#2571, #2587):** leaf fast path via saturating
+  `child_count` + one-branch sibling decode — Tree Traversal 0.72 vs
+  libxml2 0.79 µs (1.10x, was 1.04x); pure walk 1.22x; win at all four
+  loop alignments.
+- Memory scorecard re-probe and footprint ceilings recorded (#2575,
+  #2581); Gate B / benchmark docs refreshed throughout.
+
 ## [1.10.28] - 2026-12-30
 
 ### Fixed
