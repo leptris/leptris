@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+## [1.10.29] - 2026-12-30
+
+### Fixed
+
+- gate the unsupported-encoding test on iconv capability (#2580) (test)
+- xpath_q0 queries @cat='c3' on the catalog fixture + --row filter (#2574) (#2576) (bench)
+- avoid nested /* in the //* comment that trips -Wcomment on emcc (#2565) (xpath)
+
+### Performance
+
+- traversal leaf fast path via saturating child_count + one-branch sibling decode — 1.04x to 1.10x row vs libxml2 (#2571) (#2587) (dom)
+- memo-fast create + shared fresh splice — append-10k 1.76x, twin append 2.11x, mutcycle 1.58x (#2570) (#2588) (mutation)
+- dispatch/compile fast paths — dispatch rows 3.23x/2.54x, xslt small 2.83x, xslt30 large -14% (#2572) (#2585) (xslt)
+- fused clean-text copy + attr/tag/ns fast paths — serialize_text 2.74x, attr 1.92x, ns 1.95x, pretty 1.79x (#2569) (#2582) (serialize)
+- raise bounded-census lane ceiling to 8 MB — skip the count3_high pre-scan on multi-MB text-heavy docs (#2567) (#2579) (parse)
+- shrink iterparse setup 6.5x, recorder feed 1.9x, pull walk 1.15x (#2573) (#2583) (sax)
+- direct buffer appends in the inclusive serializer — drop vsnprintf per tag/attr/text (#2577) (#2584) (c14n)
+- cut per-attribute/per-token cost — attr-heavy 1.85x -> 2.85x, catalog 1.99x -> 2.46x vs libxml2 (#2568) (#2578) (sax)
+
+
+
 ## [1.10.28] - 2026-12-30
 
 ### Fixed
