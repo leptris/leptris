@@ -719,6 +719,108 @@ LeptrisDocument doc = leptris_parse_string_ex(xml, len, &o, &status);
 Options apply to that one call; the thread defaults are restored on
 return. Not reentrant (applied via thread-local state).
 
+=== Recovery mode (LEPTRIS_PARSE_RECOVER)
+
+`LEPTRIS_PARSE_RECOVER` (or `options.recover = 1` on
+`leptris_parse_string_ex`) parses malformed XML into a best-effort
+tree instead of failing, following libxml2's `XML_PARSE_RECOVER`
+posture. XML 1.0 does not specify recovery, so the contract is
+pinned here (and by `test/parser/test_recover_partial.cpp`,
+`test/parser/test_recover_amp.cpp` and the `ParseRecover.*` specs):
+
+* **In-loop structural recovery.** Mismatched close tags close the
+  innermost open element and drop the tag (`MISMATCHED_TAG`); stray
+  closes after the root are ignored; elements still open at EOF close
+  implicitly (`UNCLOSED_ELEMENT`); an unescaped `<` and malformed
+  entity/character references in text, attribute values and `xmlns`
+  declarations are dropped with `UNESCAPED_LT` /
+  `MALFORMED_ENTITY_REF` records; duplicate attributes keep the first
+  definition; a valueless attribute is dropped; a start tag truncated
+  at EOF still commits its element; content after the closed root is
+  ignored as extra content (`Extra content at the end of the
+  document`). Every recovery is reported through
+  `leptris_document_parse_diag`.
+* **Partial-tree salvage (issue #2548).** When a parse that already
+  produced a root element still hits an unrecoverable failure (an
+  unterminated CDATA section or comment — `CData section not
+  finished` / `Comment not terminated` — a malformed construct at
+  EOF, ...), RECOVER returns the partial tree parsed so far instead
+  of the `#547` rootless empty document: the failure is recorded as a
+  `DIAG_RECOVER` record, open elements close implicitly
+  (`UNCLOSED_ELEMENT`), and `leptris_parse_string_ex` returns the
+  tree with status OK — the same status as any other recovered parse.
+  The empty document + `LEPTRIS_ERROR_PARSE` remains only when no
+  tree could be started (e.g. an encoding failure or a failure before
+  a root element) and for the fatal classes that are never recovered:
+  an entity-expansion limit breach (#2281), `LEPTRIS_PARSE_REJECT_DOCTYPE`,
+  and allocation failure. The flags entry
+  (`leptris_parse_string_flags`) returns the salvaged tree directly;
+  strict parsing (without the flag) still rejects all of these.
+* **libxml2 heuristic parity (matched).** These malformed shapes
+  produce the same tree as libxml2 `--recover`:
+  - a `/` start-tag delimiter not followed by `>` (`<z/a>`,
+    `<b/\n>`) commits the element empty at the `/`; the `/` and the
+    rest of the run stay content, with `error parsing attribute name`
+    + `Couldn't find end of Start Tag` records (after attributes:
+    `attributes construct error`);
+  - a missing whitespace separator before an attribute
+    (`<r a="1" b="2"zc="3">`) or a valueless attribute followed by
+    another attribute (`<r><e1 ie2 id="2">`) stops the start tag:
+    the element commits with the attributes parsed so far and the
+    offending name resumes as content (`attributes construct error` +
+    `Couldn't find end of Start Tag`);
+  - a close tag whose name is followed by a non-`>` byte
+    (`</xml version="1.0">`) is processed as an end tag, the tail
+    resumes as content (`expected '>'`);
+  - `<![...` or `<!x>` markup that opens neither a comment, CDATA
+    nor DOCTYPE is an invalid start tag: `<` is dropped and `!...`
+    stays text;
+  - a PI whose target is not followed by whitespace keeps the byte
+    as PI data and records `ParsePI: PI %s space expected`;
+  - malformed entity/character references in attribute values and
+    `xmlns` declarations follow the text decoder: valid predefined
+    and numeric references decode, a malformed/undefined reference
+    drops its consumed prefix (`Entity 'e' not defined`,
+    `CharRef: invalid decimal value`, ...).
+* **Documented divergences (not matched).** The libxml2 differential
+  harness classifies remaining recover differences by name:
+  - `recover:leptris-empty` — fixed by partial-tree salvage above.
+  - `recover:libxml2-keeps-text` — matched for the `<!`-markup,
+    malformed-`/`, attribute-stop and PI-separator shapes above;
+    unterminated CDATA/comment bodies are dropped (the parsed prefix
+    commits) rather than reconstructed.
+  - `recover:leptris-keeps-text` — a literal `]]>` in content stays
+    literal under RECOVER (strict rejects it, #2545); the CDATA and
+    declaration rules above define what text survives.
+  - `recover:text-content-diff` — entity/char-ref decoding in recover
+    uses the text-lane rules (#2428); after a malformed XML
+    declaration libxml2 may drop a later `&apos;` where leptris
+    decodes it (`<r>t&apos;t</r>` becomes `t't`), and libxml2
+    versions differ in how much of a malformed attribute value they
+    keep (leptris decodes it as described above).
+  - `recover:element-line-diff` — the source-position journal of a
+    recovered element points at the recovery point; line/column
+    queries may differ from libxml2's for malformed tags.
+  - `recover:pi-content-diff` — the non-whitespace PI separator split
+    is matched; an unterminated PI or a PI with a non-Name target
+    fails into partial-tree salvage instead of libxml2's PI
+    heuristics.
+  - `recover:libxml2-empty` — where a libxml2 build discards an
+    element or attribute entirely (for example a malformed character
+    reference in an attribute value under newer libxml2), leptris
+    keeps the recover-decoded value.
+* **DTD subset recovery.** RECOVER keeps the lenient internal-subset
+  scan (malformed declarations are skipped, a best-effort DTD is
+  retained and `dp_parse_doctype`-style syntax is tolerated); it does
+  not reproduce libxml2's document-level recovery of broken internal
+  subsets.
+
+`leptris_parse_string_flags` returns the partial tree under RECOVER;
+`leptris_parse_string_ex` with `options.recover = 1` does the same
+with status `LEPTRIS_OK` (diagnostics on the document) — downstream
+bindings surface the tree and the parse-diagnostic log, matching the
+libxml2/Nokogiri `doc.errors` shape.
+
 === Serialization encoding guarantees
 
 `TODO.bindings/06`: serialization output is ALWAYS UTF-8 — the body

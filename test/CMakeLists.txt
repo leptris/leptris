@@ -121,6 +121,9 @@ leptris_add_test(test_parser     parser/test_parser.cpp)
 # #2428: recover-mode malformed entity references in text drop like
 # libxml2 XML_PARSE_RECOVER (a bare '&', &foo, &#...).
 leptris_add_test(test_recover_amp parser/test_recover_amp.cpp)
+# #2548: recover-mode partial-tree salvage and the documented RECOVER
+# heuristic contract (libxml2 XML_PARSE_RECOVER parity classes).
+leptris_add_test(test_recover_partial parser/test_recover_partial.cpp)
 # leptris#2384: a byte-tight arena parse bails to the classic path and
 # resumes the page loop over far arena-extension blocks — the page-loop
 # tree edges must be doc-aware compact offsets, not raw int32 casts.

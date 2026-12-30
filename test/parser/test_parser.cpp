@@ -486,11 +486,13 @@ TEST(AttributeValueScan, TerminatorAtChunkBoundary) {
 TEST(AttributeValueScan, FlagByteJustBeforeTerminator) {
     /* #2537: a bare '&' in an attribute value is a well-formedness
      * error in strict mode (libxml2 rejects it), so the scan-parity
-     * rows that put '&' just before the closing quote ride RECOVER. */
+     * rows that put '&' just before the closing quote ride RECOVER.
+     * #2548: RECOVER drops the malformed reference tail (libxml2
+     * XML_PARSE_RECOVER: "EntityRef: expecting ';'"). */
     {
         struct { const char* xml; const char* want; } rows[] = {
-            {"<r a='abc&'/>", "abc&"},
-            {"<r a='ab&\tc'/>", "ab& c"},
+            {"<r a='abc&'/>", "abc"},
+            {"<r a='ab&\tc'/>", "ab c"},
         };
         for (const auto& row : rows) {
             LeptrisStatus st = LEPTRIS_OK;
