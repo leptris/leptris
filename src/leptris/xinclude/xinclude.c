@@ -203,6 +203,7 @@ static LeptrisElement deep_copy_element(const LeptrisElement src,
      * because it only links elements — mixed content needs the generic
      * set_next_sibling + parent.first_child / last_child wiring. */
     LeptrisNode* prev_copy = NULL;
+    size_t elem_kids = 0;
     for (LeptrisNode* child = leptris_elem_first_child(src);
          child;
          child = leptris_node_get_next_sibling(child)) {
@@ -210,6 +211,7 @@ static LeptrisElement deep_copy_element(const LeptrisElement src,
         LeptrisNode* child_copy = deep_copy_node(child, target_pool, target_doc);
         if (!child_copy) return NULL;
 
+        if (child_copy->type == LEPTRIS_NODE_TYPE_ELEMENT) elem_kids++;
         if (prev_copy) {
             leptris_node_set_next_sibling(prev_copy, child_copy);
         } else {
@@ -220,6 +222,9 @@ static LeptrisElement deep_copy_element(const LeptrisElement src,
     if (prev_copy) {
         leptris_elem_set_last_child(dst, prev_copy);
     }
+    /* #2571: keep child_count (element children) in step — first_child_any
+     * uses aux == 0 as the no-element-children fast path. */
+    elem_child_count_set(dst, (uint32_t)elem_kids);
     return dst;
 }
 

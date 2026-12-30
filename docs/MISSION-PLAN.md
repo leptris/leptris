@@ -71,7 +71,7 @@ via lxml 6.0.2).
 | Row | Bar | Last known (2026-12-30) |
 |---|---|---|
 | DOM parse (~10 KB medium, `bench_dom_leptris` vs `bench_dom_libxml2`) vs libxml2 | ahead | **9.10x** — 4.50 vs 40.94 µs CPU (min of 5 interleaved reps) |
-| Tree traversal (`bench_dom_*` Tree Traversal) vs libxml2 | ahead | **1.04x** — 0.76 vs 0.79 µs CPU (was 0.87 parity at 1.10.0; #2485 closed on the pinned harness + decode fix) |
+| Tree traversal (`bench_dom_*` Tree Traversal) vs libxml2 | ahead | **1.10x** — 0.72 vs 0.79 µs CPU (#2571: `child_count == 0` leaf fast path + one-branch sibling skip; was 0.76 vs 0.79 / 1.04x; alignment-controlled probe mod/base 0.82–0.95 across 4 loop alignments; ceiling: direct name pointer / next-element-sibling edge need a 36 B element-layout change) |
 | Attribute access (100x) vs libxml2 | ahead | **3.18x** — 0.85 vs 2.70 µs CPU |
 | Text extraction (100x) vs libxml2 | ahead | **10.90x** — 0.63 vs 6.87 µs CPU |
 | XPath 1.0 lanes (`bench_xpath_*`) vs libxml2 | ahead | **6.96–39.50x** — simple 0.42 vs 3.97, predicate 0.34 vs 13.43, count 0.40 vs 3.19, complex 2.06 vs 14.69, union 0.55 vs 3.83 µs CPU |
@@ -95,9 +95,15 @@ via lxml 6.0.2).
 | site standing frontier (1.10.27 M1 campaigns) | ≥ 1.00x | refreshed 2026-12-30 (#2492; leptris.github.io PR); no measured loss row — every published row is ahead or parity |
 
 Residual issues re-checked against the 2026-12-30 baseline: **#2485
-closed** — the traversal walk-name row is now **1.04x ahead** (0.76 vs
+closed** — the traversal walk-name row is now **1.10x ahead** (0.72 vs
 0.79 µs CPU; the pinned harness + decode/name fast path landed in
-v1.10.25/#2543). **#2486 closed** — both rows clear the 2x bar
+v1.10.25/#2543, and #2571 widened it with the `child_count == 0` leaf
+fast path — child_count now saturates at 65535 instead of wrapping to 0
+— plus a one-branch sibling decode; the alignment-controlled probe puts
+mod/base at 0.82–0.95 across four loop-entry shifts while the baseline
+swings 0.46–0.56 µs on the layout lottery; remaining gap is the
+name-overflow guard + whitespace-sibling hops, which need an element
+layout change). **#2486 closed** — both rows clear the 2x bar
 (predicate-fan **7.58x**, dispatch-2000 **2.04x**). **#2572** lifted the
 XSLT dispatch rows to **3.23x / 2.54x** (dispatch-2000 / dispatch-heavy),
 serialbench xslt small to **2.83x**, and cut xslt30 large 31.9 → 27.5 ms.
@@ -116,7 +122,8 @@ twin append **2.11x** (8.77 → 7.76 ns/child), mutcycle **1.58x**
 (8.79 → 7.90); append-uniq 13.98 → 14.68 ns/child (0.95x, recorded
 ceiling — the repeated-name memo does not apply to distinct names).
 Rows still
-between 1.0x and 2.0x (all wins, none a deficit): `bench_matrix` DOM
+between 1.0x and 2.0x (all wins, none a deficit): Tree Traversal vs
+libxml2 (1.10x, #2571), `bench_matrix` DOM
 parse vs pugixml (attr-heavy 1.23x, catalog 1.24x, pretty-ws 1.64x —
 text-heavy moved out of the band to 4.98x with the #2567 8 MB
 bounded-lane ceiling),

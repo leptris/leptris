@@ -358,6 +358,59 @@ TEST(XIncludeProcess, ParseXmlCopiesAttributesAndChildren) {
     remove(inc_path);
 }
 
+TEST(XIncludeProcess, DeepCopyMaintainsElementChildCount) {
+    /* #2571: the parse="xml" deep copy links children manually; it
+     * must keep child_count (element children) in step so the
+     * first_child_any child_count == 0 fast path does not mistake a
+     * copied element for a leaf. */
+    const char included_xml[] =
+        "<data><item>one</item>tail<item><sub/></item></data>";
+    const char* inc_path = "/tmp/leptris_xinclude_childcount_test.xml";
+    FILE* f = fopen(inc_path, "wb");
+    ASSERT_NE(f, nullptr);
+    fwrite(included_xml, 1, std::strlen(included_xml), f);
+    fclose(f);
+
+    const char xml[] =
+        "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+        "  <xi:include href='/tmp/leptris_xinclude_childcount_test.xml' parse='xml'/>"
+        "</root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    LeptrisElement data = leptris_element_first_child_any(root);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(std::string(leptris_element_name(data)), "data");
+    EXPECT_EQ(leptris_element_child_count(data), 2u);
+
+    size_t items = 0;
+    LeptrisElement second = nullptr;
+    for (LeptrisElement c = leptris_element_first_child_any(data); c;
+         c = leptris_element_next_sibling_any(c)) {
+        items++;
+        second = c;
+    }
+    EXPECT_EQ(items, 2u);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(leptris_element_child_count(second), 1u);
+    LeptrisElement sub = leptris_element_first_child_any(second);
+    ASSERT_NE(sub, nullptr);
+    EXPECT_EQ(std::string(leptris_element_name(sub)), "sub");
+    /* A leaf carrying only text keeps child_count 0 and the NULL fast
+     * path. */
+    LeptrisElement first = leptris_element_child(data, 0);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(leptris_element_child_count(first), 0u);
+    EXPECT_EQ(leptris_element_first_child_any(first), nullptr);
+
+    leptris_document_free(doc);
+    remove(inc_path);
+}
+
 TEST(XIncludeProcess, ParseXmlUsesFallbackWhenFileMissing) {
     /* Same fallback contract as parse="text": when the resource can't
      * be loaded, xi:fallback content is spliced in as a text node. */

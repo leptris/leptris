@@ -3988,7 +3988,7 @@ static void h_chain_unlink(HBuilder* b, LeptrisNodeRef n) {
                     p, leptris_node_get_next_sibling(n));
                 if (leptris_node_get_type(n) ==
                     LEPTRIS_NODE_TYPE_ELEMENT)
-                    p->base.aux--;
+                    elem_child_count_dec(p);
                 found = 1;
                 break;
             }
@@ -4001,7 +4001,7 @@ static void h_chain_unlink(HBuilder* b, LeptrisNodeRef n) {
                         prev, leptris_node_get_next_sibling(n));
                     if (leptris_node_get_type(n) ==
                         LEPTRIS_NODE_TYPE_ELEMENT)
-                        p->base.aux--;
+                        elem_child_count_dec(p);
                     found = 1;
                     break;
                 }
@@ -4056,7 +4056,7 @@ static void h_insert_before(HBuilder* b, LeptrisElement parent,
     }
     leptris_node_set_next_sibling(n, (LeptrisNodeRef)before);
     if (leptris_node_get_type(n) == LEPTRIS_NODE_TYPE_ELEMENT) {
-        parent->base.aux++;
+        elem_child_count_inc(parent);
         leptris_elem_set_parent((LeptrisElement)n, parent);
     } else if (leptris_node_get_type(n) == LEPTRIS_NODE_TYPE_TEXT) {
         leptris_textnode_set_parent((LeptrisTextNode*)n, parent);
@@ -5475,7 +5475,7 @@ head_end = leptris_node_get_next_sibling(head_end);
             if (!adopt) {
                 leptris_elem_set_first_child(head, head_start);
                 leptris_elem_set_last_child(head, hlast);
-                head->base.aux = hn;
+                elem_child_count_set(head, (uint32_t)hn);
             } else if (hlast) {
                 /* Adopted head keeps its own children; the run
                  * appends after them. */
@@ -5490,7 +5490,7 @@ head_end = leptris_node_get_next_sibling(head_end);
                     leptris_elem_set_first_child(head, head_start);
                 }
                 leptris_elem_set_last_child(head, hlast);
-                head->base.aux = (uint16_t)(head->base.aux + hn);
+                elem_child_count_add(head, (uint32_t)hn);
             }
             if (hlast) leptris_node_set_next_sibling(hlast, NULL);
             leptris_node_set_next_sibling((LeptrisNodeRef)head, rest);
@@ -5748,7 +5748,7 @@ head_end = leptris_node_get_next_sibling(head_end);
                  leptris_node_first_child((LeptrisNodeRef)html);
              c; c = leptris_node_get_next_sibling(c))
             cnt++;
-        html->base.aux = cnt;
+        elem_child_count_set(html, (uint32_t)cnt);
         return;
     }
     body = h_create_unattached(b, b->frameset ? "frameset" : "body");
@@ -5774,7 +5774,7 @@ head_end = leptris_node_get_next_sibling(head_end);
         c = next;
     }
     leptris_elem_set_first_child(body, rest);
-    body->base.aux = elems;
+    elem_child_count_set(body, (uint32_t)elems);
     if (last) leptris_node_set_next_sibling(last, NULL);
     /* html's chain is now exactly [prefix?, head?, suffix?, body]
      * — the rest left html when it moved into body. */
@@ -5806,18 +5806,18 @@ head_end = leptris_node_get_next_sibling(head_end);
                 leptris_pi_set_parent((LeptrisPINode*)t2, html);
             else
                 leptris_element_set_parent((LeptrisElement)t2, html);
-            html->base.aux++;
+            elem_child_count_inc(html);
             t2 = tn;
         }
     }
     leptris_element_set_parent(body, html);
-    html->base.aux = (uint16_t)prefix_count;
+    elem_child_count_set(html, (uint32_t)prefix_count);
     if (suffix_first)
         for (LeptrisNodeRef s2 = suffix_first; s2 && s2 != (LeptrisNodeRef)body;
              s2 = leptris_node_get_next_sibling(s2))
-            html->base.aux++;
-    if (head_spliced) html->base.aux++;
-    html->base.aux++;
+            elem_child_count_inc(html);
+    if (head_spliced) elem_child_count_inc(html);
+    elem_child_count_inc(html);
 }
 
 /* ---- tokenizer ---- */
@@ -9341,7 +9341,7 @@ done:
                 if (!c) leptris_elem_set_last_child(b.root,
                                                     (LeptrisNodeRef)head);
                 leptris_element_set_parent(head, b.root);
-                b.root->base.aux++;
+                elem_child_count_inc(b.root);
             }
         }
     }

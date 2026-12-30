@@ -980,7 +980,7 @@ static LEPTRIS_ALWAYS_INLINE void dp_wire_typed(
             parent, child, &parent->first_child_off, doc);
     }
     *last_slot = child;
-    if (is_elem) parent->base.aux++;
+    if (is_elem) elem_child_count_inc(parent);
 }
 
 static inline void dp_wire_child(DParser* p, LeptrisElement parent,
@@ -4827,7 +4827,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                             doc);
                 }
                 cur_last = (LeptrisNode*)elem;
-                cur_parent->base.aux++;
+                elem_child_count_inc(cur_parent);
 
                 if (fast_text && after_gt < end) {
                     if (*after_gt != '<') {
@@ -4954,7 +4954,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                             doc);
                 }
                 cur_last = (LeptrisNode*)elem;
-                cur_parent->base.aux++;
+                elem_child_count_inc(cur_parent);
                 pos = name_end + 2;
                 if (ho_pos_record) {
                     uint32_t ste = (uint32_t)(pos - buf);
@@ -5084,7 +5084,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                             doc);
                 }
                 cur_last = (LeptrisNode*)elem;
-                cur_parent->base.aux++;
+                elem_child_count_inc(cur_parent);
 
                 if (single_sc) {
                     pos = v + 3;
@@ -5154,7 +5154,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                                 &cur_parent->first_child_off, doc);
                     }
                     cur_last = (LeptrisNode*)elem;
-                    cur_parent->base.aux++;
+                    elem_child_count_inc(cur_parent);
                     uint32_t ste = (uint32_t)(pos - buf);
                     if (sc) {
                         if (ho_pos_record) dp_pos_record(doc, elem, ste, ste);

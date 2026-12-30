@@ -788,6 +788,10 @@ LEPTRIS_API LeptrisElement leptris_element_root(LeptrisElement elem) {
 
 LEPTRIS_API LeptrisElement leptris_element_first_child_any(LeptrisElement elem) {
     if (!elem) return NULL;
+    /* #2571: no element children (child_count saturates, so 0 is an exact
+     * absence marker) — skip the first-child decode and text-skip loop.
+     * Leaves dominate real documents (the benchmark fixture is 90/116). */
+    if (elem->base.aux == 0) return NULL;
 
     LeptrisNode* child = leptris_elem_first_child(elem);
     while (child) {
@@ -805,6 +809,7 @@ LEPTRIS_API LeptrisElement leptris_element_first_child_any(LeptrisElement elem) 
  */
 LEPTRIS_API LeptrisElement leptris_element_last_child_any(LeptrisElement elem) {
     if (!elem) return NULL;
+    if (elem->base.aux == 0) return NULL;
 
     LeptrisElement last_elem = NULL;
     LeptrisNode* child = leptris_elem_first_child(elem);

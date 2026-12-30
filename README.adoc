@@ -1189,9 +1189,10 @@ default mode).
 |**10.9× faster**
 
 |Tree traversal (full walk)
-|0.76 µs CPU
+|0.72 µs CPU
 |0.79 µs CPU
-|**1.04× faster** (was 0.87 parity at 1.10.0; closed by the
+|**1.10× faster** (was 0.76 vs 0.79 / 1.04×; #2571 leaf fast path +
+one-branch sibling decode; was 0.87 parity at 1.10.0, closed by the
 pinned harness + name decode fast path, #2485)
 |===
 
