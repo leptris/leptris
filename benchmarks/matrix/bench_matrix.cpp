@@ -12,7 +12,7 @@
 // DOM API differs). Unsupported cells are omitted from that library's YAML —
 // the HTML generator renders them as N/A.
 //
-// Usage: bench_matrix [output_dir] [--iterations N] [--no-mem-probe]
+// Usage: bench_matrix [output_dir] [--iterations N] [--no-mem-probe] [--row ID]
 
 #include <cstdio>
 #include <cstdlib>
@@ -629,7 +629,9 @@ static void bench_mutation(Library& lib, int iters) {
 
 static void bench_xpath(Library& lib, const Fixture& catalog, int iters) {
     const char* queries[] = {
-        "//item[@cat='3']",
+        /* gen_catalog emits cat='c%d' with i % 10, so the match lives
+         * under 'c3' (a bare '3' matched nothing — #2574). */
+        "//item[@cat='c3']",
         "count(//item)",
         "//item[price > 50.00]",
     };
@@ -912,6 +914,7 @@ static void probe_all_rows(const char* exe, const char* out_dir,
         std::vector<std::string> rows;
         collect_row_ids(libs[li], rows);
         for (const auto& row : rows) {
+            if (g_bench_row_filter && row != g_bench_row_filter) continue;
             size_t d = 0, p = 0, b = 0;
             if (probe_row_memory(exe, out_dir, libs[li], row.c_str(),
                                  &d, &p, &b)) {
@@ -953,6 +956,8 @@ int main(int argc, char** argv) {
             iters = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--no-mem-probe") == 0) {
             mem_probe = 0;
+        } else if (strcmp(argv[i], "--row") == 0 && i + 1 < argc) {
+            g_bench_row_filter = argv[++i];
         } else {
             out_dir = argv[i];
         }

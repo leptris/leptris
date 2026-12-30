@@ -80,7 +80,7 @@ via lxml 6.0.2).
 | `bench_matrix` SAX vs libxml2 | ahead | **1.85–9.99x** — text-heavy 86.4 vs 862.8; attr-heavy 1243.5 vs 2299.1; pretty-ws 2172.9 vs 5962.6; catalog 590.9 vs 1174.2 µs |
 | `bench_matrix` serialize vs pugixml / libxml2 | ahead | attr 352.4 vs 624.7 (1.77x) / 2458.1 (6.98x); text 295.1 vs 513.8 (1.74x) / 2618.8 (8.87x); escape 132.3 vs 329.3 (2.49x) / 771.9 (5.83x); ns 282.3 vs 490.2 (1.74x) / 2567.0 (9.09x); pretty 170.4 vs 303.0 (1.78x) / 1298.1 (7.62x) µs |
 | `bench_matrix` mutation vs pugixml / libxml2 | ahead | append-10k 99.1 vs 117.4 (1.18x) / 536.6 (5.41x); set-attr-2k 17.0 vs 36.5 (2.15x) / 8839.7 (520x); append-10k two-call 86.0 (leptris only) µs |
-| `bench_matrix` XPath vs pugixml / libxml2 | ahead | q1 `count(//item)` 0.6 vs 117.7 (196x) / 181.2 (302x); q2 `//item[price > 50.00]` 137.0 vs 377.6 (2.76x) / 2355.9 (17.2x) µs; q0 `//item[@cat='3']` is a zero-match lookup on this fixture (cat values are c0..c9): leptris 0.041 µs bucket miss vs pugixml 160.8 / libxml2 1644.0 — a harness quirk, not a query row |
+| `bench_matrix` XPath vs pugixml / libxml2 | ahead | q0 `//item[@cat='c3']` 5.0 vs 189.0 (37.8x) / 1685.0 (337x) (fixed query, #2574 — 500 matches); q1 `count(//item)` 0.6 vs 117.7 (196x) / 181.2 (302x); q2 `//item[price > 50.00]` 137.0 vs 377.6 (2.76x) / 2355.9 (17.2x) µs |
 | append vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.88x** — 8.7 vs 16.4 ns/child (append-uniq **1.41x**: 13.8 vs 19.4) |
 | mutation cycle vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.39x** — 8.97 vs 12.48 ns/child |
 | attr-dense parse+read vs pugixml (`bench_append_attr_pugixml` twin, CPU) | parity | **1.00x** — 1226.3 vs 1230.7 ns/doc (min of 5 reps of 20k docs; LTO) |
@@ -133,7 +133,11 @@ LTO; local pugixml 1.16 vs CI-pinned 1.14; competitor parse rows carry
 | SAX parse (4 shapes) | **80–144** | — | 576–4368 |
 | serialize attr / text / escape / ns / pretty | **624 / 2112 / 848 / 1120 / 416** | 1632 / 4176 / 1168 / 2112 / 912 | 624 / 2128 / 336 / 1152 / 432 |
 | mutation append-10k / set-attr-2k | **576 / 288** | 784 / 208 | 1440 / 544 |
-| XPath q0 / q1 / q2 | **528 / 656 / 528** | 320 / 320 / 352 | 448 / 64 / 448 |
+| XPath q0 / q1 / q2 | **1008 / 656 / 528** | 864 / 320 / 352 | 688 / 64 / 448 |
+
+The `xpath_q0` memory row is re-measured with the fixed `@cat='c3'`
+query (#2574, Release + LTO; it now matches 500 items — the pre-fix
+zero-match probe read 528 KiB).
 
 Cold-parse footprint audit and cut (#2536): the arena reservation terms
 (`text_room` / `node_overhead`, up to ~30 MB on a 13 MB document) are
