@@ -4,26 +4,6 @@
 
 ### Added
 
-- libxml2-oracle differential fuzzer + conformance fixes (#2537) (#2555) (diff)
-
-### Fixed
-
-- max-depth cap breach is fatal under RECOVER (#2548 follow-up) (#2560) (recover)
-- partial-tree salvage and documented recover contract (#2548) (#2558) (recover)
-- reject ']]>' in content and duplicate attributes on the strict lane (#2545) (#2557) (parse)
-- validate DOCTYPE and internal-subset syntax on strict lane (#2547) (#2556) (parse)
-- expand internal entity replacement text as content (#2544) (#2554) (dtd)
-
-### Performance
-
-- flip attr-heavy 5k to a clear win vs pugixml (#2533) (#2553) (parse)
-
-
-
-## [1.10.27] - 2026-12-30
-
-### Added
-
 - **libxml2-oracle differential fuzzer and the conformance fixes it
   surfaced (leptris/leptris#2537, #2555).** `test/differential/libxml2`
   compares strict parse verdicts, recover-mode trees, XPath 1.0 results
@@ -78,14 +58,23 @@
   unrecoverable failure after a root element now returns the partial
   tree parsed so far (open elements closed implicitly, failure recorded
   as `LEPTRIS_DIAG_RECOVER`) instead of the #547 rootless empty
-  document; entity-limit breach, `LEPTRIS_PARSE_REJECT_DOCTYPE` and
-  allocation failure stay fatal. Matched libxml2 recover heuristics for
+  document; entity-limit breach, a max-depth cap breach (#2560),
+  `LEPTRIS_PARSE_REJECT_DOCTYPE` and allocation failure stay fatal.
+  Matched libxml2 recover heuristics for
   malformed `/` and close-tag delimiters, missing-whitespace attribute
   stops, valueless attributes followed by another attribute,
   non-whitespace PI separators, invalid `<!` markup as text, trailing
   `<` at EOF, and recover-mode entity/character-reference decoding in
   attribute values and `xmlns` declarations. README.adoc documents the
   full RECOVER contract; strict parsing is unchanged.
+- **Max-depth cap breach stays fatal under RECOVER (leptris/leptris#2560,
+  follow-up to #2548).** A RECOVER parse that exceeds the max-depth cap
+  (`options.max_depth` / `leptris_set_max_depth`) now fails with the
+  #547 rootless empty document + `LEPTRIS_ERROR_PARSE` (flags entry:
+  NULL + `LEPTRIS_ERROR_PARSE`) instead of returning a truncated tree
+  with status OK — the cap joins the entity-expansion budget and
+  `LEPTRIS_PARSE_REJECT_DOCTYPE` among the fatal never-recovered
+  classes.
 
 ### Performance
 
