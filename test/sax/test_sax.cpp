@@ -119,6 +119,46 @@ TEST_F(SaxParser, DuplicateAttributeReportsRecoverableError) {
     EXPECT_EQ(log.events[6], "end_document");
 }
 
+/* #2568: duplicate detection is fingerprint-gated (length + first/last/
+ * middle byte). Distinct names that collide on the fingerprint must NOT
+ * be reported as duplicates — the exact length/byte comparison decides. */
+TEST_F(SaxParser, DuplicateAttributeFingerprintCollisionIsNotADuplicate) {
+    /* len 7, first 'a', last '6', middle n[3] == '3' on both; they
+     * differ only at n[4] ('b' vs 'c') -> same fingerprint. */
+    const char xml[] = "<r><a a123b56=\"1\" a123c56=\"2\"/></r>";
+    EXPECT_EQ(leptris_sax_parse(xml, std::strlen(xml), &handler, &log), 0);
+    for (const auto& e : log.events)
+        EXPECT_EQ(e.find("redefined"), std::string::npos) << e;
+}
+
+/* An exact duplicate (same fingerprint AND same bytes) inside the inline
+ * attribute window must still be reported. */
+TEST_F(SaxParser, DuplicateAttributeFingerprintGateKeepsExactMatch) {
+    const char xml[] = "<r><a a123b56=\"1\" a123b56=\"2\"/></r>";
+    EXPECT_EQ(leptris_sax_parse(xml, std::strlen(xml), &handler, &log), 0);
+    bool reported = false;
+    for (const auto& e : log.events)
+        if (e.find("Attribute a123b56 redefined") != std::string::npos)
+            reported = true;
+    EXPECT_TRUE(reported);
+}
+
+/* The dup scan has a separate path for attributes beyond the inline
+ * window (index >= SAX_ATTRS_INLINE / 2); a duplicate there is still
+ * reported after the fingerprint gate. */
+TEST_F(SaxParser, DuplicateAttributeInSpilledTailStillReported) {
+    std::string xml = "<r><a";
+    for (int i = 0; i < 20; i++)
+        xml += " a" + std::to_string(i) + "=\"x\"";
+    xml += " a18=\"y\"/></r>";
+    EXPECT_EQ(leptris_sax_parse(xml.c_str(), xml.size(), &handler, &log), 0);
+    bool reported = false;
+    for (const auto& e : log.events)
+        if (e.find("Attribute a18 redefined") != std::string::npos)
+            reported = true;
+    EXPECT_TRUE(reported);
+}
+
 TEST_F(SaxParser, FiresStartAndEndDocument) {
     const char xml[] = "<r/>";
     EXPECT_EQ(leptris_sax_parse(xml, std::strlen(xml), &handler, &log), 0);
