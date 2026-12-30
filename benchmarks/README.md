@@ -138,13 +138,15 @@ lxml 6.0.2). The SSOT table is `docs/MISSION-PLAN.md` Gate B.
 | mutation_append_10k | 99.1 | 117.4 | 1.18x | 536.6 | 5.41x |
 | mutation_append_10k_twocall | 86.0 | — | — | — | — |
 | mutation_set_attr_2k | 17.0 | 36.5 | 2.15x | 8839.7 | 519.98x |
+| xpath_q0 `//item[@cat='c3']` | 5.0 | 189.0 | 37.8x | 1685.0 | 337x |
 | xpath_q1 `count(//item)` | 0.6 | 117.7 | 196x | 181.2 | 302x |
 | xpath_q2 `//item[price > 50.00]` | 137.0 | 377.6 | 2.76x | 2355.9 | 17.20x |
 
-`xpath_q0` (`//item[@cat='3']`) is a zero-match lookup on this fixture
-(the catalog generator emits `cat='c0'..'c9'`): leptris 0.041 µs
-(attribute-bucket miss, throughput 8958 MB/s) vs pugixml 160.8 and
-libxml2 1644.0 µs — a harness quirk, not a query row.
+`xpath_q0` matches the 500 catalog items whose `i % 10 == 3` (the
+generator emits `cat='c0'..'c9'`; before #2574 the query asked for a
+bare `@cat='3'` and matched nothing). Re-measured 2026-12-30 on main
+984ec986 + #2574: leptris 5.0 µs vs pugixml 189.0 and libxml2 1685.0 µs
+(min of 3 runs x 120 iterations; result 500 nodes verified).
 
 ### Lane benches (CPU time, min of 5 interleaved reps)
 
