@@ -55,7 +55,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────
   resolve-tag:
     name: Resolve release tag
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -347,7 +347,7 @@ jobs:
   publish:
     name: Merge and attach manifest
     needs: [resolve-tag, manifest]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write

@@ -33,7 +33,7 @@ jobs:
   validate-and-bump:
     name: Bump version and open release PR
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.get_version.outputs.version }}
       release_branch: ${{ steps.create_branch.outputs.branch }}
@@ -104,7 +104,7 @@ jobs:
     name: Create release PR
     if: github.event_name == 'workflow_dispatch'
     needs: validate-and-bump
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository (release branch)
@@ -170,7 +170,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────
   tag-and-release:
     name: Tag and publish GitHub release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     if: |
       github.event_name == 'pull_request' &&
       github.event.pull_request.merged == true &&
