@@ -118,11 +118,23 @@ macOS 14.1.1), Release + LTO; pugixml 1.16 (Homebrew; CI pins 1.14),
 libxml2 2.9.13 (SDK), libxslt 1.1.35 (SDK) / 1.1.43 (in-process via
 lxml 6.0.2). The SSOT table is `docs/MISSION-PLAN.md` Gate B.
 
+**#2567 follow-up (same day):** the bounded-census lane ceiling rose
+from 1 MB to 8 MB, so multi-MB text-heavy documents skip the
+standalone `count3_high` pre-scan (73% of the 2 MB text-only parse
+CPU). Interleaved CPU-time A/B (5 reps, Release+LTO):
+`dom_parse_text-heavy-2MB` 312.3-316.2 us -> 131.5-133.1 us (2.38x);
+`bench_matrix` min-of-120 leptris 131-132 us against pugixml 654-659
+us (4.98x) / libxml2 991-1026 us (7.67x) in the same runs; serialbench-c
+parsing large 3.525 ms -> 2.594 ms (1.36x; 2.28x vs pugixml) and
+parsing medium unchanged (186.5 vs 186.3 us CPU). Same-shape
+element-dense 2 MB documents are unchanged (overflow fallback covers
+counts past the 256K element cap). Other rows unchanged.
+
 ### `bench_matrix` (min of 3 runs x 120 iterations, min µs)
 
 | row | leptris | pugixml | ratio | libxml2 | ratio |
 |---|---:|---:|---:|---:|---:|
-| dom_parse_text-heavy-2MB | 311.0 | 520.0 | 1.67x | 934.0 | 3.00x |
+| dom_parse_text-heavy-2MB | 131.5 | 655.0 | 4.98x | 1008.0 | 7.67x |
 | dom_parse_attr-heavy-5k | 327.3 | 401.8 | 1.23x | 7978.8 | 24.38x |
 | dom_parse_pretty-ws-1MB | 1423.7 | 2330.7 | 1.64x | 23647.6 | 16.61x |
 | dom_parse_catalog-5000 | 276.0 | 341.0 | 1.24x | 3639.5 | 13.19x |
@@ -188,7 +200,7 @@ configuration); libxml2 2.9.13 SDK, libxslt 1.1.35 SDK, pugixml 1.16.
 | op | leptris | libxml2 | ratio | pugixml | ratio |
 |---|---:|---:|---:|---:|---:|
 | parsing medium | 0.196 ms | 2.057 ms | 10.5x | 0.311 ms | 1.59x |
-| parsing large | 3.727 ms | 31.52 ms | 8.5x | 5.917 ms | 1.59x |
+| parsing large | 2.594 ms | 31.52 ms | 12.15x | 5.917 ms | 2.28x |
 | generation medium | 0.400 ms | 3.14 ms | 7.8x | 0.675 ms | 1.69x |
 | generation large | 6.836 ms | 46.88 ms | 6.9x | 11.687 ms | 1.71x |
 | xpath medium (3 queries) | 0.562 ms | 3.17 ms | 5.64x | 0.812 ms | 1.45x |

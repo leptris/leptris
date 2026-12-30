@@ -76,7 +76,7 @@ via lxml 6.0.2).
 | Text extraction (100x) vs libxml2 | ahead | **10.90x** — 0.63 vs 6.87 µs CPU |
 | XPath 1.0 lanes (`bench_xpath_*`) vs libxml2 | ahead | **6.96–39.50x** — simple 0.42 vs 3.97, predicate 0.34 vs 13.43, count 0.40 vs 3.19, complex 2.06 vs 14.69, union 0.55 vs 3.83 µs CPU |
 | SAX (`bench_sax_*`) vs libxml2 | ahead | **2.29–3.80x** — small 1.70 vs 6.46, medium 6.78 vs 15.52 µs CPU |
-| `bench_matrix` DOM parse vs pugixml / libxml2 | ahead | text-heavy-2MB **311 vs 520 (1.67x) / 934 (3.00x)**; attr-heavy-5k **327.3 vs 401.8 (1.23x) / 7978.8 (24.4x)**; pretty-ws-1MB **1423.7 vs 2330.7 (1.64x) / 23647.6 (16.6x)**; catalog-5000 **276.0 vs 341.0 (1.24x) / 3639.5 (13.2x)** µs |
+| `bench_matrix` DOM parse vs pugixml / libxml2 | ahead | text-heavy-2MB **131.5 vs 655 (4.98x) / 1008 (7.67x)** (2026-12-30 #2567 follow-up; was 311 vs 520 / 934); attr-heavy-5k **327.3 vs 401.8 (1.23x) / 7978.8 (24.4x)**; pretty-ws-1MB **1423.7 vs 2330.7 (1.64x) / 23647.6 (16.6x)**; catalog-5000 **276.0 vs 341.0 (1.24x) / 3639.5 (13.2x)** µs |
 | `bench_matrix` SAX vs libxml2 | ahead | **1.85–9.99x** — text-heavy 86.4 vs 862.8; attr-heavy 1243.5 vs 2299.1; pretty-ws 2172.9 vs 5962.6; catalog 590.9 vs 1174.2 µs |
 | `bench_matrix` serialize vs pugixml / libxml2 | ahead | attr 352.4 vs 624.7 (1.77x) / 2458.1 (6.98x); text 295.1 vs 513.8 (1.74x) / 2618.8 (8.87x); escape 132.3 vs 329.3 (2.49x) / 771.9 (5.83x); ns 282.3 vs 490.2 (1.74x) / 2567.0 (9.09x); pretty 170.4 vs 303.0 (1.78x) / 1298.1 (7.62x) µs |
 | `bench_matrix` mutation vs pugixml / libxml2 | ahead | append-10k 99.1 vs 117.4 (1.18x) / 536.6 (5.41x); set-attr-2k 17.0 vs 36.5 (2.15x) / 8839.7 (520x); append-10k two-call 86.0 (leptris only) µs |
@@ -85,7 +85,7 @@ via lxml 6.0.2).
 | mutation cycle vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.39x** — 8.97 vs 12.48 ns/child |
 | attr-dense parse+read vs pugixml (`bench_append_attr_pugixml` twin, CPU) | parity | **1.00x** — 1226.3 vs 1230.7 ns/doc (min of 5 reps of 20k docs; LTO) |
 | XSLT scorecard (`bench_xslt_*` CPU vs lxml 6.0.2 / libxslt 1.1.43 CPU, best of 9) | ahead | dispatch **1.36 vs 2.77 ms (2.04x)**; dispatch-heavy **1.57 vs 3.28 ms (2.09x)**; predicate dispatch **1.37 vs 35.22 ms (25.8x)**; value-of x50k **1.20 vs 8.91 ms (7.45x)**; transform-predicate-fan **28.3 vs 214.4 µs (7.58x)**; subtree copy **0.031 vs 0.096 ms/copy (3.10x)** |
-| serialbench-c xml legs (CPU-time twin of the serialbench-c ops, min of 5 interleaved reps) | ahead | parsing medium **0.196 ms** vs libxml2 2.057 (10.5x) / pugixml 0.311 (1.59x), large **3.727** vs 31.52 (8.5x) / 5.917 (1.59x); generation medium **0.400** vs libxml2 3.14 (7.8x) / pugixml 0.675 (1.69x), large **6.836** vs 46.88 (6.9x) / 11.687 (1.71x); xpath medium **0.562** vs libxml2 3.17 (5.64x) / pugixml 0.812 (1.45x), large **8.494** vs 47.75 (5.62x) / 13.283 (1.56x) |
+| serialbench-c xml legs (CPU-time twin of the serialbench-c ops, min of 5 interleaved reps) | ahead | parsing medium **0.196 ms** vs libxml2 2.057 (10.5x) / pugixml 0.311 (1.59x), large **2.594** vs 31.52 (12.15x) / 5.917 (2.28x) (2026-12-30 #2567 follow-up; was 3.727); generation medium **0.400** vs libxml2 3.14 (7.8x) / pugixml 0.675 (1.69x), large **6.836** vs 46.88 (6.9x) / 11.687 (1.71x); xpath medium **0.562** vs libxml2 3.17 (5.64x) / pugixml 0.812 (1.45x), large **8.494** vs 47.75 (5.62x) / 13.283 (1.56x) |
 | serialbench-c xslt leg (`transform.xsl`, compile+apply per iteration) | ahead | small **0.220 vs libxslt 0.388 ms (1.76x)**; medium **3.722 vs 11.236 ms (3.02x)**; large **17.474 vs 57.738 ms (3.30x)** |
 | serialbench-c xslt30 (`transform30.xsl`, leptris parse+compile+apply; libxslt 1.1.x cannot run XSLT 3.0) | record | small **0.290 ms**, medium **7.97 ms**, large **32.4 ms** (was 8800 ms before #2475/#2490) |
 | binding rows (ruby / py / ts) | ahead | **ruby 1.10.27.0 CI artifact** (run 52695774817, nokogiri 1.20.0, x86_64-linux Ruby 3.4.13): all 9 rows win — parse-small 6.52 vs 14.35 µs (2.20x), parse-medium 14.29 vs 207.4 (14.51x), traverse 288.1 vs 486.97 (1.69x), serialize 13.68 vs 79.24 (5.79x), xpath 3.27–16.69x; **python**: dispatched `python-benchmark` run still queued at refresh time (local run self-flagged CONTENDED, not recorded); **ts**: benchmark workflow blocked on an emcc `-Wcomment` warning in v1.10.27 (fixed in #2565) |
@@ -100,7 +100,9 @@ closed** — the traversal walk-name row is now **1.04x ahead** (0.76 vs
 v1.10.25/#2543). **#2486 closed** — both rows clear the 2x bar
 (predicate-fan **7.58x**, dispatch-2000 **2.04x**). Rows still between
 1.0x and 2.0x (all wins, none a deficit): `bench_matrix` DOM parse vs
-pugixml (1.23–1.67x), SAX attr-heavy/catalog vs libxml2 (1.85x/1.99x),
+pugixml (attr-heavy 1.23x, catalog 1.24x, pretty-ws 1.64x — text-heavy
+moved out of the band to 4.98x with the #2567 8 MB bounded-lane
+ceiling), SAX attr-heavy/catalog vs libxml2 (1.85x/1.99x),
 serialize vs pugixml (1.74–1.78x), append-10k vs pugixml (1.18x),
 xpath q2 vs pugixml (2.76x — above 2x), `bench_append_attr_pugixml`
 append/append-uniq/mutcycle (1.88x/1.41x/1.39x) and attr-dense
