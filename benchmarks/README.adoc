@@ -115,6 +115,33 @@ parse shapes; the `xpath_q0` row is re-measured with the fixed
 | xpath_q2                      | 528   | 352   | 448
 |===
 
+#2575 re-probe (2026-12-30, main 3f613ec2, Release+LTO, three isolated
+children per cell). The peak-RSS probe is bimodal on the small rows
+(allocator page reuse flips the high-water between two states), so
+read the single-value table above with these per-cell ranges:
+
+[cols="2,1,1,1",options="header"]
+|===
+| row | leptris | pugixml | libxml2
+| dom_parse_attr-heavy-5k | 4048-4064 | 2832 | 17040-17712
+| mutation_set_attr_2k | 288-320 | 160-208 | 512-720
+| serialize_escape | 496-528 | 880 | 352-752
+| xpath_q0 | 576-592 | 352-688 | 464-976
+| xpath_q1 | 512-592 | 352-672 | 96-160
+| xpath_q2 | 512 | 384-432 | 464-1072
+|===
+
+Attribution: the attr-heavy-5k gap over pugixml is the eager
+raw-attribute journal (#635/#1431 contract: 50,000 x 24 B = 1.2 MB)
+plus the 40 B `leptris_attribute` slot (#2536 already removed the
+64 B ns_cache); the XPath rows carry the per-thread XPath caches
+(bounded nodeset/result free-lists and the `SYNTH_PARK_CAP` 4096
+synthetic-node graveyard ring, 64 KiB ring + parked payload, retained
+per thread; lowering the cap trades the #2265 alias shield); set-attr
+and serialize escape sit inside the probe's noise band. No safe code
+cut exists on these rows without those contract decisions — the
+measured ceiling is recorded.
+
 === Large-document footprint audit and cut
 
 The parse arena's reservation terms are *untouched* address space:

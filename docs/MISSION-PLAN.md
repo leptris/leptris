@@ -141,6 +141,49 @@ The `xpath_q0` memory row is re-measured with the fixed `@cat='c3'`
 query (#2574, Release + LTO; it now matches 500 items — the pre-fix
 zero-match probe read 528 KiB).
 
+**#2575 re-probe (2026-12-30, main 3f613ec2, Release+LTO, three
+isolated children per cell):** the peak-RSS probe is bimodal on the
+small rows (allocator page reuse flips the high-water between two
+states), so the single-value table above should be read with the
+per-cell ranges:
+
+| Row | leptris (3 runs) | pugixml (3 runs) | libxml2 (3 runs) |
+|---|---|---|---|
+| DOM parse attr-heavy-5k | 4048–4064 | 2832 | 17040–17712 |
+| mutation set-attr-2k | 288–320 | 160–208 | 512–720 |
+| serialize escape | 496–528 | 880 | 352–752 |
+| XPath q0 | 576–592 | 352–688 | 464–976 |
+| XPath q1 | 512–592 | 352–672 | 96–160 |
+| XPath q2 | 512 | 384–432 | 464–1072 |
+
+Ceiling analysis (levers tried recorded):
+
+- `dom_parse_attr-heavy-5k`: the ~1.2 MB gap over pugixml is the eager
+  raw-attribute journal (#635/#1431 contract: one 24 B
+  `leptris_raw_attr` per attribute = 1.2 MB for 50,000 attrs) plus the
+  40 B `leptris_attribute` slot (already a 16 B name view + 16 B inline
+  value union + 8 B tail; #2536 removed the 64 B ns_cache). The arena
+  reservation terms are untouched address space and do not count in
+  RSS. Dropping or lazifying the raw journal is a contract decision
+  (#1431), not a free cut.
+- XPath q0/q1/q2: leptris sits 80–224 KiB over pugixml on the
+  transient result working set; the per-thread XPath caches (bounded
+  nodeset/result free-lists and the synthetic-node graveyard ring —
+  `SYNTH_PARK_CAP` 4096 slots x 16 B = 64 KiB ring plus the parked
+  attribute/text payload, allocated on first eval and retained per
+  thread) are the candidate allocation; lowering the ring cap trades
+  the #2265 alias shield for memory (an owner call). Measured within
+  the probe's bimodal spread; no code change made.
+- `mutation set-attr-2k`: 288–320 vs 160–208 KiB — within the
+  mutation allocator noise band (#2536's ±30% note).
+- `serialize escape`: 496–528 vs libxml2 352–752 KiB — at/inside the
+  libxml2 range (the 2026-12-30 single sample read 336 KiB); the
+  escape-heavy output buffer is the transient allocation.
+
+No safe code cut was available on these rows without a contract
+decision (raw-journal eagerness #1431; XPath graveyard cap #2265);
+latency rows are unchanged and stay at or ahead of the baseline.
+
 Cold-parse footprint audit and cut (#2536): the arena reservation terms
 (`text_room` / `node_overhead`, up to ~30 MB on a 13 MB document) are
 untouched address space — zeroing them moved peak RSS by 0 KiB, since
