@@ -612,7 +612,7 @@ TEST(SimdText, CopyTextCleanCleanSpansExact) {
         if (len > 200)
             for (size_t i = 0; i < len; i++)
                 src[i] = (char)('a' + (int)(i % 26));
-        if (len > 50) {
+        if (len > 61) {
             src[10] = '\n';
             src[40] = '\t';
             src[60] = (char)0xC3;
