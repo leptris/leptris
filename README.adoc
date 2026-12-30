@@ -1254,9 +1254,9 @@ attribute uniqueness rule.
 |Benchmark |Leptris |pugixml |Advantage
 
 |Append 10000 children (one parent)
-|99.1 µs
+|66.7 µs
 |117.4 µs
-|**1.18× faster** (libxml2 536.6 µs)
+|**1.76× faster** (libxml2 536.6 µs)
 
 |Set 2000 attributes (duplicate-rejecting)
 |17.0 µs
@@ -1309,19 +1309,19 @@ value (20k docs, 4 elements x 16 attributes); `mutcycle` is 20k x
 |parity (1.00x)
 
 |Append 200k children — same name (ns/child)
-|8.7
+|7.76
 |16.4
-|**1.88x faster**
+|**2.11x faster**
 
 |Append 200k children — distinct names (ns/child)
-|13.8
+|14.68
 |19.4
-|**1.41x faster**
+|**1.32x faster**
 
 |Mutation cycle (create + append + free, ns/child)
-|8.97
+|7.90
 |12.48
-|**1.39x faster**
+|**1.58x faster**
 |===
 
 The 2026-11 CI-gated record at 1.9.x (ubuntu-latest 1.10x, macOS

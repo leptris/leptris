@@ -218,8 +218,8 @@ counts past the 256K element cap). Other rows unchanged.
 | serialize_escape | 131.4 | 330.7 | 2.52x | 802.1 | 6.10x
 | serialize_ns | 263.4 | 514.2 | 1.95x | 2618.4 | 9.94x
 | serialize_pretty | 177.0 | 316.1 | 1.79x | 1362.4 | 7.70x
-| mutation_append_10k | 99.1 | 117.4 | 1.18x | 536.6 | 5.41x
-| mutation_append_10k_twocall | 86.0 | — | — | — | —
+| mutation_append_10k | 66.7 | 117.4 | 1.76x | 536.6 | 8.05x
+| mutation_append_10k_twocall | 76.9 | — | — | — | —
 | mutation_set_attr_2k | 17.0 | 36.5 | 2.15x | 8839.7 | 519.98x
 | xpath_q0 `//item[@cat='c3']` | 5.0 | 189.0 | 37.8x | 1685.0 | 337x
 | xpath_q1 `count(//item)` | 0.6 | 117.7 | 196x | 181.2 | 302x
@@ -231,6 +231,14 @@ generator emits `cat='c0'..'c9'`; before #2574 the query asked for a
 bare `@cat='3'` and matched nothing). Re-measured 2026-12-30 on main
 984ec986 + #2574: leptris 5.0 µs vs pugixml 189.0 and libxml2 1685.0 µs
 (min of 3 runs x 120 iterations; result 500 nodes verified).
+
+`mutation` rows re-measured 2026-12-30 on main + #2570 (memo-fast
+create, inline carve, shared call-free fresh splice, lazy name hash).
+Interleaved CPU-time A/B (fresh Release+LTO builds, 8 pairs, medians):
+`mutation_append_10k` 99.8 -> 66.7 µs (1.50x), two-call 86.8 -> 76.9 µs
+(1.13x); the twin's append 8.77 -> 7.76 ns/child (1.13x), mutcycle
+8.79 -> 7.90 ns/child (1.11x), append-uniq 13.98 -> 14.68 ns/child
+(0.95x, ceiling recorded).
 
 `serialize` rows re-measured 2026-12-30 on main + #2569 (fused
 clean-text copy kernel with NEON/AVX2/scalar dispatch, fused
@@ -262,10 +270,14 @@ to *1.33x* on `small.xml` and *1.48x* on a 12-element doc).
 
 === Mutation / append (`bench_append_attr_pugixml` CPU-time twin, LTO)
 
-append **8.7 vs 16.4 ns/child (1.88x)**; append-uniq **13.8 vs 19.4
-(1.41x)**; mutcycle **8.97 vs 12.48 ns/child (1.39x)**; attr-dense
+append **7.76 vs 16.4 ns/child (2.11x)**; append-uniq **14.68 vs 19.4
+(1.32x)**; mutcycle **7.90 vs 12.48 ns/child (1.58x)**; attr-dense
 parse+read every attribute **1226.3 vs 1230.7 ns/doc (1.00x parity)**
-(min of 5 reps of 20k docs; pugixml 1.16).
+(min of 5 reps of 20k docs; pugixml 1.16). #2570 re-probe: interleaved
+CPU-time A/B on fresh Release+LTO builds (8 pairs) — append 8.77 ->
+7.76, mutcycle 8.79 -> 7.90, append-uniq 13.98 -> 14.68 (0.95x; the
+memo fast path targets repeated-name rows, distinct names stay on the
+carve path — recorded ceiling).
 
 === XSLT scorecard (CPU best of 9; libxslt 1.1.43 via lxml 6.0.2)
 
