@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+## [1.10.31] - 2026-12-30
+
+### Fixed
+
+- **`xml:space="preserve"` under `LEPTRIS_PARSE_DROP_WS_TEXT` (#2591).**
+  Blank-run classification now mirrors libxml2's `areBlanks` space
+  stack in both the classic and interleaved parse lanes:
+  `xml:space="preserve"` keeps blank runs, descendants inherit it until
+  an `xml:space="default"` override restores the element-content
+  heuristic, and character references in the attribute value are
+  expanded before comparison (`pre&#115;erve`). Parser tests cover both
+  lanes, nested overrides and the mixed-content interaction.
+- **SAX feed DROP_WS_TEXT parity (#2593).** The SAX feed, pull parser
+  and SAX recorder honour `LEPTRIS_PARSE_DROP_WS_TEXT` through their
+  existing flags arguments: blank runs are classified per element like
+  the DOM parse, a run containing a character or entity reference is
+  character data and survives, and an empty CDATA section emits
+  `cdata("")` so streaming consumers see the empty CDATA child the DOM
+  keeps. Default behavior without the flag is unchanged.
+- **C14N 1.1 trailing LF after an epilog PI (#2592).** Document-level
+  comments and PIs after the root element are separated by one LF and
+  the last emitted node has no trailing newline (libxml2 parity), in
+  both the plain and mode-aware canonicalizers.
+
+
+
 ## [1.10.30] - 2026-12-30
 
 ### Fixed
