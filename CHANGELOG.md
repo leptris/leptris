@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.28] - 2026-12-30
+
+### Fixed
+
+- **GCC test build: include `<cmath>` for `std::isnan` in
+  `test/xpath/test_xpath.cpp` (#2563).** The XPath `sum()` NaN specs
+  added in 1.10.27 called `std::isnan` without the header, which broke
+  the GCC test build and the release PGO proof job. The test now
+  includes `<cmath>` and compiles cleanly under GCC.
+
 ## [1.10.27] - 2026-12-30
 
 ### Added
