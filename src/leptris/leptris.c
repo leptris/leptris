@@ -682,9 +682,13 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_ex(const char* xml,
 
     /* #1660: recover maps to the RECOVER parse flag — structural
      * errors keep the best-effort tree with per-recovery parse
-     * diagnostics (leptris_document_parse_diag). The empty-document
-     * fallback below now only covers still-unrecoverable failures
-     * (e.g. encoding), preserving the #547 contract for them. */
+     * diagnostics (leptris_document_parse_diag). #2548: a
+     * still-unrecoverable failure after a root element was parsed
+     * salvages that partial tree (status OK, like every recovered
+     * parse); the empty-document fallback below only covers failures
+     * with no tree to return (encoding, no root parsed, fatal
+     * entity-expansion limit / REJECT_DOCTYPE), preserving the #547
+     * contract for them. */
     unsigned flags = options->flags;
     if (options->recover) flags |= LEPTRIS_PARSE_RECOVER;
     LeptrisDocument doc = leptris_parse_string_flags(xml, length,
@@ -693,9 +697,9 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_ex(const char* xml,
     g_leptris_max_depth = saved_depth;
     g_leptris_max_entity_expansion = saved_entity_budget;
     if (!doc && options->recover) {
-        /* #547: recovery mode returns an empty document. The
-         * failure is already recorded in leptris_last_error via
-         * direct_parse. */
+        /* #547: no partial tree could be salvaged — return an empty
+         * document with status PARSE. The failure is already recorded
+         * in leptris_last_error via direct_parse. */
         doc = leptris_document_create();
         if (status) *status = LEPTRIS_ERROR_PARSE;
     }

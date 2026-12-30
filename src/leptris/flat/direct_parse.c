@@ -282,6 +282,9 @@ typedef struct {
     /* LEPTRIS_PARSE_RECOVER (leptris#1660): structural errors keep
      * the best-effort tree (XML_PARSE_RECOVER semantics). */
     int recover;
+    /* #2548: set when a failure must never salvage a partial tree
+     * (an entity-expansion limit breach — #2281 keeps that fatal). */
+    int salvage_blocked;
     /* LEPTRIS_PARSE_ALLOW_HUGE_EXPANSION (leptris#2281): lift the
      * entity-expansion limits armed on the parsed DTD. */
     int allow_huge_expansion;
@@ -389,6 +392,7 @@ static void dp_note_entity_limit(DParser* p) {
     const char* msg = p->dtd ? leptris_dtd_entity_limit_message(p->dtd) : NULL;
     snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg), "%s",
              msg ? msg : "entity expansion limit exceeded");
+    p->salvage_blocked = 1;
 }
 
 /* #2428: libxml2 records "Extra content at the end of the document"
@@ -1296,6 +1300,10 @@ static LEPTRIS_NOINLINE void dp_note_multicolon(DParser* p,
                       "QName %s:%s: two colons in a QName", prefix, local);
 }
 
+/* #2428 recover-mode entity decoder (defined with the text lane
+ * helpers below); the attribute value path reuses it under #2548. */
+static char* dp_recover_text_decode(DParser* p, const char* s, size_t len);
+
 /* Inline attribute allocation. Takes the next slot from the
  * pre-allocated attr_block (bump pointer) when capacity remains,
  * else falls back to a per-attr pool_alloc. Both name and value
@@ -1412,6 +1420,18 @@ static LEPTRIS_ALWAYS_INLINE int dp_add_attr_inline(DParser* p, LeptrisElement e
                          sizeof(p->strict_fail_msg),
                          "Detected an entity reference loop");
                 return -1;
+            } else {
+                ent = 1;
+            }
+        } else if (p->recover) {
+            /* #2548: recover-mode attribute values follow the text
+             * lane (#2428): valid predefined/numeric references decode
+             * and a malformed or undefined reference drops its consumed
+             * prefix with a diagnostic (libxml2 XML_PARSE_RECOVER). */
+            char* expanded = dp_recover_text_decode(p, val, vlen);
+            if (expanded) {
+                leptris_attr_value_set_heap(
+                    attr, leptris_sv_from_cstr(expanded));
             } else {
                 ent = 1;
             }
@@ -3046,6 +3066,11 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
      * bounds check returned -1 on overrun; the NUL now reaches the
      * same return -1 through the character checks, so the compares
      * were pure overhead (3-4 per attribute). */
+    /* #2548: at least one attribute (including a dropped valueless or
+     * duplicate one) precedes this loop point; a following attribute
+     * name without a whitespace separator is the recover-mode
+     * attribute-construct abort. */
+    int had_attr = (p->cur_attr_count > 0);
     for (;;) {
         /* #1436 fused head: dp_class_after_ws skips the whitespace
          * AND classifies the stop byte from the same table load —
@@ -3071,7 +3096,15 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                 return 0;
             }
             if (ch & CT_ATTR_SLASH) {
-                if (p->pos[1] != '>') return -1; /* '/' not followed by '>' */
+                if (DP_UNLIKELY(p->pos[1] != '>')) {
+                    /* '/' not followed by '>' */
+                    if (!p->recover) return -1;
+                    /* #2548: malformed '/' after attributes: same
+                     * attribute-construct abort as a missing separator
+                     * (p->pos stays on the '/', resumed as content). */
+                    elem_attr_count_set(elem, p->cur_attr_count);
+                    return 2;
+                }
                 /* #2545: strict duplicate fails at the '/' of '/>'. */
                 if (DP_UNLIKELY(p->dup_fail_name)) {
                     dp_attr_dup_fail(p, p->dup_fail_name, p->dup_fail_len);
@@ -3084,12 +3117,21 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
             return -1;
         }
         /* XML 1.0 §3.1 [40]: S is required before every Attribute
-         * (#2537 — libxml2 "attributes construct error"). RECOVER
-         * keeps the lenient parse. */
-        if (!had_ws && !p->recover) {
-            snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
-                     "attributes construct error");
-            return -1;
+         * (#2537 — libxml2 "attributes construct error"). */
+        if (!had_ws) {
+            if (!p->recover) {
+                snprintf(p->strict_fail_msg,
+                         sizeof(p->strict_fail_msg),
+                         "attributes construct error");
+                return -1;
+            }
+            if (had_attr) {
+                /* #2548: libxml2 RECOVER stops the start tag here,
+                 * committing the attributes parsed so far and
+                 * resuming at this name as content. */
+                elem_attr_count_set(elem, p->cur_attr_count);
+                return 2;
+            }
         }
 
         /* Attribute name — scan as (pointer, length), no NUL-term.
@@ -3207,6 +3249,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                 &p->doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
                 "Specification mandates value for attribute %.*s",
                 (int)name_len, name_start);
+            had_attr = 1;
             continue;
         }
         p->pos++;
@@ -3370,6 +3413,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                     } else {
                         dp_attr_dup_diag_name(p, name_start, name_len);
                     }
+                    had_attr = 1;
                     continue;
                 }
             }
@@ -3431,7 +3475,15 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                     ns_raw = norm;
                     ns_raw_len = wl;
                 }
-                if (has_amp) {
+                if (has_amp && p->recover && !p->dtd) {
+                    /* #2548: recover-mode namespace URIs follow the
+                     * text lane — valid references decode and an
+                     * undefined/malformed one drops its consumed prefix
+                     * (libxml2 "Entity 'e' not defined"). */
+                    char* dec = dp_recover_text_decode(p, ns_raw,
+                                                       ns_raw_len);
+                    ns->uri = dec ? dec : ns_raw;
+                } else if (has_amp) {
                     LeptrisStringView nsv =
                         leptris_sv_from_ptr(ns_raw, ns_raw_len);
                     unsigned eflags = LEPTRIS_ENTITY_EXPAND_ATTR_NORMWS;
@@ -3497,6 +3549,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
             p->saw_namespace = 1;
             if (dp_raw_attr(p, elem, name_start, name_len,
                             val_start, val_len) != 0) return -1;
+            had_attr = 1;
             continue;
         }
 
@@ -3511,10 +3564,13 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                                          ((uint32_t)attr_multi << 2),
                                      attr_colon);
         if (arc < 0) return -1;
+        had_attr = 1;
     }
     /* for (;;): every exit is a return inside the loop (0 = tag
-     * closed, 1 = self-closing, -1 = error) — there is no
-     * fallthrough path, so no trailing statement. */
+     * closed, 1 = self-closing, 2 = recover attribute-construct abort
+     * (#2548: the element commits with the attributes parsed so far
+     * and p->pos stays on the offending byte), -1 = error) — there is
+     * no fallthrough path, so no trailing statement. */
 }
 static struct leptris_ns_cache* dp_ensure_cache(DParser* p,
                                                 LeptrisElement elem) {
@@ -5154,6 +5210,132 @@ static LEPTRIS_THREAD_LOCAL int dp_dbg_parse = -1;
 static LEPTRIS_THREAD_LOCAL size_t dp_dbg_arena_cap;
 static LEPTRIS_THREAD_LOCAL int dp_dbg_arena_spilled;
 
+/* #2548: close every element still open — the RECOVER EOF contract
+ * and the partial-tree salvage path share it. Each implicit close
+ * records the UNCLOSED_ELEMENT diagnostic and fills the element's
+ * close position. */
+static void dp_close_open_elements(DParser* p) {
+    while (p->depth > 0) {
+        LeptrisElement ce = p->open_stack[p->depth - 1];
+        leptris_diag_emit(
+            &p->doc->parse_diags, &p->doc->parse_diag_count,
+            &p->doc->parse_diag_cap,
+            LEPTRIS_DIAG_UNCLOSED_ELEMENT, NULL,
+            "Element %s still open at end of document",
+            elem_name(ce));
+        if (p->line_offsets_ok) {
+            dp_pos_close_at(
+                p->doc, p->pos_slot_stack[p->depth - 1],
+                (uint32_t)(p->pos - p->buf));
+        }
+        p->depth--;
+        p->last_child_stack[p->depth] = NULL;
+    }
+}
+
+/* #2548: shared success epilogue — commit p->root and the document
+ * children chain into doc. Called by the parse loop's clean exit and
+ * by the RECOVER partial-tree salvage path. Returns 0, or -1 when a
+ * pool meta strdup fails (OOM); the strdups run before any doc/root
+ * registration so the fail-path cleanup never leaves a stale root
+ * mapping behind. */
+static int dp_commit_doc(DParser* p, struct leptris_document* doc,
+                         LeptrisMemoryPool* pool, LeptrisArena* arena,
+                         int apply_dtd_attrs) {
+    /* encoding/xml_version arrive as scratch views (NUL-terminated in
+     * the scratch by the declaration scan) and are re-materialized
+     * into POOL storage (#2459: the heap strdup + free pair per parse
+     * was ~8% of a small document's parse). Pool ownership is marked
+     * in meta_pool_owned; every release goes through
+     * leptris_doc_release_{encoding,version}. */
+    if (p->encoding) {
+        doc->encoding = leptris_pool_strdup(pool, p->encoding);
+        if (!doc->encoding) return -1;
+        doc->meta_pool_owned |= 1;
+    }
+    if (p->version) {
+        doc->xml_version = leptris_pool_strdup(pool, p->version);
+        if (!doc->xml_version) return -1;
+        doc->meta_pool_owned |= 2;
+    }
+
+    /* 6. Commit to doc. */
+    doc->new_dom_root = p->root;
+    /* TODO 155 Phase A: register root→doc mapping in the thread-local
+     * hash so non-root elements can reach the doc via walk + lookup. */
+    leptris_root_doc_register(p->root, doc);
+    /* Tree is eagerly built — no FlatDoc, no lazy promote. */
+    doc->doc_children_head = p->dc_head;
+    doc->doc_children_tail = p->dc_tail;
+    if (!p->root_chained && p->root) {
+        LeptrisNode* rn = (LeptrisNode*)p->root;
+        if (doc->doc_children_tail)
+            leptris_node_set_next_sibling(
+                (LeptrisNode*)doc->doc_children_tail, rn);
+        else
+            doc->doc_children_head = rn;
+        doc->doc_children_tail = rn;
+    }
+    /* Trim trailing whitespace-only TEXT off the chain (AFTER the
+     * root splice): libxml2 drops document-tail whitespace (bug-83
+     * regression guard); inter-markup nodes keep their position
+     * (bug-195). */
+    {
+        LeptrisNode* last_mark = NULL;
+        for (LeptrisNode* c = doc->doc_children_head; c;
+             c = leptris_node_get_next_sibling(c)) {
+            if (c->type != LEPTRIS_NODE_TYPE_TEXT) last_mark = c;
+        }
+        if (last_mark) {
+            leptris_node_set_next_sibling(last_mark, NULL);
+            doc->doc_children_tail = last_mark;
+        } else {
+            doc->doc_children_head = NULL;
+            doc->doc_children_tail = NULL;
+        }
+    }
+    doc->has_namespaces = p->saw_namespace;
+    doc->dtd = p->dtd;  /* NULL when no DOCTYPE internal subset */
+
+    /* XML 1.0 §3.3.2: ATTLIST default values materialize on elements
+     * that don't carry the attribute (a post-parse pass — the hot
+     * parse loop stays untouched; DTD-less documents never enter).
+     * First-declaration-wins keeps re-declared attributes stable.
+     * OPT-IN via LEPTRIS_PARSE_DTDATTR (#606): the libxml2
+     * XML_PARSE_DTDATTR default — without it a non-validating parse
+     * leaves defaulted attributes out (W3C C14N ex 3.3 parity). */
+    if (apply_dtd_attrs)
+        leptris_dtd_apply_attribute_defaults(doc);
+    doc->had_declaration = p->had_declaration;
+    doc->standalone = p->standalone;
+
+    /* 7. Freeze tree (match legacy parser behavior).
+     *
+     * TODO 187: the tree walk is GONE — every node is created with
+     * frozen=1 above (elements, text, comments, CDATA, PIs). The
+     * walk cost ~11% of parse on element-heavy documents (sample
+     * profile: leptris_node_freeze + sibling/offset decoders). The
+     * public leptris_document_freeze API still walks on demand. */
+
+    {
+        if (dp_dbg_parse < 0)
+            dp_dbg_parse = getenv("LEPTRIS_DEBUG_PARSE") != NULL;
+        if (dp_dbg_parse) {
+            dp_dbg_arena_cap = arena->size;
+            dp_dbg_arena_spilled = (arena->failed != 0);
+            fprintf(stderr, "dp ok: arena_used=%zu arena_cap=%zu elem_idx=%zu attr_idx=%zu\n",
+                    arena->used, arena->size, p->elem_count, p->attr_count);
+        }
+    }
+
+    /* #1125: materialize the borrowed NUL-terminated strings into
+     * pool storage, then restore every parser NUL — doc->xml_buffer
+     * ends the parse byte-identical to the input. (Runs after the
+     * encoding/version strdups above, which read the buffer.) */
+
+    return 0;
+}
+
 static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, size_t len,
                                                       unsigned skip_flags,
                                                      int owns_buffer,
@@ -5485,6 +5667,19 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.end = buf + len;
     p.pool = pool;
     p.doc = doc;
+    /* #2548: state the fail path / RECOVER salvage may read, set
+     * before dp_stacks_init can jump to fail on OOM. */
+    p.depth = 0;
+    p.root = NULL;
+    p.recover = recover;
+    p.salvage_blocked = 0;
+    p.reject_doctype = reject_doctype;
+    p.dtd = NULL;
+    p.eframes = NULL;
+    p.eframe_count = 0;
+    p.eframe_cap = 0;
+    p.stack_heap = NULL;
+    p.strict_fail_msg[0] = '\0';
     /* #2459: one TLS read for the depth limit — the stack sizing and
      * the loop's ho_max_depth take the same value. */
     const int cfg_max_depth = g_leptris_max_depth;
@@ -6096,7 +6291,22 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         }
 
         /* '<' — dispatch. */
-        if (p.end - p.pos < 2) goto fail;
+        if (DP_UNLIKELY(p.end - p.pos < 2)) {
+            if (!p.recover) goto fail;
+            /* #2548: a trailing '<' at EOF is dropped like libxml2
+             * ("StartTag: invalid element name"). After the closed
+             * root it is extra content; inside content it folds away. */
+            if (p.depth == 0 && p.root) {
+                dp_note_extra_content(&p);
+                break;
+            }
+            leptris_diag_emit(
+                &p.doc->parse_diags, &p.doc->parse_diag_count,
+                &p.doc->parse_diag_cap, LEPTRIS_DIAG_UNESCAPED_LT, NULL,
+                "Unescaped < not allowed in a text node");
+            p.pos = p.end;
+            continue;
+        }
         char next = p.pos[1];
         /* #1285 slice 4: terminate the text run that just ended at
          * this '<'. The byte is dead NOW: every branch below has
@@ -6184,11 +6394,39 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     self_closing = 0;
                 } else {
                     if (p.pos[1] != '>') {
-                        /* "<br/" cut at EOF — #2440 recovery below. */
-                        if (!p.recover || p.end - p.pos > 1) goto fail;
-                        dp_note_truncated_start_tag(&p, name_start, name_len);
-                        self_closing = 1;
-                        p.pos = p.end;
+                        if (!p.recover) goto fail;
+                        if (p.end - p.pos > 1) {
+                            /* #2548: malformed '/' (<z/a>, <b/\n>):
+                             * libxml2 treats the start tag as an
+                             * empty element ending at the '/', records
+                             * "error parsing attribute name" +
+                             * "Couldn't find end of Start Tag", and
+                             * resumes at the '/' as content. */
+                            leptris_diag_emit(
+                                &p.doc->parse_diags,
+                                &p.doc->parse_diag_count,
+                                &p.doc->parse_diag_cap,
+                                LEPTRIS_DIAG_RECOVER, NULL,
+                                "error parsing attribute name");
+                            dp_note_truncated_start_tag(
+                                &p, name_start, name_len);
+                            /* Copy the name to pool storage so the
+                             * later name NUL never clobbers the '/'
+                             * that resumes as content. */
+                            char* nc = (char*)leptris_pool_alloc(
+                                p.pool, name_len + 1);
+                            if (!nc) goto fail;
+                            memcpy(nc, name_start, name_len);
+                            nc[name_len] = '\0';
+                            name_start = nc;
+                            self_closing = 1;
+                        } else {
+                            /* "<br/" cut at EOF — #2440 recovery. */
+                            dp_note_truncated_start_tag(
+                                &p, name_start, name_len);
+                            self_closing = 1;
+                            p.pos = p.end;
+                        }
                     } else {
                         p.pos += 2;
                         self_closing = 1;
@@ -6208,6 +6446,23 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     elem_attr_count_set(elem, p.cur_attr_count);
                     self_closing = 1;
                     p.pos = p.end;
+                } else if (DP_UNLIKELY(self_closing == 2)) {
+                    /* #2548: attribute-construct abort (missing
+                     * whitespace before an attribute, a valueless
+                     * attribute followed by another, a malformed '/'
+                     * after attributes): libxml2 commits the element
+                     * with the attributes parsed so far, records
+                     * "attributes construct error" + "Couldn't find
+                     * end of Start Tag %s", and resumes at p.pos (the
+                     * offending byte) as content. */
+                    leptris_diag_emit(
+                        &p.doc->parse_diags, &p.doc->parse_diag_count,
+                        &p.doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER,
+                        NULL, "attributes construct error");
+                    dp_note_truncated_start_tag(&p, name_start,
+                                                name_len);
+                    elem_attr_count_set(elem, p.cur_attr_count);
+                    self_closing = 1;
                 }
             }
             if (ho_pos_record) {
@@ -6294,8 +6549,20 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 dp_skip_ws(&p);
                 close_delim = leptris_chartype_table[(unsigned char)*p.pos];
             }
-            if (!(close_delim & CT_ATTR_GT)) goto fail;
-            p.pos++;
+            if (DP_UNLIKELY(!(close_delim & CT_ATTR_GT))) {
+                if (!p.recover) goto fail;
+                /* #2548: libxml2 XML_PARSE_RECOVER "expected '>'":
+                 * the end tag is processed with the name scanned so
+                 * far; the unexpected byte is not consumed and the
+                 * tail resumes as content (a mismatched close still
+                 * closes only the innermost open element below). */
+                leptris_diag_emit(
+                    &p.doc->parse_diags, &p.doc->parse_diag_count,
+                    &p.doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
+                    "expected '>'");
+            } else {
+                p.pos++;
+            }
             if (p.depth == 0) {
                 /* libxml2 XML_PARSE_RECOVER: a stray close after the
                  * closed root is ignored, the root commits
@@ -6535,7 +6802,15 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                  * comment bodies no longer re-scan candidates. */
                 ptrdiff_t hit = leptris_text_find3(
                     p.pos, (size_t)(p.end - p.pos), '-', '-', '>');
-                if (hit < 0) goto fail;
+                if (hit < 0) {
+                    /* #2548: a named diagnostic for recover-mode
+                     * partial-tree salvage (tree = parsed prefix). */
+                    if (p.recover)
+                        snprintf(p.strict_fail_msg,
+                                 sizeof(p.strict_fail_msg),
+                                 "Comment not terminated");
+                    goto fail;
+                }
                 p.pos += hit;
                 /* XML 1.0 §2.5: the comment body may not contain "--"
                  * and may not end with '-' (which forms "--" with the
@@ -6590,7 +6865,14 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 /* TODO 177: SIMD find3 for "]]>". */
                 ptrdiff_t hit = leptris_text_find3(
                     p.pos, (size_t)(p.end - p.pos), ']', ']', '>');
-                if (hit < 0) goto fail;
+                if (hit < 0) {
+                    /* #2548: named diagnostic for partial-tree salvage. */
+                    if (p.recover)
+                        snprintf(p.strict_fail_msg,
+                                 sizeof(p.strict_fail_msg),
+                                 "CData section not finished");
+                    goto fail;
+                }
                 p.pos += hit;
                 if (dp_nul(&p, p.pos)) goto fail;
                 LeptrisCDATANode* cd = (LeptrisCDATANode*)
@@ -6618,6 +6900,20 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     dp_wire_cpi(&p, p.open_stack[p.depth - 1], (LeptrisNode*)cd);
                 }
                 p.pos += 3;
+            } else if (ho_recover &&
+                       !(p.end - p.pos >= 9 &&
+                         memcmp(p.pos + 2, "DOCTYPE", 7) == 0)) {
+                /* #2548: `<!` opening no comment / CDATA / DOCTYPE is
+                 * an invalid start tag in libxml2 recover: the '<'
+                 * (already NUL'd at dispatch entry) is dropped and the
+                 * rest of the run stays text. */
+                leptris_diag_emit(
+                    &p.doc->parse_diags, &p.doc->parse_diag_count,
+                    &p.doc->parse_diag_cap,
+                    LEPTRIS_DIAG_UNESCAPED_LT, NULL,
+                    "Unescaped < not allowed in a text node");
+                p.pos += 1; /* resume at the '!' as text */
+                continue;
             } else {
                 /* XML 1.0 §2.9: the only markup declarations are
                  * <!DOCTYPE, <![CDATA[ and <!-- (the latter two
@@ -6757,6 +7053,24 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                              "ParsePI: PI space expected");
                     goto fail;
                 }
+                if (p.recover && !IS_WS(*p.pos)) {
+                    /* #2548: libxml2 recover "ParsePI: PI %s space
+                     * expected": the non-whitespace byte after the
+                     * target is PI data, not a discarded separator.
+                     * Copy the target to pool storage so it can be
+                     * NUL-terminated without clobbering the data's
+                     * first byte. */
+                    char* tc = (char*)leptris_pool_alloc(
+                        p.pool, target_len + 1);
+                    if (!tc) goto fail;
+                    memcpy(tc, target_start, target_len);
+                    tc[target_len] = '\0';
+                    leptris_diag_emit(
+                        &p.doc->parse_diags, &p.doc->parse_diag_count,
+                        &p.doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER,
+                        NULL, "ParsePI: PI %s space expected", tc);
+                    target_start = tc;
+                } else {
                 if (dp_nul(&p, p.pos)) goto fail;
                 p.pos++;
                 /* consuming the separator may exhaust the buffer
@@ -6771,6 +7085,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 while (p.pos < p.end && IS_WS(*p.pos)) p.pos++;
                 if (p.pos >= p.end) goto fail;
                 data_start = p.pos;
+                }
             }
             /* Find the closing '?>' — a '?' in PI data that is not
              * followed by '>' is ordinary data (#2537: <?pi a?b?>). */
@@ -6899,119 +7214,44 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
         if (!p.recover) goto fail;
         /* leptris#1660: elements still open at EOF close
          * implicitly; the tree commits. */
-        while (p.depth > 0) {
-            LeptrisElement ce = p.open_stack[p.depth - 1];
-            leptris_diag_emit(
-                &p.doc->parse_diags, &p.doc->parse_diag_count,
-                &p.doc->parse_diag_cap,
-                LEPTRIS_DIAG_UNCLOSED_ELEMENT, NULL,
-                "Element %s still open at end of document",
-                elem_name(ce));
-            if (ho_line_offsets_ok) {
-                dp_pos_close_at(
-                    p.doc, p.pos_slot_stack[p.depth - 1],
-                    (uint32_t)(p.pos - p.buf));
-            }
-            p.depth--;
-            p.last_child_stack[p.depth] = NULL;
-        }
+        dp_close_open_elements(&p);
     }
     if (!p.root) goto fail;
 
-    /* 6. Commit to doc. */
-    doc->new_dom_root = p.root;
-    /* TODO 155 Phase A: register root→doc mapping in the thread-local
-     * hash so non-root elements can reach the doc via walk + lookup. */
-    leptris_root_doc_register(p.root, doc);
-    /* Tree is eagerly built — no FlatDoc, no lazy promote. */
-    doc->doc_children_head = p.dc_head;
-    doc->doc_children_tail = p.dc_tail;
-    if (!p.root_chained && p.root) {
-        LeptrisNode* rn = (LeptrisNode*)p.root;
-        if (doc->doc_children_tail)
-            leptris_node_set_next_sibling(
-                (LeptrisNode*)doc->doc_children_tail, rn);
-        else
-            doc->doc_children_head = rn;
-        doc->doc_children_tail = rn;
-    }
-    /* Trim trailing whitespace-only TEXT off the chain (AFTER the
-     * root splice): libxml2 drops document-tail whitespace (bug-83
-     * regression guard); inter-markup nodes keep their position
-     * (bug-195). */
-    {
-        LeptrisNode* last_mark = NULL;
-        for (LeptrisNode* c = doc->doc_children_head; c;
-             c = leptris_node_get_next_sibling(c)) {
-            if (c->type != LEPTRIS_NODE_TYPE_TEXT) last_mark = c;
-        }
-        if (last_mark) {
-            leptris_node_set_next_sibling(last_mark, NULL);
-            doc->doc_children_tail = last_mark;
-        } else {
-            doc->doc_children_head = NULL;
-            doc->doc_children_tail = NULL;
-        }
-    }
-    doc->has_namespaces = p.saw_namespace;
-    doc->dtd = p.dtd;  /* NULL when no DOCTYPE internal subset */
-
-    /* XML 1.0 §3.3.2: ATTLIST default values materialize on elements
-     * that don't carry the attribute (a post-parse pass — the hot
-     * parse loop stays untouched; DTD-less documents never enter).
-     * First-declaration-wins keeps re-declared attributes stable.
-     * OPT-IN via LEPTRIS_PARSE_DTDATTR (#606): the libxml2
-     * XML_PARSE_DTDATTR default — without it a non-validating parse
-     * leaves defaulted attributes out (W3C C14N ex 3.3 parity). */
-    if (apply_dtd_attrs)
-        leptris_dtd_apply_attribute_defaults(doc);
-    doc->had_declaration = p.had_declaration;
-    doc->standalone = p.standalone;
-    /* encoding/xml_version arrive as scratch views (NUL-terminated in
-     * the scratch by the declaration scan) and are re-materialized
-     * into POOL storage (#2459: the heap strdup + free pair per parse
-     * was ~8% of a small document's parse). Pool ownership is marked
-     * in meta_pool_owned; every release goes through
-     * leptris_doc_release_{encoding,version}. */
-    if (p.encoding) {
-        doc->encoding = leptris_pool_strdup(pool, p.encoding);
-        if (!doc->encoding) goto fail;
-        doc->meta_pool_owned |= 1;
-    }
-    if (p.version) {
-        doc->xml_version = leptris_pool_strdup(pool, p.version);
-        if (!doc->xml_version) goto fail;
-        doc->meta_pool_owned |= 2;
-    }
-
-    /* 7. Freeze tree (match legacy parser behavior).
-     *
-     * TODO 187: the tree walk is GONE — every node is created with
-     * frozen=1 above (elements, text, comments, CDATA, PIs). The
-     * walk cost ~11% of parse on element-heavy documents (sample
-     * profile: leptris_node_freeze + sibling/offset decoders). The
-     * public leptris_document_freeze API still walks on demand. */
-
-    {
-        if (dp_dbg_parse < 0)
-            dp_dbg_parse = getenv("LEPTRIS_DEBUG_PARSE") != NULL;
-        if (dp_dbg_parse) {
-            dp_dbg_arena_cap = arena->size;
-            dp_dbg_arena_spilled = (arena->failed != 0);
-            fprintf(stderr, "dp ok: arena_used=%zu arena_cap=%zu elem_idx=%zu attr_idx=%zu\n",
-                    arena->used, arena->size, p.elem_count, p.attr_count);
-        }
-    }
-
-    /* #1125: materialize the borrowed NUL-terminated strings into
-     * pool storage, then restore every parser NUL — doc->xml_buffer
-     * ends the parse byte-identical to the input. (Runs after the
-     * encoding/version strdups above, which read the buffer.) */
+    if (dp_commit_doc(&p, doc, pool, arena, apply_dtd_attrs) != 0)
+        goto fail;
 
     dp_stacks_release(&p);
     return doc;
 
 fail:
+    /* #2548: RECOVER partial-tree salvage. A parse failure that
+     * leaves a tree (a root element was committed) returns the
+     * best-effort tree parsed so far instead of NULL (the #547
+     * rootless empty-document fallback downstream). Fatal classes
+     * never salvage: an entity-expansion limit breach (#2281), the
+     * REJECT_DOCTYPE caller policy, and an arena OOM. */
+    if (p.recover && p.root && !p.salvage_blocked && !p.reject_doctype &&
+        !(arena && arena->failed)) {
+        /* Discard partial entity-expansion chunks the way the frame
+         * pop's recover path does, restoring the document buffer. */
+        while (p.eframe_count > 0) {
+            if (dp_pop_entity_frame(&p) < 0) break;
+        }
+        if (p.eframe_count == 0) {
+            leptris_diag_emit(
+                &doc->parse_diags, &doc->parse_diag_count,
+                &doc->parse_diag_cap, LEPTRIS_DIAG_RECOVER, NULL,
+                "%s", p.strict_fail_msg[0] ? p.strict_fail_msg
+                                           : "malformed input");
+            dp_close_open_elements(&p);
+            if (dp_commit_doc(&p, doc, pool, arena,
+                              apply_dtd_attrs) == 0) {
+                dp_stacks_release(&p);
+                return doc;
+            }
+        }
+    }
     /* TODO.concurrency/01: record the failure position in the
      * thread-local slot so bindings can read leptris_last_error()
      * when leptris_parse_string returns NULL. One composer for the
