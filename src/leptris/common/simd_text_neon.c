@@ -378,6 +378,51 @@ void leptris_copy_census_cr_neon(char* dst, const char* src, size_t len,
     }
 }
 
+/* #2569: fused clean-text copy — copy + text-escape presence in one
+ * pass (2x16B chunks, 16B tail, scalar tail). Returns 1 when the span
+ * carries none of & < > \r (dst is the exact copy); 0 otherwise (dst
+ * unspecified — the caller re-emits). */
+int leptris_copy_text_clean_neon(char* dst, const char* src, size_t len) {
+    const uint8_t* p = (const uint8_t*)src;
+    const uint8_t* end = p + len;
+    uint8_t* q = (uint8_t*)dst;
+    const uint8x16_t k1 = vdupq_n_u8('&');
+    const uint8x16_t k2 = vdupq_n_u8('<');
+    const uint8x16_t k3 = vdupq_n_u8('>');
+    const uint8x16_t k4 = vdupq_n_u8('\r');
+    while (end - p >= 32) {
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + 16);
+        vst1q_u8(q, v0);
+        vst1q_u8(q + 16, v1);
+        uint8x16_t m0 = vorrq_u8(
+            vorrq_u8(vceqq_u8(v0, k1), vceqq_u8(v0, k2)),
+            vorrq_u8(vceqq_u8(v0, k3), vceqq_u8(v0, k4)));
+        uint8x16_t m1 = vorrq_u8(
+            vorrq_u8(vceqq_u8(v1, k1), vceqq_u8(v1, k2)),
+            vorrq_u8(vceqq_u8(v1, k3), vceqq_u8(v1, k4)));
+        if (vmaxvq_u8(vorrq_u8(m0, m1)) != 0) return 0;
+        p += 32;
+        q += 32;
+    }
+    while (end - p >= 16) {
+        uint8x16_t v = vld1q_u8(p);
+        vst1q_u8(q, v);
+        uint8x16_t m = vorrq_u8(
+            vorrq_u8(vceqq_u8(v, k1), vceqq_u8(v, k2)),
+            vorrq_u8(vceqq_u8(v, k3), vceqq_u8(v, k4)));
+        if (vmaxvq_u8(m) != 0) return 0;
+        p += 16;
+        q += 16;
+    }
+    while (p < end) {
+        uint8_t c = *p++;
+        *q++ = c;
+        if (c == '&' || c == '<' || c == '>' || c == '\r') return 0;
+    }
+    return 1;
+}
+
 #endif /* LEPTRIS_ARCH_ARM && __aarch64__ */
 
 /* Structural span scan (TODO 193 Phase 1). Marker detection is 8
