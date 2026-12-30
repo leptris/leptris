@@ -233,11 +233,12 @@ static inline void mut_elem_init_fields(LeptrisElement e) {
  * what makes the skip sound (spec: MutCarve.RecycledBlocksYield-
  * FullyInitializedElements). mut_attr_carve / mut_str_carve have
  * always lived assign-only; the elem block was the odd one out. */
-static LeptrisElement mut_elem_carve(struct leptris_document* doc) {
-    if (doc->mut_elem_cursor && doc->mut_elem_cursor < doc->mut_elem_end) {
-        return doc->mut_elem_cursor++;
-    }
-
+/* #2570: the block-acquire cold half of mut_elem_carve — the block
+ * recycle/malloc/chain work every 1024 elements. The bump fast half
+ * inlines at every create site (the out-of-line call was paid per
+ * element). */
+static LEPTRIS_NOINLINE LeptrisElement mut_elem_carve_slow(
+        struct leptris_document* doc) {
     struct leptris_mut_elem_block* blk = leptris_mut_recycle_pop_elem();
     if (!blk) {
         blk = (struct leptris_mut_elem_block*)malloc(
@@ -259,7 +260,99 @@ static LeptrisElement mut_elem_carve(struct leptris_document* doc) {
     return doc->mut_elem_cursor++;
 }
 
+static LEPTRIS_ALWAYS_INLINE LeptrisElement mut_elem_carve(
+        struct leptris_document* doc) {
+    LeptrisElement cur = doc->mut_elem_cursor;
+    if (cur && cur < doc->mut_elem_end) {
+        doc->mut_elem_cursor = cur + 1;
+        return cur;
+    }
+    return mut_elem_carve_slow(doc);
+}
 
+
+
+/* #2570: the create fast path — the last-interned-name memo hit.
+ * The builder rows repeat one element name (mutcycle, append,
+ * append-10k); comparing the caller's NUL-terminated name against
+ * the memo directly skips the length/colon/16-bit-hash scan AND the
+ * intern-table probe. A miss returns NULL and leptris_element_create
+ * runs its unchanged general body (one scan, as before for the
+ * distinct-name row). */
+static LEPTRIS_ALWAYS_INLINE LeptrisElement mut_elem_create_memo_fast(
+        struct leptris_document* doc, struct leptris_name_intern* ix,
+        const char* name) {
+    const char* m = ix->memo_name;
+    if (!m) return NULL;
+    size_t i = 0;
+    while (m[i] && name[i] == m[i]) i++;
+    if (m[i] != '\0' || name[i] != '\0') return NULL;
+    LeptrisElement elem = mut_elem_carve(doc);
+    if (!elem) return NULL;
+    mut_elem_init_fields(elem);
+    elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
+    elem->base.eflags |= LEPTRIS_NAMEBP_FLAG;
+    elem_set_name_doc(elem, (char*)m, doc);
+    elem->name_hash = ix->memo_hash;
+    elem->name_len = (uint8_t)ix->memo_len;
+    doc->mut_last_created = elem;
+    return elem;
+}
+
+/* #2570: the call-free fresh splice of one created element onto
+ * parent. Shared by leptris_element_append_child (after its three
+ * proofs) and leptris_element_create_child so the fused path pays
+ * the same splice as the two-call pair — and both fall back to
+ * leptris_element_append_child_fresh_full for the shapes the
+ * no-call splice declines (element index, overflow deltas, ns-cache
+ * sentinel, uncached tail). Returns 1 when spliced, 0 for fallback. */
+static LeptrisStatus leptris_element_append_child_fresh_full(
+    struct leptris_document* doc, LeptrisElement parent, LeptrisElement child);
+
+static LEPTRIS_ALWAYS_INLINE int mut_append_fresh_fast(struct leptris_document* doc,
+                                        LeptrisElement parent,
+                                        LeptrisElement child) {
+    struct leptris_mut_tail* s =
+        &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
+    LeptrisNode* tail = NULL;
+    if (parent->first_child_off != 0) {
+        LeptrisNode* cached = s->child;
+        if (s->parent != parent || !cached ||
+            cached->type != LEPTRIS_NODE_TYPE_ELEMENT)
+            return 0;
+        int32_t poff = ((LeptrisTreeNodeHdr*)cached)->parent_off;
+        if (poff == 0 || poff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H ||
+            (char*)cached + poff != (char*)parent)
+            return 0;
+        tail = cached;
+    }
+    if ((!doc->mut_tail_inited) | (doc->element_index != NULL)) return 0;
+    int32_t nsoff = parent->ns_cache_off;
+    if (nsoff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H) return 0;
+    const int parent_has_nsc = (nsoff != 0) && ((nsoff & 1) == 0);
+    char* link_base = tail ? (char*)tail : (char*)parent;
+    ptrdiff_t d_link = (char*)child - link_base;
+    ptrdiff_t d_par = (char*)parent - (char*)child;
+    if (d_link <= INT32_MIN || d_link >= INT32_MAX ||
+        d_par <= INT32_MIN || d_par >= INT32_MAX)
+        return 0;
+    parent->base.aux++;
+    s->parent = parent;
+    s->child = (LeptrisNode*)child;
+    if (parent_has_nsc) {
+        struct leptris_ns_cache* nsc =
+            (struct leptris_ns_cache*)((char*)parent + nsoff);
+        nsc->child_gen++;
+        nsc->child_node = NULL;
+    }
+    doc->mutation_version++;
+    if (tail)
+        ((LeptrisTreeNodeHdr*)tail)->next_sibling_off = (int32_t)d_link;
+    else
+        parent->first_child_off = (int32_t)d_link;
+    child->parent_off = (int32_t)d_par;
+    return 1;
+}
 
 /**
  * Create new element in document (Public API)
@@ -267,38 +360,34 @@ static LeptrisElement mut_elem_carve(struct leptris_document* doc) {
 LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
     if (!doc || !name) return NULL;
 
-    /* Issue #187: trigger lazy promote if the doc was produced by
-     * the flat-parse fast path. The compact-pointer tree must exist
-     * before we can allocate a new element into it. */
-    leptris_document_ensure_promoted(doc);
-
+    /* #2570: leptris_document_ensure_promoted is a no-op (direct_parse
+     * builds the tree eagerly); avoid the call per create. */
+    struct leptris_name_intern* ix = doc->pool ? doc->name_intern : NULL;
+    if (ix && !ix->overflow) {
+        LeptrisElement fast = mut_elem_create_memo_fast(doc, ix, name);
+        if (fast) return fast;
+    }
     LeptrisElement elem = NULL;
     if (doc->pool) {
         /* Round 18: struct from the bump block, name from the pool.
          * Same init contract as leptris_element_create_with_view
          * (memset-zero + type/name/name_hash/name_len). Falls back
          * to the plain pool path when a block can't be allocated. */
-        /* #2132 append-uniq: ONE fused pass derives the length, the
-         * colon presence, and the canonical 16-bit name hash. The
-         * distinct-heavy shape (200k unique names — the append-uniq
-         * bench row, steady state post-cap) paid FOUR serial byte
-         * scans per create — the len scan, the intern-gate colon
-         * probe, the carve path's leptris_name_hash_compute
-         * recompute, and split_qname's own probe — ~58% of the
-         * profiled row (2026-11-27 sample); the fused scan collapses
-         * them to one loop. scan_hash is the engine-canonical FNV-1a
-         * 16-bit over the same bytes (identical algorithm to
-         * leptris_name_hash_compute), so the carve path consumes it
-         * directly; the intern path keeps its own authoritative
-         * table cache. Names past 254 bytes keep the exact legacy
-         * routing (strlen + pool strdup + hash recompute, no split). */
+        /* #2132 append-uniq: ONE fused pass derives the length and
+         * the colon presence. #2570: the canonical 16-bit name hash
+         * is no longer folded into this scan — the parse lanes already
+         * store the lazy sentinel (elem_name_hash computes on first
+         * probe), and the hash chain was one dependent multiply per
+         * name byte on every create. The carve path below stores the
+         * lazy 0; the intern path keeps its authoritative table
+         * cache; split_qname recomputes for the local part.
+         * Names past 254 bytes keep the exact legacy routing
+         * (strlen + pool strdup + hash recompute, no split). */
         size_t name_len = 0;
         int colon_seen = 0;
-        uint16_t scan_hash = 0x811C;
         while (name_len < 255) {
             unsigned char c = (unsigned char)name[name_len];
             if (!c) break;
-            scan_hash = (uint16_t)((scan_hash ^ c) * 0x0193u);
             colon_seen |= (c == ':');
             name_len++;
         }
@@ -337,7 +426,6 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
             const char* shared = NULL;
             uint16_t shared_hash = 0;
             if (name_len >= 1 && name_len <= 254) {
-                struct leptris_name_intern* ix = doc->name_intern;
                 if (!ix) ix = leptris_name_intern_get(doc);
                 if (ix && !ix->overflow) {
                     /* Colon gate from the fused pass: names under 3
@@ -347,19 +435,11 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
                      * byte names with a colon stay internable). */
                     int colon_free = (name_len < 3) || !colon_seen;
                     if (colon_free) {
-                        if (ix->memo_len == (uint16_t)name_len &&
-                            ix->memo_name &&
-                            leptris_memeq_short(name, ix->memo_name,
-                                                name_len) &&
-                            name[name_len] == '\0') {
-                            /* Sequential same-name create: the memo
-                             * answers inline — no hash, no probe. */
-                            shared = ix->memo_name;
-                            shared_hash = ix->memo_hash;
-                        } else {
-                            shared = leptris_name_intern_intern(
-                                doc, ix, name, name_len, &shared_hash);
-                        }
+                        /* A memo hit was already answered by the fast
+                         * check above (same memo, same ix); remaining
+                         * names cross into the table. */
+                        shared = leptris_name_intern_intern(
+                            doc, ix, name, name_len, &shared_hash);
                     }
                 }
             }
@@ -388,10 +468,10 @@ LeptrisElement leptris_element_create(LeptrisDocument doc, const char* name) {
                 elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
                 elem->base.eflags |= LEPTRIS_NAMEBP_FLAG;
                 elem_set_name_doc(elem, name_copy, doc);
-                /* The fused pass already hashed these exact bytes —
-                 * the recompute pass is gone (#2132 append-uniq).
-                 * #2255: 0 is the lazy-hash sentinel, never stored. */
-                elem->name_hash = scan_hash ? scan_hash : 1;
+                /* #2570: lazy hash sentinel — elem_name_hash()
+                 * computes and caches the 16-bit hash on first probe
+                 * (the parse lanes' #2255 contract). */
+                elem->name_hash = 0;
                 elem->name_len = (name_len > 254) ? 0xFF : (uint8_t)name_len;
                 /* Round 20 contract: create registers every new element
                  * so pre-attach ops (set_root validation, get_document
@@ -477,57 +557,16 @@ LeptrisElement leptris_element_create_child(LeptrisElement parent, const char* n
     struct leptris_document* doc =
         leptris_element_get_document_mutation(parent);
     if (!doc || !doc->pool) return NULL;
-    LeptrisElement elem = leptris_element_create(doc, name);
+    /* #2570: leptris_document_ensure_promoted is a no-op (direct_parse
+     * builds the tree eagerly); skip the per-child call. */
+    struct leptris_name_intern* ix = doc->name_intern;
+    LeptrisElement elem = NULL;
+    if (ix && !ix->overflow)
+        elem = mut_elem_create_memo_fast(doc, ix, name);
+    if (!elem) elem = leptris_element_create(doc, name);
     if (!elem) return NULL;
-    /* The append-fuse splice (the #2255 row): the elem came from THIS
-     * document's create — same-document by construction whether it
-     * carved the mut block or took the pool fallback — and is
-     * parentless, childless, and typed ELEMENT by the create
-     * contract. Those are exactly the proofs the public fresh path
-     * establishes, so the whole append chain (type gate, unlink
-     * probe, hint/tail re-derivation, the internal+hint frames, the
-     * cross-TU set_parent call, and the unconditional index
-     * invalidate call) collapses to the splice + fixups, mirroring
-     * leptris_element_append_child's child_fresh branch inline. */
-    {
-        leptris_doc_mut_tail_init(doc);
-        struct leptris_mut_tail* s =
-            &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
-        /* #1220: an empty child list must win over any cached tail —
-         * a recycled slot can validate spuriously (the stale chain
-         * still reads parent == parent). #2461: the field test — see
-         * leptris_element_append_child's note. */
-        int list_empty = (parent->first_child_off == 0);
-        LeptrisNode* tail = NULL;
-        if (!list_empty && s->parent == parent && s->child &&
-            leptris_node_parent_inline(s->child) == parent)
-            tail = s->child;
-        else if (!list_empty)
-            tail = leptris_elem_last_child(parent);
-        if (tail) {
-            /* Lane 18 P3: sequential appends' tail is an element —
-             * the offset store directly; the type-dispatching node
-             * setter only pays off for mixed-kind tails. */
-            if (tail->type == LEPTRIS_NODE_TYPE_ELEMENT)
-                leptris_elem_set_next_sibling((LeptrisElement)tail,
-                                              (LeptrisNode*)elem);
-            else
-                leptris_node_set_next_sibling(tail, (LeptrisNode*)elem);
-        } else {
-            leptris_elem_set_first_child(parent, (LeptrisNode*)elem);
-        }
-        leptris_elem_set_parent(elem, parent);
-        parent->base.aux++;
-        s->parent = parent;
-        s->child = (LeptrisNode*)elem;
-        leptris_element_invalidate_child_cache(parent);
-        /* The index invalidate's fast half, inline (the out-of-line
-         * call only added a frame around these two steps): the
-         * doc-order rank cache keys on the version bump (#485); the
-         * index itself is only freed when one was ever built. */
-        doc->mutation_version++;
-        if (doc->element_index) leptris_element_index_invalidate(doc);
-    }
+    if (!mut_append_fresh_fast(doc, parent, elem))
+        leptris_element_append_child_fresh_full(doc, parent, elem);
     return elem;
 }
 
@@ -938,81 +977,15 @@ LeptrisStatus leptris_element_append_child(LeptrisElement parent, LeptrisElement
      * resolved — so a refused shape costs nothing twice. */
     if (!doc ||
         doc->mut_last_created != child ||
-        child->first_child_off != 0 ||
-        child->parent_off != 0)
+        (child->first_child_off | child->parent_off) != 0)
         return leptris_element_append_child_general(parent, child, doc);
 
-    struct leptris_mut_tail* s =
-        &doc->mut_tail[(((uintptr_t)parent) >> 4) & 63];
-    LeptrisNode* tail = NULL;
-    if (parent->first_child_off != 0) {
-        /* Non-empty list: the cached tail must validate with no call —
-         * an element (the direct offset store; anything else is the
-         * type-dispatching setter's job) whose parent edge decodes
-         * inline back to this parent. A miss is the full form's
-         * O(children) walk. */
-        LeptrisNode* cached = s->child;
-        if (s->parent != parent || !cached ||
-            cached->type != LEPTRIS_NODE_TYPE_ELEMENT)
-            return leptris_element_append_child_fresh_full(doc, parent,
-                                                           child);
-        int32_t poff = ((LeptrisTreeNodeHdr*)cached)->parent_off;
-        if (poff == 0 || poff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H ||
-            (char*)cached + poff != (char*)parent)
-            return leptris_element_append_child_fresh_full(doc, parent,
-                                                           child);
-        tail = cached;
-    }
-
-    /* The remaining probes are all plain loads; each refuses into the
-     * full form BEFORE any store lands, so a refused shape has done
-     * nothing and the full form performs the whole splice. */
-    if (!doc->mut_tail_inited || doc->element_index)
-        return leptris_element_append_child_fresh_full(doc, parent, child);
-
-    /* The ns-cache invalidation's inline decode (element.h's
-     * leptris_element_invalidate_child_cache): 0 = no cache, the
-     * sentinel = the full form's overflow-table decode. #2536: a
-     * bit0-tagged offset is a raw-journal head (no ns_cache, no child
-     * cache to invalidate) — only an untagged offset is a cache. */
-    int32_t nsoff = parent->ns_cache_off;
-    if (nsoff == LEPTRIS_INT32_OVERFLOW_SENTINEL_H)
-        return leptris_element_append_child_fresh_full(doc, parent, child);
-    const int parent_has_nsc = (nsoff != 0) && ((nsoff & 1) == 0);
-
-    /* The three edge encodes, range-checked with no call. The bounds are
-     * leptris_compact_int32_encode_inline's own (INT32_MIN is the
-     * overflow sentinel, INT32_MAX the shared-"" sentinel): a delta
-     * outside them takes the full form, whose checked encodes register
-     * the overflow-table entry. */
-    char* link_base = tail ? (char*)tail : (char*)parent;
-    ptrdiff_t d_link = (char*)child - link_base;
-    ptrdiff_t d_par = (char*)parent - (char*)child;
-    if (d_link <= INT32_MIN || d_link >= INT32_MAX ||
-        d_par <= INT32_MIN || d_par >= INT32_MAX)
-        return leptris_element_append_child_fresh_full(doc, parent, child);
-
-    /* #2479: the splice, with the two offset stores LAST — nothing is
-     * live after them, so the entry needs no callee-saved register:
-     * its only remaining call on any path is the tier-2 TLS memo probe,
-     * which preserves the argument registers, and every other callee
-     * is a tail call. (The 16-byte fp/lr frame the tier-2 `blr` forces
-     * is the whole frame; the tier-1 path executes no call at all.) */
-    parent->base.aux++;
-    s->parent = parent;
-    s->child = (LeptrisNode*)child;
-    if (parent_has_nsc) {
-        struct leptris_ns_cache* nsc =
-            (struct leptris_ns_cache*)((char*)parent + nsoff);
-        nsc->child_gen++;
-        nsc->child_node = NULL;
-    }
-    doc->mutation_version++;
-    if (tail)
-        ((LeptrisTreeNodeHdr*)tail)->next_sibling_off = (int32_t)d_link;
-    else
-        parent->first_child_off = (int32_t)d_link;
-    child->parent_off = (int32_t)d_par;
+    /* #2570: the shared call-free fresh splice (also used by
+     * leptris_element_create_child); declined shapes take the full
+     * form with the document already resolved. */
+    if (!mut_append_fresh_fast(doc, parent, child))
+        return leptris_element_append_child_fresh_full(doc, parent,
+                                                       child);
     return LEPTRIS_OK;
 }
 
