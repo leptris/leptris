@@ -768,8 +768,17 @@ TEST(EncodingEdgeCases, DetectedEncodingIsNotTheDocumentEncoding) {
  * cannot decode is a fatal error (XML 1.0 §4.3.3; libxml2
  * "Unsupported encoding <name>" / "Document labelled UTF-16 but has
  * UTF-8 content"). The heuristic fallback used to reinterpret the
- * bytes as UTF-8 and rewrite the declaration. */
+ * bytes as UTF-8 and rewrite the declaration.
+ *
+ * The fatal rejection is the converting path's work: an iconv-free
+ * build has no converter to consult and its #613 fallback accepts an
+ * unknown declared encoding as UTF-8 (no BOM). Gate on the capability
+ * (same pattern as Latin1DeclarationStillConverts) so the iconv-free
+ * CI legs assert their own contract instead of failing on the
+ * iconv-only one. */
 TEST(EncodingDeclarationDirectLane, UnsupportedDeclaredEncodingFails) {
+    LeptrisCapabilities caps = leptris_capabilities();
+    int has_iconv = (caps.caps & LEPTRIS_CAP_ENCODING_ICONV) != 0;
     const char* bad[] = {
         "<?xml version=\"1.0\" encoding=\"UTF-2\"?><r/>",
         "<?xml version=\"1.0\" encoding=\"FOOBAR\"?><r/>",
@@ -777,9 +786,15 @@ TEST(EncodingDeclarationDirectLane, UnsupportedDeclaredEncodingFails) {
     };
     for (const char* xml : bad) {
         LeptrisStatus st = LEPTRIS_OK;
-        EXPECT_EQ(leptris_parse_string(xml, std::strlen(xml), &st), nullptr)
-            << xml;
+        LeptrisDocument d = leptris_parse_string(xml, std::strlen(xml), &st);
+        if (!has_iconv) {
+            EXPECT_NE(d, nullptr) << xml << " status " << (int)st;
+            if (d) leptris_document_free(d);
+            continue;
+        }
+        EXPECT_EQ(d, nullptr) << xml;
         EXPECT_EQ(st, LEPTRIS_ERROR_PARSE) << xml;
+        if (d) leptris_document_free(d);
     }
     const char* ok[] = {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>",

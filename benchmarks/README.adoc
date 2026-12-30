@@ -75,9 +75,10 @@ taken immediately before the row's first call.
   baseline with the harness's own footprint.
 * The YAML carries `memory_peak_kb` (delta, the scorecard number),
   `memory_rss_peak_kb` (absolute high-water), `memory_baseline_kb`, and
-  `memory_measured`. `--no-mem-probe` skips the children; the latency
-  summary table stays blank-line separated from the memory table so
-  `scripts/ab_compare.py` keeps gating latency only.
+  `memory_measured`. `--no-mem-probe` skips the children; `--row ID`
+  restricts both the latency run and the memory probes to one row; the
+  latency summary table stays blank-line separated from the memory table
+  so `scripts/ab_compare.py` keeps gating latency only.
 * The CI `Benchmark` workflow runs `bench_matrix` on every leg and
   uploads `bench-matrix/*.yaml` plus `bench_matrix.txt` in the
   `benchmark-results-<os>` artifact; refresh the tables below from those
@@ -86,7 +87,9 @@ taken immediately before the row's first call.
 Local Apple M1 Max measurement (2026-12-30, Release, no LTO; median of
 three isolated children; local pugixml is 1.16 while CI pins 1.14 —
 competitor rows also carry allocator/pool variance of ±30% on the
-parse shapes). KiB; lower is better; `—` = not supported:
+parse shapes; the `xpath_q0` row is re-measured with the fixed
+`@cat='c3'` query, #2574, Release + LTO). KiB; lower is better;
+`—` = not supported:
 
 [cols="3,1,1,1",options="header"]
 |===
@@ -107,10 +110,37 @@ parse shapes). KiB; lower is better; `—` = not supported:
 | mutation_append_10k           | 576   | 784   | 1440
 | mutation_append_10k_twocall   | 592   | —     | —
 | mutation_set_attr_2k          | 288   | 208   | 544
-| xpath_q0                      | 528   | 320   | 448
+| xpath_q0                      | 1008  | 864   | 688
 | xpath_q1                      | 656   | 320   | 64
 | xpath_q2                      | 528   | 352   | 448
 |===
+
+#2575 re-probe (2026-12-30, main 3f613ec2, Release+LTO, three isolated
+children per cell). The peak-RSS probe is bimodal on the small rows
+(allocator page reuse flips the high-water between two states), so
+read the single-value table above with these per-cell ranges:
+
+[cols="2,1,1,1",options="header"]
+|===
+| row | leptris | pugixml | libxml2
+| dom_parse_attr-heavy-5k | 4048-4064 | 2832 | 17040-17712
+| mutation_set_attr_2k | 288-320 | 160-208 | 512-720
+| serialize_escape | 496-528 | 880 | 352-752
+| xpath_q0 | 576-592 | 352-688 | 464-976
+| xpath_q1 | 512-592 | 352-672 | 96-160
+| xpath_q2 | 512 | 384-432 | 464-1072
+|===
+
+Attribution: the attr-heavy-5k gap over pugixml is the eager
+raw-attribute journal (#635/#1431 contract: 50,000 x 24 B = 1.2 MB)
+plus the 40 B `leptris_attribute` slot (#2536 already removed the
+64 B ns_cache); the XPath rows carry the per-thread XPath caches
+(bounded nodeset/result free-lists and the `SYNTH_PARK_CAP` 4096
+synthetic-node graveyard ring, 64 KiB ring + parked payload, retained
+per thread; lowering the cap trades the #2265 alias shield); set-attr
+and serialize escape sit inside the probe's noise band. No safe code
+cut exists on these rows without those contract decisions — the
+measured ceiling is recorded.
 
 === Large-document footprint audit and cut
 
@@ -179,10 +209,10 @@ counts past the 256K element cap). Other rows unchanged.
 | dom_parse_attr-heavy-5k | 327.3 | 401.8 | 1.23x | 7978.8 | 24.38x
 | dom_parse_pretty-ws-1MB | 1423.7 | 2330.7 | 1.64x | 23647.6 | 16.61x
 | dom_parse_catalog-5000 | 276.0 | 341.0 | 1.24x | 3639.5 | 13.19x
-| sax_parse_text-heavy-2MB | 86.4 | — | — | 862.8 | 9.99x
-| sax_parse_attr-heavy-5k | 1243.5 | — | — | 2299.1 | 1.85x
-| sax_parse_pretty-ws-1MB | 2172.9 | — | — | 5962.6 | 2.74x
-| sax_parse_catalog-5000 | 590.9 | — | — | 1174.2 | 1.99x
+| sax_parse_text-heavy-2MB | 86.0 | — | — | 863.0 | 10.03x
+| sax_parse_attr-heavy-5k | 820.0 | — | — | 2334.0 | 2.85x
+| sax_parse_pretty-ws-1MB | 2076.0 | — | — | 5986.0 | 2.88x
+| sax_parse_catalog-5000 | 471.0 | — | — | 1160.0 | 2.46x
 | serialize_attr | 352.4 | 624.7 | 1.77x | 2458.1 | 6.98x
 | serialize_text | 295.1 | 513.8 | 1.74x | 2618.8 | 8.87x
 | serialize_escape | 132.3 | 329.3 | 2.49x | 771.9 | 5.83x
@@ -191,14 +221,16 @@ counts past the 256K element cap). Other rows unchanged.
 | mutation_append_10k | 99.1 | 117.4 | 1.18x | 536.6 | 5.41x
 | mutation_append_10k_twocall | 86.0 | — | — | — | —
 | mutation_set_attr_2k | 17.0 | 36.5 | 2.15x | 8839.7 | 519.98x
+| xpath_q0 `//item[@cat='c3']` | 5.0 | 189.0 | 37.8x | 1685.0 | 337x
 | xpath_q1 `count(//item)` | 0.6 | 117.7 | 196x | 181.2 | 302x
 | xpath_q2 `//item[price > 50.00]` | 137.0 | 377.6 | 2.76x | 2355.9 | 17.20x
 |===
 
-`xpath_q0` (`//item[@cat='3']`) is a zero-match lookup on this fixture
-(the catalog generator emits `cat='c0'..'c9'`): leptris 0.041 µs
-(attribute-bucket miss, throughput 8958 MB/s) vs pugixml 160.8 and
-libxml2 1644.0 µs — a harness quirk, not a query row.
+`xpath_q0` matches the 500 catalog items whose `i % 10 == 3` (the
+generator emits `cat='c0'..'c9'`; before #2574 the query asked for a
+bare `@cat='3'` and matched nothing). Re-measured 2026-12-30 on main
+984ec986 + #2574: leptris 5.0 µs vs pugixml 189.0 and libxml2 1685.0 µs
+(min of 3 runs x 120 iterations; result 500 nodes verified).
 
 === Lane benches (CPU time, min of 5 interleaved reps)
 

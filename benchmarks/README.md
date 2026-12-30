@@ -138,10 +138,10 @@ counts past the 256K element cap). Other rows unchanged.
 | dom_parse_attr-heavy-5k | 327.3 | 401.8 | 1.23x | 7978.8 | 24.38x |
 | dom_parse_pretty-ws-1MB | 1423.7 | 2330.7 | 1.64x | 23647.6 | 16.61x |
 | dom_parse_catalog-5000 | 276.0 | 341.0 | 1.24x | 3639.5 | 13.19x |
-| sax_parse_text-heavy-2MB | 86.4 | — | — | 862.8 | 9.99x |
-| sax_parse_attr-heavy-5k | 1243.5 | — | — | 2299.1 | 1.85x |
-| sax_parse_pretty-ws-1MB | 2172.9 | — | — | 5962.6 | 2.74x |
-| sax_parse_catalog-5000 | 590.9 | — | — | 1174.2 | 1.99x |
+| sax_parse_text-heavy-2MB | 86.0 | — | — | 863.0 | 10.03x |
+| sax_parse_attr-heavy-5k | 820.0 | — | — | 2334.0 | 2.85x |
+| sax_parse_pretty-ws-1MB | 2076.0 | — | — | 5986.0 | 2.88x |
+| sax_parse_catalog-5000 | 471.0 | — | — | 1160.0 | 2.46x |
 | serialize_attr | 352.4 | 624.7 | 1.77x | 2458.1 | 6.98x |
 | serialize_text | 295.1 | 513.8 | 1.74x | 2618.8 | 8.87x |
 | serialize_escape | 132.3 | 329.3 | 2.49x | 771.9 | 5.83x |
@@ -150,13 +150,15 @@ counts past the 256K element cap). Other rows unchanged.
 | mutation_append_10k | 99.1 | 117.4 | 1.18x | 536.6 | 5.41x |
 | mutation_append_10k_twocall | 86.0 | — | — | — | — |
 | mutation_set_attr_2k | 17.0 | 36.5 | 2.15x | 8839.7 | 519.98x |
+| xpath_q0 `//item[@cat='c3']` | 5.0 | 189.0 | 37.8x | 1685.0 | 337x |
 | xpath_q1 `count(//item)` | 0.6 | 117.7 | 196x | 181.2 | 302x |
 | xpath_q2 `//item[price > 50.00]` | 137.0 | 377.6 | 2.76x | 2355.9 | 17.20x |
 
-`xpath_q0` (`//item[@cat='3']`) is a zero-match lookup on this fixture
-(the catalog generator emits `cat='c0'..'c9'`): leptris 0.041 µs
-(attribute-bucket miss, throughput 8958 MB/s) vs pugixml 160.8 and
-libxml2 1644.0 µs — a harness quirk, not a query row.
+`xpath_q0` matches the 500 catalog items whose `i % 10 == 3` (the
+generator emits `cat='c0'..'c9'`; before #2574 the query asked for a
+bare `@cat='3'` and matched nothing). Re-measured 2026-12-30 on main
+984ec986 + #2574: leptris 5.0 µs vs pugixml 189.0 and libxml2 1685.0 µs
+(min of 3 runs x 120 iterations; result 500 nodes verified).
 
 ### Lane benches (CPU time, min of 5 interleaved reps)
 
