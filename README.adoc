@@ -1341,34 +1341,34 @@ is lxml 6.0.2 / libxslt 1.1.43 driving the identical fixtures
 |Benchmark |Leptris |libxslt |Advantage
 
 |Template dispatch — 2000 books
-|1.36 ms
-|2.77 ms
-|**2.04× faster**
+|0.90 ms
+|2.91 ms
+|**3.23× faster**
 
 |Template dispatch — heavy 120 templates / 2400 elements
-|1.57 ms
-|3.28 ms
-|**2.09× faster**
+|1.27 ms
+|3.23 ms
+|**2.54× faster**
 
 |Predicate dispatch — 120 templates / 2400 items
-|1.37 ms
-|35.22 ms
-|**25.8× faster**
+|1.33 ms
+|34.02 ms
+|**25.6× faster**
 
 |`xsl:value-of` x50000
-|1.20 ms
-|8.91 ms
-|**7.45× faster**
+|0.94 ms
+|9.12 ms
+|**9.69× faster**
 
 |Transform `//book[@price>100]` fan (499 books)
-|28.3 µs
-|214.4 µs
-|**7.58× faster**
+|26.1 µs
+|217.6 µs
+|**8.32× faster**
 
 |Subtree copy — 100-book catalog
-|0.031 ms/copy
-|0.096 ms/copy
-|**3.10× faster**
+|0.025 ms/copy
+|0.100 ms/copy
+|**4.00× faster**
 |===
 
 ==== serialbench-c xml and xslt legs (CPU-time twin, 2026-12-30)
@@ -1414,12 +1414,13 @@ configuration; libxml2 2.9.13 SDK, libxslt 1.1.35 SDK, pugixml 1.16.
 |13.283 ms (1.56× slower)
 |===
 
-XSLT leg (`transform.xsl`, compile + apply per iteration; libxslt 1.1.35):
-small **0.220 vs 0.388 ms (1.76×)**, medium **3.722 vs 11.236 ms (3.02×)**,
-large **17.474 vs 57.738 ms (3.30×)**. The XSLT 3.0 `xslt30` op
-(`transform30.xsl`, `xsl:iterate`; libxslt cannot run it): leptris
-parse + compile + apply **0.290 ms / 7.97 ms / 32.4 ms** on
-small/medium/large (the large row was 8800 ms before #2475/#2490).
+XSLT leg (`transform.xsl`, compile + apply; samples are 10/3/1
+iterations; libxslt 1.1.35): small **0.149 vs 0.421 ms (2.83×)**,
+medium **3.297 vs 11.647 ms (3.53×)**, large **16.609 vs 60.022 ms
+(3.61×)**. The XSLT 3.0 `xslt30` op (`transform30.xsl`, `xsl:iterate`;
+libxslt cannot run it): leptris parse + compile + apply **0.233 ms /
+6.597 ms / 27.491 ms** on small/medium/large (was 0.290 / 7.97 / 32.4
+before #2572; the large row was 8800 ms before #2475/#2490).
 
 ==== Shape-fair parse (`bench_parse_ab`, CI record)
 

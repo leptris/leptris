@@ -84,10 +84,10 @@ via lxml 6.0.2).
 | append vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.88x** — 8.7 vs 16.4 ns/child (append-uniq **1.41x**: 13.8 vs 19.4) |
 | mutation cycle vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.39x** — 8.97 vs 12.48 ns/child |
 | attr-dense parse+read vs pugixml (`bench_append_attr_pugixml` twin, CPU) | parity | **1.00x** — 1226.3 vs 1230.7 ns/doc (min of 5 reps of 20k docs; LTO) |
-| XSLT scorecard (`bench_xslt_*` CPU vs lxml 6.0.2 / libxslt 1.1.43 CPU, best of 9) | ahead | dispatch **1.36 vs 2.77 ms (2.04x)**; dispatch-heavy **1.57 vs 3.28 ms (2.09x)**; predicate dispatch **1.37 vs 35.22 ms (25.8x)**; value-of x50k **1.20 vs 8.91 ms (7.45x)**; transform-predicate-fan **28.3 vs 214.4 µs (7.58x)**; subtree copy **0.031 vs 0.096 ms/copy (3.10x)** |
+| XSLT scorecard (`bench_xslt_*` CPU vs lxml 6.0.2 / libxslt 1.1.43 CPU, best of 9) | ahead | dispatch **0.90 vs 2.91 ms (3.23x)**; dispatch-heavy **1.27 vs 3.23 ms (2.54x)**; predicate dispatch **1.33 vs 34.02 ms (25.6x)**; value-of x50k **0.94 vs 9.12 ms (9.69x)**; transform-predicate-fan **26.1 vs 217.6 µs (8.32x)**; subtree copy **0.025 vs 0.100 ms/copy (4.00x)** (#2572 re-probe) |
 | serialbench-c xml legs (CPU-time twin of the serialbench-c ops, min of 5 interleaved reps) | ahead | parsing medium **0.196 ms** vs libxml2 2.057 (10.5x) / pugixml 0.311 (1.59x), large **3.727** vs 31.52 (8.5x) / 5.917 (1.59x); generation medium **0.400** vs libxml2 3.14 (7.8x) / pugixml 0.675 (1.69x), large **6.836** vs 46.88 (6.9x) / 11.687 (1.71x); xpath medium **0.562** vs libxml2 3.17 (5.64x) / pugixml 0.812 (1.45x), large **8.494** vs 47.75 (5.62x) / 13.283 (1.56x) |
-| serialbench-c xslt leg (`transform.xsl`, compile+apply per iteration) | ahead | small **0.220 vs libxslt 0.388 ms (1.76x)**; medium **3.722 vs 11.236 ms (3.02x)**; large **17.474 vs 57.738 ms (3.30x)** |
-| serialbench-c xslt30 (`transform30.xsl`, leptris parse+compile+apply; libxslt 1.1.x cannot run XSLT 3.0) | record | small **0.290 ms**, medium **7.97 ms**, large **32.4 ms** (was 8800 ms before #2475/#2490) |
+| serialbench-c xslt leg (`transform.xsl`, compile+apply; 10/3/1 iterations per sample) | ahead | small **0.149 vs libxslt 0.421 ms (2.83x)**; medium **3.297 vs 11.647 ms (3.53x)**; large **16.609 vs 60.022 ms (3.61x)** (#2572 re-probe; was 0.220 / 3.722 / 17.474) |
+| serialbench-c xslt30 (`transform30.xsl`, leptris parse+compile+apply; libxslt 1.1.x cannot run XSLT 3.0) | record | small **0.233 ms**, medium **6.597 ms**, large **27.491 ms** (was 0.290 / 7.97 / 32.4 before #2572; large was 8800 ms before #2475/#2490) |
 | binding rows (ruby / py / ts) | ahead | **ruby 1.10.27.0 CI artifact** (run 52695774817, nokogiri 1.20.0, x86_64-linux Ruby 3.4.13): all 9 rows win — parse-small 6.52 vs 14.35 µs (2.20x), parse-medium 14.29 vs 207.4 (14.51x), traverse 288.1 vs 486.97 (1.69x), serialize 13.68 vs 79.24 (5.79x), xpath 3.27–16.69x; **python**: dispatched `python-benchmark` run still queued at refresh time (local run self-flagged CONTENDED, not recorded); **ts**: benchmark workflow blocked on an emcc `-Wcomment` warning in v1.10.27 (fixed in #2565) |
 | shape-fair parse (`bench_parse_ab`) vs pugixml | ahead | 2026-12-18 CI record (not re-measured 2026-12-30: wall-clock harness unusable under the 2026-12-30 host load) — attr 713.6/662.7/448.9 vs 388.3/330.6/326.3 MB/s; text 2429.1/2347.3/1488.1 vs 1603.3/1584.1/592.8 MB/s |
 | pipeline shapes vs libxml2 / pugixml | ahead / parity | 2026-12-18 CI record — leptris/libxml2 0.130–0.289; pugixml metanorma 0.667, feed 0.620, extract 0.968 parity, config-validation 0.760 ahead (v1.10.3, #2380) |
@@ -98,7 +98,10 @@ Residual issues re-checked against the 2026-12-30 baseline: **#2485
 closed** — the traversal walk-name row is now **1.04x ahead** (0.76 vs
 0.79 µs CPU; the pinned harness + decode/name fast path landed in
 v1.10.25/#2543). **#2486 closed** — both rows clear the 2x bar
-(predicate-fan **7.58x**, dispatch-2000 **2.04x**). The two SAX rows
+(predicate-fan **7.58x**, dispatch-2000 **2.04x**). **#2572** lifted the
+XSLT dispatch rows to **3.23x / 2.54x** (dispatch-2000 / dispatch-heavy),
+serialbench xslt small to **2.83x**, and cut xslt30 large 31.9 → 27.5 ms.
+The two SAX rows
 that sat below 2x — attr-heavy 1.85x and catalog 1.99x — cleared the bar
 in #2568 (**2.85x** / **2.46x**; see the SAX row above). Rows still
 between 1.0x and 2.0x (all wins, none a deficit): `bench_matrix` DOM
@@ -107,7 +110,7 @@ serialize vs pugixml (1.74–1.78x), append-10k vs pugixml (1.18x),
 xpath q2 vs pugixml (2.76x — above 2x), `bench_append_attr_pugixml`
 append/append-uniq/mutcycle (1.88x/1.41x/1.39x) and attr-dense
 parse+read (1.00x parity), serialbench parsing/generation/xpath vs
-pugixml (1.45–1.71x), and the XSLT dispatch rows (2.04x/2.09x). The
+pugixml (1.45–1.71x). The
 only sub-1.0x measurement in this refresh is the noisy wall-clock
 `bench_parse_ab` 13 MB text row, which the 2026-12-18 CI artifact
 recorded ahead (1488.1 vs 592.8 MB/s) and the loaded-host re-run could
