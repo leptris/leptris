@@ -4,20 +4,80 @@
 
 ### Added
 
-- libxml2-oracle differential fuzzer + conformance fixes (#2537) (#2555) (diff)
+- **libxml2-oracle differential fuzzer and the conformance fixes it
+  surfaced (leptris/leptris#2537, #2555).** `test/differential/libxml2`
+  compares strict parse verdicts, recover-mode trees, XPath 1.0 results
+  and C14N output against libxml2 over a 96-seed deterministic corpus
+  plus seeded mutations; `dispositions.tsv` triages accepted divergence
+  classes; `LEPTRIS_BUILD_LIBXML2_DIFF=ON` wires the
+  `diff_libxml2_seed` ctest and `.github/workflows/diff-libxml2.yml`
+  runs deterministic PR and nightly fresh-seed lanes. Fixes surfaced:
+  XPath per-parent `//*[pred]` binding, bare `/` selecting the document
+  node, `sum()` NaN propagation, `//@p:*`, `!=` accepted by
+  `LEPTRIS_XPATH_10`, document order after fused `child::name[k]`, and
+  entity-expanded nodes reporting unknown source offsets; strict WFC
+  for `--` in comments, XML declaration placement/grammar and `1.x`
+  versions, unescaped `<` in attribute values, unknown `<!...>` markup,
+  missing whitespace between attributes, attribute NameStartChars, PI
+  target separator and data rules, malformed/non-Name entity and
+  character references, invalid XML Char ranges, unsupported declared
+  encodings, exact `xmlns` lookalikes, and DOCTYPE external-ID literals
+  and placement; XSLT global-variable placeholder pre-binding (libxslt
+  bug-225); XSD test fixtures repaired for the stricter parser.
 
 ### Fixed
 
-- partial-tree salvage and documented recover contract (#2548) (#2558) (recover)
-- reject ']]>' in content and duplicate attributes on the strict lane (#2545) (#2557) (parse)
-- validate DOCTYPE and internal-subset syntax on strict lane (#2547) (#2556) (parse)
-- expand internal entity replacement text as content (#2544) (#2554) (dtd)
+- **DTD: internal entity replacement text with markup is parsed as
+  content (leptris/leptris#2544, #2554).** `<!ENTITY e '<a
+  id="1"><b>x</b></a>'>` referenced in content now produces the
+  element tree on strict and recover parses (XPath, C14N and
+  serialization match libxml2). Markup-bearing entity references push
+  an input frame parsed by the main loop with nesting, character
+  reference expansion at declaration, cycle detection (strict fatal,
+  recover drops the reference), balanced-content checks, and attribute
+  WFC/§3.3.3 normalization; text-only entities keep the fast path.
+- **Strict WFC: `]]>` in CharData and duplicate attributes are rejected
+  (leptris/leptris#2545, #2557).** `<r>a ]]> b</r>` fails strict with
+  `Sequence ']]>' not allowed in content` at the first `]`; duplicate
+  plain attributes and duplicate `xmlns`/`xmlns:p` declarations fail
+  strict with `Attribute NAME redefined` at the tag end (byte/line/col
+  match libxml2). `]]&gt;`/character-reference forms and CDATA sections
+  stay valid; RECOVER keeps the literal text and first-wins drop with
+  diagnostics; SAX lane unchanged. The SIMD text scanners gained an
+  optional `saw_rb` probe with the clean path still branch-free
+  (text-heavy deltas within the ~5% noise floor).
+- **Strict DOCTYPE and internal-subset grammar validation
+  (leptris/leptris#2547, #2556).** Malformed `<!ELEMENT`/`<!ATTLIST`/
+  `<!ENTITY`/`<!NOTATION` declarations, split keywords, missing
+  whitespace after keywords/names, malformed ExternalID spacing and
+  unterminated literals are rejected on the strict lane with
+  message/position through `leptris_last_error()`; recover remains
+  best-effort.
+- **RECOVER partial-tree salvage and documented recover contract
+  (leptris/leptris#2548, #2558).** A RECOVER parse that hit an
+  unrecoverable failure after a root element now returns the partial
+  tree parsed so far (open elements closed implicitly, failure recorded
+  as `LEPTRIS_DIAG_RECOVER`) instead of the #547 rootless empty
+  document; entity-limit breach, `LEPTRIS_PARSE_REJECT_DOCTYPE` and
+  allocation failure stay fatal. Matched libxml2 recover heuristics for
+  malformed `/` and close-tag delimiters, missing-whitespace attribute
+  stops, valueless attributes followed by another attribute,
+  non-whitespace PI separators, invalid `<!` markup as text, trailing
+  `<` at EOF, and recover-mode entity/character-reference decoding in
+  attribute values and `xmlns` declarations. README.adoc documents the
+  full RECOVER contract; strict parsing is unchanged.
 
 ### Performance
 
-- flip attr-heavy 5k to a clear win vs pugixml (#2533) (#2553) (parse)
-
-
+- **Attr-heavy parse fast-loop levers (leptris/leptris#2533, #2553).**
+  Chartype `CT_SAFE` name scan (8 -> 5 instructions/byte), a single
+  resource-budget countdown replacing three per-attribute bounds
+  checks, `[2][256]` value stop tables selected by `quote & 1`, and a
+  tighter wire-attribute bound with a branchy one-space head unroll.
+  Same-machine interleaved A/B on M1: `dom_parse_attr-heavy-5k`
+  360 us vs pugixml 420 us (1.16x; base ~1.065x), attribute-dense
+  twins 1.125x (was 0.97x); the #2536 peak-RSS cut and tagged raw
+  journal are preserved.
 
 ## [1.10.26] - 2026-12-29
 
