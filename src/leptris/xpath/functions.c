@@ -22,6 +22,7 @@
 #include "../dtd/model.h"   /* ttdtd_lookup_attribute (id() §4.1) */
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <math.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -114,13 +115,120 @@ XPathFunctionRegistry* xpath_function_registry_new(void) {
     registry->functions = NULL;
     registry->count = 0;
     registry->capacity = 0;
+    registry->name_index = NULL;
 
     return registry;
+}
+
+/* ---- #2572: name-indexed registry lookup ----
+ * The registry is a flat array; the old get()/lookup() strcmp'd
+ * linearly from slot 0, so a late-registered function (upper-case /
+ * string-join and the rest of the ext31 + XSLT packs sit past 100
+ * entries) paid 100-200 strcmps on EVERY call. The open-addressed
+ * index below is built once on first lookup and published atomically
+ * (immutable afterwards — registries are populated before they are
+ * shared). */
+typedef struct {
+    uint32_t hash;
+    uint32_t idx1;   /* index into functions[] + 1; 0 = empty */
+} XPathFnIndexSlot;
+
+typedef struct {
+    size_t cap;                    /* power of two */
+    XPathFnIndexSlot slots[1];     /* cap entries (flexible tail) */
+} XPathFnIndex;
+
+static uint32_t fn_name_hash(const char* s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static XPathFnIndex* fn_index_build(const XPathFunctionRegistry* r) {
+    size_t cap = 32;
+    while (cap < r->count * 2) cap <<= 1;
+    XPathFnIndex* ix = (XPathFnIndex*)calloc(
+        1, sizeof(XPathFnIndex) + (cap - 1) * sizeof(XPathFnIndexSlot));
+    if (!ix) return NULL;
+    ix->cap = cap;
+    for (size_t i = 0; i < r->count; i++) {
+        const char* name = r->functions[i].name;
+        if (!name) continue;
+        uint32_t h = fn_name_hash(name);
+        size_t s = (size_t)h & (cap - 1);
+        while (ix->slots[s].idx1) s = (s + 1) & (cap - 1);
+        ix->slots[s].hash = h;
+        ix->slots[s].idx1 = (uint32_t)(i + 1);
+    }
+    return ix;
+}
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+static XPathFnIndex* fn_index_load(XPathFunctionRegistry* r) {
+    return (XPathFnIndex*)_InterlockedCompareExchangePointer(
+        (void* volatile*)&r->name_index, NULL, NULL);
+}
+static XPathFnIndex* fn_index_publish(XPathFunctionRegistry* r,
+                                      XPathFnIndex* ix) {
+    void* winner = _InterlockedCompareExchangePointer(
+        (void* volatile*)&r->name_index, ix, NULL);
+    return winner ? (XPathFnIndex*)winner : ix;
+}
+#else
+static XPathFnIndex* fn_index_load(XPathFunctionRegistry* r) {
+    return (XPathFnIndex*)__atomic_load_n(&r->name_index, __ATOMIC_ACQUIRE);
+}
+static XPathFnIndex* fn_index_publish(XPathFunctionRegistry* r,
+                                      XPathFnIndex* ix) {
+    XPathFnIndex* expected = NULL;
+    if (__atomic_compare_exchange_n(&r->name_index, &expected, ix, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return ix;
+    return expected;
+}
+#endif
+
+static void fn_index_invalidate(XPathFunctionRegistry* r) {
+    if (r && r->name_index) {
+        free(r->name_index);
+        r->name_index = NULL;
+    }
+}
+
+static XPathFunctionDef* registry_get_indexed(XPathFunctionRegistry* r,
+                                              const char* name) {
+    XPathFnIndex* ix = fn_index_load(r);
+    if (!ix) {
+        ix = fn_index_build(r);
+        if (!ix) return NULL;
+        XPathFnIndex* pub = fn_index_publish(r, ix);
+        if (pub != ix) free(ix);
+        ix = pub;
+        if (!ix) return NULL;
+    }
+    uint32_t h = fn_name_hash(name);
+    size_t cap = ix->cap;
+    size_t s = (size_t)h & (cap - 1);
+    for (size_t probes = 0; probes < cap; probes++) {
+        uint32_t idx1 = ix->slots[s].idx1;
+        if (!idx1) return NULL;
+        if (ix->slots[s].hash == h) {
+            XPathFunctionDef* d = &r->functions[idx1 - 1];
+            if (d->name && strcmp(d->name, name) == 0) return d;
+        }
+        s = (s + 1) & (cap - 1);
+    }
+    return NULL;
 }
 
 void xpath_function_registry_free(XPathFunctionRegistry* registry) {
     if (!registry) return;
 
+    fn_index_invalidate(registry);
     if (registry->functions) {
         LEPTRIS_FREE(registry->functions);
     }
@@ -136,6 +244,7 @@ void xpath_function_registry_register_ud(
     void* user_data
 ) {
     if (!registry || !name || !handler) return;
+    fn_index_invalidate(registry);
     for (size_t i = 0; i < registry->count; i++) {
         if (strcmp(registry->functions[i].name, name) == 0) {
             registry->functions[i].handler = handler;
@@ -160,6 +269,7 @@ void xpath_function_registry_register(
 ) {
     if (!registry || !name || !handler) return;
 
+    fn_index_invalidate(registry);
     /* Resize if needed */
     if (registry->count >= registry->capacity) {
         size_t new_capacity = registry->capacity == 0 ? 8 : registry->capacity * 2;
@@ -203,14 +313,8 @@ XPathFunctionHandler xpath_function_registry_lookup(
     const char* name
 ) {
     if (!registry || !name) return NULL;
-
-    for (size_t i = 0; i < registry->count; i++) {
-        if (strcmp(registry->functions[i].name, name) == 0) {
-            return registry->functions[i].handler;
-        }
-    }
-
-    return NULL;
+    XPathFunctionDef* d = registry_get_indexed(registry, name);
+    return d ? d->handler : NULL;
 }
 
 XPathFunctionDef* xpath_function_registry_get(
@@ -218,14 +322,7 @@ XPathFunctionDef* xpath_function_registry_get(
     const char* name
 ) {
     if (!registry || !name) return NULL;
-
-    for (size_t i = 0; i < registry->count; i++) {
-        if (strcmp(registry->functions[i].name, name) == 0) {
-            return &registry->functions[i];
-        }
-    }
-
-    return NULL;
+    return registry_get_indexed(registry, name);
 }
 
 /* ============================================================================

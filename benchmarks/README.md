@@ -197,12 +197,12 @@ parse+read every attribute **1226.3 vs 1230.7 ns/doc (1.00x parity)**
 
 | row | leptris | libxslt | ratio |
 |---|---:|---:|---:|
-| dispatch 2000 books | 1.36 ms | 2.77 ms | 2.04x |
-| dispatch-heavy 120 templates / 2400 elements | 1.57 ms | 3.28 ms | 2.09x |
-| pred-pattern dispatch 120 templates / 2400 items | 1.37 ms | 35.22 ms | 25.8x |
-| value-of x50000 | 1.20 ms | 8.91 ms | 7.45x |
-| transform `//book[@price>100]` fan | 28.3 µs | 214.4 µs | 7.58x |
-| subtree copy 100 books | 0.031 ms/copy | 0.096 ms/copy | 3.10x |
+| dispatch 2000 books | 0.90 ms | 2.91 ms | 3.23x |
+| dispatch-heavy 120 templates / 2400 elements | 1.27 ms | 3.23 ms | 2.54x |
+| pred-pattern dispatch 120 templates / 2400 items | 1.33 ms | 34.02 ms | 25.6x |
+| value-of x50000 | 0.94 ms | 9.12 ms | 9.69x |
+| transform `//book[@price>100]` fan | 26.1 µs | 217.6 µs | 8.32x |
+| subtree copy 100 books | 0.025 ms/copy | 0.100 ms/copy | 4.00x |
 
 ### serialbench-c xml + xslt legs (CPU-time twin, min of 5 interleaved reps)
 
@@ -218,12 +218,13 @@ configuration); libxml2 2.9.13 SDK, libxslt 1.1.35 SDK, pugixml 1.16.
 | xpath medium (3 queries) | 0.562 ms | 3.17 ms | 5.64x | 0.812 ms | 1.45x |
 | xpath large (3 queries) | 8.494 ms | 47.75 ms | 5.62x | 13.283 ms | 1.56x |
 
-XSLT leg (`transform.xsl`, compile+apply per iteration): small **0.220
-vs 0.388 ms (1.76x)**, medium **3.722 vs 11.236 ms (3.02x)**, large
-**17.474 vs 57.738 ms (3.30x)**. `xslt30` (`transform30.xsl`,
-`xsl:iterate`; libxslt cannot run it): leptris parse+compile+apply
-**0.290 / 7.97 / 32.4 ms** on small/medium/large (large was 8800 ms
-before #2475/#2490).
+XSLT leg (`transform.xsl`, compile+apply; samples are 10/3/1
+iterations): small **0.149 vs 0.421 ms (2.83x)**, medium **3.297 vs
+11.647 ms (3.53x)**, large **16.609 vs 60.022 ms (3.61x)**. `xslt30`
+(`transform30.xsl`, `xsl:iterate`; libxslt cannot run it): leptris
+parse+compile+apply **0.233 / 6.597 / 27.491 ms** on small/medium/large
+(was 0.290 / 7.97 / 32.4 before #2572; large was 8800 ms before
+#2475/#2490).
 
 ### Binding rows at 1.10.27
 

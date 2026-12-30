@@ -312,12 +312,31 @@ static int ast_may_produce_nodeset(const XPathASTNode* node) {
         case XPATH_AST_STEP:
         case XPATH_AST_VARIABLE_REFERENCE:
             return 1;
-        case XPATH_AST_FUNCTION_CALL:
-            /* id() can return a nodeset; we conservatively treat
-             * all function calls as potentially nodeset-producing.
-             * Cost: one fallback eval for comparisons whose operand
-             * is a function call — rare in micro-benchmarks. */
+        case XPATH_AST_FUNCTION_CALL: {
+            /* #2572: the numeric-returning 1.0 functions never produce
+             * a nodeset — comparisons over them (position() < 0,
+             * count(...) = 0) lower to BC_BINARY_OP instead of a
+             * whole-expression AST fallback. Only number-typed
+             * results are listed: their comparison coercion (numeric
+             * vs scalar) is identical on the VM and interpreter paths;
+             * string/boolean-returning functions keep the fallback so
+             * the equality quirks stay unchanged. */
+            const char* fn = node->value;
+            if (fn) {
+                size_t na = node->child_count;
+                if (((strcmp(fn, "position") == 0 ||
+                      strcmp(fn, "last") == 0) && na == 0) ||
+                    ((strcmp(fn, "count") == 0 ||
+                      strcmp(fn, "string-length") == 0 ||
+                      strcmp(fn, "sum") == 0 ||
+                      strcmp(fn, "number") == 0) && na == 1) ||
+                    ((strcmp(fn, "floor") == 0 ||
+                      strcmp(fn, "ceiling") == 0 ||
+                      strcmp(fn, "round") == 0) && na == 1))
+                    return 0;
+            }
             return 1;
+        }
         case XPATH_AST_OPERATOR:
             /* UNION produces a nodeset; arithmetic/comparison do not. */
             if ((XPathOperatorType)node->number_value == XPATH_OP_UNION)
