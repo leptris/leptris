@@ -366,3 +366,33 @@ TEST(RecoverPartial2548, SalvageBlockedByRejectDoctype) {
     EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
     if (doc) leptris_document_free(doc);
 }
+
+/* A max-depth cap breach is a caller policy limit (like the entity
+ * budget), never recovered: RECOVER must not turn the truncated parse
+ * into a successful partial tree — bindings (leptris-rs
+ * parse_with_options_max_depth_bounds_the_parse) pin Error::Parse. */
+TEST(RecoverPartial2548, SalvageBlockedByMaxDepthCap) {
+    const char xml[] = "<a><b><c/></b></a>";
+    LeptrisStatus st = LEPTRIS_OK;
+    leptris_set_max_depth(1);
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml, std::strlen(xml), LEPTRIS_PARSE_RECOVER, &st);
+    leptris_set_max_depth(0);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    if (doc) leptris_document_free(doc);
+
+    /* leptris_parse_string_ex: the #547 fallback returns a rootless
+     * empty document with status PARSE. */
+    LeptrisParseOptions opts;
+    memset(&opts, 0, sizeof opts);
+    opts.recover = 1;
+    opts.strict_mode = -1;
+    opts.max_depth = 1;
+    st = LEPTRIS_OK;
+    doc = leptris_parse_string_ex(xml, std::strlen(xml), &opts, &st);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    EXPECT_EQ(leptris_document_root(doc), nullptr);
+    leptris_document_free(doc);
+}

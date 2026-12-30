@@ -687,8 +687,8 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_ex(const char* xml,
      * salvages that partial tree (status OK, like every recovered
      * parse); the empty-document fallback below only covers failures
      * with no tree to return (encoding, no root parsed, fatal
-     * entity-expansion limit / REJECT_DOCTYPE), preserving the #547
-     * contract for them. */
+     * entity-expansion limit / max-depth cap / REJECT_DOCTYPE),
+     * preserving the #547 contract for them. */
     unsigned flags = options->flags;
     if (options->recover) flags |= LEPTRIS_PARSE_RECOVER;
     LeptrisDocument doc = leptris_parse_string_flags(xml, length,

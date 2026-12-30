@@ -752,8 +752,10 @@ pinned here (and by `test/parser/test_recover_partial.cpp`,
   The empty document + `LEPTRIS_ERROR_PARSE` remains only when no
   tree could be started (e.g. an encoding failure or a failure before
   a root element) and for the fatal classes that are never recovered:
-  an entity-expansion limit breach (#2281), `LEPTRIS_PARSE_REJECT_DOCTYPE`,
-  and allocation failure. The flags entry
+  an entity-expansion limit breach (#2281), a max-depth cap breach
+  (`leptris_set_max_depth` / `options.max_depth`),
+  `LEPTRIS_PARSE_REJECT_DOCTYPE`, and allocation failure. The flags
+  entry
   (`leptris_parse_string_flags`) returns the salvaged tree directly;
   strict parsing (without the flag) still rejects all of these.
 * **libxml2 heuristic parity (matched).** These malformed shapes
