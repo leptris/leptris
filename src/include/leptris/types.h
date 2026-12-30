@@ -213,7 +213,11 @@ typedef struct leptris_iterparse* LeptrisIterparse;
  * the only way to round-trip pretty-printed XML byte-for-byte.
  * Pretty-printed documents carry one ws-only node per element;
  * dropping them removes ~6ns of create+wire per element and wins
- * the whitespace-heavy parse shapes outright. */
+ * the whitespace-heavy parse shapes outright. The SAX feed, pull
+ * parser and SAX recorder accept the same bit through their flags
+ * argument and apply the identical per-element classification
+ * (#2593); the SAX feed then also emits an empty CDATA section as a
+ * cdata("") event. */
 /* LEPTRIS_PARSE_DTDATTR applies DTD ATTLIST default (and #FIXED)
  * attribute values to matching elements at parse time. OPT-IN, the
  * libxml2 XML_PARSE_DTDATTR default: without it a non-validating

@@ -110,6 +110,12 @@ struct LeptrisSAXHandler {
      * incremental parsing. Concatenate all calls between start_element
      * and end_element to get complete text.
      *
+     * With LEPTRIS_PARSE_DROP_WS_TEXT set (see
+     * leptris_sax_parser_set_skip_flags), whitespace-only runs are
+     * omitted following the DOM parse's per-element classification;
+     * a run containing a character or entity reference is character
+     * data and is always delivered.
+     *
      * @param user_data User-provided context pointer
      * @param text Text content (UTF-8, NOT null-terminated)
      * @param len Length of text in bytes
@@ -136,6 +142,12 @@ struct LeptrisSAXHandler {
 
     /**
      * Called for CDATA sections
+     *
+     * Under LEPTRIS_PARSE_DROP_WS_TEXT (see
+     * leptris_sax_parser_set_skip_flags) an empty CDATA section still
+     * produces a cdata("") event so the empty CDATA child the DOM
+     * keeps is visible to streaming consumers; without the flag an
+     * empty section produces no event (#2593).
      *
      * @param user_data User-provided context pointer
      * @param cdata CDATA content (UTF-8, null-terminated)
@@ -313,14 +325,28 @@ LEPTRIS_API void leptris_sax_parser_set_one_shot(LeptrisSAXParser* parser,
                                                  int one_shot);
 
 /**
- * Set the lane-18 Door A parse opt-outs (#1459): any combination of
+ * Set the lane-18 Door A parse opt-outs (#1459) and the blank-run
+ * classification (#2593): any combination of
  * LEPTRIS_PARSE_SKIP_DUP_DETECTION (drop the duplicate-attribute
- * redefinition scan — duplicates are admitted silently) and
+ * redefinition scan — duplicates are admitted silently),
  * LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS (freeze per-byte line/column
  * accounting; error reports degrade to the position of the last
- * tracked state). 0 (the create default) keeps full conformance
- * behavior. These are the same bits leptris_parse_flags consumes on
- * the DOM path.
+ * tracked state) and LEPTRIS_PARSE_DROP_WS_TEXT. 0 (the create
+ * default) keeps full conformance behavior. These are the same bits
+ * leptris_parse_flags consumes on the DOM path.
+ *
+ * LEPTRIS_PARSE_DROP_WS_TEXT applies the DOM parse's areBlanks
+ * classification to the SAX event stream (#2593): a whitespace-only
+ * character-data run is omitted exactly when the DOM parse with
+ * LEPTRIS_PARSE_DROP_WS_TEXT omits it (per element: blank runs are
+ * dropped in element-only content, kept once the element has carried
+ * character data, kept in a whitespace-only element that closes
+ * immediately). A run containing a character or entity reference
+ * (`&#32;`, `&amp;`) is character data and is never classified as
+ * blank. An empty CDATA section still emits a cdata("") event so
+ * streaming consumers can see the empty CDATA child the DOM keeps.
+ * Without this bit the event stream is unchanged (empty CDATA
+ * sections produce no event).
  *
  * Thread safety: Not thread-safe. Set once before the first feed().
  */
@@ -351,9 +377,10 @@ LEPTRIS_API LeptrisPullParser leptris_pull_new(const char* xml, size_t len);
  * Create a pull parser with the Door A parse opt-outs (#1459)
  *
  * Same event semantics as leptris_pull_new; `flags` is any
- * combination of LEPTRIS_PARSE_SKIP_DUP_DETECTION and
- * LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS (see
- * leptris_sax_parser_set_skip_flags). 0 matches leptris_pull_new.
+ * combination of LEPTRIS_PARSE_SKIP_DUP_DETECTION,
+ * LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS and
+ * LEPTRIS_PARSE_DROP_WS_TEXT (see leptris_sax_parser_set_skip_flags).
+ * 0 matches leptris_pull_new.
  */
 LEPTRIS_API LeptrisPullParser leptris_pull_new_flags(const char* xml,
                                                      size_t len,
@@ -491,9 +518,10 @@ LEPTRIS_API LeptrisSaxRecorder leptris_sax_recorder_new(void);
  *
  * Same record semantics as leptris_sax_recorder_new; `flags` is any
  * combination of LEPTRIS_PARSE_SKIP_DUP_DETECTION (no ERROR record
- * for a redefined attribute) and
- * LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS (ERROR record positions
- * degrade to the last tracked state). 0 matches
+ * for a redefined attribute), LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS
+ * (ERROR record positions degrade to the last tracked state) and
+ * LEPTRIS_PARSE_DROP_WS_TEXT (blank-run classification + empty CDATA
+ * events, see leptris_sax_parser_set_skip_flags). 0 matches
  * leptris_sax_recorder_new.
  */
 LEPTRIS_API LeptrisSaxRecorder leptris_sax_recorder_new_flags(
@@ -620,10 +648,12 @@ LEPTRIS_API LeptrisIterparse leptris_iterparse_new_file_ex(
  * Same yield semantics as leptris_iterparse_new_ex; `flags` is any
  * combination of LEPTRIS_PARSE_SKIP_DUP_DETECTION (duplicate
  * attributes are admitted instead of failing the walk — the first
- * value surfaces) and LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS (error
- * positions degrade to the last tracked state). 0 matches
- * leptris_iterparse_new_ex. Iterparse over huge files is exactly
- * the workload that never consumes diagnostics.
+ * value surfaces), LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS (error
+ * positions degrade to the last tracked state) and
+ * LEPTRIS_PARSE_DROP_WS_TEXT (blank-run classification on the
+ * underlying pull events, see leptris_sax_parser_set_skip_flags).
+ * 0 matches leptris_iterparse_new_ex. Iterparse over huge files is
+ * exactly the workload that never consumes diagnostics.
  */
 LEPTRIS_API LeptrisIterparse leptris_iterparse_new_ex_flags(
     const char* xml, size_t len, LeptrisIterparseMode mode,

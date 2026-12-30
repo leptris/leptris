@@ -498,6 +498,7 @@ leptris_add_test(test_recorder   sax/test_recorder.cpp)
 leptris_add_test(test_iterparse  sax/test_iterparse.cpp)
 leptris_add_test(test_streaming  sax/test_streaming.cpp)
 leptris_add_test(test_sax_normalization sax/test_sax_normalization.cpp)
+leptris_add_test(test_sax_drop_ws     sax/test_sax_drop_ws.cpp)
 leptris_add_test(test_abi        abi/test_header_hygiene.cpp)
 leptris_add_test(test_version_lockstep abi/test_version_lockstep.cpp)
 # The lockstep spec reads the repo's own version surfaces (CMakeLists,
