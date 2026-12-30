@@ -678,3 +678,60 @@ TEST(Qt3Stability, CurrentTimeStableWithinOneEval) {
         leptris_document_free(d);
     }
 }
+
+/* #2573: the element/tail stack is inline for the first 32 levels and
+ * grows on the heap past it. A 100-deep chain must yield every element
+ * in both modes and keep the whole tree intact (the old fixed
+ * [IT_MAX_DEPTH] arrays sized the iterator struct at 66 KB). */
+TEST(IterparseV2, DeepNestingGrowsTheElementStack) {
+    const int depth = 100;
+    std::string xml = "<r>";
+    for (int i = 0; i < depth; i++) xml += "<n" + std::to_string(i) + ">";
+    xml += "x";
+    for (int i = depth - 1; i >= 0; i--)
+        xml += "</n" + std::to_string(i) + ">";
+    xml += "</r>";
+
+    LeptrisIterparse it = leptris_iterparse_new_ex(
+        xml.c_str(), xml.size(), LEPTRIS_ITERPARSE_FULL_DOCUMENT);
+    ASSERT_NE(it, nullptr);
+    int yielded = 0;
+    LeptrisElement root = nullptr;
+    LeptrisElement e;
+    while ((e = leptris_iterparse_next(it)) != nullptr) {
+        yielded++;
+        if (yielded == depth + 1) root = e;
+    }
+    EXPECT_EQ(yielded, depth + 1);
+    ASSERT_NE(root, nullptr);
+    EXPECT_STREQ(leptris_element_name(root), "r");
+    LeptrisElement cur = leptris_element_child(root, 0);
+    for (int i = 0; i < depth; i++) {
+        ASSERT_NE(cur, nullptr) << "level " << i;
+        std::string want = "n" + std::to_string(i);
+        EXPECT_STREQ(leptris_element_name(cur), want.c_str());
+        if (i == depth - 1) {
+            EXPECT_STREQ(leptris_element_text(cur), "x");
+        } else {
+            cur = leptris_element_child(cur, 0);
+        }
+    }
+    leptris_iterparse_free(it);
+
+    LeptrisIterparse it2 = leptris_iterparse_new_ex(
+        xml.c_str(), xml.size(), LEPTRIS_ITERPARSE_TOP_LEVEL);
+    ASSERT_NE(it2, nullptr);
+    LeptrisElement top = leptris_iterparse_next(it2);
+    ASSERT_NE(top, nullptr);
+    EXPECT_STREQ(leptris_element_name(top), "n0");
+    cur = top;
+    for (int i = 1; i < depth; i++) {
+        cur = leptris_element_child(cur, 0);
+        ASSERT_NE(cur, nullptr) << "level " << i;
+        std::string want = "n" + std::to_string(i);
+        EXPECT_STREQ(leptris_element_name(cur), want.c_str());
+    }
+    EXPECT_STREQ(leptris_element_text(cur), "x");
+    EXPECT_EQ(leptris_iterparse_next(it2), nullptr);
+    leptris_iterparse_free(it2);
+}
