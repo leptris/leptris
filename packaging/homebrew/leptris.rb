@@ -20,8 +20,8 @@
 class Leptris < Formula
   desc "Fast XML parser and XPath evaluator in pure C"
   homepage "https://github.com/leptris/leptris"
-  url "https://github.com/leptris/leptris/archive/refs/tags/v1.10.15.tar.gz"
-  sha256 "55dd5c478e486d398c419c2fc97577d3653a7a6a8517277f2e307bc84c34f516"
+  url "https://github.com/leptris/leptris/archive/refs/tags/v1.10.31.tar.gz"
+  sha256 "f2ac447c663d30ec192cdd717b7b62675126087d9ed04207a7bae40722ff3279"
   license "MIT"
 
   livecheck do
