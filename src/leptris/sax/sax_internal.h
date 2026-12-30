@@ -55,6 +55,15 @@ typedef struct SaxElementFrame {
     size_t attr_count;
     size_t attr_cap;
     int    self_closing;   /* Already emitted start+end (empty element). */
+    /* #2593: DROP_WS_TEXT classification state (DOM areBlanks parity).
+     * drop_mixed flips to 1 once character data has been emitted for
+     * this element (mixed content — later blank runs survive);
+     * has_children remembers that the element produced any child
+     * (element, comment, PI, CDATA or text), which suppresses the
+     * "whitespace-only element" keep rule except on an empty element
+     * that closes immediately. */
+    unsigned char drop_mixed;
+    unsigned char has_children;
 } SaxElementFrame;
 
 /* One internal-subset general entity declaration (issue #801):
@@ -198,6 +207,18 @@ struct LeptrisSAXParser {
     SaxInternalEntity* entities;
     size_t entity_count;
     size_t entity_cap;
+
+    /* #2593: DROP_WS_TEXT pending blank run. While the flag is set, a
+     * raw whitespace-only text span is held here until the terminating
+     * markup is known (the per-element areBlanks decision needs both
+     * the element's mixed/children state and whether the next markup
+     * is the closing tag; a chunk boundary can split the run or the
+     * '<' from its kind byte). Raw bytes are kept (not collapsed) so a
+     * CRLF split across feeds collapses at emission. Freed by
+     * leptris_sax_streaming_reset. Unused while the flag is off. */
+    char*  ws_pending;
+    size_t ws_pending_len;
+    size_t ws_pending_cap;
 };
 
 #endif /* LEPTRIS_SAX_INTERNAL_H */

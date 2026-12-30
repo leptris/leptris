@@ -90,6 +90,9 @@ LEPTRIS_API LeptrisSAXParser* leptris_sax_parser_create(LeptrisSAXHandler* handl
     parser->entities = NULL;
     parser->entity_count = 0;
     parser->entity_cap = 0;
+    parser->ws_pending = NULL;
+    parser->ws_pending_len = 0;
+    parser->ws_pending_cap = 0;
 
     return parser;
 }

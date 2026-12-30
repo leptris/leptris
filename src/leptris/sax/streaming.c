@@ -120,6 +120,47 @@ static void sxs_set_error(LeptrisSAXParser* p, const char* msg) {
     p->state = SAX_ST_ERROR;
 }
 
+/* #2593: LEPTRIS_PARSE_DROP_WS_TEXT on the SAX feed. The DOM lanes
+ * classify a blank run per element (areBlanks, #2511); the streaming
+ * feed mirrors that rule — see sxs_step_text_drop_ws. */
+static inline int sxs_drop_ws(const LeptrisSAXParser* p) {
+    return (p->skip_flags & LEPTRIS_PARSE_DROP_WS_TEXT) != 0;
+}
+
+static int sxs_ws_pending_append(LeptrisSAXParser* p, const char* s,
+                                 size_t n) {
+    if (n == 0) return 0;
+    if (p->ws_pending_len + n > p->ws_pending_cap) {
+        size_t nc = p->ws_pending_cap ? p->ws_pending_cap : 64;
+        while (nc < p->ws_pending_len + n) nc *= 2;
+        char* grown = (char*)realloc(p->ws_pending, nc);
+        if (!grown) return -1;
+        p->ws_pending = grown;
+        p->ws_pending_cap = nc;
+    }
+    memcpy(p->ws_pending + p->ws_pending_len, s, n);
+    p->ws_pending_len += n;
+    return 0;
+}
+
+/* Record a non-text child (element, comment, PI, CDATA) on the open
+ * element: suppresses the whitespace-only-element keep rule for any
+ * later blank run. */
+static inline void sxs_drop_ws_note_child(LeptrisSAXParser* p) {
+    if (p->elem_depth > 0)
+        p->elem_stack[p->elem_depth - 1].has_children = 1;
+}
+
+/* Record emitted character data on the open element: flips the
+ * mixed-content state so later blank runs survive. */
+static inline void sxs_drop_ws_note_text(LeptrisSAXParser* p) {
+    if (p->elem_depth > 0) {
+        SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
+        f->has_children = 1;
+        f->drop_mixed = 1;
+    }
+}
+
 /* ============================================================================
  * Carry buffer
  * ============================================================================ */
@@ -266,6 +307,8 @@ static int sxs_elem_push(LeptrisSAXParser* p, const char* name, size_t name_len)
     f->attr_count = 0;
     f->attr_cap = SAX_ATTRS_INLINE;
     f->self_closing = 0;
+    f->drop_mixed = 0;
+    f->has_children = 0;
     p->elem_depth++;
     return 0;
 }
@@ -296,6 +339,8 @@ static int sxs_elem_push_oneshot(LeptrisSAXParser* p, const char* name,
     f->attr_count = 0;
     f->attr_cap   = SAX_ATTRS_INLINE;
     f->self_closing = 0;
+    f->drop_mixed = 0;
+    f->has_children = 0;
     p->elem_depth++;
     return 0;
 }
@@ -747,6 +792,40 @@ static void sxs_emit_characters(LeptrisSAXParser* p, const char* text, size_t le
         p->handler->characters(p->user_data, src, slen);
         free(norm);
     }
+}
+
+/* #2593: resolve a held DROP_WS_TEXT blank run against the element's
+ * areBlanks decision, now that the markup that ends the run is known.
+ * `is_closing` is true when that markup starts with "</" (a run kept
+ * only by the whitespace-only-element rule is the element's own
+ * closing tag; the DOM rule tests the same two bytes, so a stray close
+ * is classified identically before the parser errors on it). */
+static void sxs_resolve_pending_ws(LeptrisSAXParser* p, int is_closing) {
+    if (p->ws_pending_len == 0) return;
+    size_t n = p->ws_pending_len;
+    p->ws_pending_len = 0;
+    int keep = 0;
+    if (p->elem_depth > 0) {
+        SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
+        keep = f->drop_mixed || (is_closing && !f->has_children);
+    }
+    if (keep) {
+        sxs_emit_characters(p, p->ws_pending, n);
+        sxs_drop_ws_note_text(p);
+    }
+}
+
+/* Emit the CDATA section body held in carry. Under DROP_WS_TEXT an
+ * empty section still emits cdata("") (#2593): the DOM keeps an empty
+ * CDATA child, and a streaming consumer needs the child event to
+ * classify the blank runs around it the same way. Without the flag an
+ * empty section stays silent — the pre-#2593 behavior. */
+static void sxs_emit_cdata(LeptrisSAXParser* p) {
+    if (!p->handler || !p->handler->cdata) return;
+    if (p->carry_len == 0 && !sxs_drop_ws(p)) return;
+    const char* c = sxs_scratch_eol(
+        p, p->carry_len ? p->carry : "", p->carry_len);
+    if (c) p->handler->cdata(p->user_data, c);
 }
 
 /* §3.3.3-normalize a raw attribute-value span, expand declared
@@ -1704,7 +1783,10 @@ static int sxs_step_attr_value(LeptrisSAXParser* p, int is_final) {
  * ============================================================================ */
 
 static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
-    if (p->one_shot && is_final) {
+    /* #2593: DROP_WS_TEXT needs the blank-run buffering / mixed-state
+     * path below, so the inline one-shot scan (which emits text
+     * directly) is skipped while the flag is on. */
+    if (p->one_shot && is_final && !sxs_drop_ws(p)) {
         const char* pos = p->pos;
         const char* const end = p->end;
         const int track_pos = !(p->skip_flags & LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS);
@@ -1849,11 +1931,12 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
     }
 
     if (*p->pos == '<') {
-        /* A pending CR from the text before this '<' has no LF partner
-         * (the next raw byte is '<'): its LF is already emitted. */
-        p->pending_cr = 0;
         /* Need at least 2 bytes to dispatch ('</', '<!', '<?', '<x'). */
         if (p->end - p->pos < 2) {
+            /* A pending CR from the text before this '<' has no LF
+             * partner (the next raw byte is '<'): its LF is already
+             * emitted. */
+            p->pending_cr = 0;
             if (!is_final) {
                 if (sxs_carry_append(p, p->pos, (size_t)(p->end - p->pos)) < 0) {
                     sxs_set_error(p, "out of memory");
@@ -1866,6 +1949,16 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
             return SAX_STEP_ERR;
         }
         char kind = p->pos[1];
+        if (sxs_drop_ws(p)) {
+            /* #2593: the terminating markup kind is now known —
+             * resolve the held blank run (DOM areBlanks rule) and
+             * remember that any non-closing markup is a child. */
+            sxs_resolve_pending_ws(p, kind == '/');
+            if (kind != '/') sxs_drop_ws_note_child(p);
+        }
+        /* A pending CR from the text before this '<' has no LF partner
+         * (the next raw byte is '<'): its LF is already emitted. */
+        p->pending_cr = 0;
         if (kind == '/') {
             p->pos += 2;  /* consume '</' */
             p->state = SAX_ST_CLOSING_TAG;
@@ -1938,7 +2031,124 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
  * Scan text content, emit characters() in chunks (no carry for large text).
  * ============================================================================ */
 
+/* #2593: DROP_WS_TEXT-aware text step (see sxs_resolve_pending_ws).
+ * Mirrors the DOM lanes' areBlanks classification (#2511):
+ *   - a raw run is blank only when every byte is literal XML
+ *     whitespace (" \t\n\r"); '&' (character/entity reference) or any
+ *     other byte makes it character data, delivered as usual and
+ *     flipping the element into mixed content;
+ *   - a blank run is emitted only when the element is already mixed,
+ *     or when the element has no children yet and its terminating
+ *     markup is the closing tag; otherwise it is dropped;
+ *   - while undecided, a blank run is held in ws_pending so a chunk
+ *     boundary can split neither the run nor the "<" from its kind
+ *     byte. Raw bytes are held (not EOL-collapsed) so a CRLF split
+ *     across feeds collapses once at emission. */
+static int sxs_step_text_drop_ws(LeptrisSAXParser* p, int is_final) {
+    const char* start = p->pos;
+    int saw_amp = 0, saw_cr = 0;
+    ptrdiff_t lt_off = leptris_text_scan_run(
+        p->pos, (size_t)(p->end - p->pos), '<', '&', '\r',
+        &saw_amp, &saw_cr, NULL);
+    p->pos = (lt_off >= 0) ? (p->pos + lt_off) : p->end;
+    size_t len = (size_t)(p->pos - start);
+
+    int all_ws = 1;
+    for (size_t i = 0; i < len; i++) {
+        char c = start[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+            all_ws = 0;
+            break;
+        }
+    }
+    int mixed = p->elem_depth > 0 &&
+                p->elem_stack[p->elem_depth - 1].drop_mixed;
+
+    if (len > 0) {
+        if (all_ws && !mixed && p->carry_len == 0) {
+            /* Element-only content, literal blank run: hold it until
+             * the terminating markup is known. */
+            if (sxs_ws_pending_append(p, start, len) < 0) {
+                sxs_set_error(p, "out of memory");
+                return SAX_STEP_ERR;
+            }
+        } else {
+            if (p->ws_pending_len > 0) {
+                /* The held blank prefix now continues as character
+                 * data in the same raw run: the whole run survives. */
+                size_t n = p->ws_pending_len;
+                p->ws_pending_len = 0;
+                sxs_emit_characters(p, p->ws_pending, n);
+            }
+            sxs_drop_ws_note_text(p);
+            if (p->carry_len == 0 && !saw_amp) {
+                /* Literal non-blank span (or a blank run in an
+                 * already-mixed element): no '&' to decode. */
+                sxs_emit_text_literal(p, start, len, saw_cr);
+            } else {
+                /* Entity-bearing run: same complete-reference
+                 * accumulation as the flag-off path. */
+                if (sxs_carry_append(p, start, len) < 0) {
+                    sxs_set_error(p, "out of memory");
+                    return SAX_STEP_ERR;
+                }
+                const char* pend = p->carry;
+                const char* pend_end = p->carry + p->carry_len;
+                size_t complete = 0;
+                const char* q = pend;
+                while (q < pend_end) {
+                    const char* amp = (const char*)memchr(
+                        q, '&', (size_t)(pend_end - q));
+                    if (!amp) {
+                        complete = (size_t)(pend_end - pend);
+                        break;
+                    }
+                    const char* semi = (const char*)memchr(
+                        amp, ';', (size_t)(pend_end - amp));
+                    if (!semi) {
+                        complete = (size_t)(amp - pend);
+                        break;
+                    }
+                    q = semi + 1;
+                }
+                if (q >= pend_end) complete = (size_t)(pend_end - pend);
+                if (is_final) complete = (size_t)(pend_end - pend);
+                if (complete > 0) {
+                    sxs_emit_characters(p, pend, complete);
+                    memmove(p->carry, p->carry + complete,
+                            p->carry_len - complete);
+                    p->carry_len -= complete;
+                }
+            }
+        }
+    }
+
+    if (p->pos >= p->end) {
+        /* End of input.  If is_final, the element was unterminated. */
+        if (is_final) {
+            sxs_set_error(p, "Unterminated element");
+            return SAX_STEP_ERR;
+        }
+        return SAX_STEP_NEED_MORE;
+    }
+
+    if (p->carry_len > 0) {
+        /* p->pos is at '<' but carry still holds an incomplete
+         * reference — it can never complete (malformed input).
+         * Flush it raw (parity with the flag-off path) so the tag
+         * states enter with an empty carry. */
+        sxs_emit_characters(p, p->carry, p->carry_len);
+        sxs_carry_reset(p);
+    }
+    /* p->pos points at '<' (a held blank run, if any, stays pending
+     * for ELEM_CONTENT to resolve once the markup kind is known). */
+    p->pending_cr = 0;
+    p->state = SAX_ST_ELEM_CONTENT;
+    return SAX_STEP_OK;
+}
+
 static int sxs_step_text(LeptrisSAXParser* p, int is_final) {
+    if (sxs_drop_ws(p)) return sxs_step_text_drop_ws(p, is_final);
     const char* start = p->pos;
     int saw_amp = 0, saw_cr = 0;
     ptrdiff_t lt_off = leptris_text_scan_run(
@@ -2206,12 +2416,7 @@ static int sxs_step_cdata(LeptrisSAXParser* p, int is_final) {
         *p->pos == '>') {
         p->carry_len -= 2;  /* strip trailing ']]' from body */
         p->pos++;           /* consume '>' */
-        if (p->carry_len > 0) {
-            const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
-            if (c && p->handler && p->handler->cdata) {
-                p->handler->cdata(p->user_data, c);
-            }
-        }
+        sxs_emit_cdata(p);
         sxs_carry_reset(p);
         p->state = (p->elem_depth > 0) ? SAX_ST_ELEM_CONTENT : SAX_ST_TOPLEVEL;
         return SAX_STEP_OK;
@@ -2221,12 +2426,7 @@ static int sxs_step_cdata(LeptrisSAXParser* p, int is_final) {
         p->pos[0] == ']' && p->pos[1] == '>') {
         p->carry_len -= 1;  /* strip trailing ']' from body */
         p->pos += 2;        /* consume ']>' */
-        if (p->carry_len > 0) {
-            const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
-            if (c && p->handler && p->handler->cdata) {
-                p->handler->cdata(p->user_data, c);
-            }
-        }
+        sxs_emit_cdata(p);
         sxs_carry_reset(p);
         p->state = (p->elem_depth > 0) ? SAX_ST_ELEM_CONTENT : SAX_ST_TOPLEVEL;
         return SAX_STEP_OK;
@@ -2235,12 +2435,7 @@ static int sxs_step_cdata(LeptrisSAXParser* p, int is_final) {
     /* Normal scan within new input. */
     while (p->pos + 2 < p->end) {
         if (p->pos[0] == ']' && p->pos[1] == ']' && p->pos[2] == '>') {
-            if (p->carry_len > 0) {
-                const char* c = sxs_scratch_eol(p, p->carry, p->carry_len);
-                if (c && p->handler && p->handler->cdata) {
-                    p->handler->cdata(p->user_data, c);
-                }
-            }
+            sxs_emit_cdata(p);
             p->pos += 3;
             sxs_carry_reset(p);
             p->state = (p->elem_depth > 0) ? SAX_ST_ELEM_CONTENT : SAX_ST_TOPLEVEL;
@@ -2498,6 +2693,10 @@ void leptris_sax_streaming_reset(LeptrisSAXParser* p) {
     p->entity_count = 0;
     p->entity_cap = 0;
     p->pending_cr = 0;
+    free(p->ws_pending);
+    p->ws_pending = NULL;
+    p->ws_pending_len = 0;
+    p->ws_pending_cap = 0;
     /* scratch is freed by parser.c's free path. */
 }
 
