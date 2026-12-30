@@ -182,12 +182,40 @@ static LEPTRIS_NOINLINE const char* sxs_scratch_grow(LeptrisSAXParser* p,
     return nb->data;
 }
 
+/* Short-token copy without a libc memcpy call (#2568): attribute names,
+ * attribute values and element names are usually 1-8 bytes, where the
+ * PLT call overhead outweighs the copy itself.  The caller guarantees
+ * n <= 16 and valid storage for n bytes on both sides. */
+static LEPTRIS_ALWAYS_INLINE void sxs_copy_short(char* out, const char* src,
+                                                 size_t n) {
+    switch (n) {
+        case 16: out[15] = src[15]; /* fallthrough */
+        case 15: out[14] = src[14]; /* fallthrough */
+        case 14: out[13] = src[13]; /* fallthrough */
+        case 13: out[12] = src[12]; /* fallthrough */
+        case 12: out[11] = src[11]; /* fallthrough */
+        case 11: out[10] = src[10]; /* fallthrough */
+        case 10: out[9]  = src[9];  /* fallthrough */
+        case 9:  out[8]  = src[8];  /* fallthrough */
+        case 8:  out[7]  = src[7];  /* fallthrough */
+        case 7:  out[6]  = src[6];  /* fallthrough */
+        case 6:  out[5]  = src[5];  /* fallthrough */
+        case 5:  out[4]  = src[4];  /* fallthrough */
+        case 4:  out[3]  = src[3];  /* fallthrough */
+        case 3:  out[2]  = src[2];  /* fallthrough */
+        case 2:  out[1]  = src[1];  /* fallthrough */
+        case 1:  out[0]  = src[0];  /* fallthrough */
+        default: break;
+    }
+}
+
 static LEPTRIS_ALWAYS_INLINE const char* sxs_scratch_append(
     LeptrisSAXParser* p, const char* src, size_t n) {
     SaxScratchBlock* b = p->scratch_tail;
     if (b && b->len + n + 1 <= b->cap) {
         char* out = b->data + b->len;
-        if (n) memcpy(out, src, n);
+        if (n <= 16) sxs_copy_short(out, src, n);
+        else memcpy(out, src, n);
         out[n] = '\0';
         b->len += n + 1;
         return out;
@@ -216,7 +244,8 @@ static int sxs_elem_push(LeptrisSAXParser* p, const char* name, size_t name_len)
      * inline storage survives scratch arena reallocs across feed()
      * calls exactly like the old heap copy did. */
     if (name_len < SAX_NAME_INLINE) {
-        memcpy(f->name_buf, name, name_len);
+        if (name_len <= 16) sxs_copy_short(f->name_buf, name, name_len);
+        else memcpy(f->name_buf, name, name_len);
         f->name_buf[name_len] = '\0';
         f->name = f->name_buf;
         f->name_heap = NULL;
@@ -292,8 +321,11 @@ static SaxElementFrame* sxs_elem_top(LeptrisSAXParser* p) {
 }
 
 /* Append one name/value pair to the top frame's attr list.  Pointers
- * are scratch-owned. */
-static int sxs_elem_add_attr(LeptrisSAXParser* p, const char* name, const char* value) {
+ * are scratch-owned.  Hot path inside sxs_step_attr_list — always
+ * inlined (#2568: a call per attribute was ~9% of the SAX attr scan). */
+static LEPTRIS_ALWAYS_INLINE int sxs_elem_add_attr(LeptrisSAXParser* p,
+                                                   const char* name,
+                                                   const char* value) {
     SaxElementFrame* f = sxs_elem_top(p);
     if (!f) return -1;
     if (f->attr_count * 2 + 2 >= f->attr_cap) {
@@ -1169,6 +1201,17 @@ static int sxs_step_elem_open_name(LeptrisSAXParser* p, int is_final) {
  * Inside opening tag.  Dispatch: whitespace, '/>', '>', or attr name.
  * ============================================================================ */
 
+/* Cheap attribute-name fingerprint for duplicate detection (#2568):
+ * length + first/last/middle bytes. A collision falls through to the
+ * exact length + byte comparisons, so the verdict is unchanged. */
+static LEPTRIS_ALWAYS_INLINE uint32_t sxs_attr_fp(const char* n, size_t len) {
+    uint32_t h = (uint32_t)len;
+    h = h * 33u + (unsigned char)n[0];
+    h = h * 33u + (unsigned char)n[len - 1];
+    if (len > 2) h = h * 33u + (unsigned char)n[len >> 1];
+    return h;
+}
+
 static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
     if (p->one_shot && is_final) {
         const char* pos = p->pos;
@@ -1179,6 +1222,7 @@ static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
         int col = p->column;
         SaxElementFrame* f = sxs_elem_top(p);
         size_t nl_lens[SAX_ATTRS_INLINE / 2];
+        uint32_t nl_fp[SAX_ATTRS_INLINE / 2];
 
         for (;;) {
             while (pos < end && sxs_is_ws(*pos)) {
@@ -1286,22 +1330,14 @@ static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
             const char* vb = pos;
             int has_amp = 0;
             int has_ws = 0;
-            if (track_pos) {
-                while (pos < end && *pos != quote) {
-                    char vc = *pos;
-                    if (vc == '&') has_amp = 1;
-                    else if (vc == '\t' || vc == '\n' || vc == '\r') has_ws = 1;
-                    if (vc == '\n') { line++; col = 1; }
-                    else col++;
-                    pos++;
-                }
-            } else {
-                while (pos < end && *pos != quote) {
-                    char vc = *pos;
-                    if (vc == '&') has_amp = 1;
-                    else if (vc == '\t' || vc == '\n' || vc == '\r') has_ws = 1;
-                    pos++;
-                }
+            /* Scan to the closing quote without per-char position
+             * accounting; the column/line update is batched below
+             * (#2568: attribute value chars are the hot inner loop). */
+            while (pos < end && *pos != quote) {
+                char vc = *pos;
+                has_amp |= (vc == '&');
+                has_ws |= (vc == '\t' || vc == '\n' || vc == '\r');
+                pos++;
             }
             if (pos >= end) {
                 p->pos = pos; p->line = line; p->column = col;
@@ -1309,7 +1345,18 @@ static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
                 return SAX_STEP_ERR;
             }
             size_t vlen = (size_t)(pos - vb);
-            if (track_pos) col++;
+            if (track_pos) {
+                if (!has_ws) {
+                    col += (int)vlen;
+                } else {
+                    /* '\t' and '\r' do not move the line; only a newline
+                     * resets the column. Exact legacy semantics. */
+                    for (const char* q = vb; q < pos; q++) {
+                        if (*q == '\n') { line++; col = 1; } else col++;
+                    }
+                }
+                col++;
+            }
             pos++;
 
             const char* nm = sxs_scratch_append(p, nb, nlen);
@@ -1333,31 +1380,38 @@ static int sxs_step_attr_list(LeptrisSAXParser* p, int is_final) {
                 return SAX_STEP_ERR;
             }
 
-            if (dup_on && f) {
-                size_t cnt = f->attr_count;
-                char** attrs = f->attrs;
-                char first = nb[0];
-                char last = nb[nlen - 1];
-                for (size_t i = 0; i < cnt; i++) {
-                    const char* existing = attrs[i * 2];
-                    if (existing[0] != first) continue;
-                    if (i < SAX_ATTRS_INLINE / 2) {
-                        if (nl_lens[i] != nlen) continue;
-                        if (existing[nlen - 1] != last) continue;
-                        if (nlen > 2 && memcmp(existing + 1, nb + 1, nlen - 2) != 0)
+            if (f) {
+                uint32_t fp = sxs_attr_fp(nb, nlen);
+                if (dup_on && f->attr_count) {
+                    size_t cnt = f->attr_count;
+                    char** attrs = f->attrs;
+                    char first = nb[0];
+                    char last = nb[nlen - 1];
+                    for (size_t i = 0; i < cnt; i++) {
+                        if (i < SAX_ATTRS_INLINE / 2) {
+                            if (nl_fp[i] != fp) continue;
+                            if (nl_lens[i] != nlen) continue;
+                            const char* existing = attrs[i * 2];
+                            if (existing[0] != first) continue;
+                            if (existing[nlen - 1] != last) continue;
+                            if (nlen > 2 &&
+                                memcmp(existing + 1, nb + 1, nlen - 2) != 0)
+                                continue;
+                        } else if (strcmp(attrs[i * 2], nm) != 0) {
                             continue;
-                    } else if (strcmp(existing, nm) != 0) {
-                        continue;
+                        }
+                        char msg[192];
+                        snprintf(msg, sizeof(msg), "Attribute %s redefined", nm);
+                        if (p->handler && p->handler->error)
+                            p->handler->error(p->user_data, msg, attr_line, attr_col);
+                        break;
                     }
-                    char msg[192];
-                    snprintf(msg, sizeof(msg), "Attribute %s redefined", nm);
-                    if (p->handler && p->handler->error)
-                        p->handler->error(p->user_data, msg, attr_line, attr_col);
-                    break;
+                }
+                if (f->attr_count < SAX_ATTRS_INLINE / 2) {
+                    nl_lens[f->attr_count] = nlen;
+                    nl_fp[f->attr_count] = fp;
                 }
             }
-            if (f && f->attr_count < SAX_ATTRS_INLINE / 2)
-                nl_lens[f->attr_count] = nlen;
             if (sxs_elem_add_attr(p, nm, val) < 0) {
                 p->pos = pos; p->line = line; p->column = col;
                 sxs_set_error(p, "out of memory");

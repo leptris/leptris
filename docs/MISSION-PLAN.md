@@ -77,10 +77,10 @@ via lxml 6.0.2).
 | XPath 1.0 lanes (`bench_xpath_*`) vs libxml2 | ahead | **6.96–39.50x** — simple 0.42 vs 3.97, predicate 0.34 vs 13.43, count 0.40 vs 3.19, complex 2.06 vs 14.69, union 0.55 vs 3.83 µs CPU |
 | SAX (`bench_sax_*`) vs libxml2 | ahead | **2.29–3.80x** — small 1.70 vs 6.46, medium 6.78 vs 15.52 µs CPU |
 | `bench_matrix` DOM parse vs pugixml / libxml2 | ahead | text-heavy-2MB **311 vs 520 (1.67x) / 934 (3.00x)**; attr-heavy-5k **327.3 vs 401.8 (1.23x) / 7978.8 (24.4x)**; pretty-ws-1MB **1423.7 vs 2330.7 (1.64x) / 23647.6 (16.6x)**; catalog-5000 **276.0 vs 341.0 (1.24x) / 3639.5 (13.2x)** µs |
-| `bench_matrix` SAX vs libxml2 | ahead | **1.85–9.99x** — text-heavy 86.4 vs 862.8; attr-heavy 1243.5 vs 2299.1; pretty-ws 2172.9 vs 5962.6; catalog 590.9 vs 1174.2 µs |
+| `bench_matrix` SAX vs libxml2 | ahead | **2.46–10.03x** — text-heavy 86.0 vs 863.0; attr-heavy 820.0 vs 2334.0 (2.85x, #2568); pretty-ws 2076.0 vs 5986.0 (2.88x); catalog 471.0 vs 1160.0 (2.46x, #2568) µs |
 | `bench_matrix` serialize vs pugixml / libxml2 | ahead | attr 352.4 vs 624.7 (1.77x) / 2458.1 (6.98x); text 295.1 vs 513.8 (1.74x) / 2618.8 (8.87x); escape 132.3 vs 329.3 (2.49x) / 771.9 (5.83x); ns 282.3 vs 490.2 (1.74x) / 2567.0 (9.09x); pretty 170.4 vs 303.0 (1.78x) / 1298.1 (7.62x) µs |
 | `bench_matrix` mutation vs pugixml / libxml2 | ahead | append-10k 99.1 vs 117.4 (1.18x) / 536.6 (5.41x); set-attr-2k 17.0 vs 36.5 (2.15x) / 8839.7 (520x); append-10k two-call 86.0 (leptris only) µs |
-| `bench_matrix` XPath vs pugixml / libxml2 | ahead | q1 `count(//item)` 0.6 vs 117.7 (196x) / 181.2 (302x); q2 `//item[price > 50.00]` 137.0 vs 377.6 (2.76x) / 2355.9 (17.2x) µs; q0 `//item[@cat='3']` is a zero-match lookup on this fixture (cat values are c0..c9): leptris 0.041 µs bucket miss vs pugixml 160.8 / libxml2 1644.0 — a harness quirk, not a query row |
+| `bench_matrix` XPath vs pugixml / libxml2 | ahead | q0 `//item[@cat='c3']` 5.0 vs 189.0 (37.8x) / 1685.0 (337x) (fixed query, #2574 — 500 matches); q1 `count(//item)` 0.6 vs 117.7 (196x) / 181.2 (302x); q2 `//item[price > 50.00]` 137.0 vs 377.6 (2.76x) / 2355.9 (17.2x) µs |
 | append vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.88x** — 8.7 vs 16.4 ns/child (append-uniq **1.41x**: 13.8 vs 19.4) |
 | mutation cycle vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.39x** — 8.97 vs 12.48 ns/child |
 | attr-dense parse+read vs pugixml (`bench_append_attr_pugixml` twin, CPU) | parity | **1.00x** — 1226.3 vs 1230.7 ns/doc (min of 5 reps of 20k docs; LTO) |
@@ -98,9 +98,11 @@ Residual issues re-checked against the 2026-12-30 baseline: **#2485
 closed** — the traversal walk-name row is now **1.04x ahead** (0.76 vs
 0.79 µs CPU; the pinned harness + decode/name fast path landed in
 v1.10.25/#2543). **#2486 closed** — both rows clear the 2x bar
-(predicate-fan **7.58x**, dispatch-2000 **2.04x**). Rows still between
-1.0x and 2.0x (all wins, none a deficit): `bench_matrix` DOM parse vs
-pugixml (1.23–1.67x), SAX attr-heavy/catalog vs libxml2 (1.85x/1.99x),
+(predicate-fan **7.58x**, dispatch-2000 **2.04x**). The two SAX rows
+that sat below 2x — attr-heavy 1.85x and catalog 1.99x — cleared the bar
+in #2568 (**2.85x** / **2.46x**; see the SAX row above). Rows still
+between 1.0x and 2.0x (all wins, none a deficit): `bench_matrix` DOM
+parse vs pugixml (1.23–1.67x),
 serialize vs pugixml (1.74–1.78x), append-10k vs pugixml (1.18x),
 xpath q2 vs pugixml (2.76x — above 2x), `bench_append_attr_pugixml`
 append/append-uniq/mutcycle (1.88x/1.41x/1.39x) and attr-dense
@@ -133,7 +135,54 @@ LTO; local pugixml 1.16 vs CI-pinned 1.14; competitor parse rows carry
 | SAX parse (4 shapes) | **80–144** | — | 576–4368 |
 | serialize attr / text / escape / ns / pretty | **624 / 2112 / 848 / 1120 / 416** | 1632 / 4176 / 1168 / 2112 / 912 | 624 / 2128 / 336 / 1152 / 432 |
 | mutation append-10k / set-attr-2k | **576 / 288** | 784 / 208 | 1440 / 544 |
-| XPath q0 / q1 / q2 | **528 / 656 / 528** | 320 / 320 / 352 | 448 / 64 / 448 |
+| XPath q0 / q1 / q2 | **1008 / 656 / 528** | 864 / 320 / 352 | 688 / 64 / 448 |
+
+The `xpath_q0` memory row is re-measured with the fixed `@cat='c3'`
+query (#2574, Release + LTO; it now matches 500 items — the pre-fix
+zero-match probe read 528 KiB).
+
+**#2575 re-probe (2026-12-30, main 3f613ec2, Release+LTO, three
+isolated children per cell):** the peak-RSS probe is bimodal on the
+small rows (allocator page reuse flips the high-water between two
+states), so the single-value table above should be read with the
+per-cell ranges:
+
+| Row | leptris (3 runs) | pugixml (3 runs) | libxml2 (3 runs) |
+|---|---|---|---|
+| DOM parse attr-heavy-5k | 4048–4064 | 2832 | 17040–17712 |
+| mutation set-attr-2k | 288–320 | 160–208 | 512–720 |
+| serialize escape | 496–528 | 880 | 352–752 |
+| XPath q0 | 576–592 | 352–688 | 464–976 |
+| XPath q1 | 512–592 | 352–672 | 96–160 |
+| XPath q2 | 512 | 384–432 | 464–1072 |
+
+Ceiling analysis (levers tried recorded):
+
+- `dom_parse_attr-heavy-5k`: the ~1.2 MB gap over pugixml is the eager
+  raw-attribute journal (#635/#1431 contract: one 24 B
+  `leptris_raw_attr` per attribute = 1.2 MB for 50,000 attrs) plus the
+  40 B `leptris_attribute` slot (already a 16 B name view + 16 B inline
+  value union + 8 B tail; #2536 removed the 64 B ns_cache). The arena
+  reservation terms are untouched address space and do not count in
+  RSS. Dropping or lazifying the raw journal is a contract decision
+  (#1431), not a free cut.
+- XPath q0/q1/q2: leptris sits 80–224 KiB over pugixml on the
+  transient result working set; the per-thread XPath caches (bounded
+  nodeset/result free-lists and the synthetic-node graveyard ring —
+  `SYNTH_PARK_CAP` 4096 slots x 16 B = 64 KiB ring plus the parked
+  attribute/text payload, allocated on first eval and retained per
+  thread) are the candidate allocation; lowering the ring cap trades
+  the #2265 alias shield for memory (an owner call). Measured within
+  the probe's bimodal spread; no code change made.
+- `mutation set-attr-2k`: 288–320 vs 160–208 KiB — within the
+  mutation allocator noise band (#2536's ±30% note).
+- `serialize escape`: 496–528 vs libxml2 352–752 KiB — at/inside the
+  libxml2 range (the 2026-12-30 single sample read 336 KiB); the
+  escape-heavy output buffer is the transient allocation.
+
+No safe code cut was available on these rows without a contract
+decision (raw-journal eagerness #1431; XPath graveyard cap #2265);
+latency rows are unchanged and stay at or ahead of the baseline.
 
 Cold-parse footprint audit and cut (#2536): the arena reservation terms
 (`text_room` / `node_overhead`, up to ~30 MB on a 13 MB document) are
