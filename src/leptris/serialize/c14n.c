@@ -721,43 +721,47 @@ LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc, int ve
 
     /* Document-level PIs (issue #580): the document child chain in
      * C14N document order — prolog PIs before the root, epilog PIs
-     * (#1015) after it. The XML declaration is not a node. */
+     * (#1015) after it. The XML declaration is not a node.
+     * #1117/#2592: emitted document-level nodes are separated by one
+     * LF, including from the root, and none follows the last emitted
+     * node (libxml2 convention). Excluded comments are not emitted
+     * nodes and must not contribute a separator. */
     LeptrisNode* c14n_root_node = (LeptrisNode*)root;
     char* buffer = buf;
-    /* #1117: every document-level node is followed by a newline
-     * except the document's LAST child (libxml2 convention). */
-    size_t doc_tail_n = 0;
-    LeptrisNode* doc_last = NULL;
-    for (LeptrisNode* c = (LeptrisNode*)doc->doc_children_head; c;
-         c = leptris_node_get_next_sibling(c)) {
-        if (c == c14n_root_node) continue;
-        doc_tail_n++;
-        doc_last = c;
-    }
+    int emitted = 0;
     for (LeptrisNode* c = (LeptrisNode*)doc->doc_children_head; c;
          c = leptris_node_get_next_sibling(c)) {
         if (c == c14n_root_node) break;
-        if (c->type == LEPTRIS_NODE_TYPE_PI)
+        if (c->type == LEPTRIS_NODE_TYPE_PI) {
+            if (emitted)
+                c14n_append_raw("\n", 1, &buffer, &size, &capacity);
             c14n_append_pi((LeptrisPINode*)c, &buffer, &size, &capacity);
-        else if (c->type == LEPTRIS_NODE_TYPE_COMMENT &&
-                 c14n_include_comments) {
+            emitted = 1;
+        } else if (c->type == LEPTRIS_NODE_TYPE_COMMENT &&
+                   c14n_include_comments) {
             const char* cc = leptris_comment_get_content(
                 (LeptrisCommentNode*)c);
+            if (emitted)
+                c14n_append_raw("\n", 1, &buffer, &size, &capacity);
             if (c14n_appendf(&buffer, &size, &capacity, "<!--%s-->",
                              cc ? cc : "") != 0)
                 return NULL;
+            emitted = 1;
         }
-        c14n_append_raw("\n", 1, &buffer, &size, &capacity);
     }
+    /* The root follows every prolog node. */
+    if (emitted)
+        c14n_append_raw("\n", 1, &buffer, &size, &capacity);
 
     /* Serialize document in C14N format */
     c14n_serialize_element(root, &buffer, &size, &capacity);
     if (!buffer) return NULL;
-    if (doc_tail_n)
-        c14n_append_raw("\n", 1, &buffer, &size, &capacity);
 
-    /* Epilog PIs (#1015): document order continues past the root
-     * element — PIs after it belong to the canonical form. */
+    /* Epilog PIs/comments (#1015): document order continues past the
+     * root element — PIs and included comments after it belong to the
+     * canonical form. Each emitted node follows the previous emitted
+     * document-level node (the root first) with one LF; the last
+     * emitted node has no trailing LF (#2592). */
     int past_root = 0;
     for (LeptrisNode* c = (LeptrisNode*)doc->doc_children_head; c;
          c = leptris_node_get_next_sibling(c)) {
@@ -765,20 +769,18 @@ LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc, int ve
             past_root = 1;
             continue;
         }
-        if (!past_root || c == c14n_root_node) continue;
+        if (!past_root) continue;
         if (c->type == LEPTRIS_NODE_TYPE_PI) {
+            c14n_append_raw("\n", 1, &buffer, &size, &capacity);
             c14n_append_pi((LeptrisPINode*)c, &buffer, &size, &capacity);
-            if (c != doc_last)
-                c14n_append_raw("\n", 1, &buffer, &size, &capacity);
         } else if (c->type == LEPTRIS_NODE_TYPE_COMMENT &&
                    c14n_include_comments) {
             const char* cc = leptris_comment_get_content(
                 (LeptrisCommentNode*)c);
+            c14n_append_raw("\n", 1, &buffer, &size, &capacity);
             if (c14n_appendf(&buffer, &size, &capacity, "<!--%s-->",
                              cc ? cc : "") != 0)
                 return NULL;
-            if (c != doc_last)
-                c14n_append_raw("\n", 1, &buffer, &size, &capacity);
         }
     }
     buf = buffer;
@@ -1600,37 +1602,55 @@ LEPTRIS_API char* leptris_c14n_canonicalize_ex(
             c14n_include_comments) {
             const char* cc = leptris_comment_get_content(
                 (LeptrisCommentNode*)c);
-            char** tgt_buf = past_root ? &epilog : &prolog;
-            size_t* tgt_len = past_root ? &epi_len : &pro_len;
-            size_t* tgt_cap = past_root ? &epi_cap : &pro_cap;
-            if (c14n_appendf(tgt_buf, tgt_len, tgt_cap, "<!--%s-->",
-                             cc ? cc : "") != 0) {
-                free(prolog);
-                free(epilog);
-                free(body);
-                c14n_include_comments = saved_wc;
-                return NULL;
+            if (past_root) {
+                /* #2592: separate from the previous emitted
+                 * document-level node (root or an epilog node),
+                 * never trail the last one. */
+                if (epi_len)
+                    c14n_append_raw("\n", 1, &epilog, &epi_len, &epi_cap);
+                if (c14n_appendf(&epilog, &epi_len, &epi_cap,
+                                 "<!--%s-->", cc ? cc : "") != 0) {
+                    free(prolog);
+                    free(epilog);
+                    free(body);
+                    c14n_include_comments = saved_wc;
+                    return NULL;
+                }
+            } else {
+                if (c14n_appendf(&prolog, &pro_len, &pro_cap,
+                                 "<!--%s-->", cc ? cc : "") != 0) {
+                    free(prolog);
+                    free(epilog);
+                    free(body);
+                    c14n_include_comments = saved_wc;
+                    return NULL;
+                }
+                /* The root follows every prolog node. */
+                c14n_append_raw("\n", 1, &prolog, &pro_len, &pro_cap);
             }
-            LeptrisNode* nn = leptris_node_get_next_sibling(c);
-            if (nn)
-                c14n_append_raw("\n", 1,
-                                past_root ? &epilog : &prolog,
-                                past_root ? &epi_len : &pro_len,
-                                past_root ? &epi_cap : &pro_cap);
             continue;
         }
         if (c->type != LEPTRIS_NODE_TYPE_PI) continue;
         if (past_root) {
+            /* #2592: emitted epilog nodes are separated by one LF,
+             * including from the root; none follows the last emitted
+             * node. Excluded comments and whitespace text nodes are
+             * not emitted nodes and contribute no separator. */
+            if (epi_len)
+                c14n_append_raw("\n", 1, &epilog, &epi_len, &epi_cap);
             c14n_append_pi((LeptrisPINode*)c, &epilog, &epi_len, &epi_cap);
-            /* #1117: a newline follows each document-level node
-             * except the document's last child. */
-            LeptrisNode* nn = leptris_node_get_next_sibling(c);
-            if (nn) c14n_append_raw("\n", 1, &epilog, &epi_len, &epi_cap);
         } else {
             c14n_append_pi((LeptrisPINode*)c, &prolog, &pro_len, &pro_cap);
             /* The root follows every prolog node. */
             c14n_append_raw("\n", 1, &prolog, &pro_len, &pro_cap);
         }
+    }
+    if (!prolog || !epilog) {
+        free(prolog);
+        free(epilog);
+        free(body);
+        c14n_include_comments = saved_wc;
+        return NULL;
     }
     if (pro_len == 0 && epi_len == 0) {
         free(prolog);

@@ -1176,3 +1176,179 @@ TEST(C14n2577, RootOnlyDocumentFastPath) {
     leptris_free_string(out);
     leptris_document_free(doc);
 }
+
+/* #2592: C14N 1.1 native output must match libxml2 on documents with
+ * epilog PIs/comments — document-level PIs and comments after the
+ * document element are PRECEDED by a line feed, never followed by one
+ * (W3C C14N 1.1 §2.3/§2.4, libxml2 parity). The pre-fix assembly keyed
+ * the separator off physical doc-chain siblings, so an excluded epilog
+ * comment after the last PI left a trailing LF (canon example-1.xml). */
+
+namespace {
+
+/* canon XML conformance corpus c14n/example-1.xml (W3C C14N 1.1 §3.1). */
+const char kC14n2592Example1[] =
+    "<?xml version=\"1.0\"?>\n"
+    "\n"
+    "<?xml-stylesheet   href=\"doc.xsl\"\n"
+    "   type=\"text/xsl\"   ?>\n"
+    "\n"
+    "<!DOCTYPE doc SYSTEM \"doc.dtd\">\n"
+    "\n"
+    "<doc>Hello, world!<!-- Comment 1 --></doc>\n"
+    "\n"
+    "<?pi-without-data     ?>\n"
+    "\n"
+    "<!-- Comment 2 -->\n"
+    "\n"
+    "<!-- Comment 3 -->";
+
+const char kC14n2592Example1NoComments[] =
+    "<?xml-stylesheet href=\"doc.xsl\"\n"
+    "   type=\"text/xsl\"   ?>\n"
+    "<doc>Hello, world!</doc>\n"
+    "<?pi-without-data?>";
+
+const char kC14n2592Example1WithComments[] =
+    "<?xml-stylesheet href=\"doc.xsl\"\n"
+    "   type=\"text/xsl\"   ?>\n"
+    "<doc>Hello, world!<!-- Comment 1 --></doc>\n"
+    "<?pi-without-data?>\n"
+    "<!-- Comment 2 -->\n"
+    "<!-- Comment 3 -->";
+
+/* Every whole-document entry — the plain entry, the extended canonical
+ * and exclusive modes, on both C14N versions — must agree on these
+ * bytes and never end with a line feed. */
+void expect_whole_doc_c14n_2592(const char* xml, const char* expected,
+                                int with_comments) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr) << xml;
+    const int versions[] = {LEPTRIS_C14N_1_0, LEPTRIS_C14N_1_1};
+    if (!with_comments) {
+        for (int v : versions) {
+            char* plain = leptris_c14n_canonicalize(doc, v, 0);
+            ASSERT_NE(plain, nullptr);
+            EXPECT_STREQ(plain, expected) << "plain version=" << v;
+            if (plain[0] != '\0') {
+                EXPECT_NE(plain[std::strlen(plain) - 1], '\n')
+                    << "trailing LF after last document-level node";
+            }
+            leptris_free_string(plain);
+        }
+    }
+    const LeptrisC14NMode modes[] = {LEPTRIS_C14N_MODE_CANONICAL,
+                                     LEPTRIS_C14N_MODE_EXCLUSIVE};
+    for (int v : versions) {
+        for (LeptrisC14NMode m : modes) {
+            char* out = leptris_c14n_canonicalize_ex(
+                doc, v, m, nullptr, with_comments);
+            ASSERT_NE(out, nullptr);
+            EXPECT_STREQ(out, expected)
+                << "version=" << v << " mode=" << (int)m
+                << " with_comments=" << with_comments;
+            if (out[0] != '\0') {
+                EXPECT_NE(out[std::strlen(out) - 1], '\n')
+                    << "trailing LF after last document-level node";
+            }
+            leptris_free_string(out);
+        }
+    }
+    leptris_document_free(doc);
+}
+
+}  // namespace
+
+TEST(C14n2592, Example1ShapeMatchesLibxml2) {
+    expect_whole_doc_c14n_2592(kC14n2592Example1,
+                               kC14n2592Example1NoComments, 0);
+    expect_whole_doc_c14n_2592(kC14n2592Example1,
+                               kC14n2592Example1WithComments, 1);
+    /* The pre-fix without-comments output was 101 bytes: the canonical
+     * body plus a trailing LF after <?pi-without-data?>. */
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(
+        kC14n2592Example1, std::strlen(kC14n2592Example1), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_1, 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::strlen(out), std::strlen(kC14n2592Example1NoComments));
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2592, NodesetEntryMatchesExample1) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(
+        kC14n2592Example1, std::strlen(kC14n2592Example1), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_EXCLUSIVE, nullptr, 0,
+        nullptr, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out, kC14n2592Example1NoComments);
+    leptris_free_string(out);
+    char* withc = leptris_c14n_canonicalize_nodeset(
+        doc, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_EXCLUSIVE, nullptr, 1,
+        nullptr, nullptr);
+    ASSERT_NE(withc, nullptr);
+    EXPECT_STREQ(withc, kC14n2592Example1WithComments);
+    leptris_free_string(withc);
+    leptris_document_free(doc);
+}
+
+TEST(C14n2592, Pi2ShapeNoTrailingLf) {
+    const char xml[] =
+        "<?xml version=\"1.0\"?>\n"
+        "<?document-start doc?>\n"
+        "<doc>\n"
+        "<empty/>\n"
+        "</doc>\n"
+        "<?document-end doc?>";
+    const char expected[] =
+        "<?document-start doc?>\n"
+        "<doc>\n"
+        "<empty></empty>\n"
+        "</doc>\n"
+        "<?document-end doc?>";
+    expect_whole_doc_c14n_2592(xml, expected, 0);
+    expect_whole_doc_c14n_2592(xml, expected, 1);
+}
+
+TEST(C14n2592, EpilogPiFollowedByExcludedComment) {
+    const char xml[] = "<doc>hi</doc><?pi-without-data?><!-- tail -->";
+    expect_whole_doc_c14n_2592(xml,
+                               "<doc>hi</doc>\n<?pi-without-data?>", 0);
+    expect_whole_doc_c14n_2592(
+        xml, "<doc>hi</doc>\n<?pi-without-data?>\n<!-- tail -->", 1);
+}
+
+TEST(C14n2592, EpilogCommentOnly) {
+    const char xml[] = "<doc>hi</doc><!-- tail -->";
+    expect_whole_doc_c14n_2592(xml, "<doc>hi</doc>", 0);
+    expect_whole_doc_c14n_2592(xml, "<doc>hi</doc>\n<!-- tail -->", 1);
+}
+
+TEST(C14n2592, PrologExcludedCommentHasNoSeparator) {
+    const char xml[] = "<!-- head --><doc>hi</doc><?pi x?>";
+    expect_whole_doc_c14n_2592(xml, "<doc>hi</doc>\n<?pi x?>", 0);
+    expect_whole_doc_c14n_2592(
+        xml, "<!-- head -->\n<doc>hi</doc>\n<?pi x?>", 1);
+}
+
+TEST(C14n2592, PrologAndEpilogPisWithData) {
+    expect_whole_doc_c14n_2592("<?a x?><r/><?b z?>",
+                               "<?a x?>\n<r></r>\n<?b z?>", 0);
+    const char xml[] = "<?a x?><!--pc--><r/><!--ec--><?b z?>";
+    expect_whole_doc_c14n_2592(xml, "<?a x?>\n<r></r>\n<?b z?>", 0);
+    expect_whole_doc_c14n_2592(
+        xml, "<?a x?>\n<!--pc-->\n<r></r>\n<!--ec-->\n<?b z?>", 1);
+}
+
+TEST(C14n2592, MultipleEpilogNodesSeparated) {
+    const char xml[] = "<doc>hi</doc><!-- c1 --><?pi p?><!-- c2 -->";
+    expect_whole_doc_c14n_2592(xml, "<doc>hi</doc>\n<?pi p?>", 0);
+    expect_whole_doc_c14n_2592(
+        xml, "<doc>hi</doc>\n<!-- c1 -->\n<?pi p?>\n<!-- c2 -->", 1);
+}
