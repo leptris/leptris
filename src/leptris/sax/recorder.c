@@ -24,7 +24,33 @@ typedef struct leptris_sax_recorder {
     size_t rec_count, rec_cap;
     char* arena;
     size_t arena_len, arena_cap;
+    int chunks;       /* feeds since new/reset (#2573: one-shot fast path) */
 } leptris_sax_recorder;
+
+/* Short-string copy for the record arena (#2573): element names are
+ * usually 1-8 bytes, where a libc memcpy call costs more than the copy.
+ * Caller guarantees n <= 16. */
+static inline void rec_copy_short(char* out, const char* src, size_t n) {
+    switch (n) {
+        case 16: out[15] = src[15]; /* fallthrough */
+        case 15: out[14] = src[14]; /* fallthrough */
+        case 14: out[13] = src[13]; /* fallthrough */
+        case 13: out[12] = src[12]; /* fallthrough */
+        case 12: out[11] = src[11]; /* fallthrough */
+        case 11: out[10] = src[10]; /* fallthrough */
+        case 10: out[9]  = src[9];  /* fallthrough */
+        case 9:  out[8]  = src[8];  /* fallthrough */
+        case 8:  out[7]  = src[7];  /* fallthrough */
+        case 7:  out[6]  = src[6];  /* fallthrough */
+        case 6:  out[5]  = src[5];  /* fallthrough */
+        case 5:  out[4]  = src[4];  /* fallthrough */
+        case 4:  out[3]  = src[3];  /* fallthrough */
+        case 3:  out[2]  = src[2];  /* fallthrough */
+        case 2:  out[1]  = src[1];  /* fallthrough */
+        case 1:  out[0]  = src[0];  /* fallthrough */
+        default: break;
+    }
+}
 
 static uint32_t arena_put(leptris_sax_recorder* r, const char* s,
                           size_t len, uint32_t* out_len) {
@@ -36,8 +62,10 @@ static uint32_t arena_put(leptris_sax_recorder* r, const char* s,
         r->arena = na;
         r->arena_cap = want;
     }
-    memcpy(r->arena + r->arena_len, s, len);
-    r->arena[r->arena_len + len] = '\0';
+    char* dst = r->arena + r->arena_len;
+    if (len <= 16) rec_copy_short(dst, s, len);
+    else memcpy(dst, s, len);
+    dst[len] = '\0';
     uint32_t off = (uint32_t)r->arena_len;
     r->arena_len += len + 1;
     *out_len = (uint32_t)len;
@@ -220,7 +248,18 @@ LEPTRIS_API int leptris_sax_recorder_feed(LeptrisSaxRecorder r,
      * to). Both buffers start empty. */
     r->rec_count = 0;
     r->arena_len = 0;
-    return leptris_sax_parser_feed(r->parser, xml, len, is_final);
+    /* #2573: a single FINAL chunk on a fresh recorder (chunks == 0)
+     * scans the caller's buffer in place through the one-shot
+     * state-machine path (inline frame names, no input_buf copy).
+     * The callbacks are synchronous and the recorder copies every
+     * string into its arena, so the transient pointers are safe.
+     * Multi-chunk feeds keep the streaming paths. */
+    int fast = (is_final && r->chunks == 0);
+    if (fast) r->parser->one_shot = 2;
+    int rc = leptris_sax_parser_feed(r->parser, xml, len, is_final);
+    if (fast) r->parser->one_shot = 0;
+    r->chunks++;
+    return rc;
 }
 
 LEPTRIS_API int leptris_sax_recorder_reset(LeptrisSaxRecorder r) {
@@ -235,6 +274,7 @@ LEPTRIS_API int leptris_sax_recorder_reset(LeptrisSaxRecorder r) {
     if (r->flags) leptris_sax_parser_set_skip_flags(r->parser, r->flags);
     r->rec_count = 0;
     r->arena_len = 0;
+    r->chunks = 0;
     return 0;
 }
 

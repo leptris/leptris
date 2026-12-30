@@ -132,19 +132,24 @@ static void cb_start_element(void* ud, const char* name, const char** attrs) {
         size_t n = 0;
         while (attrs[n]) n += 2;   /* flat [name, value, ..., NULL] */
         e->attr_count = n / 2;
-        e->attrs = (char**)calloc(n + 1, sizeof(char*));
-        if (e->attrs) {
-            if (p->sax->one_shot) {
-                /* Names/values are frame/scratch-owned (parser
-                 * lifetime); the array itself stays queue-owned. */
-                e->borrowed = 1;
-                for (size_t i = 0; i < n; i++)
-                    e->attrs[i] = (char*)(attrs[i] ? attrs[i] : "");
-            } else {
-                for (size_t i = 0; i < n; i++)
-                    e->attrs[i] = pull_strdup_n(
-                        attrs[i] ? attrs[i] : "",
-                        attrs[i] ? strlen(attrs[i]) : 0);
+        /* #2573: an attribute-less start element keeps e->attrs NULL —
+         * no 1-slot calloc + free per element just to hold a NULL
+         * terminator (leptris_pull_attr_count still answers 0). */
+        if (n > 0) {
+            e->attrs = (char**)calloc(n + 1, sizeof(char*));
+            if (e->attrs) {
+                if (p->sax->one_shot) {
+                    /* Names/values are frame/scratch-owned (parser
+                     * lifetime); the array itself stays queue-owned. */
+                    e->borrowed = 1;
+                    for (size_t i = 0; i < n; i++)
+                        e->attrs[i] = (char*)(attrs[i] ? attrs[i] : "");
+                } else {
+                    for (size_t i = 0; i < n; i++)
+                        e->attrs[i] = pull_strdup_n(
+                            attrs[i] ? attrs[i] : "",
+                            attrs[i] ? strlen(attrs[i]) : 0);
+                }
             }
         }
     }
