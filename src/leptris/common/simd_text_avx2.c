@@ -265,6 +265,38 @@ void leptris_copy_census_cr_avx2(char* dst, const char* src, size_t len,
     *cr_any = acc_c != 0;
 }
 
+/* #2569: fused clean-text copy — AVX2 mirror of the NEON kernel:
+ * copy + text-escape presence (& < > \r) in one 32-byte pass, scalar
+ * tail. Returns 1 when clean (dst exact copy), 0 otherwise (dst
+ * unspecified — the caller re-emits). */
+int leptris_copy_text_clean_avx2(char* dst, const char* src, size_t len) {
+    const char* p = src;
+    const char* end = src + len;
+    char* q = dst;
+    const __m256i k1 = _mm256_set1_epi8('&');
+    const __m256i k2 = _mm256_set1_epi8('<');
+    const __m256i k3 = _mm256_set1_epi8('>');
+    const __m256i k4 = _mm256_set1_epi8('\r');
+    while (end - p >= 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)p);
+        _mm256_storeu_si256((__m256i*)q, v);
+        __m256i m = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, k1),
+                            _mm256_cmpeq_epi8(v, k2)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, k3),
+                            _mm256_cmpeq_epi8(v, k4)));
+        if (_mm256_movemask_epi8(m) != 0) return 0;
+        p += 32;
+        q += 32;
+    }
+    while (p < end) {
+        char ch = *p++;
+        *q++ = ch;
+        if (ch == '&' || ch == '<' || ch == '>' || ch == '\r') return 0;
+    }
+    return 1;
+}
+
 #endif /* LEPTRIS_ARCH_X86 && __AVX2__ */
 
 /* #1842: one-pass text-run scan — AVX2 mirror of the NEON kernel:

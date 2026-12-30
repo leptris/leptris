@@ -94,7 +94,10 @@ function(leptris_add_cli_test name)
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         PROPERTIES RUN_SERIAL TRUE
     )
-    add_dependencies(check_all ${name} leptris-cli)
+    add_dependencies(check_all ${name})
+    if(TARGET leptris-cli)
+        add_dependencies(check_all leptris-cli)
+    endif()
 endfunction()
 
 leptris_add_test(test_smoke      smoke/test_smoke.cpp)

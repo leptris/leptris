@@ -1264,29 +1264,29 @@ attribute uniqueness rule.
 |**2.15× faster** (libxml2 8839.7 µs)
 
 |Serialize — attr-heavy
-|352.4 µs
-|624.7 µs
-|**1.77× faster** (libxml2 2458.1 µs)
+|336.2 µs
+|646.9 µs
+|**1.92× faster** (libxml2 2541.4 µs)
 
 |Serialize — text-heavy
-|295.1 µs
-|513.8 µs
-|**1.74× faster** (libxml2 2618.8 µs)
+|197.2 µs
+|540.5 µs
+|**2.74× faster** (libxml2 2663.1 µs)
 
 |Serialize — entity-dense (escape)
-|132.3 µs
-|329.3 µs
-|**2.49× faster** (libxml2 771.9 µs)
+|131.4 µs
+|330.7 µs
+|**2.52× faster** (libxml2 802.1 µs)
 
 |Serialize — namespace-heavy
-|282.3 µs
-|490.2 µs
-|**1.74× faster** (libxml2 2567.0 µs)
+|263.4 µs
+|514.2 µs
+|**1.95× faster** (libxml2 2618.4 µs)
 
 |Serialize — pretty-printed (indent=2)
-|170.4 µs
-|303.0 µs
-|**1.78× faster** (libxml2 1298.1 µs)
+|177.0 µs
+|316.1 µs
+|**1.79× faster** (libxml2 1362.4 µs)
 |===
 
 ==== Attribute-dense parse+read, mutation and append (vs pugixml) — 2026-12-30 refresh

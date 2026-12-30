@@ -290,7 +290,7 @@ struct LxErrEntry {
 };
 static std::vector<LxErrEntry> g_lx_errs;
 
-static void lx_structured_error(void* /*user*/, xmlErrorPtr e) {
+static void lx_structured_error(void* /*user*/, const xmlError* e) {
     if (!e) return;
     if (g_lx_errs.size() >= 16) return;
     LxErrEntry x;
@@ -1817,7 +1817,11 @@ int main(int argc, char** argv) {
     }
 
     xmlInitParser();
-    xmlSetStructuredErrorFunc(NULL, lx_structured_error);
+    /* libxml2 2.12+ declares xmlStructuredErrorFunc with a const xmlError*;
+     * older releases use xmlErrorPtr (non-const). The ABI is identical, so
+     * cast the handler to the header's spelling. */
+    xmlSetStructuredErrorFunc(
+        NULL, reinterpret_cast<xmlStructuredErrorFunc>(lx_structured_error));
     xmlSetGenericErrorFunc(NULL, lx_generic_error);
     xmlSetExternalEntityLoader(lx_deny_loader);
 
