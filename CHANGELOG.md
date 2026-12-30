@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+## [1.10.27] - 2026-12-30
+
+### Added
+
+- libxml2-oracle differential fuzzer + conformance fixes (#2537) (#2555) (diff)
+
+### Fixed
+
+- partial-tree salvage and documented recover contract (#2548) (#2558) (recover)
+- reject ']]>' in content and duplicate attributes on the strict lane (#2545) (#2557) (parse)
+- validate DOCTYPE and internal-subset syntax on strict lane (#2547) (#2556) (parse)
+- expand internal entity replacement text as content (#2544) (#2554) (dtd)
+
+### Performance
+
+- flip attr-heavy 5k to a clear win vs pugixml (#2533) (#2553) (parse)
+
+
+
 ## [1.10.26] - 2026-12-29
 
 ### Added
