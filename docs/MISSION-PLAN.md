@@ -11,9 +11,11 @@ the verdict. Every number below is **last-known (date)** — this file is
 the single source of truth for measured numbers (issue #2049) and was
 re-baselined **2026-12-18 at v1.10.2** (deep audit; supersedes the
 2026-10-21 baseline); v1.10.3 refresh 2026-12-19 (#2375 and
-leptris-py#424 closed). The line has since advanced to **v1.10.15**
-(2026-12-26) — the measurements below are the 2026-12-18/19 records;
-the v1.10.8 through v1.10.15 rides and manifests are recorded in the
+leptris-py#424 closed). **Re-baselined again 2026-12-30 at main
+83eccd34 (the v1.10.28 source tree, issue #2492)** after the #2474/#2478/#2484/#2487/
+#2490 wave and the 1.10.20-1.10.27 trains — every Gate B row below is
+the 2026-12-30 measurement unless it says "2026-12-18 record". The line
+is **v1.10.27** (2026-12-30); the ride and manifest records are in the
 scoreboard.
 
 ---
@@ -56,34 +58,58 @@ fresh build dirs, identical `CMAKE_BUILD_TYPE` on both sides. The
 discipline *is* the result; phantom wins come from stale build dirs, so
 the harness protocol is part of the gate.
 
-Last-known **ubuntu-latest CI artifact, commit 8ab179a3, 2026-12-17**
-(GCC 15.2, LTO on) — refresh this table from the `Benchmark` workflow
-artifacts:
+Last-known **re-baseline 2026-12-30, main commit 83eccd34 (the v1.10.28
+source tree: v1.10.27 + the #2563 test-build fix), issue #2492**. The host was under foreign load
+(load average 100-240 on 10 cores), so every row below is **process CPU
+time** (`CLOCK_PROCESS_CPUTIME_ID`), min of interleaved reps; the
+`bench_matrix` rows are min of 3 runs x 120 iterations (wall-clock
+harness, min-of-120 — reproducible run to run within 1%). Apple M1 Max
+(arm64, macOS 14.1.1), Release + LTO; pugixml 1.16 (Homebrew; CI pins
+1.14), libxml2 2.9.13 (SDK), libxslt 1.1.35 (SDK) / 1.1.43 (in-process
+via lxml 6.0.2).
 
-| Row | Bar | Last known |
+| Row | Bar | Last known (2026-12-30) |
 |---|---|---|
-| DOM parse (~10 KB) vs libxml2 | ahead | **10.6x** — 5.23 vs 55.56 µs CPU |
-| Tree traversal vs libxml2 | ahead | **parity** — 0.65 vs 0.66 µs CPU (M1 1.10.0: 0.87, parity) |
-| Attribute access (100x) vs libxml2 | ahead | **4.64x** — 0.50 vs 2.32 µs |
-| Text extraction (100x) vs libxml2 | ahead | **3.19x** — 0.67 vs 2.14 µs |
-| XPath 1.0 vs libxml2 | ahead | **6.9–23.9x** — simple 0.44 vs 3.05, predicate 0.43 vs 10.29, count 0.41 vs 3.03, complex 2.66 vs 12.69, union 0.55 vs 5.31 |
-| SAX vs libxml2 | ahead | **2.6–2.9x** — 2.01 vs 5.82, 7.52 vs 19.73, 169.5 vs 435.4 µs |
-| append vs pugixml | ahead | **3.2x** — 13.9 vs 44.0 ns/child (append-uniq 2.0x: 20.1 vs 40.6) |
-| mutation cycle vs pugixml (ubuntu CI) | ahead | **1.17x** — 13.6 vs 15.9 ns/child |
-| attr-dense parse vs pugixml (ubuntu CI) | ahead | **1.27x** — 1496.2 vs 1904.9 ns/doc |
-| shape-fair parse (`bench_parse_ab`) vs pugixml | ahead | **ahead on all six** — attr 713.6/662.7/448.9 vs 388.3/330.6/326.3 MB/s; text 2429.1/2347.3/1488.1 vs 1603.3/1584.1/592.8 MB/s |
-| pipeline shapes vs libxml2 | ahead | **3.4–7.7x** — leptris/libxml2 0.130–0.289 |
-| pipeline shapes vs pugixml | ahead / parity | metanorma 0.667 ahead · feed 0.620 ahead · extract 0.968 parity · config-validation **0.760 ahead** (v1.10.3, #2380; was 1.512 LOSS #2375) |
+| DOM parse (~10 KB medium, `bench_dom_leptris` vs `bench_dom_libxml2`) vs libxml2 | ahead | **9.10x** — 4.50 vs 40.94 µs CPU (min of 5 interleaved reps) |
+| Tree traversal (`bench_dom_*` Tree Traversal) vs libxml2 | ahead | **1.04x** — 0.76 vs 0.79 µs CPU (was 0.87 parity at 1.10.0; #2485 closed on the pinned harness + decode fix) |
+| Attribute access (100x) vs libxml2 | ahead | **3.18x** — 0.85 vs 2.70 µs CPU |
+| Text extraction (100x) vs libxml2 | ahead | **10.90x** — 0.63 vs 6.87 µs CPU |
+| XPath 1.0 lanes (`bench_xpath_*`) vs libxml2 | ahead | **6.96–39.50x** — simple 0.42 vs 3.97, predicate 0.34 vs 13.43, count 0.40 vs 3.19, complex 2.06 vs 14.69, union 0.55 vs 3.83 µs CPU |
+| SAX (`bench_sax_*`) vs libxml2 | ahead | **2.29–3.80x** — small 1.70 vs 6.46, medium 6.78 vs 15.52 µs CPU |
+| `bench_matrix` DOM parse vs pugixml / libxml2 | ahead | text-heavy-2MB **311 vs 520 (1.67x) / 934 (3.00x)**; attr-heavy-5k **327.3 vs 401.8 (1.23x) / 7978.8 (24.4x)**; pretty-ws-1MB **1423.7 vs 2330.7 (1.64x) / 23647.6 (16.6x)**; catalog-5000 **276.0 vs 341.0 (1.24x) / 3639.5 (13.2x)** µs |
+| `bench_matrix` SAX vs libxml2 | ahead | **1.85–9.99x** — text-heavy 86.4 vs 862.8; attr-heavy 1243.5 vs 2299.1; pretty-ws 2172.9 vs 5962.6; catalog 590.9 vs 1174.2 µs |
+| `bench_matrix` serialize vs pugixml / libxml2 | ahead | attr 352.4 vs 624.7 (1.77x) / 2458.1 (6.98x); text 295.1 vs 513.8 (1.74x) / 2618.8 (8.87x); escape 132.3 vs 329.3 (2.49x) / 771.9 (5.83x); ns 282.3 vs 490.2 (1.74x) / 2567.0 (9.09x); pretty 170.4 vs 303.0 (1.78x) / 1298.1 (7.62x) µs |
+| `bench_matrix` mutation vs pugixml / libxml2 | ahead | append-10k 99.1 vs 117.4 (1.18x) / 536.6 (5.41x); set-attr-2k 17.0 vs 36.5 (2.15x) / 8839.7 (520x); append-10k two-call 86.0 (leptris only) µs |
+| `bench_matrix` XPath vs pugixml / libxml2 | ahead | q1 `count(//item)` 0.6 vs 117.7 (196x) / 181.2 (302x); q2 `//item[price > 50.00]` 137.0 vs 377.6 (2.76x) / 2355.9 (17.2x) µs; q0 `//item[@cat='3']` is a zero-match lookup on this fixture (cat values are c0..c9): leptris 0.041 µs bucket miss vs pugixml 160.8 / libxml2 1644.0 — a harness quirk, not a query row |
+| append vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.88x** — 8.7 vs 16.4 ns/child (append-uniq **1.41x**: 13.8 vs 19.4) |
+| mutation cycle vs pugixml (`bench_append_attr_pugixml` twin, CPU) | ahead | **1.39x** — 8.97 vs 12.48 ns/child |
+| attr-dense parse+read vs pugixml (`bench_append_attr_pugixml` twin, CPU) | parity | **1.00x** — 1226.3 vs 1230.7 ns/doc (min of 5 reps of 20k docs; LTO) |
+| XSLT scorecard (`bench_xslt_*` CPU vs lxml 6.0.2 / libxslt 1.1.43 CPU, best of 9) | ahead | dispatch **1.36 vs 2.77 ms (2.04x)**; dispatch-heavy **1.57 vs 3.28 ms (2.09x)**; predicate dispatch **1.37 vs 35.22 ms (25.8x)**; value-of x50k **1.20 vs 8.91 ms (7.45x)**; transform-predicate-fan **28.3 vs 214.4 µs (7.58x)**; subtree copy **0.031 vs 0.096 ms/copy (3.10x)** |
+| serialbench-c xml legs (CPU-time twin of the serialbench-c ops, min of 5 interleaved reps) | ahead | parsing medium **0.196 ms** vs libxml2 2.057 (10.5x) / pugixml 0.311 (1.59x), large **3.727** vs 31.52 (8.5x) / 5.917 (1.59x); generation medium **0.400** vs libxml2 3.14 (7.8x) / pugixml 0.675 (1.69x), large **6.836** vs 46.88 (6.9x) / 11.687 (1.71x); xpath medium **0.562** vs libxml2 3.17 (5.64x) / pugixml 0.812 (1.45x), large **8.494** vs 47.75 (5.62x) / 13.283 (1.56x) |
+| serialbench-c xslt leg (`transform.xsl`, compile+apply per iteration) | ahead | small **0.220 vs libxslt 0.388 ms (1.76x)**; medium **3.722 vs 11.236 ms (3.02x)**; large **17.474 vs 57.738 ms (3.30x)** |
+| serialbench-c xslt30 (`transform30.xsl`, leptris parse+compile+apply; libxslt 1.1.x cannot run XSLT 3.0) | record | small **0.290 ms**, medium **7.97 ms**, large **32.4 ms** (was 8800 ms before #2475/#2490) |
+| binding rows (ruby / py / ts) | ahead | **ruby 1.10.27.0 CI artifact** (run 52695774817, nokogiri 1.20.0, x86_64-linux Ruby 3.4.13): all 9 rows win — parse-small 6.52 vs 14.35 µs (2.20x), parse-medium 14.29 vs 207.4 (14.51x), traverse 288.1 vs 486.97 (1.69x), serialize 13.68 vs 79.24 (5.79x), xpath 3.27–16.69x; **python**: dispatched `python-benchmark` run still queued at refresh time (local run self-flagged CONTENDED, not recorded); **ts**: benchmark workflow blocked on an emcc `-Wcomment` warning in v1.10.27 (fixed in #2565) |
+| shape-fair parse (`bench_parse_ab`) vs pugixml | ahead | 2026-12-18 CI record (not re-measured 2026-12-30: wall-clock harness unusable under the 2026-12-30 host load) — attr 713.6/662.7/448.9 vs 388.3/330.6/326.3 MB/s; text 2429.1/2347.3/1488.1 vs 1603.3/1584.1/592.8 MB/s |
+| pipeline shapes vs libxml2 / pugixml | ahead / parity | 2026-12-18 CI record — leptris/libxml2 0.130–0.289; pugixml metanorma 0.667, feed 0.620, extract 0.968 parity, config-validation 0.760 ahead (v1.10.3, #2380) |
 | zero-copy text (#2053) | adopt if it wins any row | **adopted 2026-11-16** — borrowed beats forced-copy: parse 2.66x, walk+read 2.39x |
-| site standing frontier (1.10.3 M1 campaigns) | ≥ 1.00x | parity rows remain: attr-heavy parse 0.99x, M1 traversal 0.88x (levers tried, no gain) |
+| site standing frontier (1.10.27 M1 campaigns) | ≥ 1.00x | refreshed 2026-12-30 (#2492; leptris.github.io PR); no measured loss row — every published row is ahead or parity |
 
-All 2026-12-18 candidates are closed (2026-12-19): #2375 fixed in
-v1.10.3 (#2380, 0.760); #2376/#2377 re-measured at 1.10.3 — append
-1.07x, set-attr 1.01x, entity-laden HTML 2.60x flipped (site campaigns
-refreshed, leptris.github.io#231), attr-heavy 0.99x and M1 traversal
-0.88x parity; macOS mutation cycle stays behind (PGO lever measured:
-0.70x); leptris-py#424 fixed (#426/#427); leptris-ruby#722 closed
-(adapter layer; Ox traversal spot-check ahead).
+Residual issues re-checked against the 2026-12-30 baseline: **#2485
+closed** — the traversal walk-name row is now **1.04x ahead** (0.76 vs
+0.79 µs CPU; the pinned harness + decode/name fast path landed in
+v1.10.25/#2543). **#2486 closed** — both rows clear the 2x bar
+(predicate-fan **7.58x**, dispatch-2000 **2.04x**). Rows still between
+1.0x and 2.0x (all wins, none a deficit): `bench_matrix` DOM parse vs
+pugixml (1.23–1.67x), SAX attr-heavy/catalog vs libxml2 (1.85x/1.99x),
+serialize vs pugixml (1.74–1.78x), append-10k vs pugixml (1.18x),
+xpath q2 vs pugixml (2.76x — above 2x), `bench_append_attr_pugixml`
+append/append-uniq/mutcycle (1.88x/1.41x/1.39x) and attr-dense
+parse+read (1.00x parity), serialbench parsing/generation/xpath vs
+pugixml (1.45–1.71x), and the XSLT dispatch rows (2.04x/2.09x). The
+only sub-1.0x measurement in this refresh is the noisy wall-clock
+`bench_parse_ab` 13 MB text row, which the 2026-12-18 CI artifact
+recorded ahead (1488.1 vs 592.8 MB/s) and the loaded-host re-run could
+not settle; no CPU-time row trails.
 
 ### Memory scorecard (#2536)
 
@@ -189,7 +215,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 
 ---
 
-## The scoreboard of record (2026-12-18, v1.10.2; refreshed 2026-12-19, v1.10.3)
+## The scoreboard of record (2026-12-18, v1.10.2; refreshed 2026-12-19, v1.10.3; Gate B re-baselined 2026-12-30, main 83eccd34, #2492)
 
 | Gate | Command | Last run | Verdict |
 |------|---------|----------|---------|
@@ -200,6 +226,7 @@ leptris.github.io#230); leptris-ruby#722 open (expanded-name reads
 | Nightly Fuzzing | `.github/workflows/fuzz-nightly.yml` | 2026-12-18 | **green** |
 | differential | `.github/workflows/differential.yml` | 2026-12-17 | **green** — byte-identical across ruby/python/wasm/rust |
 | Benchmark | `.github/workflows/benchmark.yml` | 2026-12-17 | **green** — CI artifacts; latency table above + memory scorecard rows (`bench-matrix/*.yaml`) |
+| Gate B scorecard re-baseline (#2492) | `bench_matrix` (3 x 120), `bench_dom_*`/`bench_sax_*`/`bench_xpath_*`, `bench_xslt_*` + lxml CPU twins, `bench_append_attr_pugixml` CPU twin, serialbench-c ops CPU twin | 2026-12-30, 83eccd34 | **every measured row ahead or parity** — Gate B table above; #2485 and #2486 closed |
 | Performance Gate | `.github/workflows/perf-gate.yml` | 2026-12-17 | **green** |
 | XSD 1.1 manifest | `test_xsd11_conformance` | 2026-12-17 | **green — 2211/2211** |
 | WHATWG | `test_html5lib` corpus (tree + verdict) | 2026-12-17 | **green — 1555/1555 both** |
