@@ -67,6 +67,34 @@ LEPTRIS_API LeptrisXPathCompiled leptris_xpath_compile(const char* expression) {
     if (!expression || !*expression) return NULL;
     size_t len = strlen(expression);
 
+    /* #2572: an expression already in the process-wide AST cache
+     * reuses the canonical AST — no re-parse, one pin. Stylesheet
+     * compiles (and any repeated compile of the same select/AVT/test
+     * expression) otherwise paid a full parse only to have
+     * xpath_ast_cache_insert discard the twin afterwards. */
+    {
+        XPathCacheEntry cached;
+        if (xpath_ast_cache_get(expression, len, &cached) && cached.ast) {
+            struct leptris_xpath_compiled* hit =
+                (struct leptris_xpath_compiled*)calloc(1, sizeof(*hit));
+            if (!hit) {
+                xpath_ast_cache_release(cached.ast);
+                return NULL;
+            }
+            hit->expr_len = len;
+            hit->expr = (char*)malloc(len + 1);
+            if (!hit->expr) {
+                xpath_ast_cache_release(cached.ast);
+                free(hit);
+                return NULL;
+            }
+            memcpy(hit->expr, expression, len);
+            hit->expr[len] = '\0';
+            hit->ast = cached.ast;
+            return hit;
+        }
+    }
+
     struct leptris_xpath_compiled* c =
         (struct leptris_xpath_compiled*)calloc(1, sizeof(*c));
     if (!c) return NULL;

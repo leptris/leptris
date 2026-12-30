@@ -256,8 +256,10 @@ void xpath_context_cleanup(XPathContext* context) {
     for (size_t i = 0; i < context->n_owned_docs; i++)
         if (context->owned_docs[i])
             leptris_document_free(context->owned_docs[i]);
-    free(context->owned_docs);
-    context->owned_docs = NULL;
+    if (context->owned_docs) {
+        free(context->owned_docs);
+        context->owned_docs = NULL;
+    }
     context->n_owned_docs = 0;
     context->cap_owned_docs = 0;
     /* #181: the ctor memo borrows docs (owned_docs freed them);
@@ -265,9 +267,9 @@ void xpath_context_cleanup(XPathContext* context) {
     if (context->ctor_cache) {
         for (size_t i = 0; i < context->n_ctor_cache; i++)
             free(context->ctor_cache[i].key);
+        free(context->ctor_cache);
+        context->ctor_cache = NULL;
     }
-    free(context->ctor_cache);
-    context->ctor_cache = NULL;
     context->n_ctor_cache = context->cap_ctor_cache = 0;
 }
 

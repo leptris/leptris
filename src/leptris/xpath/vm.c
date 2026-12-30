@@ -1807,41 +1807,43 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
                 }
             }
         } else {
-        double lnum = xpath_to_number(left);
-        double rnum = xpath_to_number(right);
-        char* lstr_owned = xpath_to_string(left);
-        char* rstr_owned = xpath_to_string(right);
-        int eq_str = (lstr_owned && rstr_owned &&
-                      strcmp(lstr_owned, rstr_owned) == 0);
-        int eq_num = (lnum == rnum);
-        int eq = eq_str || eq_num;
-        /* XQuery 3.0: relational ops on two xs:string operands are
-         * codepoint-collation value comparisons (twin of the
-         * evaluate_operator branch). XPath 1.0 keeps the numeric
-         * coercion. */
-        int str_rel = (ctx->xquery_spelling &&
-                       left->type == XPATH_RESULT_STRING &&
-                       right->type == XPATH_RESULT_STRING &&
-                       lstr_owned && rstr_owned &&
-                       (op == XPATH_OP_LESS || op == XPATH_OP_LESS_EQUAL ||
-                        op == XPATH_OP_GREATER ||
-                        op == XPATH_OP_GREATER_EQUAL));
-        int scmp = str_rel ? strcmp(lstr_owned, rstr_owned) : 0;
-        if (lstr_owned) free(lstr_owned);
-        if (rstr_owned) free(rstr_owned);
-
-        switch (op) {
-            case XPATH_OP_EQUAL:         matches = eq; break;
-            case XPATH_OP_NOT_EQUAL:     matches = !eq; break;
-            case XPATH_OP_LESS:          matches = str_rel ? (scmp < 0)
-                                             : (lnum <  rnum); break;
-            case XPATH_OP_LESS_EQUAL:    matches = str_rel ? (scmp <= 0)
-                                             : (lnum <= rnum); break;
-            case XPATH_OP_GREATER:       matches = str_rel ? (scmp > 0)
-                                             : (lnum >  rnum); break;
-            case XPATH_OP_GREATER_EQUAL: matches = str_rel ? (scmp >= 0)
-                                             : (lnum >= rnum); break;
-            default: break;
+        /* #2572: mirror the interpreter's §3.4 scalar rules — two
+         * string operands compare as strings (equality; XQuery
+         * spelling also relational), every other scalar pair compares
+         * numerically. The old unconditional to_string() pair cost two
+         * allocations per comparison and compared NaN as text (making
+         * NaN = NaN true). */
+        int both_str = (left->type == XPATH_RESULT_STRING &&
+                        right->type == XPATH_RESULT_STRING);
+        if (both_str &&
+            (op == XPATH_OP_EQUAL || op == XPATH_OP_NOT_EQUAL ||
+             ctx->xquery_spelling)) {
+            const char* ls = left->value.string_value
+                                 ? left->value.string_value : "";
+            const char* rs = right->value.string_value
+                                 ? right->value.string_value : "";
+            int cmp = strcmp(ls, rs);
+            switch (op) {
+                case XPATH_OP_EQUAL:         matches = (cmp == 0); break;
+                case XPATH_OP_NOT_EQUAL:     matches = (cmp != 0); break;
+                case XPATH_OP_LESS:          matches = (cmp < 0); break;
+                case XPATH_OP_LESS_EQUAL:    matches = (cmp <= 0); break;
+                case XPATH_OP_GREATER:       matches = (cmp > 0); break;
+                case XPATH_OP_GREATER_EQUAL: matches = (cmp >= 0); break;
+                default: break;
+            }
+        } else {
+            double lnum = xpath_to_number(left);
+            double rnum = xpath_to_number(right);
+            switch (op) {
+                case XPATH_OP_EQUAL:         matches = (lnum == rnum); break;
+                case XPATH_OP_NOT_EQUAL:     matches = (lnum != rnum); break;
+                case XPATH_OP_LESS:          matches = (lnum < rnum); break;
+                case XPATH_OP_LESS_EQUAL:    matches = (lnum <= rnum); break;
+                case XPATH_OP_GREATER:       matches = (lnum > rnum); break;
+                case XPATH_OP_GREATER_EQUAL: matches = (lnum >= rnum); break;
+                default: break;
+            }
         }
         }
         result = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);

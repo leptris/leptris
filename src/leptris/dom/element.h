@@ -1522,6 +1522,14 @@ typedef struct leptris_subtree_stats {
  */
 void leptris_element_count_subtree(LeptrisElement elem, LeptrisSubtreeStats* stats);
 
+/* Internal pair accessor: the N-th namespace declaration of elem in a
+ * single scan (the public prefix/uri accessors each rescan the whole
+ * namespace list / attribute list independently). Returns 1 when
+ * index exists; 0 ends the declaration list. */
+int leptris_element_ns_decl_at_internal(LeptrisElement elem, size_t index,
+                                        const char** out_prefix,
+                                        const char** out_uri);
+
 /* ============================================================================
  * Casting Helpers
  * ============================================================================ */
