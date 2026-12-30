@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.28] - 2026-12-30
+
+### Fixed
+
+- include <cmath> for std::isnan in test_xpath.cpp (#2563) (test)
+
+
+
 ## [1.10.27] - 2026-12-30
 
 ### Added
