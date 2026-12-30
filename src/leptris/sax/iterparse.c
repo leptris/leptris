@@ -25,6 +25,7 @@ extern struct leptris_document* leptris_document_create_on_arena(
     LeptrisArena*);
 
 #define IT_MAX_DEPTH 4096
+#define IT_INLINE_DEPTH 32
 #define IT_SUBTREE_ARENA_BYTES 16384
 
 typedef struct ns_binding {
@@ -44,7 +45,16 @@ struct leptris_iterparse {
     LeptrisDocument doc;          /* pool of the current top-level subtree */
     LeptrisDocument root_doc;     /* full mode: the root element's own pool */
     LeptrisArena* sub_arena;      /* reused across subtrees (#563) */
-    LeptrisElement stack[IT_MAX_DEPTH];
+    /* #2573: the per-depth element/tail stack is inline for the shallow
+     * trees every small document has, and grows on the heap only past
+     * IT_INLINE_DEPTH (up to IT_MAX_DEPTH). As a fixed [IT_MAX_DEPTH]
+     * pair the arrays made every iterator a 66 KB calloc — ~720 ns of
+     * zeroing before a single event was read. */
+    LeptrisElement stack_inline[IT_INLINE_DEPTH];
+    LeptrisNode* tail_inline[IT_INLINE_DEPTH];
+    LeptrisElement* stack;        /* stack_inline, or the grown heap copy */
+    LeptrisNode** tail;           /* tail_inline, or the grown heap copy */
+    size_t stack_cap;             /* entries in stack/tail */
     /* leptris/yeptris-py#249: per-depth last-child hints. The shared direct-mapped
      * mut_tail cache does not survive a DFS build — each child's
      * subtree allocates into colliding slots, evicting the open
@@ -52,7 +62,6 @@ struct leptris_iterparse {
      * (quadratic on wide parents: large.xml's 10k records took
      * 3.4 s). The append helper validates the hint, so a stale slot
      * can never corrupt the chain. */
-    LeptrisNode* tail[IT_MAX_DEPTH];
     int depth;                    /* open element depth (root=1) */
     LeptrisIterparseMode mode;
     int keep_first_dup;           /* SKIP_DUP_DETECTION: DOM-parity (#1459) */
@@ -66,6 +75,28 @@ struct leptris_iterparse {
     ns_snapshot* snap;
     size_t snap_count, snap_cap;
 };
+
+/* Ensure the element/tail stack has a slot at index `need` (#2573).
+ * Returns 0 on success, -1 when the depth cap would be exceeded or the
+ * heap growth failed. */
+static int it_grow_depth(struct leptris_iterparse* it, size_t need) {
+    if (need < it->stack_cap) return 0;
+    if (need >= IT_MAX_DEPTH) return -1;
+    size_t cap = it->stack_cap ? it->stack_cap : IT_INLINE_DEPTH;
+    while (cap <= need) cap *= 2;
+    if (cap > IT_MAX_DEPTH) cap = IT_MAX_DEPTH;
+    LeptrisElement* ns = (LeptrisElement*)malloc(cap * sizeof(*ns));
+    LeptrisNode** nt = (LeptrisNode**)malloc(cap * sizeof(*nt));
+    if (!ns || !nt) { free(ns); free(nt); return -1; }
+    memcpy(ns, it->stack, it->stack_cap * sizeof(*ns));
+    memcpy(nt, it->tail, it->stack_cap * sizeof(*nt));
+    if (it->stack != it->stack_inline) free(it->stack);
+    if (it->tail != it->tail_inline) free(it->tail);
+    it->stack = ns;
+    it->tail = nt;
+    it->stack_cap = cap;
+    return 0;
+}
 
 static char* it_strdup_n(const char* s, size_t n) {
     char* c = (char*)malloc(n + 1);
@@ -152,9 +183,9 @@ static void it_append_child(struct leptris_iterparse* it,
                             LeptrisDocument doc) {
     int slot = it->depth - 1;
     LeptrisNode* hint =
-        (slot >= 0 && slot < IT_MAX_DEPTH) ? it->tail[slot] : NULL;
+        (slot >= 0 && (size_t)slot < it->stack_cap) ? it->tail[slot] : NULL;
     leptris_element_append_child_tail_sync(parent, child, doc, hint);
-    if (slot >= 0 && slot < IT_MAX_DEPTH) it->tail[slot] = child;
+    if (slot >= 0 && (size_t)slot < it->stack_cap) it->tail[slot] = child;
 }
 
 static void it_flush_text(struct leptris_iterparse* it) {
@@ -209,7 +240,12 @@ static LeptrisIterparse it_new_common(LeptrisPullParser pull,
     it->mode = mode;
     it->keep_first_dup =
         (flags & LEPTRIS_PARSE_SKIP_DUP_DETECTION) ? 1 : 0;
-    it->sub_arena = leptris_arena_create(IT_SUBTREE_ARENA_BYTES);
+    it->stack = it->stack_inline;
+    it->tail = it->tail_inline;
+    it->stack_cap = IT_INLINE_DEPTH;
+    /* sub_arena is created lazily at the first materialized top-level
+     * subtree (#2573): FULL_DOCUMENT never needs it, and a fresh
+     * iterator should not pay a 16 KB span for an empty walk. */
     return it;
 }
 
@@ -330,6 +366,8 @@ static LeptrisElement handle_start(struct leptris_iterparse* it,
      * (yields looked right; the parent ended up empty). */
     if (it->mode == LEPTRIS_ITERPARSE_TOP_LEVEL &&
         it->depth == 1 && !it->doc) {
+        if (!it->sub_arena)
+            it->sub_arena = leptris_arena_create(IT_SUBTREE_ARENA_BYTES);
         it->doc = it->sub_arena
             ? leptris_document_create_on_arena(it->sub_arena)
             : leptris_document_create();
@@ -385,6 +423,10 @@ static LeptrisElement handle_start(struct leptris_iterparse* it,
                         target);
     }
     if (it->depth < IT_MAX_DEPTH) {
+        if (it_grow_depth(it, (size_t)it->depth) < 0) {
+            it->exhausted = 1;
+            return NULL;
+        }
         it->stack[it->depth] = e;
         it->tail[it->depth] = NULL;   /* a fresh element has no children */
     }
@@ -485,6 +527,8 @@ LEPTRIS_API void leptris_iterparse_free(LeptrisIterparse it) {
     if (it->doc) leptris_document_free(it->doc);
     if (it->root_doc) leptris_document_free(it->root_doc);
     if (it->sub_arena) leptris_arena_destroy(it->sub_arena);
+    if (it->stack != it->stack_inline) free(it->stack);
+    if (it->tail != it->tail_inline) free(it->tail);
     free(it->text_buf);
     free(it->error_msg);
     it_clear_snapshot(it);

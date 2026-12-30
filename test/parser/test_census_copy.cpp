@@ -1048,3 +1048,79 @@ TEST(CopyCensusCrKernel, MatchesScalarAcrossOffsetsAndClasses) {
         }
     }
 }
+
+/* #2567: the bounded-census ceiling rose from 1 MB to 8 MB so
+ * multi-MB text-heavy documents skip the standalone count3_high
+ * pre-scan (text-heavy-2MB spent 73% of its parse CPU in it). The
+ * lane is observable through the arena span it reserves: the bounded
+ * lane sizes from len-derived bounds (est_elems = len/4+8 capped at
+ * 256K), while the exact-count lane sized the 2 MB text-only document
+ * at ~3.2 MB. Pin both the lane and the parsed result. */
+TEST_F(CensusCopyArena, MultiMbTextHeavyRidesBoundedLane) {
+    std::string xml = "<r>";
+    const std::string unit = "lorem_ipsum_dolor_sit_amet_ ";
+    while (xml.size() < (2u << 20) - 64) xml += unit;
+    xml += "</r>";
+    ASSERT_GT(xml.size(), 1024u * 1024u);
+    ASSERT_LT(xml.size(), 8u * 1024u * 1024u);
+    const std::string body = xml.substr(3, xml.size() - 3 - 4);
+
+    LeptrisStatus st = (LeptrisStatus)0;
+    LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(st, LEPTRIS_OK);
+    /* bounded lane: len-derived element bound (~9.4 MB elem block plus
+     * text_room/pos/slack) — the exact-count lane caps here at ~3.2 MB */
+    EXPECT_GT(leptris_dp_last_arena_cap(), 4u * xml.size())
+        << "2 MB text-heavy doc did not ride the bounded-census lane";
+    EXPECT_EQ(leptris_dp_last_arena_spilled(), 0);
+
+    LeptrisElement r = leptris_document_root(d);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_name(r), "r");
+    LeptrisNodeRef t = leptris_node_first_child((LeptrisNodeRef)r);
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(leptris_node_get_type(t), LEPTRIS_NODE_TYPE_TEXT);
+    EXPECT_EQ(leptris_node_next_sibling(t), nullptr);
+    const char* content = leptris_text_node_get_content(t);
+    ASSERT_NE(content, nullptr);
+    EXPECT_EQ(std::string(content), body);
+
+    char* out = leptris_document_serialize(d, NULL);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::string(out), xml);
+    leptris_free_string(out);
+    leptris_document_free(d);
+}
+
+/* #2567: an element-dense multi-MB document (2 MB, ~299k elements —
+ * past the 256K element sizing cap) still parses every element through
+ * the bounded lane's overflow chain, with the sibling/parent edges
+ * intact. */
+TEST_F(CensusCopyArena, MultiMbDenseDocOverflowsTheElemCapCleanly) {
+    std::string xml = "<r>\n";
+    size_t count = 0;
+    while (xml.size() < (2u << 20) - 32) {
+        xml += "  <a/>\n";
+        count++;
+    }
+    xml += "</r>\n";
+    ASSERT_GT(xml.size(), 1024u * 1024u);
+    ASSERT_GT(count, 256u * 1024u);   /* exceeds DP_CENSUS_COPY_LT_CAP */
+
+    LeptrisDocument d = leptris_parse_string(xml.data(), xml.size(), NULL);
+    ASSERT_NE(d, nullptr);
+    LeptrisElement r = leptris_document_root(d);
+    ASSERT_NE(r, nullptr);
+    EXPECT_STREQ(leptris_element_name(r), "r");
+    /* child_count is the 16-bit aux slot (wraps past 65,535 children —
+     * the pre-existing public contract), so walk the chain instead. */
+    size_t n = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(r); c;
+         c = leptris_element_next_sibling_any(c), n++) {
+        ASSERT_STREQ(leptris_element_name(c), "a") << "child " << n;
+        ASSERT_EQ(leptris_element_parent(c), r) << "child " << n;
+    }
+    EXPECT_EQ(n, count);
+    leptris_document_free(d);
+}
