@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+## [1.10.30] - 2026-12-30
+
+### Fixed
+
+- type the fn-index CAS expected slot as void* (emcc incompatible-pointer-types) (#2590) (xpath)
+
+
+
 ## [1.10.29] - 2026-12-30
 
 ### Fixed
