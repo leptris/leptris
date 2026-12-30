@@ -5,6 +5,10 @@
 #include "leptris.h"
 #include "leptris/xquery/xquery.h" /* LEPTRIS_XQUERY_CONTEXT_IS_ROOT (#2277) */
 
+/* std::isnan (the sum() NaN specs) — libstdc++ does not promise it
+ * transitively: the v1.10.27 release PGO proof build failed on this TU
+ * ("'isnan' is not a member of 'std'"). */
+#include <cmath>
 #include <cstring>
 
 namespace {
