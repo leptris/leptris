@@ -1403,10 +1403,9 @@ TEST(Qt4Subset, FnSlice) {
                   "slice-156", "slice-183", "slice-185"});
 }
 
-/* fn:trim-space — 49 cases: 41 adopt (keyword `options :=` cases
- * 033/041/042/045 adopt).
- * Deferred: trim-space-014/027 — F&O 4.0 fn:char() (P2 next);
- * trim-space-035 — error required for the dynamic 0-arity call `$f()`
+/* fn:trim-space — 49 cases: 43 adopt (keyword `options :=` cases
+ * 033/041/042/045 adopt; 014/027 adopt via F&O 4.0 fn:char()).
+ * Deferred: trim-space-035 — error required for the dynamic 0-arity call `$f()`
  * (the engine keeps the active context value for named 0-arity
  * references); trim-space-037/043 — the harness always supplies a
  * context item, so the no-context error cannot be observed;
@@ -1416,9 +1415,9 @@ TEST(Qt4Subset, FnSlice) {
  * placeholder bound to a closure that must capture the pipeline
  * context value (focus capture deferred, P2). */
 TEST(Qt4Subset, FnTrimSpace) {
-    run_test_set("fn/trim-space.xml", kCtxEnvs, kParamEnvs, 41, {},
-                 {"trim-space-014", "trim-space-027", "trim-space-035",
-                  "trim-space-037", "trim-space-043", "trim-space-044",
+    run_test_set("fn/trim-space.xml", kCtxEnvs, kParamEnvs, 43, {},
+                 {"trim-space-035", "trim-space-037",
+                  "trim-space-043", "trim-space-044",
                   "trim-space-047", "trim-space-050"});
 }
 
@@ -1428,4 +1427,58 @@ TEST(Qt4Subset, FnTrimSpace) {
 TEST(Qt4Subset, FnDistinctOrderedNodes) {
     run_test_set("fn/distinct-ordered-nodes.xml", kCtxEnvs, kParamEnvs, 7,
                  {}, {"d-o-n-007", "d-o-n-008", "d-o-n-009"});
+}
+
+/* fn:contains-subsequence — 32 cases: 28 run/adopt. Default pair
+ * compare is deep-equal with exact numerics (NaN = NaN) and
+ * timezone-normalized xs:dateTime instants; the optional 2-argument
+ * comparator is invoked per aligned pair (boolean result required).
+ * Deferred (named excludes):
+ *   contains-subsequence-021 — `declare default collation` prolog (not
+ *     parsed by the engine; XQuery prolog, P4).
+ *   contains-subsequence-102/103 — comparator `op("is")` (fn:op not yet
+ *     implemented, P2).
+ *   contains-subsequence-901 — FOAR0001 for `$x div $y` with integer
+ *     zero divisor inside a closure: the engine binds higher-order
+ *     callback arguments as text nodes, so the division runs in the
+ *     double lane (NaN, no error) — value model, P3. */
+TEST(Qt4Subset, FnContainsSubsequence) {
+    run_test_set("fn/contains-subsequence.xml", kCtxEnvs, kParamEnvs, 28, {},
+                 {"contains-subsequence-021", "contains-subsequence-102",
+                  "contains-subsequence-103", "contains-subsequence-901"});
+}
+
+/* fn:starts-with-subsequence — 33 cases: 27 run/adopt (anchored at
+ * position 1).
+ * Deferred (named excludes): starts-with-subsequence-021 (default
+ * collation prolog), -102/-103 (op("is")), -901 (FOAR0001 in closure),
+ * and -012/-013 — `1 to 1000000000` ranges: the engine's range
+ * expression is capped at 1,000,000 members (truncation would
+ * mis-evaluate the anchored 1e9 cases; P3 lazy ranges). */
+TEST(Qt4Subset, FnStartsWithSubsequence) {
+    run_test_set("fn/starts-with-subsequence.xml", kCtxEnvs, kParamEnvs, 27,
+                 {},
+                 {"starts-with-subsequence-021", "starts-with-subsequence-102",
+                  "starts-with-subsequence-103", "starts-with-subsequence-901",
+                  "starts-with-subsequence-012", "starts-with-subsequence-013"});
+}
+
+/* fn:ends-with-subsequence — 33 cases: 27 run/adopt (anchored at the
+ * sequence end).
+ * Deferred (named excludes): ends-with-subsequence-021 (default
+ * collation prolog), -102/-103 (op("is")), -901 (FOAR0001 in closure),
+ * and -012/-013 — `1 to 1000000000` ranges capped at 1,000,000
+ * members (the truncated tail gives the wrong answer for -012). */
+TEST(Qt4Subset, FnEndsWithSubsequence) {
+    run_test_set("fn/ends-with-subsequence.xml", kCtxEnvs, kParamEnvs, 27, {},
+                 {"ends-with-subsequence-021", "ends-with-subsequence-102",
+                  "ends-with-subsequence-103", "ends-with-subsequence-901",
+                  "ends-with-subsequence-012", "ends-with-subsequence-013"});
+}
+
+/* fn:char — 48 cases (provisional count). */
+TEST(Qt4Subset, FnChar) {
+    run_test_set("fn/char.xml", kCtxEnvs, kParamEnvs, 38, {},
+                 {"char-001", "char-200", "char-201", "char-202", "char-203",
+                  "char-204", "char-205", "char-206", "char-310", "char-311"});
 }

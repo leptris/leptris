@@ -38,6 +38,10 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/slice.xml` | 104 | `fn:slice` (F&O 4.0) |
 | `fn/trim-space.xml` | 49 | `fn:trim-space` (F&O 4.0, options map) |
 | `fn/distinct-ordered-nodes.xml` | 10 | `fn:distinct-ordered-nodes` (F&O 4.0) |
+| `fn/contains-subsequence.xml` | 32 | `fn:contains-subsequence` (F&O 4.0) |
+| `fn/starts-with-subsequence.xml` | 33 | `fn:starts-with-subsequence` (F&O 4.0) |
+| `fn/ends-with-subsequence.xml` | 33 | `fn:ends-with-subsequence` (F&O 4.0) |
+| `fn/char.xml` | 48 | `fn:char` (F&O 4.0; WHATWG HTML5 named entities) |
 | `docs/staff.xml`, `docs/works.xml`, `docs/works-mod.xml` | — | catalog `staff` / `works` / `works-mod` environments |
 | `docs/fsx.xml`, `docs/nw_Customers.xml`, `docs/acme_corp.xml`, `docs/xq311A.xml` | — | `BracedActions.xml` environments (`fsx`, `nw_Customers`, `acme_corp`, `xq311A`) |
 
@@ -110,11 +114,15 @@ widening the adopted set.
 | `duplicate-values` | 128 | 122 | 6 | — |
 | `partition` | 25 | 22 | 3 | — |
 | `slice` | 104 | 78 | 26 | — |
-| `trim-space` | 49 | 41 | 8 | — |
+| `trim-space` | 49 | 43 | 6 | — |
 | `distinct-ordered-nodes` | 10 | 7 | 3 | — |
-| **total** | **985** | **858** | **114** | **13** |
+| `contains-subsequence` | 32 | 28 | 4 | — |
+| `starts-with-subsequence` | 33 | 27 | 6 | — |
+| `ends-with-subsequence` | 33 | 27 | 6 | — |
+| `char` | 48 | 38 | 10 | — |
+| **total** | **1131** | **980** | **138** | **13** |
 
-The 985 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 1131 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`) and
@@ -147,8 +155,14 @@ Keyword arguments (`name := value`), `Q{uri}local` EQName function names
 and `?` partial application (positional, keyword-argument, and arrow
 targets) are implemented for the static-call surface (P1 remainder).
 
-The F&O 4.0 function sets (P2) additionally defer: F&O 4.0 `fn:char()`
-(`parse-integer-024`, `trim-space-014/027`); XQuery direct element / PI
+The F&O 4.0 function sets (P2) additionally defer: `fn:char()` cases
+that rely on backslash escapes in string literals (`char-200..206`,
+`char-310/311`; `parse-integer-024`, `string-template-034`) and the
+all-entities sweep `char-001` (`json-doc`); the subsequence family's
+`declare default collation` prolog case (`*-021`), `op("is")`
+comparators (`*-102/103`), FOAR0001 inside closures (`*-901`), and the
+`1 to 1000000000` range cases (`starts/ends-with-subsequence-012/013`,
+range expression capped at 1,000,000 members); XQuery direct element / PI
 constructors
 (`characters-006..009`, `insert-separator-010/012/013`,
 `partition-021/901`, `index-where-50`); random-number-generator
