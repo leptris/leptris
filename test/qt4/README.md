@@ -122,11 +122,11 @@ widening the adopted set.
 | `BracedActions` | 34 | 34 | 0 | — |
 | `foot` | 8 | 8 | 0 | — |
 | `trunk` | 8 | 7 | 1 | — |
-| `characters` | 12 | 8 | 4 | — |
+| `characters` | 12 | 12 | 0 | — |
 | `is-NaN` | 16 | 15 | 1 | — |
 | `decode-from-uri` | 29 | 29 | 0 | — |
 | `parse-integer` | 51 | 50 | 1 | — |
-| `insert-separator` | 13 | 10 | 3 | — |
+| `insert-separator` | 13 | 13 | 0 | — |
 | `replicate` | 21 | 18 | 3 | — |
 | `items-at` | 30 | 29 | 1 | — |
 | `take-while` | 18 | 16 | 2 | — |
@@ -135,7 +135,7 @@ widening the adopted set.
 | `all-different` | 35 | 35 | 0 | — |
 | `duplicate-values` | 128 | 122 | 6 | — |
 | `partition` | 25 | 22 | 3 | — |
-| `slice` | 104 | 78 | 26 | — |
+| `slice` | 104 | 104 | 0 | — |
 | `trim-space` | 49 | 43 | 6 | — |
 | `distinct-ordered-nodes` | 10 | 7 | 3 | — |
 | `contains-subsequence` | 32 | 31 | 1 | — |
@@ -152,7 +152,7 @@ widening the adopted set.
 | `parse-uri` | 76 | 76 | 0 | — |
 | `build-uri` | 58 | 57 | 1 | — |
 | `partial-apply` | 20 | 19 | 1 | — |
-| **total** | **1434** | **1299** | **132** | **3** |
+| **total** | **1434** | **1332** | **99** | **3** |
 
 The 1434 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
@@ -205,21 +205,25 @@ FOAR0001 inside closures (`*-901`), and the `1 to 1000000000` range
 cases (`starts/ends-with-subsequence-012/013`, range expression capped
 at 1,000,000 members); the `xs:untypedAtomic` `FORG0001` cases of
 `fn:highest()`/`fn:lowest()` (`*-122/123/124`, the constructor carries no
-`U` family mark — value model, P3); XQuery direct element / PI
-constructors
-(`characters-006..009`, `insert-separator-010/012/013`,
-`partition-021/901`, `index-where-50`); random-number-generator
+`U` family mark — value model, P3); XQuery direct constructors in two
+remaining shapes (`partition-021`: enclosed content is a dense-array
+carrier whose node members the ctor content model does not expand;
+`index-where-50`: a `document{…}` inside an inline function returns a
+synthetic text carrier, not the document node); random-number-generator
 `?permute()` and `jtree()` (`d-o-n-007/008/009`); `?*` / dynamic call
-forms (`replicate-019/020`, `partition-100`); the 4M-member nodeset
+forms (`replicate-019/020`, `partition-100`, `partition-901` whose
+non-boolean callback error is swallowed inside the enclosing direct
+constructor's enclosed expression); the 4M-member nodeset
 capacity guard (`replicate-009`); focus-function closure call through a
-higher-order callback (`index-where-110`); the engine's predicate
-evaluation over synthetic atomic sequence items (`slice-127..156`,
-`slice-183`); `transitive-closure` JNode forms (`trans-closure-025`;
+higher-order callback (`index-where-110`);
+`transitive-closure` JNode forms (`trans-closure-025`;
 the `root($variable)` FLWOR body, the `*:local` wildcard / EQName
 step name tests and the XQuery `declare function` clause-chain bodies
-now work — see slices 10–12); and a handful of assertion-harness/
-value-model limits (`is-NaN-011`, `parse-integer-916`, `items-at-043`,
-`take-while-903`, `trim-space-035/037`).
+now work — see slices 10–12; the predicate-filtered atomic sequences
+`slice-127..156`/`slice-183` and the `characters`/`insert-separator`
+direct-constructor cases now work — see slice 14); and a handful of
+assertion-harness/ value-model limits (`is-NaN-011`, `parse-integer-916`,
+`items-at-043`, `take-while-903`, `trim-space-035/037`).
 
 Slice 9 additions: `fn:scan`, `fn:pad-string` and
 `fn:index-of-substring` are implemented (the `scan-011` exclusion is the
@@ -294,6 +298,35 @@ dense array is callable as a one-argument function (member lookup) so
 `partial-apply(array{…}, {1: 5})()` works. 19/20 adopt
 (`fn-partial-apply-12` excluded: a string-typed map key is
 indistinguishable from the integer key in the map carrier).
+
+Slice 14 additions: (1) **atomic-item filter focus** — a filter
+expression over a single atomic value (`1[. = 1]`, `'a'[. = 'a']`,
+`(1)[. + 1 = 2]`) wraps the atom in the engine's synthetic `\x03`-marked
+atomic carrier so the predicate focus `.` is the atom itself (it used
+to see the outer context node); (2) **XQuery general comparisons** — a
+node's untypedAtomic value against an `xs:string` operand (and
+nodeset-vs-nodeset relational between untyped node values) compares as
+xs:string under the codepoint collation (the XPath 1.0 numeric
+coercion stays for the non-XQuery spelling); typed numeric carriers
+keep numeric comparison, symmetric in both operand orders
+(`1[. = <_>1</_>]`); (3) **PI / comment constructors yield real
+nodes** — `processing-instruction target { data }` and `comment { … }`
+now materialize a real PI/comment node (anchored on the source tree
+with the same (AST, markup) cache as element ctors), so `string()`,
+`data()`, `characters()`, `self::processing-instruction()` and
+`deep-equal()` see the PI data / comment content (the serialized
+markup string remains the fallback when the parser rejects the
+markup); (4) **computed element constructor with a dynamic name**
+`element { NAME-EXPR } { content }`; (5) **XPath 4.0 `*-or-self`
+axes** — `preceding-or-self`, `preceding-sibling-or-self`,
+`following-or-self`, `following-sibling-or-self`: the step result is
+in document order, reverse-axis predicates assign proximity positions
+in reverse document order (self is position 1); the runner's
+`assert-xml` also serializes a document-node result's element children.
+Adopted: `characters` 12/12, `insert-separator` 13/13, `slice` 104/104
+(including slice-185, which needs `preceding-sibling-or-self` and
+`document{}`); totals 1434 vendored / 1332 adopted / 99 named-excluded
+/ 3 other-skipped / 0 red (`test_xpath40` 71/71).
 
 ## Widening
 
