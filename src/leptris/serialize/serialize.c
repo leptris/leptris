@@ -1719,6 +1719,9 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 }
             } else {
                 buf->size = (size_t)(out - buf->data);
+                /* Room for the terminator: `out` may sit exactly at
+                 * out_end after a write that filled the buffer. */
+                SER_RESERVE(1);
                 buf->data[buf->size] = '\0';
                 serialize_node_internal(cur, buf);
                 out = buf->data + buf->size;
@@ -1943,11 +1946,15 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
     }
 
 done:
-#undef SER_RESERVE
     if (out) {
         buf->size = (size_t)(out - buf->data);
-        buf->data[buf->size] = '\0';
+        /* The final write may have filled the buffer exactly; make
+         * room for the terminator before writing it. */
+        if ((size_t)(out_end - out) < 1)
+            out = ser_compact_grow(buf, out, 1, &out_end);
+        if (out) buf->data[buf->size] = '\0';
     }
+#undef SER_RESERVE
     if (st != stack_buf) free(st);
 }
 
@@ -2017,6 +2024,9 @@ static LEPTRIS_HOT void serialize_element_pretty(LeptrisElement root_elem,
                     if (ws_only) goto advance;
                 }
                 buf->size = (size_t)(out - buf->data);
+                /* Room for the terminator: `out` may sit exactly at
+                 * out_end after a write that filled the buffer. */
+                SER_P_RESERVE(1);
                 buf->data[buf->size] = '\0';
                 serialize_node_internal(cur, buf);
                 out = buf->data + buf->size;
@@ -2035,6 +2045,9 @@ static LEPTRIS_HOT void serialize_element_pretty(LeptrisElement root_elem,
                 out = ser_fill_spaces(out, il);
             }
             buf->size = (size_t)(out - buf->data);
+            /* Same terminator room for the non-indented node kinds
+             * (entity references, CDATA, mixed-parent comments/PIs). */
+            SER_P_RESERVE(1);
             buf->data[buf->size] = '\0';
             serialize_node_internal(cur, buf);
             out = buf->data + buf->size;
@@ -2260,11 +2273,15 @@ static LEPTRIS_HOT void serialize_element_pretty(LeptrisElement root_elem,
     }
 
 done:
-#undef SER_P_RESERVE
     if (out) {
         buf->size = (size_t)(out - buf->data);
-        buf->data[buf->size] = '\0';
+        /* The final write may have filled the buffer exactly; make
+         * room for the terminator before writing it. */
+        if ((size_t)(out_end - out) < 1)
+            out = ser_compact_grow(buf, out, 1, &out_end);
+        if (out) buf->data[buf->size] = '\0';
     }
+#undef SER_P_RESERVE
     if (st != stack_buf) free(st);
 }
 
