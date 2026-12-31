@@ -17,7 +17,9 @@
  *   - EQName function names `Q{uri}local`
  *   - partial application `?`: positional, keyword-argument, and
  *     arrow-target placeholders
- *   - F&O 4.0 helpers exercised here: fn:identity, math:e
+ *   - F&O 4.0 helpers exercised here: fn:identity, math:e, fn:op
+ *     operator function items (`op("eq")`, `op("is")`, …), XQuery
+ *     `declare default collation` captured by the prolog
  *
  * Ground truth: QT4CG XPath 4.0 WG Review Draft grammar and the
  * qt4tests cases vendored under test/qt4/. */
@@ -985,6 +987,104 @@ TEST(XPath40Functions, HighestLowest) {
         "highest(('a', 'b'), 'http://example.com/unknown-collation')"));
     EXPECT_TRUE(eval_fails(doc,
         "highest((8 to 11), (), function($a, $b) { $a eq $b })"));
+    leptris_document_free(doc);
+}
+
+/* ---------- fn:op (F&O 4.0 §17.3.4): operator function items ---------- */
+
+TEST(XPath40Functions, OpOperatorItems) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* arithmetic */
+    EXPECT_EQ(eval_string(doc, "string(op('+')(2, 3))"), "5");
+    EXPECT_EQ(eval_string(doc, "string(op('-')(10, 4))"), "6");
+    EXPECT_EQ(eval_string(doc, "string(op('*')(3, 4))"), "12");
+    EXPECT_EQ(eval_string(doc, "string(op('div')(9, 2))"), "4.5");
+    EXPECT_EQ(eval_string(doc, "string(op('idiv')(9, 2))"), "4");
+    EXPECT_EQ(eval_string(doc, "string(op('mod')(9, 4))"), "1");
+    /* comparisons (value + general share the operator) */
+    EXPECT_EQ(eval_string(doc, "string(op('eq')(1, 1))"), "true");
+    EXPECT_EQ(eval_string(doc, "string(op('lt')(1, 2))"), "true");
+    EXPECT_EQ(eval_string(doc, "string(op('=')(1, 2))"), "false");
+    EXPECT_EQ(eval_string(doc, "string(op('!=')(1, 2))"), "true");
+    /* arity is 2 for every permitted operator */
+    EXPECT_EQ(eval_string(doc, "string(function-arity(op('+')))"), "2");
+    EXPECT_EQ(eval_string(doc,
+        "string(function-arity(op('otherwise')))"), "2");
+    /* unknown operator / empty or untrimmed string -> XPTY0004 */
+    EXPECT_TRUE(eval_fails(doc, "op('!')"));
+    EXPECT_TRUE(eval_fails(doc, "op('')"));
+    EXPECT_TRUE(eval_fails(doc, "op(' div ')"));
+    EXPECT_TRUE(eval_fails(doc, "op('/')"));
+    /* logical, string concat, otherwise, sequence construction */
+    EXPECT_EQ(eval_string(doc, "string(op('and')(true(), false()))"),
+              "false");
+    EXPECT_EQ(eval_string(doc, "string(op('or')(true(), false()))"),
+              "true");
+    EXPECT_EQ(eval_string(doc, "string(op('||')('a', 'b'))"), "ab");
+    EXPECT_EQ(eval_string(doc, "string(op('otherwise')((), 7))"), "7");
+    EXPECT_EQ(eval_string(doc, "string(op('otherwise')(4, 7))"), "4");
+    EXPECT_EQ(eval_string(doc, "string(count(op(',')(1, 2)))"), "2");
+    /* node identity */
+    EXPECT_EQ(eval_string(doc, "string(op('is')(//a[1], //a[1]))"), "true");
+    EXPECT_EQ(eval_string(doc, "string(op('is')(//a[1], //a[2]))"), "false");
+    EXPECT_EQ(eval_string(doc,
+        "string(op('is-not')(//a[1], //a[2]))"), "true");
+    /* higher-order callback: take-while(1 to 29, op('eq')) */
+    EXPECT_EQ(eval_string(doc, "string(count(take-while(1 to 29, op('eq'))))"),
+              "29");
+    /* keyword argument name `operator` */
+    EXPECT_EQ(eval_string(doc, "string(op(operator := '+')(1, 2))"), "3");
+    /* wrong arity at dynamic call -> XPTY0004 */
+    EXPECT_TRUE(eval_fails(doc, "op('+')(1)"));
+    EXPECT_TRUE(eval_fails(doc, "op('+')(1, 2, 3)"));
+    leptris_document_free(doc);
+}
+
+/* ---------- XQuery `declare default collation` prolog ---------- */
+
+static std::string xq_string(LeptrisDocument doc, const std::string& q) {
+    LeptrisXQuery xq = leptris_xquery_parse(q.c_str(), q.size());
+    if (!xq) return "(parse-fail)";
+    LeptrisXPathResult r = leptris_xquery_eval(xq, doc, nullptr);
+    std::string out = join_result(r);
+    if (r) leptris_xpath_result_free(r);
+    leptris_xquery_free(xq);
+    return out;
+}
+
+TEST(XPath40DefaultCollation, PrologDrivesFnoFunctions) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    const std::string ic =
+        "http://www.w3.org/2005/xpath-functions/collation/"
+        "html-ascii-case-insensitive";
+    const std::string decl = "declare default collation '" + ic + "'; ";
+    /* subsequence default compare honours the static default collation */
+    EXPECT_EQ(xq_string(doc, decl +
+        "contains-subsequence(('A','B','C','D'), ('b','c'))"), "true");
+    EXPECT_EQ(xq_string(doc, decl +
+        "starts-with-subsequence(('A','B'), ('a','b'))"), "true");
+    EXPECT_EQ(xq_string(doc, decl +
+        "ends-with-subsequence(('A','B'), ('a','b'))"), "true");
+    /* without the prolog the comparison is codepoint */
+    EXPECT_EQ(xq_string(doc,
+        "contains-subsequence(('A','B','C','D'), ('b','c'))"), "false");
+    /* highest/lowest with an empty collation argument use the default */
+    EXPECT_EQ(xq_string(doc, decl + "highest(('a','B','b'))"), "B b");
+    EXPECT_EQ(xq_string(doc, decl + "lowest(('a','B','b'))"), "a");
+    EXPECT_EQ(xq_string(doc, "highest(('a','B','b'))"), "b");
+    /* an explicit collation argument still wins */
+    EXPECT_EQ(xq_string(doc, decl +
+        "highest(('a','B','b'), "
+        "'http://www.w3.org/2005/xpath-functions/collation/codepoint')"),
+        "b");
+    /* all-equal / all-different use the default too */
+    EXPECT_EQ(xq_string(doc, decl + "all-equal(('abc','ABC'))"), "true");
+    EXPECT_EQ(xq_string(doc, "all-equal(('abc','ABC'))"), "false");
+    /* the prolog leaves default codepoint queries unchanged */
+    EXPECT_EQ(xq_string(doc, "contains-subsequence(('A','B'), ('A','B'))"),
+              "true");
     leptris_document_free(doc);
 }
 
