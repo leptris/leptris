@@ -576,4 +576,105 @@ the SIMD loop). `test_index` 26/26, `test_parser` 128/128, `test_abi` 18/18,
   parallel wall-clock numbers on an idle host, AVX2 hardware timing,
   direct-write merge, CLI `leptris xpath` over index/mmap.
 
+## Phase 7 — single-load attribute scanner (16/32-byte windows)
+
+### Diagnosis
+
+Phase 6 left attr-heavy at ~0.85–1.0 ms (attrheavy_10mb ~8 ms): per
+attribute the generic loop walks ~5 dependent loads (whitespace byte, two
+name bytes, `=`, quote byte, then the SWAR value words) — a serial
+load-latency chain. A `sample` of the phase-6 build puts ~97 % of samples
+in `idx_scan_range` (the attribute loop chain).
+
+### Levers
+
+- **`idx_fast_attr_run`** (inlined at the attribute-loop dispatch point,
+  guarded so attribute-less / self-closing tags — `>`, `/>`, ` >` — pay
+  no call): for each consecutive ` name="value"` attribute it loads the
+  bytes at the name ONCE and derives every field from register-only SWAR
+  masks. Two windows:
+  - **short (16 bytes, hot loop)**: names 1..6 chars, closing quote in
+    the 16-byte window — every attribute of the record shape;
+  - **long (out of line, 32 bytes)**: names 7..14 chars, or a 1..6-char
+    name whose value runs past 16 bytes, closing quote in the 32-byte
+    window — covers the PubMed/DBLP-shaped names and values.
+- Field derivation: `=` is the first zero-byte-mask hit (names never
+  contain `=`; ws around `=` is left to the generic loop); the opening
+  quote must be `"` (double-quoted only — single-quoted values fall
+  back); the closing quote is the next `"` bit after the opening one (the
+  opening quote is the lowest `"` bit in the window, cleared with
+  `m &= m - 1`; `w1`/`w2`/`w3` masks for longer values); name bytes are
+  validated against a 256-entry Name class table (`idx_name_class256`,
+  start byte bit 0, rest bit 1 — removes the `c >= 0x80` branches); any
+  suspect byte (`&` or `< 0x20`) anywhere in the window runs the exact
+  scalar classifier over the value span only, so `HAS_ENTITY`/`HAS_WS`
+  stay exact; the record is filled by pointer (`a++`) against
+  `attrs + cattrs`.
+
+### Measured (`bench_simdxml parse`, interleaved process pairs; Apple M1
+### Max, Release + thin LTO, host load 50–150; `--rounds` 2–4 per process,
+### minima of 3–6 pairs per side)
+
+| shape / tool | phase 6 min | phase 7 min | change |
+|---|---|---|---|
+| attrheavy_1mb.xml `leptris_index` | 0.848–0.858 ms | **0.773–0.792 ms** | **−8–9 %** (med-of-mins 0.884 → 0.821 ms) |
+| attrheavy_1mb.xml `leptris_index_borrow` | 0.814–0.828 ms | **0.740–0.769 ms** | −5–11 % |
+| attrheavy_10mb.xml `leptris_index` | 8.04–8.13 ms | **7.55–7.59 ms** | −5.5–7 % |
+| pubmed_like_195mb.xml `leptris_index` | 194.4 ms | **184.7 ms** | −5 % |
+| patent_1mb.xml `leptris_index` | 0.314–0.326 ms | **0.305–0.308 ms** | −2–3 % |
+| textheavy_1mb.xml `leptris_index` | 0.0757 ms | 0.0765 ms | neutral |
+| dblp_like_256mb.xml `leptris_index` | 372.5 ms | 376.2 ms | neutral |
+
+Absolute phase-7 build (`--rounds 4`): attrheavy_1mb copy med 0.879 ms /
+min 0.810 ms (~1.14 GB/s med, output-bound by the 24 B × 63 k attribute
+records); borrow med 0.871 / min 0.837 ms.
+
+### Measured and rejected (phase 7)
+
+- **First fast-path shape** (one attribute per 16-byte load, inlined in
+  `idx_scan_range`, with byte-range tail masks and a variable
+  quote-character mask `qrep = q * ONES`): 1.15–1.45 ms on attrheavy_1mb
+  — *slower* than phase 6. The multiply plus the clamping chains
+  (~140 instructions/attr) outweighed the load-chain saving; replaced by
+  the fixed `"` mask (double-quoted fast path only) and the 1-op
+  `m &= m - 1` opening-quote clear.
+- **Unguarded call on every start tag**: −10 % on textheavy_1mb
+  (attribute-less tags paid a call per tag). Fixed with the caller guard.
+- **Short-name-only fast path (≤ 6-char names)**: −5 % on pubmed_like
+  (55 % of its attributes have 7–12-char names and paid the failed short
+  checks). Fixed by the 32-byte long-window step, which turned
+  pubmed_like into a −5 % win.
+- An out-of-line variant of the short step did not beat the inlined one
+  once the body was lean; the short step is inlined, the long step stays
+  out of line.
+
+### Tests added (phase 7, `test/index/test_index.cpp`, 26 → 28)
+
+`FastAttributeScannerShortAndLong`: one start tag interleaving 24
+attributes — names 1..14 chars, values 0..26 bytes closing at word
+boundaries, short-name/long-value (the long window's `eq ≤ 6` arm),
+single-quoted values, whitespace around `=`, tab and double-space
+separators, UTF-8 name bytes (6 × U+00E9 = 12-byte name), and `&` / tab
+in short and long values with exact `HAS_ENTITY`/`HAS_WS` flags — plus
+end-of-buffer shapes (short attribute with `len - p < 17`, long
+attributes ending within/past the 32-byte window).
+`FastAttributeScannerRejectsInvalidNames`: non-NameChar bytes in short
+and long names, a leading `=`, missing `=` (`<r a b="1"/>`), `=` as name
+and `=` as attribute name all still fail with PARSE.
+`test_index` 28/28, `test_parser` 128/128, `test_abi` 18/18,
+`test_descriptor` 61/61, `test_capabilities` 4/4; `index.c`
+warning-clean for `-arch arm64`, `-arch x86_64` (SSE2) and
+`-arch x86_64 -mavx2`.
+
+### Remaining toward #2611
+
+- attr-heavy still trails DOM (~0.90 ms) and pugixml (~0.80 ms) at
+  ~0.77–0.81 ms; simdxml 0.30 ms stays out of reach without not
+  materializing the 24 B records. Next lever: process a whole attribute
+  run from SIMD block masks (16/32-byte vector classification amortized
+  over several attributes) rather than per-attribute SWAR.
+- ≥1.5 GB/s full-index parse (now ~1.05–1.2 GB/s on pubmed_like /
+  attr-heavy), parallel wall-clock on an idle host, AVX2 hardware timing,
+  direct-write merge, CLI `leptris xpath` over index/mmap.
+
 
