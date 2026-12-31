@@ -14520,6 +14520,12 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_set(
             if (bad) {
                 leptris_document_free(doc);
                 free(base_dir);
+                /* Restore the pre-member directory: the handle outlives
+                 * this early return (compile_set returns an error-carrying
+                 * schema freed via leptris_xsd_free), so leaving the freed
+                 * base_dir installed double-freed it on teardown
+                 * (leptris#2630). */
+                s->base_dir = saved;
                 if (status) *status = LEPTRIS_ERROR_PARSE;
                 return s;
             }
