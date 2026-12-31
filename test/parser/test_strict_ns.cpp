@@ -587,4 +587,100 @@ TEST(StrictWf, NamespaceValueExpandsInternalEntities) {
         "q:a=", "duplicate attribute");
 }
 
+/* ------------------------------------------------------------------ */
+/* Namespaces in XML 1.1 §3: prefix undeclaration (xmlns:p="")          */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, Xml11PrefixUndeclarationAllowed) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    /* Namespaces in XML 1.1 §3: xmlns:p="" undeclares p. */
+    expect_strict_ok(decl + "<r xmlns:p=\"\"/>");
+    expect_strict_ok(decl + "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\"/></r>");
+    /* The subtree under an undeclaration may not use p, but other
+     * names, unprefixed names and the default namespace still work. */
+    expect_strict_ok(decl +
+                     "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\"><d/></c></r>");
+    expect_strict_ok(decl + "<r xmlns:p=\"urn:x\" xmlns=\"urn:d\">"
+                            "<c xmlns:p=\"\"><d/></c></r>");
+    /* p may be re-bound below the undeclaration. */
+    expect_strict_ok(decl + "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\">"
+                            "<p:d xmlns:p=\"urn:y\"/></c></r>");
+    /* An undeclared prefix no longer collides with an outer binding. */
+    expect_strict_ok(decl + "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\" "
+                            "xmlns:q=\"urn:x\"/></r>");
+    /* Undeclaration of a never-bound prefix is harmless. */
+    expect_strict_ok(decl + "<r xmlns:q=\"\"><c/></r>");
+    /* A character reference to a space is not an undeclaration. */
+    expect_strict_ok(decl + "<r xmlns:p=\"&#32;\"/>");
+}
+
+TEST(StrictWf, Xml11UndeclaredPrefixRejectedWhenUsed) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    /* Element QName using the undeclared prefix on the same element. */
+    expect_strict_fail(decl + "<r xmlns:p=\"\"><p:d/></r>", "p:d",
+                       "unbound namespace prefix 'p' on element");
+    /* The undeclaration shadows the outer binding. */
+    expect_strict_fail(
+        decl + "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\"><p:d/></c></r>",
+        "p:d", "unbound namespace prefix 'p' on element");
+    /* Descendants inherit the undeclared state. */
+    expect_strict_fail(
+        decl + "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\"><d><p:e/></d></c></r>",
+        "p:e", "unbound namespace prefix 'p' on element");
+    /* Attribute QName using the undeclared prefix. */
+    expect_strict_fail(
+        decl + "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\" p:a=\"1\"/></r>",
+        "p:a=", "unbound namespace prefix 'p' on attribute");
+    /* A sibling after the undeclared subtree gets the outer binding
+     * back (the undeclaration is scoped to the declaring element). */
+    expect_strict_ok(
+        decl + "<r xmlns:p=\"urn:x\"><c xmlns:p=\"\"/><p:d/></r>");
+}
+
+TEST(StrictWf, Xml10EmptyPrefixStillRejected) {
+    /* XML 1.0 forbids xmlns:p="" regardless of the declaration form. */
+    expect_strict_fail("<?xml version=\"1.0\"?><r xmlns:p=\"\"/>", "xmlns:p",
+                       "cannot be bound to the empty URI");
+    expect_strict_fail(
+        "<?xml version=\"1.0\"?><r xmlns:p=\"urn:x\"><c xmlns:p=\"\"/></r>",
+        "xmlns:p=\"\"", "cannot be bound to the empty URI");
+    /* Reserved declarations stay rejected under XML 1.1. */
+    expect_strict_fail("<?xml version=\"1.1\"?><r xmlns:xmlns=\"\"/>",
+                       "xmlns:xmlns", "xmlns prefix cannot be declared");
+    expect_strict_fail("<?xml version=\"1.1\"?><r xmlns:xml=\"\"/>",
+                       "xmlns:xml",
+                       "xml prefix can only be bound to the XML namespace URI");
+}
+
+/* ------------------------------------------------------------------ */
+/* XML 1.1 §2.11: literal NEL (U+0085) and LS (U+2028) are line ends  */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, Xml11NelLsNormalizeInNamespaceValues) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    const std::string nel = "\xC2\x85";
+    const std::string ls = "\xE2\x80\xA8";
+    /* a<NEL>b normalizes to "a b", colliding with p="a b". */
+    expect_strict_fail(
+        decl + "<r xmlns:p=\"a b\" xmlns:q=\"a" + nel + "b\" "
+               "p:k=\"1\" q:k=\"2\"/>",
+        "q:k=", "duplicate attribute");
+    expect_strict_fail(
+        decl + "<r xmlns:p=\"a b\" xmlns:q=\"a" + ls + "b\" "
+               "p:k=\"1\" q:k=\"2\"/>",
+        "q:k=", "duplicate attribute");
+    /* Character references are not line ends: &#x85; / &#x2028; stay
+     * themselves and do not collide with "a b". */
+    expect_strict_ok(
+        decl + "<r xmlns:p=\"a b\" xmlns:q=\"a&#x85;b\" "
+               "p:k=\"1\" q:k=\"2\"/>");
+    expect_strict_ok(
+        decl + "<r xmlns:p=\"a b\" xmlns:q=\"a&#x2028;b\" "
+               "p:k=\"1\" q:k=\"2\"/>");
+    /* Under XML 1.0 a literal NEL is an ordinary character. */
+    expect_strict_ok(
+        "<r xmlns:p=\"a b\" xmlns:q=\"a" + nel + "b\" "
+        "p:k=\"1\" q:k=\"2\"/>");
+}
+
 }  // namespace

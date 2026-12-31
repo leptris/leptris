@@ -21,6 +21,18 @@
   `Document.parse(..., strict_wf: true)` / `ParseOptions.strict_wf`,
   leptris-py `Document.parse(..., strict_wf=True)`.
 
+- **Strict well-formedness slice 3 — XML 1.1 prefix undeclaration and
+  NEL/LS line ends (#2607).** Under an XML declaration of
+  `version="1.1"`, `xmlns:p=""` is accepted as a Namespaces in XML 1.1
+  §3 prefix undeclaration: it shadows any outer binding, so `p` is
+  unbound on the declaring element and its subtree and using it there is
+  an unbound-prefix error (it may be re-bound further down). XML 1.0
+  keeps rejecting `xmlns:p=""`. Literal NEL (U+0085) and LS (U+2028)
+  are XML 1.1 line ends and normalize to a space in namespace /
+  attribute-value comparisons (§2.11 + §3.3.3); their character
+  references are not line ends and stay themselves. `test_strict_ns`
+  32/32.
+
 ## [1.10.32] - 2026-12-31
 
 ### Fixed

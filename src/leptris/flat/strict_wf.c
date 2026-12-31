@@ -1,5 +1,5 @@
 /* flat/strict_wf.c — strict XML 1.0/1.1 well-formedness + Namespaces in
- * XML 1.0 pre-validation (leptris#2607).
+ * XML 1.0/1.1 pre-validation (leptris#2607).
  *
  * Gated by LEPTRIS_PARSE_STRICT_WF and run at the very top of
  * direct_parse_flags, before every parse lane (bounded, interleaved,
@@ -19,8 +19,13 @@
  *   - Namespaces in XML 1.0 §2/§3: unbound element / attribute
  *     prefixes; reservation of the xml / xmlns prefix and namespace
  *     names (xmlns:xmlns forbidden, xml only bound to its own namespace,
- *     xmlns NS never bound, xmlns:p="" forbidden, default xmlns never
- *     the xml / xmlns NS, prefix xmlns never on an element);
+ *     xmlns NS never bound, xmlns:p="" forbidden under XML 1.0, default
+ *     xmlns never the xml / xmlns NS, prefix xmlns never on an element);
+ *   - Namespaces in XML 1.1 §3 (version="1.1"): xmlns:p="" is a prefix
+ *     UNDECLARATION — it shadows any outer binding so p is unbound on
+ *     the declaring element and its subtree (using p there is an
+ *     unbound-prefix error); XML 1.1 namespace names are IRIs, which
+ *     accepts the same characters as bare URIs, so no extra check;
  *   - Namespaces in XML §6.3: duplicate expanded-name attributes (two
  *     attributes resolving to the same namespace URI + local name under
  *     different prefixes);
@@ -31,21 +36,22 @@
  * Namespace declaration values are attributed-value-normalized
  * (XML 1.0 §3.3.3: CRLF/CR line ends → one space, literal #x9/#xA/#xD
  * → #x20, character references and predefined/internal general entity
- * references expanded) before every reserved-URI comparison and before
- * the expanded-name duplicate test, so xmlns:p="urn:x" and
- * xmlns:q="&#117;rn:x" bind the same namespace and collide as
- * duplicates.
+ * references expanded; under XML 1.1 §2.11 literal NEL U+0085 and LS
+ * U+2028 are line ends too and normalize to #xA → #x20) before every
+ * reserved-URI comparison and before the expanded-name duplicate test,
+ * so xmlns:p="urn:x" and xmlns:q="&#117;rn:x" bind the same namespace
+ * and collide as duplicates.
  *
  * Structural corners the pass does not model (unterminated comment /
  * PI / CDATA / DOCTYPE, mismatched tags, malformed references) STOP the
  * pass and defer to the parser proper, whose diagnostics win. The pass
  * only ever reports the violations listed above.
  *
- * Slice-2 scope (leptris#2607): XML 1.1 character/character-reference
- * rules and attribute-value normalization for namespace declarations.
- * DTD/entity semantics stay with the parser and the DTD subsystem;
- * Namespaces in XML 1.1 prefix undeclaration (xmlns:p="") is still
- * rejected (the 1.0 rule) for version="1.1" documents too. */
+ * Slice-3 scope (leptris#2607): XML 1.1 prefix undeclaration and XML 1.1
+ * NEL/LS line-end normalization in namespace/attribute values. XML 1.1
+ * line-end normalization in document text, IRI character tables and
+ * DTD/entity semantics stay with the parser proper and the DTD
+ * subsystem. */
 #include "../leptris_internal.h"
 
 #include <stdint.h>
@@ -426,6 +432,22 @@ static int swf_norm_into(SwfCtx* c, SwfBuf* out, const char* v, size_t vl,
             i++;
             continue;
         }
+        /* XML 1.1 §2.11: literal NEL (U+0085, C2 85) and LS (U+2028,
+         * E2 80 A8) are line ends → #xA before parsing → SP in §3.3.3
+         * attribute-value normalization. Character references to them
+         * are not line ends and survive as their code point. */
+        if (c->xml11 && (unsigned char)ch == 0xC2 && i + 1 < vl &&
+            (unsigned char)v[i + 1] == 0x85) {
+            if (!swf_buf_putc(out, ' ')) return 0;
+            i += 2;
+            continue;
+        }
+        if (c->xml11 && (unsigned char)ch == 0xE2 && i + 2 < vl &&
+            (unsigned char)v[i + 1] == 0x80 && (unsigned char)v[i + 2] == 0xA8) {
+            if (!swf_buf_putc(out, ' ')) return 0;
+            i += 3;
+            continue;
+        }
         if (ch != '&') {
             if (!swf_buf_putc(out, (char)ch)) return 0;
             i++;
@@ -501,6 +523,16 @@ static const char* swf_norm_value(SwfCtx* c, const char* v, size_t vl,
     for (size_t i = 0; i < vl; i++) {
         char ch = v[i];
         if (ch == '&' || ch == '\r' || ch == '\n' || ch == '\t') {
+            needs = 1;
+            break;
+        }
+        /* XML 1.1 line ends NEL / LS normalize to SP (§2.11 + §3.3.3). */
+        if (c->xml11 &&
+            (((unsigned char)ch == 0xC2 && i + 1 < vl &&
+              (unsigned char)v[i + 1] == 0x85) ||
+             ((unsigned char)ch == 0xE2 && i + 2 < vl &&
+              (unsigned char)v[i + 1] == 0x80 &&
+              (unsigned char)v[i + 2] == 0xA8))) {
             needs = 1;
             break;
         }
@@ -1005,10 +1037,18 @@ static int swf_scan_start_tag(SwfCtx* c, size_t lt, size_t* next) {
                 }
             } else {
                 if (nl == 0) {
-                    swf_err(c, a->name_off,
-                            "a namespace prefix cannot be bound to the empty "
-                            "URI");
-                    return -1;
+                    /* Namespaces in XML 1.1 §3: xmlns:p="" undeclares the
+                     * prefix for the subtree carrying the declaration
+                     * (shadowing any outer binding, so a QName using p
+                     * here or below is an unbound-prefix error). Under
+                     * XML 1.0 an empty value for a prefixed declaration
+                     * is forbidden. */
+                    if (!c->xml11) {
+                        swf_err(c, a->name_off,
+                                "a namespace prefix cannot be bound to the "
+                                "empty URI");
+                        return -1;
+                    }
                 }
                 if (swf_span_is(nv, nl, SWF_XML_NS)) {
                     swf_err(c, a->name_off,
@@ -1052,7 +1092,9 @@ static int swf_scan_start_tag(SwfCtx* c, size_t lt, size_t* next) {
                 a->uri_len = sizeof(SWF_XML_NS) - 1;
             } else {
                 SwfBind* b = swf_bind_find(c, an, pl);
-                if (!b) {
+                /* An empty binding is an XML 1.1 prefix undeclaration
+                 * (xmlns:p=""): the prefix is unbound, not bound to "". */
+                if (!b || b->uri_len == 0) {
                     char msg[128];
                     snprintf(msg, sizeof msg,
                              "unbound namespace prefix '%.*s' on attribute",
@@ -1139,7 +1181,9 @@ static int swf_scan_start_tag(SwfCtx* c, size_t lt, size_t* next) {
                 return -1;
             }
             if (!swf_span_is(en, pl, "xml")) {
-                if (!swf_bind_find(c, en, pl)) {
+                SwfBind* b = swf_bind_find(c, en, pl);
+                /* Empty binding = XML 1.1 prefix undeclaration: unbound. */
+                if (!b || b->uri_len == 0) {
                     char msg[128];
                     snprintf(msg, sizeof msg,
                              "unbound namespace prefix '%.*s' on element",
