@@ -1425,4 +1425,53 @@ TEST(XPath40EngineFixes, AnnotatedDeclaredFunctionAndClarkQNameLookup) {
     leptris_document_free(doc);
 }
 
+/* ---------- sequence-valued map entries (#2612 slice 13) ---------- */
+
+TEST(XPath40Maps, SequenceValuedEntries) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* multi-item value: map:get returns the items as a sequence */
+    EXPECT_EQ(eval_items(doc, "map:get(map { 'k': (1, 2, 3) }, 'k')"),
+              "1 2 3");
+    EXPECT_EQ(eval_string(doc,
+        "count(map:get(map { 'k': (1, 2, 3) }, 'k'))"), "3");
+    /* empty-sequence value is distinct from the empty string */
+    EXPECT_EQ(eval_string(doc, "count(map:get(map { 'k': () }, 'k'))"),
+              "0");
+    EXPECT_EQ(eval_string(doc, "empty(map:get(map { 'k': () }, 'k'))"),
+              "true");
+    EXPECT_EQ(eval_string(doc,
+        "map:get(map { 'k': '' }, 'k') eq ''"), "true");
+    /* single item unchanged */
+    EXPECT_EQ(eval_string(doc, "string(map:get(map { 'k': 'v' }, 'k'))"),
+              "v");
+    EXPECT_EQ(eval_string(doc, "map:size(map { 'k': (1, 2) })"), "1");
+    /* lookup operator returns the sequence */
+    EXPECT_EQ(eval_items(doc, "(map { 'k': ('a', 'b') })?k"), "a b");
+    EXPECT_EQ(eval_string(doc, "count((map { 'k': () })?k)"), "0");
+    /* round-trips through map:put / map:entry */
+    EXPECT_EQ(eval_items(doc,
+        "map:get(map:put(map {}, 'k', (10, 20)), 'k')"), "10 20");
+    EXPECT_EQ(eval_items(doc,
+        "map:get(map:entry('k', ('x', 'y')), 'k')"), "x y");
+    EXPECT_EQ(eval_string(doc, "map:contains(map:entry('k', ()), 'k')"),
+              "true");
+    EXPECT_EQ(eval_string(doc,
+        "map:contains(map:entry('k', ()), 'other')"), "false");
+    EXPECT_EQ(eval_string(doc, "map:contains(map { 'k': '' }, 'k')"),
+              "true");
+    /* deep-equal compares sequence entries canonically */
+    EXPECT_EQ(eval_string(doc,
+        "deep-equal(map { 'k': (1, 2) }, map { 'k': (1, 2) })"), "true");
+    EXPECT_EQ(eval_string(doc,
+        "deep-equal(map { 'k': (1, 2) }, map { 'k': (1) })"), "false");
+    EXPECT_EQ(eval_string(doc,
+        "deep-equal(map { 'k': () }, map { 'k': '' })"), "false");
+    /* nested map with sequence-valued entry survives escaping */
+    EXPECT_EQ(eval_items(doc,
+        "map:get(map:get(map { 'm': map { 'k': ('a', 'b') } }, 'm'), "
+        "'k')"), "a b");
+    leptris_document_free(doc);
+}
+
 }  // namespace

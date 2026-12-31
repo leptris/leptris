@@ -261,7 +261,8 @@ LEPTRIS_API LeptrisXPathResultType leptris_xpath_result_type(LeptrisXPathResult 
                     XPathTextNode* tn = (XPathTextNode*)n;
                     if (tn->content &&
                         (strncmp(tn->content, "\x03" "FN", 3) == 0 ||
-                         strncmp(tn->content, "\x03" "FR", 3) == 0))
+                         strncmp(tn->content, "\x03" "FR", 3) == 0 ||
+                         strncmp(tn->content, "\x03" "FP", 3) == 0))
                         return LEPTRIS_XPATH_FUNCTION;
                 }
             }

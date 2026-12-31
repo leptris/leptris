@@ -46,6 +46,15 @@ int xpath_seq_members_of(const char* content, char*** out, size_t* out_n);
 void* xpath_map_builder_new(void);
 void xpath_map_builder_add(void* b, const char* k, const char* v);
 struct leptris_xpath_result* xpath_map_builder_finish(void* b);
+/* Sequence-valued map entries (#2612 slice 13): "\x05"-marked value
+ * encoding shared by the map constructor and the map:* combiners. */
+char* xpath_map_encode_value(struct leptris_xpath_result* vr);
+int xpath_map_seq_items(const char* raw, char*** items, size_t* n);
+struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw);
+/* fn:partial-apply carrier helpers (#2612 slice 13). */
+int xpath_partial_unpack(const char* cc, char** base_out, long** pos_out,
+                         char*** val_out, size_t* n_out);
+size_t xpath_fn_carrier_arity(const char* cc);
 
 /* ============================================================================
  * Function Handler Type

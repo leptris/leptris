@@ -20,6 +20,10 @@
  * next to xpath_call_function_item). */
 struct leptris_xpath_result* xpath_eval_op_item(XPathContext* ctx,
         const char* opname, XPathASTNode** kids, size_t nk);
+/* Function-item carrier call (defined below): also used by the
+ * partial-application branch of XPATH_OP_DYN_CALL (#2612 slice 13). */
+struct leptris_xpath_result* xpath_call_function_item(
+    XPathContext* ctx, const char* cc, char** argv, size_t argc);
 /* ---- ISO 8601 dayTimeDuration value model (op:duration batch,
  * lever 6 stage-2). Durations ride the STRING lexicon; these
  * helpers give arithmetic and comparisons a typed view. Strictly
@@ -982,7 +986,7 @@ int xpath_result_matches_type(struct leptris_xpath_result* v,
                                  mc[1] == 'D' ||
                                  (mc[1] == 'F' &&
                                   !((mc[2] == 'N' && mc[3] == '\x02') ||
-                                    mc[2] == 'R')));
+                                    mc[2] == 'R' || mc[2] == 'P')));
             if (strcmp(base, "item()") == 0) {
                 /* every member is an item */
             } else if (strcmp(base, "node()") == 0) {
@@ -2350,6 +2354,30 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             xpath_result_free_ctx(ctx,callee);
             return NULL;
         }
+        if (strncmp(cc, "\x03" "FP", 3) == 0) {
+            /* partial-application carrier: evaluate the call's argument
+             * expressions into argv strings; xpath_call_function_item
+             * splices in the bound positions. */
+            size_t na = ast->child_count > 1
+                            ? (size_t)(ast->child_count - 1) : 0;
+            char** av = na ? (char**)calloc(na, sizeof(char*)) : NULL;
+            for (size_t i = 0; i < na; i++) {
+                struct leptris_xpath_result* ar =
+                    evaluate_expr(ctx, ast->children[i + 1]);
+                if (ar) {
+                    av[i] = xpath_item_arg_string(ar);
+                    xpath_result_free_ctx(ctx, ar);
+                }
+            }
+            struct leptris_xpath_result* pout =
+                xpath_call_function_item(ctx, cc, av, na);
+            if (av) {
+                for (size_t i = 0; i < na; i++) free(av[i]);
+                free(av);
+            }
+            xpath_result_free_ctx(ctx, callee);
+            return pout;
+        }
         if (strncmp(cc, "\x03" "FR", 3) == 0) {
             /* Named reference: synthesize a function-call AST over
              * the borrowed arg ASTs and dispatch through the
@@ -3400,6 +3428,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         char* val = xpath_map_lookup_result(v, ast->value);
         xpath_result_free_ctx(ctx,v);
         if (!val) val = leptris_strdup("");
+        /* Sequence-valued entry ("\x05"-marked): return the items as
+         * a sequence (#2612 slice 13). */
+        if (val[0] == '\x05') {
+            struct leptris_xpath_result* seqr =
+                xpath_map_decode_seq_value(val);
+            free(val);
+            if (seqr) return seqr;
+            val = leptris_strdup("");
+        }
         /* A stored nested aggregate ("MAP...") returns as a
          * CARRIER nodeset member so the next lookup in a chain
          * decodes it (#692). */
@@ -3509,46 +3546,12 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
              * encoding ("MAP...") so chained lookups (?k?2)
              * decode the inner aggregate (#692); get_node_text
              * strips the marker for string consumers. */
-            char* v = NULL;
-            if (vr && vr->type == XPATH_RESULT_NODESET &&
-                vr->value.nodeset_value &&
-                vr->value.nodeset_value->count == 1) {
-                void* mv = vr->value.nodeset_value->nodes[0];
-                if (mv && XPATH_NODE_TYPE(mv) == (int)LEPTRIS_NODE_TEXT) {
-                    const char* mc = ((XPathTextNode*)mv)->content;
-                    if (mc && mc[0] == '\x03' && mc[1] == 'M' &&
-                        mc[2] == 'A' && mc[3] == 'P') {
-                        /* Escape the inner entry separators so the
-                         * OUTER value scan (ends at the next \x02)
-                         * cannot stop inside the nested aggregate;
-                         * the lookup un-escapes on carrier wrap. */
-                        size_t ml = strlen(mc);
-                        v = LEPTRIS_ALLOC_N(char, ml + 1);
-                        if (v) {
-                            for (size_t mi = 0; mi < ml; mi++) {
-                                char c = mc[mi];
-                                v[mi] = c == '\x02' ? '\x0E'
-                                        : c == '\x01' ? '\x0F' : c;
-                            }
-                            v[ml] = 0;
-                        }
-                    }
-                }
-            }
-            /* Element values are REAL nodes now (#181): ride the
-             * serialized MARKUP, not the string-value — otherwise
-             * every <a>…</a> maps to its text ("23") and map
-             * deep-equality cannot see attributes at all
-             * (fn-deep-equal-maps-12). */
-            if (!v && vr && vr->type == XPATH_RESULT_NODESET &&
-                vr->value.nodeset_value &&
-                vr->value.nodeset_value->count == 1 &&
-                (int)XPATH_NODE_TYPE(vr->value.nodeset_value->nodes[0]) ==
-                    (int)LEPTRIS_NODE_TYPE_ELEMENT) {
-                v = ctor_member_markup(
-                    vr->value.nodeset_value->nodes[0]);
-            }
-            if (!v && vr) v = xpath_to_string(vr);
+            /* Shared value encoding (#2612 slice 13): nested maps/arrays
+             * keep their escaped carrier, single elements ride their
+             * markup, and multi-item / empty sequences ride the
+             * "\x05"-marked sequence encoding — one authority used by
+             * map:put / map:entry too. */
+            char* v = xpath_map_encode_value(vr);
             if (vr) xpath_result_free_ctx(ctx,vr);
             size_t kn = k ? strlen(k) : 0, vn = v ? strlen(v) : 0;
             while (len + kn + vn + 3 > cap) {
@@ -3990,7 +3993,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                          (mc[1] == 'F' &&
                                           !((mc[2] == 'N' &&
                                              mc[3] == '\x02') ||
-                                            mc[2] == 'R')));
+                                            mc[2] == 'R' || mc[2] == 'P')));
                     if (strcmp(base, "item()") == 0) {
                         /* every member is an item */
                     } else if (strcmp(base, "node()") == 0) {
@@ -5411,6 +5414,88 @@ struct leptris_xpath_result* xpath_eval_op_item(XPathContext* ctx,
 struct leptris_xpath_result* xpath_call_function_item(
     XPathContext* ctx, const char* cc, char** argv, size_t argc) {
     if (!cc) return NULL;
+
+    if (strncmp(cc, "\x03" "FP", 3) == 0) {
+        char* base = NULL;
+        long* pos = NULL;
+        char** val = NULL;
+        size_t nb = 0;
+        if (!xpath_partial_unpack(cc, &base, &pos, &val, &nb))
+            return NULL;
+        size_t arity = xpath_fn_carrier_arity(base);
+        char** full = arity ? (char**)calloc(arity, sizeof(char*)) : NULL;
+        size_t ai = 0;
+        for (size_t j = 0; j < nb; j++)
+            if (pos[j] >= 1 && (size_t)pos[j] <= arity)
+                full[pos[j] - 1] = val[j];
+        int missing = 0;
+        for (size_t i = 0; i < arity; i++) {
+            if (full[i]) continue;
+            if (ai < argc && argv) full[i] = argv[ai++];
+            else { missing = 1; break; }
+        }
+        struct leptris_xpath_result* out = NULL;
+        if (missing) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "partial-apply: not enough arguments");
+        } else {
+            out = xpath_call_function_item(ctx, base, full, arity);
+        }
+        free(full);
+        free(base);
+        free(pos);
+        for (size_t j = 0; j < nb; j++) free(val[j]);
+        free(val);
+        return out;
+    }
+    if (strncmp(cc, "\x03" "MAP", 4) == 0) {
+        /* A dense array as a function item: one integer argument
+         * selects the member at that position (#2612 slice 13). */
+        if (argc != 1 || !argv || !argv[0]) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "array function item takes one argument");
+            return NULL;
+        }
+        const char* a = argv[0];
+        if (a[0] == '\x03' && a[1] && a[1] != 'A' && a[1] != 'M') a += 2;
+        char* end = NULL;
+        long idx = strtol(a, &end, 10);
+        if (end == a || *end != '\0' || idx < 1) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "array index must be a positive integer");
+            return NULL;
+        }
+        char key[24];
+        snprintf(key, sizeof(key), "%ld", idx);
+        char* found = NULL;
+        const char* p = cc + 4;
+        while (*p == '\x02') {
+            const char* ke = strchr(p + 1, '\x01');
+            if (!ke) break;
+            const char* ve = ke + 1;
+            const char* en = ve;
+            while (*en && *en != '\x02') en++;
+            if ((size_t)(ke - (p + 1)) == strlen(key) &&
+                memcmp(p + 1, key, strlen(key)) == 0) {
+                size_t vl = (size_t)(en - ve);
+                found = (char*)malloc(vl + 1);
+                if (found) {
+                    memcpy(found, ve, vl);
+                    found[vl] = '\0';
+                }
+                break;
+            }
+            p = en;
+        }
+        struct leptris_xpath_result* out =
+            xpath_result_new(XPATH_RESULT_STRING);
+        if (out) out->value.string_value = found ? found : leptris_strdup("");
+        else free(found);
+        return out;
+    }
 
     if (strncmp(cc, "\x03" "FR", 3) == 0) {
         char name[128];

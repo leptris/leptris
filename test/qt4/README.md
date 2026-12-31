@@ -49,6 +49,9 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/scan.xml` | 11 | `fn:scan` (F&O 4.0 partial folds) |
 | `fn/pad-string.xml` | 22 | `fn:pad-string` (F&O 4.0) |
 | `fn/index-of-substring.xml` | 22 | `fn:index-of-substring` (F&O 4.0) |
+| `fn/parse-uri.xml` | 76 | `fn:parse-uri` (F&O 4.0 §7.6.2; uri-structure-record) |
+| `fn/build-uri.xml` | 58 | `fn:build-uri` (F&O 4.0 §7.6.3) |
+| `fn/partial-apply.xml` | 20 | `fn:partial-apply` (XPath 4.0 function-item partial application) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
@@ -146,9 +149,12 @@ widening the adopted set.
 | `scan` | 11 | 10 | 1 | — |
 | `pad-string` | 22 | 22 | 0 | — |
 | `index-of-substring` | 22 | 22 | 0 | — |
-| **total** | **1280** | **1147** | **130** | **3** |
+| `parse-uri` | 76 | 76 | 0 | — |
+| `build-uri` | 58 | 57 | 1 | — |
+| `partial-apply` | 20 | 19 | 1 | — |
+| **total** | **1434** | **1299** | **132** | **3** |
 
-The 1280 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 1434 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`) and
@@ -257,6 +263,37 @@ canonical comparison lexical (decimal_lex), so `string(resolve-QName('p:x',
 //e))` is `p:x` again (XPath20Ledger.ScalarTail green) and cross-prefix
 QName `eq` still holds (XSD 1.1 CTA `resolve-QName(@kind,.) =
 xs:QName('xs:decimal')`); `fn:function-lookup` reads the expanded name.
+
+Slice 13 additions: **sequence-valued map entries** — a map entry whose
+value is the empty sequence or a multi-item sequence now keeps its
+shape (`map { 'k': (1,2) }`, `map:get`, the `?` lookup, `map:put` and
+the new `map:entry`), encoded under a `\x05`-marked envelope with
+`\x0B`/`\x0C` frame bytes distinct from the outer entry separators;
+`map:get` of a nested map returns the un-escaped carrier so chained
+calls decode it, and `map:contains` tests key presence directly. The
+runner's `assert-deep-eq` falls back to the engine's own
+`deep-equal((query), (expected))` for expression-shaped expected
+values (map literals, templates), and `assert-eq` evaluates a
+backtick string-template expectation. **`fn:parse-uri`** (F&O 4.0
+§7.6.2) and **`fn:build-uri`** (§7.6.3) are implemented: parse-uri
+76/76 (all cases adopt; uri-structure-record map, percent-decoding
+with WHATWG UTF-8 repair, form decoding for query parameters,
+path-segments, query-parameters nested map with sequence values,
+Windows-drive/UNC filepath rules, FOUR0001 for an unclosed `[` in the
+authority); build-uri 57/58 (`fn-build-uri-030` excluded: it requires
+rejecting a string-typed `port` while an integer port is accepted, and
+scalar map values carry no type mark so both arrive as the same
+lexical). **`fn:partial-apply`** (XPath 4.0) returns a function item
+carrying the original carrier plus the bound positions (a `\x03FP`
+length-prefixed envelope): the reduced arity is reported by
+`fn:function-arity`, dynamic calls and `fn:apply` splice the bound
+arguments into their positions (extra provided arguments and
+out-of-range binding keys are ignored; a multi-item binding raises
+XPTY0004; bound node values atomize to their string value), and a
+dense array is callable as a one-argument function (member lookup) so
+`partial-apply(array{…}, {1: 5})()` works. 19/20 adopt
+(`fn-partial-apply-12` excluded: a string-typed map key is
+indistinguishable from the integer key in the map carrier).
 
 ## Widening
 

@@ -312,7 +312,8 @@ char* get_node_text(void* node) {
                     return leptris_strdup(c[2] == 't' ? "true" : "false");
                 if (c[1] == 'N' || c[1] == 'D' || c[1] == 'O' ||
                     (c[1] == 'F' &&
-                     !((c[2] == 'N' && c[3] == '\x02') || c[2] == 'R')) ||
+                     !((c[2] == 'N' && c[3] == '\x02') || c[2] == 'R' ||
+                       c[2] == 'P')) ||
                     (c[1] && strchr("ETtYJKQHXWZdOU", c[1])))
                     c += 2;
             }
