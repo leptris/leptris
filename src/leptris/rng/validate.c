@@ -166,11 +166,24 @@ static int param_ok(const RngPattern* prm, const char* t) {
     return 1;
 }
 
+static char* rng_collapse_ws(const char* s);
+static int rng_datatype_collapses(const RngPattern* p);
+
 static int data_matches(const RngPattern* data, const char* t) {
-    if (!data_lexical_ok(data, t)) return 0;
-    for (const RngPattern* c = data->first_child; c; c = c->next)
-        if (c->kind == RNG_PARAM && !param_ok(c, t)) return 0;
-    return 1;
+    char* norm = NULL;
+    const char* v = t;
+    if (rng_datatype_collapses(data)) {
+        norm = rng_collapse_ws(t);
+        if (!norm) return 0;
+        v = norm;
+    }
+    int ok = data_lexical_ok(data, v);
+    if (ok) {
+        for (const RngPattern* c = data->first_child; c; c = c->next)
+            if (c->kind == RNG_PARAM && !param_ok(c, v)) { ok = 0; break; }
+    }
+    free(norm);
+    return ok;
 }
 
 static int ws_only(const char* s) {
@@ -178,6 +191,77 @@ static int ws_only(const char* s) {
         if (!isspace((unsigned char)*s)) return 0;
     return 1;
 }
+
+/* XSD whiteSpace=collapse: #x9/#xA/#xD/#x20 runs become one space,
+ * leading/trailing whitespace is removed. */
+static char* rng_collapse_ws(const char* s) {
+    if (!s) return leptris_strdup("");
+    size_t n = strlen(s);
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    int pending_space = 0, seen = 0;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (seen) pending_space = 1;
+        } else {
+            if (pending_space) { out[o++] = ' '; pending_space = 0; }
+            out[o++] = (char)c;
+            seen = 1;
+        }
+    }
+    out[o] = 0;
+    return out;
+}
+
+static int rng_lib_is_xsd(const char* lib) {
+    return !lib || !*lib ||
+           strcmp(lib, "http://www.w3.org/2001/XMLSchema-datatypes") == 0;
+}
+
+static int rng_datatype_collapses(const RngPattern* p) {
+    if (!p || !p->datatype || !*p->datatype) return 0;
+    if (strcmp(p->datatype, "string") == 0 ||
+        strcmp(p->datatype, "normalizedString") == 0 ||
+        strcmp(p->datatype, "anyURI") == 0)
+        return 0;
+    if (!rng_lib_is_xsd(p->datatype_lib)) return 0;
+    return 1;
+}
+
+/* <value> uses type=token by default when datatypeLibrary is empty or
+ * XSD; type=string/normalizedString and custom libraries preserve. */
+static int rng_value_collapses(const RngPattern* p) {
+    if (p->datatype && *p->datatype) {
+        if (strcmp(p->datatype, "string") == 0 ||
+            strcmp(p->datatype, "normalizedString") == 0)
+            return 0;
+        return rng_lib_is_xsd(p->datatype_lib);
+    }
+    return rng_lib_is_xsd(p->datatype_lib);
+}
+
+static int rng_value_equal(const RngPattern* p, const char* a, const char* b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    if (!rng_value_collapses(p)) return strcmp(a, b) == 0;
+    char* ca = rng_collapse_ws(a);
+    char* cb = rng_collapse_ws(b);
+    if (!ca || !cb) {
+        free(ca); free(cb);
+        return strcmp(a, b) == 0;
+    }
+    int eq = strcmp(ca, cb) == 0;
+    free(ca); free(cb);
+    return eq;
+}
+
+typedef struct ListFailure {
+    RngPattern* leaf;
+    char token[128];
+} ListFailure;
+static int list_ok(RngPattern* p, const char* t, ListFailure* failure);
 
 static int all_text_ws(LeptrisElement e) {
     for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)e); c;
@@ -262,6 +346,10 @@ static int attr_leaves_satisfied(RngVal* v, RngPattern* head,
                  * leptris#1709's bipm half). */
                 *has_leaf = 1;
                 return 1;
+            case RNG_LIST:
+                *has_leaf = 1;
+                if (list_ok(c, value, NULL)) return 1;
+                continue;
             case RNG_REF: {
                 RngDefine* d = c->define;
                 if (d && d->body &&
@@ -449,6 +537,9 @@ typedef struct {
  * need not also cover the element's attributes. */
 static size_t match_seq(RngVal* v, RngPattern* p,
                         const RngChildren* kids, size_t idx, int repeated);
+static int match_group_try(RngVal* v, RngPattern* p,
+                           const RngChildren* kids, size_t idx, int repeated,
+                           int require_full, size_t* end);
 
 /* The interleave matcher (ruby#650): branches match NON-contiguously
  * — that is what interleaving IS — so a window matcher is wrong (a
@@ -680,12 +771,11 @@ static size_t match_seq(RngVal* v, RngPattern* p,
             return r0;
         }
         case RNG_GROUP: {
-            size_t i = idx;
-            for (RngPattern* c = p->first_child; c; c = c->next) {
-                i = match_seq(v, c, kids, i, repeated);
-                if (i == (size_t)-1) return (size_t)-1;
-            }
-            return i;
+            size_t end = idx;
+            if (match_group_try(v, p->first_child, kids, idx, repeated,
+                                0, &end))
+                return end;
+            return (size_t)-1;
         }
         case RNG_INTERLEAVE: {
             /* Any order; every branch must be satisfied. The cursor
@@ -704,8 +794,21 @@ static size_t match_seq(RngVal* v, RngPattern* p,
             if (!st.branches) return (size_t)-1;
             size_t b = 0;
             for (RngPattern* c = p->first_child; c; c = c->next, b++) {
-                st.branches[b].unit = c->kind != RNG_GROUP;
-                st.branches[b].cur = st.branches[b].unit ? c : c->first_child;
+                /* A group - explicit or a ref to a multi-sibling define
+                 * body (diskspec: optional driver, target, ...) - is a
+                 * sequence branch whose cursor can pause between items
+                 * while another interleave branch consumes at the
+                 * frontier. Treating the ref as an atomic unit rejected
+                 * a source/serial element interleaved inside it. */
+                if (c->kind == RNG_REF && c->define &&
+                    c->define->body && c->define->body->next) {
+                    st.branches[b].unit = 0;
+                    st.branches[b].cur = c->define->body;
+                } else {
+                    st.branches[b].unit = c->kind != RNG_GROUP;
+                    st.branches[b].cur =
+                        st.branches[b].unit ? c : c->first_child;
+                }
             }
             size_t out = rng_interleave_try(v, &st, kids, idx);
             free(st.branches);
@@ -824,6 +927,123 @@ static size_t match_seq(RngVal* v, RngPattern* p,
     }
 }
 
+
+/* Sequence matcher with repetition/optional backtracking: a greedy
+ * zeroOrMore/oneOrMore (e.g. proofsystem's zeroOrMore antecedent
+ * followed by consequent, both matching the same element) must yield
+ * children to later siblings when needed. Returns 1 and writes the
+ * end index on success. */
+static int match_group_try(RngVal* v, RngPattern* p,
+                           const RngChildren* kids, size_t idx, int repeated,
+                           int require_full, size_t* end) {
+    if (!p) {
+        if (require_full && idx != kids->count) return 0;
+        *end = idx;
+        return 1;
+    }
+    if (p->kind == RNG_ZERO_OR_MORE || p->kind == RNG_ONE_OR_MORE) {
+        size_t local_ends[128];
+        size_t* ends = local_ends;
+        size_t cap = sizeof(local_ends) / sizeof(*local_ends);
+        int ne = 0;
+        int body_zero = 0;
+        if (p->kind == RNG_ZERO_OR_MORE && ne < (int)cap) ends[ne++] = idx;
+        size_t cur = idx;
+        size_t max_iter = kids->count + 1;
+        if (max_iter > 65536) max_iter = 65536;
+        for (size_t iter = 0; iter < max_iter; iter++) {
+            size_t next = cur;
+            int savequiet = v->quiet;
+            v->quiet = 1;
+            int ok = match_group_try(v, p->first_child, kids, cur, 1,
+                                     0, &next);
+            v->quiet = savequiet;
+            if (!ok || next == cur) {
+                if (ok && next == cur) body_zero = 1;
+                v->failed = 0;
+                v->err[0] = 0;
+                break;
+            }
+            cur = next;
+            if ((size_t)ne == cap) {
+                size_t ncap = cap * 2;
+                size_t* grow = (size_t*)malloc(ncap * sizeof(*grow));
+                if (!grow) break;
+                memcpy(grow, ends, (size_t)ne * sizeof(*grow));
+                if (ends != local_ends) free(ends);
+                ends = grow;
+                cap = ncap;
+            }
+            ends[ne++] = cur;
+        }
+        if (p->kind == RNG_ONE_OR_MORE && ne == 0 && body_zero) {
+            /* The body itself matched zero tokens (nullable pattern). */
+            ends[ne++] = idx;
+        }
+        int found = 0;
+        for (int k = ne - 1; k >= 0; k--) {
+            int savequiet = v->quiet;
+            v->quiet = 1;
+            int ok = match_group_try(v, p->next, kids, ends[k], repeated,
+                                     require_full, end);
+            v->quiet = savequiet;
+            if (ok) { found = 1; break; }
+            v->failed = 0;
+            v->err[0] = 0;
+        }
+        if (ends != local_ends) free(ends);
+        return found;
+    }
+    if (p->kind == RNG_CHOICE) {
+        /* Consuming alternatives win over zero-width ones (a leading
+         * <text/>/attribute branch must not starve element branches):
+         * try consuming alternatives with the continuation first, then
+         * zero-width alternatives. */
+        for (RngPattern* a = p->first_child; a; a = a->next) {
+            size_t r = match_alternative(v, p, a, kids, idx, repeated);
+            v->failed = 0;
+            v->err[0] = 0;
+            if (r != (size_t)-1 && r > idx &&
+                match_group_try(v, p->next, kids, r, repeated, require_full,
+                                end))
+                return 1;
+            v->failed = 0;
+            v->err[0] = 0;
+        }
+        for (RngPattern* a = p->first_child; a; a = a->next) {
+            size_t r = match_alternative(v, p, a, kids, idx, repeated);
+            v->failed = 0;
+            v->err[0] = 0;
+            if (r == idx &&
+                match_group_try(v, p->next, kids, r, repeated, require_full,
+                                end))
+                return 1;
+            v->failed = 0;
+            v->err[0] = 0;
+        }
+        return 0;
+    }
+    if (p->kind == RNG_OPTIONAL) {
+        size_t mid = idx;
+        int savequiet = v->quiet;
+        v->quiet = 1;
+        int ok = match_group_try(v, p->first_child, kids, idx, repeated,
+                                 0, &mid);
+        v->quiet = savequiet;
+        if (ok && match_group_try(v, p->next, kids, mid, repeated,
+                                  require_full, end))
+            return 1;
+        v->failed = 0;
+        v->err[0] = 0;
+        return match_group_try(v, p->next, kids, idx, repeated,
+                               require_full, end);
+    }
+    size_t next = match_seq(v, p, kids, idx, repeated);
+    if (next == (size_t)-1) return 0;
+    return match_group_try(v, p->next, kids, next, repeated,
+                           require_full, end);
+}
+
 /* Text from an alternative whose attributes do not match cannot
  * make a sibling element-only branch mixed. Inside a repeat the
  * attributes and the text may come from different iterations. */
@@ -890,12 +1110,6 @@ static int attributes_only(RngGrammar* g, RngPattern* head, int depth) {
     return 1;
 }
 
-typedef struct {
-    RngPattern* leaf;
-    char token[128];
-} ListFailure;
-
-static int list_ok(RngPattern* p, const char* t, ListFailure* failure);
 
 /* match_attrs establishes that some branch accepts the attributes.
  * The branch accepting the text must also satisfy those same constraints.
@@ -956,7 +1170,7 @@ static int text_pattern_ok(RngVal* v, RngPattern* p, LeptrisElement e,
         case RNG_TEXT:
             return 1;
         case RNG_VALUE:
-            return strcmp(t, p->value ? p->value : "") == 0;
+            return rng_value_equal(p, t, p->value ? p->value : "");
         case RNG_DATA:
             return data_matches(p, t);
         case RNG_NOT_ALLOWED:
@@ -1002,59 +1216,213 @@ static int token_matches_leaf(const char* tok, RngPattern* leaf) {
     if (!leaf) return 0;
     if (leaf->kind == RNG_TEXT) return 1;
     if (leaf->kind == RNG_VALUE)
-        return leaf->value && strcmp(leaf->value, tok) == 0;
+        return rng_value_equal(leaf, tok, leaf->value ? leaf->value : "");
     if (leaf->kind == RNG_DATA)
         return data_matches(leaf, tok);
     return 0;
 }
 
-/* List trials are side-effect free: a later choice alternative can still
- * succeed. Only the diagnostic pass asks for the offending leaf/token. */
-static int list_ok(RngPattern* p, const char* t, ListFailure* failure) {
-    RngPattern* item = p->first_child;
-    int repeated = 0;
-    for (;;) {
-        while (*t && isspace((unsigned char)*t)) t++;
-        if (!*t) break;
-        const char* start = t;
-        while (*t && !isspace((unsigned char)*t)) t++;
-        size_t len = (size_t)(t - start);
-        char tok[128];
-        if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+/* ---- <list> token matching (RNG list pattern) ------------------
+ * A list value is a whitespace-separated token sequence; the list
+ * pattern's content (data/value/text leaves, group sequences,
+ * choice, optional, oneOrMore/zeroOrMore, refs) matches the whole
+ * token sequence. Reachable end positions are computed per item so
+ * ambiguous sequences and repeated groups (e.g. oneOrMore of two
+ * doubles) backtrack correctly. */
+typedef struct {
+    char** items;
+    int count;
+    int cap;
+} RngTokList;
+
+static void rng_toklist_free(RngTokList* tl) {
+    if (!tl) return;
+    for (int i = 0; i < tl->count; i++) free(tl->items[i]);
+    free(tl->items);
+    tl->items = NULL;
+    tl->count = 0;
+    tl->cap = 0;
+}
+
+static int rng_tokenize(const char* t, RngTokList* tl) {
+    memset(tl, 0, sizeof(*tl));
+    const char* p = t ? t : "";
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        size_t len = (size_t)(p - start);
+        if (tl->count == tl->cap) {
+            int nc = tl->cap ? tl->cap * 2 : 16;
+            char** grow = (char**)realloc(tl->items,
+                                          (size_t)nc * sizeof(char*));
+            if (!grow) { rng_toklist_free(tl); return 0; }
+            tl->items = grow;
+            tl->cap = nc;
+        }
+        char* tok = (char*)malloc(len + 1);
+        if (!tok) { rng_toklist_free(tl); return 0; }
         memcpy(tok, start, len);
         tok[len] = 0;
-
-        for (;;) {
-            if (!item) return 0;
-            int repeat = item->kind == RNG_ONE_OR_MORE ||
-                         item->kind == RNG_ZERO_OR_MORE;
-            int optional = item->kind == RNG_OPTIONAL;
-            RngPattern* leaf = repeat || optional ? item->first_child : item;
-            if (token_matches_leaf(tok, leaf)) {
-                repeated = repeat;
-                if (!repeat) item = item->next;
-                break;
-            }
-            /* Only advance past a skippable item if another item can
-             * consume this token. Keep the final leaf for diagnostics. */
-            if (!item->next ||
-                (!optional && item->kind != RNG_ZERO_OR_MORE && !repeated)) {
-                if (failure) {
-                    failure->leaf = leaf;
-                    memcpy(failure->token, tok, len + 1);
-                }
-                return 0;
-            }
-            item = item->next;
-            repeated = 0;
-        }
-    }
-    for (; item; item = item->next) {
-        if (!repeated && item->kind != RNG_OPTIONAL &&
-            item->kind != RNG_ZERO_OR_MORE) return 0;
-        repeated = 0;
+        tl->items[tl->count++] = tok;
     }
     return 1;
+}
+
+static unsigned char* rng_list_pos_item(const RngPattern* item,
+                                        const RngTokList* tl,
+                                        int start, int depth);
+static unsigned char* rng_list_pos_body(const RngPattern* head,
+                                        const RngTokList* tl,
+                                        int start, int depth);
+
+static unsigned char* rng_list_pos_body(const RngPattern* head,
+                                        const RngTokList* tl,
+                                        int start, int depth) {
+    int n = tl->count;
+    unsigned char* cur = (unsigned char*)calloc((size_t)n + 1, 1);
+    if (!cur) return NULL;
+    if (start < 0 || start > n) return cur;
+    cur[start] = 1;
+    for (const RngPattern* c = head; c; c = c->next) {
+        unsigned char* nxt = (unsigned char*)calloc((size_t)n + 1, 1);
+        if (!nxt) { free(cur); return NULL; }
+        int any = 0;
+        for (int i = 0; i <= n; i++) {
+            if (!cur[i]) continue;
+            unsigned char* pos = rng_list_pos_item(c, tl, i, depth + 1);
+            if (!pos) continue;
+            for (int j = 0; j <= n; j++)
+                if (pos[j]) { nxt[j] = 1; any = 1; }
+            free(pos);
+        }
+        free(cur);
+        cur = nxt;
+        if (!any) break;
+    }
+    return cur;
+}
+
+static unsigned char* rng_list_pos_item(const RngPattern* item,
+                                        const RngTokList* tl,
+                                        int start, int depth) {
+    int n = tl->count;
+    unsigned char* out = (unsigned char*)calloc((size_t)n + 1, 1);
+    if (!out) return NULL;
+    if (!item || depth > 64 || start < 0 || start > n) return out;
+    switch (item->kind) {
+        case RNG_EMPTY:
+            out[start] = 1;
+            break;
+        case RNG_CHOICE:
+            for (const RngPattern* c = item->first_child; c; c = c->next) {
+                unsigned char* pos = rng_list_pos_item(c, tl, start,
+                                                       depth + 1);
+                if (!pos) continue;
+                for (int j = 0; j <= n; j++) if (pos[j]) out[j] = 1;
+                free(pos);
+            }
+            break;
+        case RNG_GROUP:
+        case RNG_INTERLEAVE: {
+            unsigned char* pos = rng_list_pos_body(item->first_child, tl,
+                                                   start, depth + 1);
+            if (pos) { memcpy(out, pos, (size_t)n + 1); free(pos); }
+            break;
+        }
+        case RNG_OPTIONAL: {
+            out[start] = 1;
+            unsigned char* pos = rng_list_pos_body(item->first_child, tl,
+                                                   start, depth + 1);
+            if (pos) {
+                for (int j = 0; j <= n; j++) if (pos[j]) out[j] = 1;
+                free(pos);
+            }
+            break;
+        }
+        case RNG_ZERO_OR_MORE:
+        case RNG_ONE_OR_MORE: {
+            unsigned char* cur = (unsigned char*)calloc((size_t)n + 1, 1);
+            if (!cur) { free(out); return NULL; }
+            if (item->kind == RNG_ZERO_OR_MORE) {
+                cur[start] = 1;
+            } else {
+                unsigned char* first =
+                    rng_list_pos_body(item->first_child, tl, start,
+                                      depth + 1);
+                if (first) {
+                    for (int j = 0; j <= n; j++) if (first[j]) cur[j] = 1;
+                    free(first);
+                }
+            }
+            for (int iter = 0; iter < 256; iter++) {
+                int changed = 0;
+                for (int i = 0; i <= n; i++) {
+                    if (!cur[i]) continue;
+                    unsigned char* pos =
+                        rng_list_pos_body(item->first_child, tl, i,
+                                          depth + 1);
+                    if (!pos) continue;
+                    for (int j = 0; j <= n; j++)
+                        if (pos[j] && !cur[j]) { cur[j] = 1; changed = 1; }
+                    free(pos);
+                }
+                if (!changed) break;
+            }
+            memcpy(out, cur, (size_t)n + 1);
+            free(cur);
+            break;
+        }
+        case RNG_REF: {
+            if (item->define && item->define->body) {
+                unsigned char* pos =
+                    rng_list_pos_body(item->define->body, tl, start,
+                                      depth + 1);
+                if (pos) { memcpy(out, pos, (size_t)n + 1); free(pos); }
+            }
+            break;
+        }
+        case RNG_DATA:
+        case RNG_VALUE:
+        case RNG_TEXT:
+            if (start < n &&
+                token_matches_leaf(tl->items[start], (RngPattern*)item))
+                out[start + 1] = 1;
+            break;
+        default:
+            break;
+    }
+    return out;
+}
+
+static RngPattern* first_list_leaf(RngPattern* p, int depth) {
+    if (!p || depth > 64) return NULL;
+    if (p->kind == RNG_DATA || p->kind == RNG_VALUE ||
+        p->kind == RNG_TEXT)
+        return p;
+    for (RngPattern* c = p->first_child; c; c = c->next) {
+        RngPattern* r = first_list_leaf(c, depth + 1);
+        if (r) return r;
+    }
+    return NULL;
+}
+
+static int list_ok(RngPattern* p, const char* t, ListFailure* failure) {
+    RngTokList tl;
+    if (!rng_tokenize(t, &tl)) return 0;
+    unsigned char* pos = rng_list_pos_body(p->first_child, &tl, 0, 0);
+    int ok = pos && pos[tl.count];
+    if (!ok && failure) {
+        failure->leaf = first_list_leaf(p->first_child, 0);
+        if (tl.count > 0) {
+            snprintf(failure->token, sizeof(failure->token), "%s",
+                     tl.items[tl.count - 1]);
+        }
+    }
+    free(pos);
+    rng_toklist_free(&tl);
+    return ok;
 }
 
 /* Backtracking fold over the sibling pattern list: a CHOICE whose
@@ -1063,21 +1431,9 @@ static int list_ok(RngPattern* p, const char* t, ListFailure* failure) {
 static size_t fold_list(RngVal* v, RngPattern* p,
                         const RngChildren* kids, size_t idx) {
     if (!p) return idx == kids->count ? idx : (size_t)-1;
-    if (p->kind == RNG_CHOICE) {
-        for (RngPattern* a = p->first_child; a; a = a->next) {
-            size_t r = match_alternative(v, p, a, kids, idx, 0);
-            v->failed = 0;
-            v->err[0] = 0;
-            if (r != (size_t)-1) {
-                size_t rr = fold_list(v, p->next, kids, r);
-                if (rr != (size_t)-1) return rr;
-            }
-        }
-        return (size_t)-1;
-    }
-    size_t r = match_seq(v, p, kids, idx, 0);
-    if (r == (size_t)-1) return (size_t)-1;
-    return fold_list(v, p->next, kids, r);
+    size_t end = idx;
+    if (!match_group_try(v, p, kids, idx, 0, 1, &end)) return (size_t)-1;
+    return end;
 }
 
 static int element_ok(RngVal* v, RngPattern* p, LeptrisElement e) {
