@@ -246,7 +246,6 @@ static void scan_expr_segment(Scan* s, int stop_at_comma,
 
 typedef struct { char* s; size_t len, cap; } Buf;
 static void buf_put(Buf* b, const char* s, size_t n);
-static void xq_expand_span(const char* a, const char* b, Buf* out);
 static const char* xq_expr_close(const char* p, const char* cb);
 static const char* xq_ctor_end(const char* ca, const char* cb);
 static const char* xq_enclosed_end(const char* p, const char* end);
@@ -328,6 +327,16 @@ static char* xq_splice_ctors(const char* a, const char* b) {
     const char* p = a;
     int prev_ctor = 0;
     while (p < b) {
+        if (*p == '`') {
+            /* String template: copied verbatim; the XPath 4.0 parser
+             * compiles and evaluates it natively. */
+            const char* e = xq_ctor_end(p + 1, b);
+            const char* q = e ? e + 1 : b;
+            buf_put(&tb, p, (size_t)(q - p));
+            p = q;
+            prev_ctor = 0;
+            continue;
+        }
         if (*p == '\'' || *p == '"') {
             const char* q = p + 1;
             while (q < b && *q != *p) q++;
@@ -371,12 +380,12 @@ static char* xq_splice_ctors(const char* a, const char* b) {
     return tb.s;
 }
 
-/* String-constructor rewriter (#692 tail, XQuery 3.1):
- * `lit {expr} lit` expands to concat("lit", string(EXPR), "lit").
- * Doubled braces are literal braces; enclosed expressions are
- * brace-matched with quote and nested-ctor awareness. Expansion MUST
- * run before the direct-constructor splice — `<a/>` inside backticks
- * is a STRING, and once quoted the splice pass skips it. */
+/* Scan helpers shared by the direct-constructor splice and the
+ * order-mode stripper: back-tick string templates (XPath 4.0 /
+ * XQuery 4.0) and quoted strings are copied verbatim — a `<a/>` or a
+ * brace inside one is literal text, not a constructor. The template
+ * itself is parsed and evaluated natively by the XPath 4.0 parser, so
+ * no rewrite pass is needed. */
 static const char* xq_skip_quoted(const char* q, const char* b) {
     char qt = *q;
     q++;
@@ -388,11 +397,17 @@ static const char* xq_skip_quoted(const char* q, const char* b) {
     return b;
 }
 
-/* Closing backtick of a ctor whose content starts at ca, or NULL. */
+/* Closing backtick of a ctor whose content starts at ca, or NULL.
+ * A doubled back-tick inside the content is the escaped literal
+ * back-tick (XQuery 3.1 string constructors / XPath 4.0 string
+ * templates). */
 static const char* xq_ctor_end(const char* ca, const char* cb) {
     const char* p = ca;
     while (p < cb) {
-        if (*p == '`') return p;
+        if (*p == '`') {
+            if (p + 1 < cb && p[1] == '`') { p += 2; continue; }
+            return p;
+        }
         if (*p == '{' && p + 1 < cb && p[1] == '{') { p += 2; continue; }
         if (*p == '}' && p + 1 < cb && p[1] == '}') { p += 2; continue; }
         if (*p == '{') {
@@ -427,124 +442,6 @@ static const char* xq_expr_close(const char* p, const char* cb) {
     return depth == 0 ? q - 1 : NULL;
 }
 
-/* Append a literal chunk as one or more quoted XPath string args.
- * The XPath 1.0 lexer has NO escape: a literal ends at the first
- * matching quote. So runs go out double-quoted (split at "), and a
- * lone " goes out as the one-char literal '"'. Segments rejoin via
- * concat(), which the caller wraps once chunks >= 2. */
-static void xq_emit_quoted(Buf* args, const char* s, size_t n, int* nch) {
-    size_t i = 0;
-    while (i < n) {
-        size_t j = i;
-        if (s[j] != '"') {
-            while (j < n && s[j] != '"') j++;
-            if (*nch) buf_str(args, ", ");
-            buf_put(args, "\"", 1);
-            buf_put(args, s + i, j - i);
-            buf_put(args, "\"", 1);
-        } else {
-            if (*nch) buf_str(args, ", ");
-            buf_str(args, "'\"'");
-            j++;
-        }
-        (*nch)++;
-        i = j;
-    }
-}
-
-/* Expand ctor content [ca,cb) into out as ONE expression. */
-static void xq_emit_str_ctor(const char* ca, const char* cb, Buf* out) {
-    Buf args = {0}, lit = {0};
-    int nch = 0;
-    const char* p = ca;
-    while (p < cb) {
-        if (*p == '{' && p + 1 < cb && p[1] == '{') {
-            buf_put(&lit, "{", 1);
-            p += 2;
-            continue;
-        }
-        if (*p == '}' && p + 1 < cb && p[1] == '}') {
-            buf_put(&lit, "}", 1);
-            p += 2;
-            continue;
-        }
-        if (*p == '{') {
-            const char* e = xq_expr_close(p, cb);
-            if (!e) break;
-            xq_emit_quoted(&args, lit.s, lit.len, &nch);
-            lit.len = 0;
-            if (e > p + 1) {  /* empty {} contributes nothing */
-                if (nch) buf_str(&args, ", ");
-                buf_str(&args, "string(");
-                Buf inner = {0};
-                xq_expand_span(p + 1, e, &inner);
-                buf_put(&args, inner.s ? inner.s : "",
-                        inner.s ? inner.len : 0);
-                free(inner.s);
-                buf_str(&args, ")");
-                nch++;
-            }
-            p = e + 1;
-            continue;
-        }
-        buf_put(&lit, p, 1);
-        p++;
-    }
-    xq_emit_quoted(&args, lit.s, lit.len, &nch);
-    free(lit.s);
-    if (nch == 0) {
-        buf_str(out, "\"\"");
-    } else if (nch == 1) {
-        buf_put(out, args.s, args.len);
-    } else {
-        buf_str(out, "concat(");
-        buf_put(out, args.s, args.len);
-        buf_str(out, ")");
-    }
-    free(args.s);
-}
-
-/* Copy span verbatim, expanding every string constructor in it. */
-static void xq_expand_span(const char* a, const char* b, Buf* out) {
-    const char* p = a;
-    while (p < b) {
-        if (*p == '\'' || *p == '"') {
-            const char* q = xq_skip_quoted(p, b);
-            buf_put(out, p, (size_t)(q - p));
-            p = q;
-            continue;
-        }
-        if (*p == '`') {
-            const char* e = xq_ctor_end(p + 1, b);
-            if (!e) {
-                buf_put(out, p, (size_t)(b - p));
-                return;
-            }
-            xq_emit_str_ctor(p + 1, e, out);
-            p = e + 1;
-            continue;
-        }
-        buf_put(out, p, 1);
-        p++;
-    }
-}
-
-/* Whole-span entry: NULL when no backtick (caller keeps the text). */
-static char* xq_rewrite_str_ctors(const char* a, const char* b) {
-    int has = 0;
-    for (const char* q = a; q < b && !has; q++)
-        if (*q == '`') has = 1;
-    if (!has) return NULL;
-    Buf tb = {0};
-    xq_expand_span(a, b, &tb);
-    if (!tb.s) {
-        tb.s = (char*)calloc(1, 1);
-        return tb.s;
-    }
-    tb.s[tb.len] = 0;
-    return tb.s;
-}
-
 /* unordered{E} / ordered{E} are order-irrelevant in this engine's
  * sequence model: strip to (E) (K2-SeqReverseFunc-2). Keywords are
  * recognized at name boundaries with a brace-enclosed body; nested
@@ -564,6 +461,13 @@ static char* xq_strip_order_modes(const char* a, const char* b) {
     if (!stk) return NULL;
     const char* p = a;
     while (p < b) {
+        if (*p == '`') {
+            const char* e = xq_ctor_end(p + 1, b);
+            const char* q = e ? e + 1 : b;
+            buf_put(&ob, p, (size_t)(q - p));
+            p = q;
+            continue;
+        }
         if (*p == '\'' || *p == '"') {
             const char* q = p + 1;
             while (q < b && *q != *p) q++;
@@ -621,27 +525,33 @@ static char* xq_strip_order_modes(const char* a, const char* b) {
 
 static XPathASTNode* parse_expr_span(const char* a, const char* b) {
     if (a >= b) return NULL;
-    char* rewritten = xq_rewrite_str_ctors(a, b);
-    if (rewritten) {
-        a = rewritten;
-        b = rewritten + strlen(rewritten);
-    }
     char* stripped = xq_strip_order_modes(a, b);
     if (stripped) {
         a = stripped;
         b = stripped + strlen(stripped);
     }
     int has_ctor = 0;
-    for (const char* q = a; q + 1 < b && !has_ctor; q++)
-        if (*q == '<' &&
+    for (const char* q = a; q < b && !has_ctor; ) {
+        if (*q == '\'' || *q == '"') {
+            q = xq_skip_quoted(q, b);
+            continue;
+        }
+        if (*q == '`') {
+            const char* e = xq_ctor_end(q + 1, b);
+            q = e ? e + 1 : b;
+            continue;
+        }
+        if (*q == '<' && q + 1 < b &&
             (xq_is_name_start(q[1]) ||
              ((q[1] == '!' || q[1] == '?') &&
               q + 3 < b && xq_pi_comment_end(q, b))))
             has_ctor = 1;
+        q++;
+    }
     char* translated = NULL;
     if (has_ctor) {
         translated = xq_splice_ctors(a, b);
-        if (!translated) { free(stripped); free(rewritten); return NULL; }
+        if (!translated) { free(stripped); return NULL; }
         a = translated;
         b = translated + strlen(translated);
     }
@@ -649,14 +559,12 @@ static XPathASTNode* parse_expr_span(const char* a, const char* b) {
     if (!parser) {
         free(translated);
         free(stripped);
-        free(rewritten);
         return NULL;
     }
     XPathASTNode* ast = xpath_parse(parser);
     xpath_parser_free(parser);
     free(translated);
     free(stripped);
-    free(rewritten);
     return ast;
 }
 
@@ -3934,10 +3842,12 @@ static const char* xq_translate_element(const char* p, const char* e,
         while (ap < attr_end && xq_is_name_char(*ap)) ap++;
         size_t anlen = (size_t)(ap - an);
         while (ap < attr_end && isspace((unsigned char)*ap)) ap++;
-        if (ap >= attr_end || *ap != '=' || anlen == 0) continue;
+        if (ap >= attr_end) break;
+        if (*ap != '=' || anlen == 0) { ap++; continue; }
         ap++;
         while (ap < attr_end && isspace((unsigned char)*ap)) ap++;
-        if (ap >= attr_end || (*ap != '"' && *ap != '\'')) continue;
+        if (ap >= attr_end) break;
+        if (*ap != '"' && *ap != '\'') { ap++; continue; }
         char qc = *ap++;
         const char* av = ap;
         while (ap < attr_end && *ap != qc) ap++;

@@ -69,7 +69,9 @@ typedef enum {
     TOK_RBRACE, /* } */
     TOK_NODE_BEFORE, /* << — XPath 2.0 node comparison */
     TOK_NODE_AFTER,  /* >> — XPath 2.0 node comparison */
-    TOK_VARIABLE_REFERENCE  /* Variable name after $ */
+    TOK_VARIABLE_REFERENCE, /* Variable name after $ */
+    TOK_STRING_TEMPLATE  /* XPath 4.0 `...` string template (raw, with
+                            the delimiting back-ticks) */
 } XPathTokenType;
 
 /* Token type names for debugging */

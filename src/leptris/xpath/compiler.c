@@ -1546,7 +1546,16 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                 op == XPATH_OP_ARRAY_OF ||
                 op == XPATH_OP_IS || op == XPATH_OP_NODE_BEFORE ||
                 op == XPATH_OP_NODE_AFTER ||
-                op == XPATH_OP_INTERSECT || op == XPATH_OP_EXCEPT) {
+                op == XPATH_OP_INTERSECT || op == XPATH_OP_EXCEPT ||
+                /* XPath 4.0 (QT4CG): otherwise is lazy (short-circuit),
+                 * string templates build a string from N parts, and the
+                 * 4.0 GNode comparisons answer the empty sequence on an
+                 * empty operand — AST interpreter. */
+                op == XPATH_OP_OTHERWISE ||
+                op == XPATH_OP_STRING_TEMPLATE ||
+                op == XPATH_OP_IS_NOT ||
+                op == XPATH_OP_PRECEDES_OR_IS ||
+                op == XPATH_OP_FOLLOWS_OR_IS) {
                 emit_op_u16(st, XPATH_BC_FALLBACK_EVAL,
                             add_const_ast(st, node));
                 break;

@@ -1234,7 +1234,28 @@ typedef enum {
     /* XQuery 3.0 computed array constructor `array { E }` (#692):
      * members are the ITEMS of E (the [..] square form's members
      * are its comma-separated expressions). */
-    XPATH_OP_ARRAY_OF
+    XPATH_OP_ARRAY_OF,
+    /* ---- XPath 4.0 (QT4CG drafts) ---- */
+    /* `A otherwise B`: the value of A unless it is the empty
+     * sequence, in which case the value of B. Short-circuit: B is
+     * not evaluated when A is non-empty. Precedence: tighter than
+     * every comparison, looser than `||`. */
+    XPATH_OP_OTHERWISE,
+    /* String template `lit {expr} lit`: children are the fixed-part
+     * literal nodes (XPATH_AST_STRING, already unescaped) and the
+     * variable-part expression nodes. A variable part expands as
+     * its atomized items cast to string and joined with single
+     * spaces; an empty sequence expands to the zero-length string. */
+    XPATH_OP_STRING_TEMPLATE,
+    /* 4.0 GNode comparisons: `is-not` (identity negation) and the
+     * union forms `precedes-or-is` / `follows-or-is`. The keyword
+     * synonyms `precedes` / `follows` of `<<` / `>>` reuse
+     * XPATH_OP_NODE_BEFORE / XPATH_OP_NODE_AFTER. All 4.0 GNode
+     * comparisons return the empty sequence when either operand is
+     * the empty sequence. */
+    XPATH_OP_IS_NOT,
+    XPATH_OP_PRECEDES_OR_IS,
+    XPATH_OP_FOLLOWS_OR_IS
 } XPathOperatorType;
 
 /* XPathAxisType defined above (near XPathASTType) so it's in scope

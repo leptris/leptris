@@ -452,12 +452,13 @@ static void seq_from_items(struct leptris_xpath_result* seq, char** items,
 static struct leptris_xpath_result* fn_exists(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;   /* propagate the argument's error */
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_BOOLEAN);
     if (!out) { xpath_result_free(r); return NULL; }
     out->value.boolean_value =
-        r && r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+        r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
         r->value.nodeset_value->count > 0;
-    if (r && r->type != XPATH_RESULT_NODESET && n)
+    if (r->type != XPATH_RESULT_NODESET && n)
         out->value.boolean_value = 1;   /* a scalar is one item */
     xpath_result_free(r);
     return out;
@@ -1316,6 +1317,12 @@ static struct leptris_xpath_result* fn_cardinality(XPathContext* ctx,
     if (r->type == XPATH_RESULT_NODESET)
         cnt = r->value.nodeset_value ? r->value.nodeset_value->count : 0;
     if ((int)cnt < min || (max >= 0 && (int)cnt > max)) {
+        /* F&O 3.1: zero-or-one -> FORG0003, one-or-more -> FORG0004,
+         * exactly-one -> FORG0005. */
+        const char* code = (min == 0) ? "FORG0003"
+                         : (max < 0) ? "FORG0004"
+                                     : "FORG0005";
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "%s", code);
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                  "Cardinality violation: sequence has %zu items", cnt);
         xpath_result_free(r);

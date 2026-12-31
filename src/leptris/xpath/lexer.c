@@ -21,6 +21,9 @@ const char* xpath_token_type_names[] = {
     "LBRACKET",
     "RBRACKET",
     "COMMA",
+    "COLON",
+    "QUESTION",
+    "HASH",
     "DOUBLE_COLON",
     "NCNAME",
     "QNAME",
@@ -58,7 +61,16 @@ const char* xpath_token_type_names[] = {
     "PROCESSING_INSTRUCTION",
     "NODE",
     "DOLLAR",
-    "VARIABLE_REFERENCE"
+    "ASSIGN",
+    "BANG",
+    "ARROW",
+    "CONCAT",
+    "LBRACE",
+    "RBRACE",
+    "NODE_BEFORE",
+    "NODE_AFTER",
+    "VARIABLE_REFERENCE",
+    "STRING_TEMPLATE"
 };
 
 /* Forward declarations */
@@ -106,17 +118,162 @@ static int is_ncname_char(char c) {
     return isalnum(u) || u == '_' || u == '-' || u == '.' || u >= 0x80;
 }
 
-/* Skip whitespace and update position */
+/* Skip whitespace and XPath 2.0+ comments (: ... :) (nestable,
+ * XQuery 3.1 A.1 Comments), updating position. */
 static void skip_whitespace(XPathLexer* lexer) {
-    while (lexer->pos < lexer->end && isspace((unsigned char)*lexer->pos)) {
-        if (*lexer->pos == '\n') {
-            lexer->line++;
-            lexer->column = 1;
-        } else {
-            lexer->column++;
+    while (lexer->pos < lexer->end) {
+        char c = *lexer->pos;
+        if (isspace((unsigned char)c)) {
+            if (c == '\n') {
+                lexer->line++;
+                lexer->column = 1;
+            } else {
+                lexer->column++;
+            }
+            lexer->pos++;
+            continue;
         }
-        lexer->pos++;
+        if (c == '(' && lexer->pos + 1 < lexer->end &&
+            lexer->pos[1] == ':') {
+            int depth = 1;
+            lexer->pos += 2;
+            lexer->column += 2;
+            while (lexer->pos < lexer->end && depth > 0) {
+                char d = *lexer->pos;
+                if (d == '(' && lexer->pos + 1 < lexer->end &&
+                    lexer->pos[1] == ':') {
+                    depth++;
+                    lexer->pos += 2;
+                    lexer->column += 2;
+                    continue;
+                }
+                if (d == ':' && lexer->pos + 1 < lexer->end &&
+                    lexer->pos[1] == ')') {
+                    depth--;
+                    lexer->pos += 2;
+                    lexer->column += 2;
+                    continue;
+                }
+                if (d == '\n') {
+                    lexer->line++;
+                    lexer->column = 1;
+                } else {
+                    lexer->column++;
+                }
+                lexer->pos++;
+            }
+            if (depth > 0) {
+                snprintf(lexer->error_msg, sizeof(lexer->error_msg),
+                         "Unterminated comment at line %d", lexer->line);
+                return;
+            }
+            continue;
+        }
+        break;
     }
+}
+
+/* XPath 4.0 string template scanner (QT4CG StringTemplate).
+ * xpath_template_end: p points just past an opening back-tick;
+ *   returns the pointer just past the matching closing back-tick, or
+ *   NULL.
+ * xpath_template_expr_end: p points just past the '{' of an
+ *   EnclosedExpr; returns the pointer just past the matching '}', or
+ *   NULL. String literals (doubled-quote escapes), nested templates
+ *   and comments are skipped, so braces inside them do not affect the
+ *   nesting. */
+static const char* scan_template(const char* p, const char* end);
+
+const char* xpath_template_expr_end(const char* p, const char* end) {
+    int depth = 1;
+    while (p < end) {
+        char c = *p;
+        if (c == '\'' || c == '"') {
+            char q = c;
+            p++;
+            while (p < end) {
+                if (*p == q) {
+                    if (p + 1 < end && p[1] == q) {
+                        p += 2;
+                        continue;
+                    }
+                    p++;
+                    break;
+                }
+                p++;
+            }
+            continue;
+        }
+        if (c == '`') {
+            const char* e = scan_template(p + 1, end);
+            if (!e) return NULL;
+            p = e;
+            continue;
+        }
+        if (c == '(' && p + 1 < end && p[1] == ':') {
+            int cd = 1;
+            p += 2;
+            while (p < end && cd > 0) {
+                if (*p == '(' && p + 1 < end && p[1] == ':') {
+                    cd++;
+                    p += 2;
+                } else if (*p == ':' && p + 1 < end && p[1] == ')') {
+                    cd--;
+                    p += 2;
+                } else {
+                    p++;
+                }
+            }
+            if (cd > 0) return NULL;
+            continue;
+        }
+        if (c == '{') {
+            depth++;
+            p++;
+            continue;
+        }
+        if (c == '}') {
+            depth--;
+            p++;
+            if (depth == 0) return p;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static const char* scan_template(const char* p, const char* end) {
+    while (p < end) {
+        char c = *p;
+        if (c == '`') {
+            if (p + 1 < end && p[1] == '`') {
+                p += 2;
+                continue;
+            }
+            return p + 1;
+        }
+        if (c == '{') {
+            if (p + 1 < end && p[1] == '{') {
+                p += 2;
+                continue;
+            }
+            const char* e = xpath_template_expr_end(p + 1, end);
+            if (!e) return NULL;
+            p = e;
+            continue;
+        }
+        if (c == '}' && p + 1 < end && p[1] == '}') {
+            p += 2;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+const char* xpath_template_end(const char* p, const char* end) {
+    return scan_template(p, end);
 }
 
 /* Check if a string matches a keyword and return appropriate token type */
@@ -615,6 +772,46 @@ parse_number:
         token.value_len = 1;
         lexer->pos++;
         lexer->column++;
+        return token;
+    }
+
+    /* XPath 4.0 string template `...`: one token carrying the whole
+     * template (with its delimiting back-ticks); the parser splits
+     * the fixed parts and the enclosed {expr} expressions. */
+    if (c == '`') {
+        const char* start = lexer->pos;
+        const char* close = scan_template(lexer->pos + 1, lexer->end);
+        if (!close) {
+            if (lexer->input && start >= lexer->input) {
+                size_t byte_offset = start - lexer->input;
+                leptris_set_error_with_context(
+                    LEPTRIS_ERROR_XPATH_SYNTAX,
+                    "Unterminated string template",
+                    lexer->input,
+                    byte_offset,
+                    token.line,
+                    token.column
+                );
+            }
+            snprintf(lexer->error_msg, sizeof(lexer->error_msg),
+                     "Unterminated string template at line %d", token.line);
+            token.type = TOK_EOF;
+            token.value = start;
+            token.value_len = 0;
+            return token;
+        }
+        for (const char* p = start; p < close; p++) {
+            if (*p == '\n') {
+                lexer->line++;
+                lexer->column = 1;
+            } else {
+                lexer->column++;
+            }
+        }
+        lexer->pos = close;
+        token.type = TOK_STRING_TEMPLATE;
+        token.value = start;
+        token.value_len = (size_t)(close - start);
         return token;
     }
 
