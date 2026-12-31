@@ -667,6 +667,42 @@ std::string norm_xml(const std::string& s) {
     return out;
 }
 
+/* Split leading XQuery prolog declarations (`declare … ;`) from the
+ * query body. Needed when a test query is wrapped in
+ * `let $result := (…) return (…)`: a prolog cannot sit inside the
+ * parentheses, so the declarations move in front of the let. */
+std::string split_prolog(const std::string& q, std::string& body) {
+    std::string prolog;
+    size_t pos = 0;
+    while (true) {
+        size_t i = pos;
+        while (i < q.size() && (q[i] == ' ' || q[i] == '\t' ||
+                                q[i] == '\n' || q[i] == '\r'))
+            i++;
+        if (q.compare(i, 7, "declare") != 0) break;
+        if (i + 7 < q.size() && q[i + 7] != ' ' && q[i + 7] != '\t' &&
+            q[i + 7] != '\n' && q[i + 7] != '\r')
+            break;
+        size_t j = i;
+        char inq = 0;
+        for (; j < q.size(); j++) {
+            char c = q[j];
+            if (inq) {
+                if (c == inq) inq = 0;
+            } else if (c == '\'' || c == '"') {
+                inq = c;
+            } else if (c == ';') {
+                break;
+            }
+        }
+        if (j >= q.size()) break;
+        prolog += q.substr(i, j + 1 - i) + " ";
+        pos = j + 1;
+    }
+    body = q.substr(pos);
+    return prolog;
+}
+
 /* `<assert>expr</assert>`: the assertion expression's EBV must be true,
  * usually over `$result` bound to the test expression's value.  Evaluated
  * by wrapping the test query as `let $result := (<query>) return (<assert>)`
@@ -675,8 +711,10 @@ bool eval_wrapped_assert(
     const std::string& decl_prefix, const std::string& raw_query,
     const std::vector<std::pair<std::string, std::string>>* params,
     const std::string& astext, LeptrisDocument doc) {
-    std::string wrapped = decl_prefix + "let $result := (" + raw_query +
-                          ") return (" + astext + ")";
+    std::string qbody;
+    std::string qprolog = split_prolog(raw_query, qbody);
+    std::string wrapped = decl_prefix + qprolog + "let $result := (" +
+                          qbody + ") return (" + astext + ")";
     LeptrisXQuery xq = leptris_xquery_parse(wrapped.c_str(), wrapped.size());
     if (!xq) return false;
     LeptrisXPathResult r = NULL;
@@ -961,13 +999,16 @@ static void run_test_set(
             }
         /* `<assert>` needs the test expression wrapped as
          * `let $result := (q) return (assert)` — a query shape the
-         * parser must accept, else the case stays unsupported. */
+         * parser must accept, else the case stays unsupported. A
+         * leading prolog (`declare default collation …;`) is hoisted
+         * in front of the let, where a prolog belongs. */
         for (const Assertion& a : asserts) {
             if (!ok_kinds) break;
             if (a.kind != "assert") continue;
-            std::string wrapped =
-                std::string("let $result := (") + q + ") return (" +
-                a.text + ")";
+            std::string qbody;
+            std::string qprolog = split_prolog(q, qbody);
+            std::string wrapped = qprolog + "let $result := (" + qbody +
+                                  ") return (" + a.text + ")";
             LeptrisXQuery probe_xq =
                 leptris_xquery_parse(wrapped.c_str(), wrapped.size());
             if (!probe_xq) {
@@ -1360,16 +1401,15 @@ TEST(Qt4Subset, FnItemsAt) {
                  {"fn-items-at-043"});
 }
 
-/* fn:take-while — 18 cases: 13 run/adopt (range-shorthand assert-deep-eq
- * `1 to 9` supported; 001/002/005/009/013 adopt).
+/* fn:take-while — 18 cases: 16 run/adopt (range-shorthand assert-deep-eq
+ * `1 to 9` supported; 001/002/005/009/013 adopt; 010/011/012 use the
+ * `op('eq')` operator function item).
  * Deferred (named excludes): take-while-903 — the predicate's mixed-type
  * comparison `$x gt $y` returns false in this engine rather than raising;
- * take-while-006 — map as callable predicate (P3); take-while-010/011/012
- * — fn:op('eq') operator function items (fn:op, P2). */
+ * take-while-006 — map as callable predicate (P3). */
 TEST(Qt4Subset, FnTakeWhile) {
-    run_test_set("fn/take-while.xml", kCtxEnvs, kParamEnvs, 13, {},
-                 {"take-while-903", "take-while-006", "take-while-010",
-                  "take-while-011", "take-while-012"});
+    run_test_set("fn/take-while.xml", kCtxEnvs, kParamEnvs, 16, {},
+                 {"take-while-903", "take-while-006"});
 }
 
 /* fn:index-where — 22 cases: 20 run/adopt (range-shorthand
@@ -1469,50 +1509,43 @@ TEST(Qt4Subset, FnDistinctOrderedNodes) {
                  {}, {"d-o-n-007", "d-o-n-008", "d-o-n-009"});
 }
 
-/* fn:contains-subsequence — 32 cases: 28 run/adopt. Default pair
+/* fn:contains-subsequence — 32 cases: 31 run/adopt. Default pair
  * compare is deep-equal with exact numerics (NaN = NaN) and
  * timezone-normalized xs:dateTime instants; the optional 2-argument
- * comparator is invoked per aligned pair (boolean result required).
+ * comparator is invoked per aligned pair (boolean result required);
+ * 021 uses `declare default collation` (captured by the XQuery
+ * prolog), 102/103 compare with `op("is")` (fn:op operator items).
  * Deferred (named excludes):
- *   contains-subsequence-021 — `declare default collation` prolog (not
- *     parsed by the engine; XQuery prolog, P4).
- *   contains-subsequence-102/103 — comparator `op("is")` (fn:op not yet
- *     implemented, P2).
  *   contains-subsequence-901 — FOAR0001 for `$x div $y` with integer
  *     zero divisor inside a closure: the engine binds higher-order
  *     callback arguments as text nodes, so the division runs in the
  *     double lane (NaN, no error) — value model, P3. */
 TEST(Qt4Subset, FnContainsSubsequence) {
-    run_test_set("fn/contains-subsequence.xml", kCtxEnvs, kParamEnvs, 28, {},
-                 {"contains-subsequence-021", "contains-subsequence-102",
-                  "contains-subsequence-103", "contains-subsequence-901"});
+    run_test_set("fn/contains-subsequence.xml", kCtxEnvs, kParamEnvs, 31, {},
+                 {"contains-subsequence-901"});
 }
 
-/* fn:starts-with-subsequence — 33 cases: 27 run/adopt (anchored at
- * position 1).
- * Deferred (named excludes): starts-with-subsequence-021 (default
- * collation prolog), -102/-103 (op("is")), -901 (FOAR0001 in closure),
- * and -012/-013 — `1 to 1000000000` ranges: the engine's range
+/* fn:starts-with-subsequence — 33 cases: 30 run/adopt (anchored at
+ * position 1; 021 default collation prolog, 102/103 op("is")).
+ * Deferred (named excludes): -901 (FOAR0001 in closure), and
+ * -012/-013 — `1 to 1000000000` ranges: the engine's range
  * expression is capped at 1,000,000 members (truncation would
  * mis-evaluate the anchored 1e9 cases; P3 lazy ranges). */
 TEST(Qt4Subset, FnStartsWithSubsequence) {
-    run_test_set("fn/starts-with-subsequence.xml", kCtxEnvs, kParamEnvs, 27,
+    run_test_set("fn/starts-with-subsequence.xml", kCtxEnvs, kParamEnvs, 30,
                  {},
-                 {"starts-with-subsequence-021", "starts-with-subsequence-102",
-                  "starts-with-subsequence-103", "starts-with-subsequence-901",
+                 {"starts-with-subsequence-901",
                   "starts-with-subsequence-012", "starts-with-subsequence-013"});
 }
 
-/* fn:ends-with-subsequence — 33 cases: 27 run/adopt (anchored at the
- * sequence end).
- * Deferred (named excludes): ends-with-subsequence-021 (default
- * collation prolog), -102/-103 (op("is")), -901 (FOAR0001 in closure),
- * and -012/-013 — `1 to 1000000000` ranges capped at 1,000,000
+/* fn:ends-with-subsequence — 33 cases: 30 run/adopt (anchored at the
+ * sequence end; 021 default collation prolog, 102/103 op("is")).
+ * Deferred (named excludes): -901 (FOAR0001 in closure), and
+ * -012/-013 — `1 to 1000000000` ranges capped at 1,000,000
  * members (the truncated tail gives the wrong answer for -012). */
 TEST(Qt4Subset, FnEndsWithSubsequence) {
-    run_test_set("fn/ends-with-subsequence.xml", kCtxEnvs, kParamEnvs, 27, {},
-                 {"ends-with-subsequence-021", "ends-with-subsequence-102",
-                  "ends-with-subsequence-103", "ends-with-subsequence-901",
+    run_test_set("fn/ends-with-subsequence.xml", kCtxEnvs, kParamEnvs, 30, {},
+                 {"ends-with-subsequence-901",
                   "ends-with-subsequence-012", "ends-with-subsequence-013"});
 }
 
@@ -1529,34 +1562,32 @@ TEST(Qt4Subset, FnChar) {
                  {"char-001"});
 }
 
-/* fn:highest — 36 cases: 31 run/adopt (collation arg, $key function
+/* fn:highest — 36 cases: 33 run/adopt (collation arg, $key function
  * item, exact numeric key ordering via the marked-numeric carriers,
  * node keys atomized as xs:untypedAtomic cast to double, FOTY0013 on
  * function items, XPTY0004 on mixed numeric/string keys, FOCH0002 on
  * unknown collation; doc('highest/…') relative loads resolve against
  * the runner's fn/ base URI, and node default keys cast as
- * untypedAtomic — highest-902's FORG0001).
+ * untypedAtomic — highest-902's FORG0001; 003/004 use the
+ * `declare default collation` prolog captured by the XQuery parser).
  * Deferred (named excludes):
- *   highest-003 / highest-004 — declare default collation (a static
- *     collation context, not yet captured by the XQuery prolog).
  *   highest-122/123/124 — xs:untypedAtomic() constructor results do
  *     not carry the 'U' family mark (value model P3: tagging them
  *     changes fn:max/min promotion, QT3 K-SeqMAXFunc-13), so the
  *     untypedAtomic→double FORG0001 cast error is not observable. */
 TEST(Qt4Subset, FnHighest) {
-    run_test_set("fn/highest.xml", kCtxEnvs, kParamEnvs, 31, {},
-                 {"highest-003", "highest-004", "highest-122",
-                  "highest-123", "highest-124"});
+    run_test_set("fn/highest.xml", kCtxEnvs, kParamEnvs, 33, {},
+                 {"highest-122", "highest-123", "highest-124"});
 }
 
-/* fn:lowest — 36 cases: 32 run/adopt (same machinery as fn:highest;
- * lowest-003 passes an explicit collation URI).
- * Deferred (named excludes): lowest-004 — declare default collation;
- * lowest-122/123/124 — xs:untypedAtomic() lacks the 'U' family mark
- * (value model P3). */
+/* fn:lowest — 36 cases: 33 run/adopt (same machinery as fn:highest;
+ * lowest-003 passes an explicit collation URI, lowest-004 the
+ * `declare default collation` prolog).
+ * Deferred (named excludes): lowest-122/123/124 — xs:untypedAtomic()
+ * lacks the 'U' family mark (value model P3). */
 TEST(Qt4Subset, FnLowest) {
-    run_test_set("fn/lowest.xml", kCtxEnvs, kParamEnvs, 32, {},
-                 {"lowest-004", "lowest-122", "lowest-123", "lowest-124"});
+    run_test_set("fn/lowest.xml", kCtxEnvs, kParamEnvs, 33, {},
+                 {"lowest-122", "lowest-123", "lowest-124"});
 }
 
 /* fn:siblings — 19 cases: 12 run/adopt (the GNode itself together with
@@ -1573,13 +1604,17 @@ TEST(Qt4Subset, FnSiblings) {
                   "fn-siblings-106"});
 }
 
-/* fn:transitive-closure — 13 cases: 4 run/adopt (empty start, the spec
+/* fn:transitive-closure — 13 cases: 5 run/adopt (empty start, the spec
  * example over parse-xml with an inline-function step, non-node start
- * XPTY0004 via root#1, non-node step result XPTY0004 via fn{1}).
+ * XPTY0004 via root#1, non-node step result XPTY0004 via fn{1}, and
+ * the arity-2 $step XPTY0004 raised before any call —
+ * trans-closure-911).
  * Deferred (named excludes):
- *   trans-closure-002 — identity#1 as $step with the document node: a
- *     named-function call atomizes its node argument (the FR carrier
- *     keeps node identity only for identity#1 at scalar positions).
+ *   trans-closure-002 — identity#1 as $step with the document node:
+ *     the closure returns the document node, but the assertion's
+ *     `$result/Q{uri}grammar` step uses an EQName name test (braced
+ *     URI, no prefix), which the parser's step matching does not
+ *     resolve yet.
  *   trans-closure-003 / 004 — queries use the star-prefix wildcard
  *     name test (wildcard prefix, local name), which the parser does
  *     not support yet.
@@ -1588,14 +1623,11 @@ TEST(Qt4Subset, FnSiblings) {
  *   trans-closure-008 / 009 — focus-function steps (`function{child::*}`)
  *     invoked through xpath_call_function_item: its FN path binds the
  *     focus marker as a plain parameter instead of the context value.
- *   trans-closure-025 — JNode / jtree / jnode forms (XDM 4.0 JNodes).
- *   trans-closure-911 — arity-2 $step must raise XPTY0004 before the
- *     call binds its unbound second parameter. */
+ *   trans-closure-025 — JNode / jtree / jnode forms (XDM 4.0 JNodes). */
 TEST(Qt4Subset, FnTransitiveClosure) {
-    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 4, {},
+    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 5, {},
                  {"trans-closure-002", "trans-closure-003",
                   "trans-closure-003a", "trans-closure-004",
                   "trans-closure-004a", "trans-closure-008",
-                  "trans-closure-009", "trans-closure-025",
-                  "trans-closure-911"});
+                  "trans-closure-009", "trans-closure-025"});
 }

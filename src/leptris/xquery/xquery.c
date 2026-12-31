@@ -31,7 +31,8 @@ extern XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 /* ---- query model ---- */
 
 typedef enum { XQ_DECL_VAR, XQ_DECL_NS, XQ_DECL_FN, XQ_DECL_DEFAULT_NS,
-                 XQ_DECL_BASE_URI, XQ_DECL_SKIP } XqDeclKind;
+                 XQ_DECL_BASE_URI, XQ_DECL_DEFAULT_COLLATION,
+                 XQ_DECL_SKIP } XqDeclKind;
 
 typedef struct {
     XqDeclKind kind;
@@ -813,6 +814,7 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         if (word_is(w, wl, "function") || word_is(w, wl, "element") ||
             word_is(w, wl, "collation") || word_is(w, wl, "order")) {
             int is_elem = word_is(w, wl, "element");
+            int is_coll = word_is(w, wl, "collation");
             /* optional "empty" / "namespace" filler words */
             scan_ws(s);
             Scan t2 = *s;
@@ -823,7 +825,13 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
                 scan_ws(s);
             }
             if (s->p >= s->end || (*s->p != '"' && *s->p != '\'')) return 0;
-            if (is_elem && w2l && word_is(w, w2l, "namespace")) {
+            if ((is_elem && w2l && word_is(w, w2l, "namespace")) ||
+                is_coll) {
+                /* `declare default element namespace "URI"` and
+                 * `declare default collation "URI"` are CAPTURED
+                 * (#2612): the element namespace anchors unprefixed
+                 * names; the collation URI becomes the static
+                 * default collation the F&O 4.0 functions read. */
                 const char* lit = s->p;
                 scan_string(s);
                 size_t ll = (size_t)(s->p - lit);
@@ -836,7 +844,9 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
             }
             scan_ws(s);
             if (s->p < s->end && *s->p == ';') s->p++;
-            out->kind = is_elem ? XQ_DECL_DEFAULT_NS : XQ_DECL_SKIP;
+            out->kind = is_elem ? XQ_DECL_DEFAULT_NS
+                                : (is_coll ? XQ_DECL_DEFAULT_COLLATION
+                                           : XQ_DECL_SKIP);
             return 1;
         }
         return 0;
@@ -3078,6 +3088,11 @@ static LeptrisXPathResult xq_eval_impl(
              * relative URIs resolve against it (the XSD lane
              * anchors the schema document's directory) */
             ctx->xquery_base_uri = d->uri;
+        } else if (d->kind == XQ_DECL_DEFAULT_COLLATION) {
+            /* #2612: the query's default collation — the F&O 4.0
+             * collation-aware functions read it when no explicit
+             * collation argument is supplied. */
+            ctx->xquery_default_collation = d->uri;
         } else if (d->kind == XQ_DECL_VAR) {
             struct leptris_xpath_result* v = NULL;
             if (d->external) {

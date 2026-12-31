@@ -194,6 +194,9 @@ void xpath_context_init(XPathContext* context,
      * per-eval — stale stack bytes must not root ordinary queries
      * at a previous assertion's element */
     context->xquery_base_uri = NULL;
+    /* #2612: the default collation is per-eval — stale stack bytes
+     * must not leak a previous query's collation URI */
+    context->xquery_default_collation = NULL;
     context->xquery_assert_root = NULL;
     /* #2277: same per-eval discipline — the CTA root mode must not
      * leak into an ordinary query sharing the storage */

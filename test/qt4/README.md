@@ -75,7 +75,8 @@ surrounding `( … )` sequence level), `assert-type` (`xs:string`,
 `xs:integer`/`double`/`float`/`decimal` with optional `*`, `item()`,
 `function(*)` / `function(…) as …` for the focus-function signature),
 `assert` (XPath expression over `$result`, evaluated by wrapping the
-test query as `let $result := (q) return (assert)`), `all-of`
+test query as `let $result := (q) return (assert)`, hoisting a leading
+`declare …;` prolog in front of the `let`), `all-of`
 (flattened), `any-of`, `not`, and `<error>` (a failed evaluation
 satisfies an error alternative — code-exact matching is the later
 channel, as in `test_qt3.cpp`).
@@ -119,7 +120,7 @@ widening the adopted set.
 | `insert-separator` | 13 | 10 | 3 | — |
 | `replicate` | 21 | 18 | 3 | — |
 | `items-at` | 30 | 29 | 1 | — |
-| `take-while` | 18 | 13 | 5 | — |
+| `take-while` | 18 | 16 | 2 | — |
 | `index-where` | 22 | 20 | 2 | — |
 | `all-equal` | 35 | 35 | 0 | — |
 | `all-different` | 35 | 35 | 0 | — |
@@ -128,15 +129,15 @@ widening the adopted set.
 | `slice` | 104 | 78 | 26 | — |
 | `trim-space` | 49 | 43 | 6 | — |
 | `distinct-ordered-nodes` | 10 | 7 | 3 | — |
-| `contains-subsequence` | 32 | 28 | 4 | — |
-| `starts-with-subsequence` | 33 | 27 | 6 | — |
-| `ends-with-subsequence` | 33 | 27 | 6 | — |
+| `contains-subsequence` | 32 | 31 | 1 | — |
+| `starts-with-subsequence` | 33 | 30 | 3 | — |
+| `ends-with-subsequence` | 33 | 30 | 3 | — |
 | `char` | 48 | 47 | 1 | — |
-| `highest` | 36 | 31 | 5 | — |
-| `lowest` | 36 | 32 | 4 | — |
+| `highest` | 36 | 33 | 3 | — |
+| `lowest` | 36 | 33 | 3 | — |
 | `siblings` | 19 | 12 | 7 | — |
-| `transitive-closure` | 13 | 4 | 9 | — |
-| **total** | **1225** | **1070** | **152** | **3** |
+| `transitive-closure` | 13 | 5 | 8 | — |
+| **total** | **1225** | **1086** | **136** | **3** |
 
 The 1203 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
@@ -167,22 +168,29 @@ closure capture (`focus-function-014`), XQuery 4.0 function annotations
 focus function (`focus-function-037`), and unbound external parameters
 (`focus-function-034`).
 
-Keyword arguments (`name := value`), `Q{uri}local` EQName function names
-and `?` partial application (positional, keyword-argument, and arrow
-targets) are implemented for the static-call surface (P1 remainder).
+Keyword arguments (`name := value`), `Q{uri}local` EQName function names,
+`?` partial application (positional, keyword-argument, and arrow
+targets) and `fn:op()` operator function items (`op("eq")`, `op("is")`,
+… — the XPath 4.0 operator-name set; the result is a 2-argument
+function item evaluated through the AST operator node) are implemented.
+XQuery `declare default collation` is captured by the prolog parser and
+read by the F&O 4.0 collation-aware functions (`all-equal`,
+`all-different`, `duplicate-values`, `highest`/`lowest`, the subsequence
+family) when no explicit collation argument is supplied. `fn:char()`
+backslash escapes (`\n \r \t \b \f`) and the `fn:char`/`fn:highest`/
+`fn:lowest`/subsequence sets adopt their cases; the runner hoists a
+leading `declare …;` prolog out of `(<query>)` when wrapping an
+`<assert>` as `let $result := … return …`. Document nodes keep their
+pointer identity through `collect_items_raw` (callback channel), so
+`op("is")` comparators work over `parse-xml` documents.
 
-The F&O 4.0 function sets (P2) additionally defer: `fn:char()` cases
-that rely on backslash escapes in string literals (`char-200..206`,
-`char-310/311`; `parse-integer-024`, `string-template-034`) and the
+The F&O 4.0 function sets (P2) additionally defer: the `fn:char()`
 all-entities sweep `char-001` (`json-doc`); the subsequence family's
-`declare default collation` prolog case (`*-021`), `op("is")`
-comparators (`*-102/103`), FOAR0001 inside closures (`*-901`), and the
-`1 to 1000000000` range cases (`starts/ends-with-subsequence-012/013`,
-range expression capped at 1,000,000 members); and, for
-`fn:highest()`/`fn:lowest()`, the `doc('highest/…')` relative loads
-(no static base URI in the runner: `*-001..005`, `*-901/902`) and the
-`xs:untypedAtomic` `FORG0001` cases (`*-122/123/124`, the constructor
-carries no `U` family mark — value model, P3); XQuery direct element / PI
+FOAR0001 inside closures (`*-901`), and the `1 to 1000000000` range
+cases (`starts/ends-with-subsequence-012/013`, range expression capped
+at 1,000,000 members); the `xs:untypedAtomic` `FORG0001` cases of
+`fn:highest()`/`fn:lowest()` (`*-122/123/124`, the constructor carries no
+`U` family mark — value model, P3); XQuery direct element / PI
 constructors
 (`characters-006..009`, `insert-separator-010/012/013`,
 `partition-021/901`, `index-where-50`); random-number-generator
@@ -191,7 +199,8 @@ forms (`replicate-019/020`, `partition-100`); the 4M-member nodeset
 capacity guard (`replicate-009`); focus-function closure call through a
 higher-order callback (`index-where-110`); the engine's predicate
 evaluation over synthetic atomic sequence items (`slice-127..156`,
-`slice-183`); and
+`slice-183`); `transitive-closure` `*:local` wildcard steps and focus-fn
+steps / EQName step name tests (`trans-closure-002..004/008/009`); and
 a handful of assertion-harness/value-model limits (`is-NaN-011`,
 `parse-integer-916`, `items-at-043`, `take-while-903`,
 `trim-space-035/037`).
