@@ -541,11 +541,19 @@ TEST(Qt4Subset, IsNotSameNode) {
  *     attribute value must raise XPST0003 (XQuery direct-constructor
  *     validation, P4).
  *   string-template-919 — the XQuery 3.1 `` `` `` delimiter
- *     disambiguation tokenization rule (P4). */
+ *     disambiguation tokenization rule (P4).
+ *   string-template-021 — uses matches(); MSVC has no POSIX <regex.h>,
+ *     so the regex trio is unavailable on Windows (issue #686 family). */
 TEST(Qt4Subset, StringTemplate) {
+#ifdef _WIN32
+    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 47, {},
+                 {"string-template-023", "string-template-913",
+                  "string-template-919", "string-template-021"});
+#else
     run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 48, {},
                  {"string-template-023", "string-template-913",
                   "string-template-919"});
+#endif
 }
 
 /* node-before / node-after: the GNode comparisons (<<, >> and the
