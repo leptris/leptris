@@ -486,12 +486,12 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
                     (i == 0 &&
                      leptris_encoding_declaration_is_utf8(xml, length)))) {
             /* Not a "<?xml" declaration. Check for embedded NUL bytes
-             * in the first 64 bytes (UTF-16 without BOM indicator). */
-            int has_nul = 0;
+             * in the first 64 bytes (UTF-16 without BOM indicator).
+             * #2604: memchr (SIMD) instead of a 64-iteration byte
+             * loop on every parse of a >= 64-byte document. */
             size_t check = (length < 64) ? length : 64;
-            for (size_t j = i; j < check; j++) {
-                if (d[j] == 0) { has_nul = 1; break; }
-            }
+            int has_nul = (check > i &&
+                           memchr(d + i, 0, check - i) != NULL);
             if (!has_nul) {
                 struct leptris_document* doc = leptris_parse(xml, length);
                 if (!doc && status) *status = LEPTRIS_ERROR_PARSE;

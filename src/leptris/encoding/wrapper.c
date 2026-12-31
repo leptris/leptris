@@ -152,6 +152,16 @@ int leptris_encoding_declaration_is_utf8(const char* xml, size_t len) {
     if (!xml || len < 20) {  /* parse_declaration's own floor */
         return 0;
     }
+    /* #2604: the canonical declaration every serializer emits — one
+     * memcmp instead of the declaration-extent loop plus the
+     * encoding-token scan below (called on every public parse entry
+     * ride of the direct lane). Exact literal: valid by construction
+     * and byte-identical to what the scans below answer 1 for. */
+    if (len >= 38 &&
+        memcmp(xml, "<?xml version=\"1.0\" encoding=\"", 30) == 0 &&
+        (memcmp(xml + 30, "UTF-8\"?>", 8) == 0 ||
+         memcmp(xml + 30, "utf-8\"?>", 8) == 0))
+        return 1;
     if (memcmp(xml, "<?xml", 5) != 0) {
         return 0;
     }
