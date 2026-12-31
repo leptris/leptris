@@ -1176,6 +1176,12 @@ static int token_starts_path(XPathToken* t) {
         case TOK_LPAREN: case TOK_NUMBER: case TOK_STRING:
         case TOK_DOT: case TOK_DOUBLE_DOT: case TOK_SLASH:
         case TOK_DOUBLE_SLASH: case TOK_AT: case TOK_STAR:
+        case TOK_SELF: case TOK_CHILD: case TOK_ATTRIBUTE:
+        case TOK_DESCENDANT: case TOK_DESCENDANT_OR_SELF:
+        case TOK_FOLLOWING: case TOK_FOLLOWING_SIBLING:
+        case TOK_NAMESPACE: case TOK_PARENT: case TOK_PRECEDING:
+        case TOK_PRECEDING_SIBLING: case TOK_ANCESTOR:
+        case TOK_ANCESTOR_OR_SELF:
             return 1;
         default:
             return 0;

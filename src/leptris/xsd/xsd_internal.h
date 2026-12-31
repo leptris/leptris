@@ -287,6 +287,8 @@ typedef struct xsd_cm {
     char* fixed_value;
     char* default_value;
     int mixed;
+    int abstract_type; /* XSD 1.1: complexType/@abstract — no instance
+                        * may be assessed directly against it */
     XsdAlternative* alternatives; /* XSD 1.1: the alternative chain on
                                    * a LOCAL element particle (#2149) */
     /* XSD 1.1 §3.13.6 (#2154): the derivation base the ASSERT chain

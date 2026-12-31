@@ -446,6 +446,25 @@ static int type_collapses_ws(struct leptris_xsd_schema* s,
     return 0;
 }
 
+static int xsd_type_is_qname_lexical(struct leptris_xsd_schema* s,
+                                     const char* type, const char* ns) {
+    if (!type) return 0;
+    if (strcmp(type, "xs:QName") == 0 || strcmp(type, "xs:NOTATION") == 0)
+        return 1;
+    if (strncmp(type, "xs:", 3) == 0) return 0;
+    const XsdSimple* st = s ? xsd_find_simple_ns_pub(s, type, ns) : NULL;
+    if (!st && s) st = xsd_find_simple_pub(s, type);
+    for (int hops = 0; st && hops < 32; hops++) {
+        if (!st->base) break;
+        if (strcmp(st->base, "xs:QName") == 0 ||
+            strcmp(st->base, "xs:NOTATION") == 0)
+            return 1;
+        if (strncmp(st->base, "xs:", 3) == 0) return 0;
+        st = s ? xsd_find_simple_pub(s, st->base) : NULL;
+    }
+    return 0;
+}
+
 static int text_valid(struct xsd_validator* v,
                       struct leptris_xsd_schema* s, const char* type,
                       const char* lexical, const char* ns,
@@ -461,23 +480,20 @@ static int text_valid(struct xsd_validator* v,
     char* collapsed = NULL;
     const char* value = lexical;
     if (type_collapses_ws(s, type, ns) && lexical) {
-        const char* ws = lexical;
-        while (*ws && !isspace((unsigned char)*ws)) ws++;
-        if (*ws) {
-            collapsed = strdup(lexical);
-            if (collapsed) {
-                char* out = collapsed;
-                const char* p = lexical;
-                while (*p && isspace((unsigned char)*p)) p++;
-                int spaced = 0;
-                while (*p) {
-                    if (isspace((unsigned char)*p)) {
-                        spaced = 1;
-                        p++;
-                        continue;
-                    }
-                    if (spaced) { *out++ = ' '; spaced = 0; }
-                    *out++ = *p++;
+        collapsed = strdup(lexical);
+        if (collapsed) {
+            char* out = collapsed;
+            const char* p = lexical;
+            while (*p && (*p == ' ' || *p == '\t' || *p == '\n' ||
+                          *p == '\r'))
+                p++;
+            int spaced = 0;
+            while (*p) {
+                if (*p == ' ' || *p == '\t' || *p == '\n' ||
+                    *p == '\r') {
+                    spaced = 1;
+                    p++;
+                    continue;
                 }
                 *out = 0;
                 value = collapsed;
@@ -490,6 +506,22 @@ static int text_valid(struct xsd_validator* v,
         st = xsd_find_simple_ns_pub(s, type, ns);
         if (!st) { free(collapsed); return 1; /* unresolved: accept */ }
         r = xsd_simple_valid_chain(s, st, value);
+    }
+    /* QName/NOTATION (§3.2.18/§3.2.19): a prefixed lexical QName's
+     * prefix must be bound in the instance's in-scope namespaces
+     * (cta0006.n02's undeclared saxon:assign). */
+    if (r == 1 && elem && s && xsd_type_is_qname_lexical(s, type, ns)) {
+        const char* colon = value ? strchr(value, ':') : NULL;
+        if (colon && colon != value) {
+            size_t pl = (size_t)(colon - value);
+            if (pl < 128) {
+                char pfx[128];
+                memcpy(pfx, value, pl);
+                pfx[pl] = 0;
+                const char* uri = leptris_element_namespace_for_prefix(elem, pfx);
+                if (!uri || !uri[0]) r = 0;
+            }
+        }
     }
     if (r == 0) {
         /* collapsed stays alive: value may alias it */
@@ -542,6 +574,33 @@ static int text_valid(struct xsd_validator* v,
  * the VALIDATED ELEMENT's subtree (§3.13.4 — d4_3_15ii14/15). A
  * compiled query that evaluates FALSE still fails the element.
  * Returns the number of FAILED asserts. */
+/* XSD 1.1 §3.13.4.1: the assertion XPath subset forbids doc() (and
+ * the other external-document accessors); an instance assessed by an
+ * assertion using it is invalid (assert011). */
+static int xsd_assert_test_uses_doc(const char* test) {
+    if (!test) return 0;
+    for (const char* p = test; *p; p++) {
+        if (*p == '\'' || *p == '"') {
+            char q = *p++;
+            while (*p && *p != q) p++;
+            if (!*p) break;
+            continue;
+        }
+        if (strncmp(p, "doc", 3) == 0) {
+            const char* q = p + 3;
+            while (*q == ' ' || *q == '\t' || *q == '\n' ||
+                   *q == '\r')
+                q++;
+            if (*q == '(' && (p == test ||
+                              (!isalnum((unsigned char)p[-1]) &&
+                               p[-1] != '_' && p[-1] != '-' &&
+                               p[-1] != '.')))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int xsd_eval_assert_list(struct xsd_validator* v,
                                 struct leptris_xsd_schema* s,
                                 const XsdCm* ct, LeptrisElement elem,
@@ -549,6 +608,12 @@ static int xsd_eval_assert_list(struct xsd_validator* v,
     int failed = 0;
     for (XsdAssert* a = ct->asserts; a; a = a->next) {
         if (!a->compiled || !v->doc) continue;
+        if (xsd_assert_test_uses_doc(a->test)) {
+            failed++;
+            verrfk(v, "assertion", "assertion", local,
+                   a->test ? a->test : "(invalid)");
+            continue;
+        }
         int evaluated = 0;
         int ebv = 0;
         if (ct->text_type) {
@@ -3976,6 +4041,11 @@ static void validate_local_uri(struct xsd_validator* v,
         }
         return;
     }
+    if (tr_class == XSD_TR_COMPLEX && ct && ct->abstract_type) {
+        verrfk(v, "type-resolution", "element", local,
+               "the type is abstract");
+        return;
+    }
     if (tr_class == XSD_TR_COMPLEX) {
         /* #2182: NULL rows (both lookups missed) run the strict walk
          * with zero declared rows — anything not xsi-admitted is
@@ -4330,6 +4400,10 @@ static char* ic_field_value(LeptrisElement node, const XsdIcPath* p,
  * engine (whose prefix context is the INSTANCE's) is no longer
  * consulted, which is what silently skipped every namespaced
  * constraint before. */
+static int ic_value_space_equal(struct leptris_xsd_schema* s,
+                                const char* ta, const char* tb,
+                                const char* a, const char* b);
+
 static void validate_ics(struct xsd_validator* v,
                          struct leptris_xsd_schema* s,
                          LeptrisElement elem, const char* elem_name,
@@ -4402,7 +4476,10 @@ static void validate_ics(struct xsd_validator* v,
                          tup = tup->next) {
                         int eq = tup->count == nv;
                         for (size_t k = 0; eq && k < nv; k++)
-                            if (strcmp(tup->values[k], vals[k]) != 0)
+                            if (strcmp(tup->values[k], vals[k]) != 0 &&
+                                !ic_value_space_equal(
+                                    s, tup->types[k], vtyp[k],
+                                    tup->values[k], vals[k]))
                                 eq = 0;
                         if (eq) {
                             dup = 1;

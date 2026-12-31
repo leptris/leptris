@@ -10715,6 +10715,7 @@ static XsdCm* xsd_capture_complex_model(struct leptris_xsd_schema* s,
      * character data even with no particle model — the flag must
      * survive capture or the validator treats the type as empty. */
     root->mixed = xsd_mixed_flag(ct);
+    root->abstract_type = xsd_bool_attr(ct, "abstract", 0);
     /* #2182 §3.4.2.5: the type's opt-out flag (tri-state: absent =
      * apply) and the unit whose @defaultAttributes list governs it.
      * Override bodies capture suppressed — the body rides the
@@ -11971,8 +11972,7 @@ static int xsd_apply_default_attrs(struct leptris_xsd_schema* s) {
     applied_t* applied = NULL;
     int rc = 0;
     for (XsdCm* c = s->complex_types; c && !rc; c = c->next) {
-        if (!c->name || c->defattr_apply == 0 || c->defattr_unit < 0)
-            continue;
+        if (!c->name) continue;
         int seen = 0;
         for (size_t i = 0; i < applied_n && !seen; i++)
             if (strcmp(applied[i].name, c->name) == 0 &&
@@ -11981,6 +11981,28 @@ static int xsd_apply_default_attrs(struct leptris_xsd_schema* s) {
                   strcmp(applied[i].ns, c->ns) == 0)))
                 seen = 1;
         if (seen) continue;
+        if (c->defattr_apply == 0 && c->defattr_unit < 0) {
+            /* an explicit opt-out in an OVERRIDE body suppresses the
+             * group for this name, even when an overridden older
+             * capture with the same name is still in the list
+             * (s3_4_2_4ii10: override sets defaultAttributesApply=
+             * "false" on c1). A redefine body keeps the current unit
+             * so the original type's defaults still apply
+             * (s3_4_2_4ii06). */
+            if (applied_n == applied_cap) {
+                size_t ncap = applied_cap ? applied_cap * 2 : 8;
+                applied_t* grown = (applied_t*)realloc(
+                    applied, ncap * sizeof(applied_t));
+                if (!grown) break;
+                applied = grown;
+                applied_cap = ncap;
+            }
+            applied[applied_n].name = c->name;
+            applied[applied_n].ns = c->ns;
+            applied_n++;
+            continue;
+        }
+        if (c->defattr_unit < 0 || c->defattr_apply == 0) continue;
         XsdUnitDefAttrs* ud = NULL;
         for (XsdUnitDefAttrs* u = s->unit_defattrs; u; u = u->next)
             if (u->unit == c->defattr_unit) {
@@ -12436,8 +12458,14 @@ static char* xsd_capture_ns_prolog(struct leptris_xsd_schema* s,
         }
     }
     const char* defns = NULL;
-    if (xdn && xdn[0] && strcmp(xdn, "##defaultNamespace") != 0 &&
-        strcmp(xdn, "##local") != 0 && strcmp(xdn, "##any") != 0) {
+    if (xdn && strcmp(xdn, "##defaultNamespace") == 0) {
+        /* ##defaultNamespace resolves unprefixed names through the
+         * default namespace declaration in scope at the host
+         * (cta0005's alternative carries xmlns="http://cta0002/"). */
+        const char* dns = leptris_element_namespace_for_prefix(e, NULL);
+        if (dns && dns[0]) defns = dns;
+    } else if (xdn && xdn[0] && strcmp(xdn, "##local") != 0 &&
+        strcmp(xdn, "##any") != 0) {
         /* ##local/##any leave unprefixed names namespace-free (the
          * XPath default) — no declaration (d4_3_15v27) */
         if (strcmp(xdn, "##targetNamespace") == 0)

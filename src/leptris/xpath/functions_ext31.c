@@ -515,6 +515,10 @@ static struct leptris_xpath_result* fn_reverse(XPathContext* ctx,
 static struct leptris_xpath_result* fn_collection(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     (void)args;
+    /* XSD 1.1 §3.12.4 CTA {test} dynamic context: the default
+     * collection is the empty sequence (cta0022's empty(collection())). */
+    if (n == 0 && ctx && ctx->xquery_context_is_root)
+        return seq_new();
     (void)n;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg),
              "No default collection has been defined");
@@ -2754,6 +2758,24 @@ static struct leptris_xpath_result* fn_qname_part(XPathContext* ctx,
     char* qn = re_str_arg(ctx, args, 0);
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(qn); return NULL; }
+    if (qn && qn[0] == '{') {
+        const char* close = strchr(qn + 1, '}');
+        if (close) {
+            if (which == 1) {
+                out->value.string_value = leptris_strdup(close + 1);
+            } else if (which == 3) {
+                size_t ul = (size_t)(close - (qn + 1));
+                char* u = (char*)malloc(ul + 1);
+                if (u) { memcpy(u, qn + 1, ul); u[ul] = 0; }
+                out->value.string_value = u ? u : leptris_strdup("");
+            } else {
+                out->value.string_value = leptris_strdup("");
+            }
+            free(qn);
+            (void)n;
+            return out;
+        }
+    }
     const char* colon = qn ? strchr(qn, ':') : NULL;
     if (which == 1)      /* local */
         out->value.string_value = leptris_strdup(colon ? colon + 1 : (qn ? qn : ""));
@@ -3020,14 +3042,74 @@ static struct leptris_xpath_result* fn_parse_xml_fragment(
     return xq_anchor_owned_doc(ctx, doc, 1);
 }
 
+static const char* xq_qname_prefix_uri(XPathContext* ctx,
+                                        const char* pfx, size_t pl) {
+    if (ctx)
+        for (size_t i = 0; i < ctx->namespace_count; i++) {
+            const char* px = ctx->namespace_mappings[i].prefix;
+            if (px && strlen(px) == pl && strncmp(px, pfx, pl) == 0)
+                return ctx->namespace_mappings[i].uri;
+        }
+    static const struct { const char* p; const char* u; } k_pre[] = {
+        { "fn", "http://www.w3.org/2005/xpath-functions" },
+        { "xml", "http://www.w3.org/XML/1998/namespace" },
+        { "xs", "http://www.w3.org/2001/XMLSchema" },
+        { "xsi", "http://www.w3.org/2001/XMLSchema-instance" },
+        { "math", "http://www.w3.org/2005/xpath-functions/math" },
+        { "map", "http://www.w3.org/2005/xpath-functions/map" },
+        { "array", "http://www.w3.org/2005/xpath-functions/array" },
+        { "err", "http://www.w3.org/2005/xqt-errors" },
+        { "local", "http://www.w3.org/2005/xquery-local-functions" },
+        { NULL, NULL }
+    };
+    for (int i = 0; k_pre[i].p; i++)
+        if (strlen(k_pre[i].p) == pl && strncmp(k_pre[i].p, pfx, pl) == 0)
+            return k_pre[i].u;
+    return NULL;
+}
+
+static char* xq_qname_canonical(const char* lexical, const char* uri) {
+    const char* colon = lexical ? strchr(lexical, ':') : NULL;
+    const char* local = colon ? colon + 1 : (lexical ? lexical : "");
+    if (!uri) uri = "";
+    size_t n = strlen(uri) + strlen(local) + 4;
+    char* out = (char*)malloc(n);
+    if (!out) return NULL;
+    snprintf(out, n, "{%s}%s", uri, local);
+    return out;
+}
+
 static struct leptris_xpath_result* fn_qname_ctor(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
-    /* fn:QName(uri, lexical): the string value is the LEXICAL
-     * form including prefix; the 1-arg form passes through. */
+    /* fn:QName(uri, lexical) / xs:QName(lexical): the XSD CTA
+     * comparisons need the resolved expanded name; carry the
+     * canonical "{uri}local" form (QName-family functions and the
+     * eq operator compare it directly). */
     char* in = re_str_arg(ctx, args, n > 1 ? 1 : 0);
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(in); return NULL; }
-    out->value.string_value = in ? in : leptris_strdup("");
+    const char* uri = NULL;
+    if (n > 1) {
+        char* u = re_str_arg(ctx, args, 0);
+        uri = u;
+        out->value.string_value = xq_qname_canonical(in ? in : "", uri);
+        free(u);
+        free(in);
+    } else if (in) {
+        const char* colon = strchr(in, ':');
+        if (colon) {
+            const char* pfx_uri = xq_qname_prefix_uri(
+                ctx, in, (size_t)(colon - in));
+            if (pfx_uri)
+                out->value.string_value = xq_qname_canonical(in, pfx_uri);
+        }
+        if (!out->value.string_value)
+            out->value.string_value = in;
+        else
+            free(in);
+    } else {
+        out->value.string_value = leptris_strdup("");
+    }
     out->atomic_type = "xs:QName";
     return out;
 }
@@ -7110,10 +7192,15 @@ static struct leptris_xpath_result* fn_resolve_qname(XPathContext* ctx,
                         : NULL;
             }
         } else {
-            uri = e ? leptris_element_namespace_for_prefix(e, "") : NULL;
+            uri = e ? leptris_element_namespace_for_prefix(e, NULL) : NULL;
         }
         snprintf(last_qname_uri, sizeof(last_qname_uri), "%s",
                  uri ? uri : "");
+        if (uri && uri[0]) {
+            free(out->value.string_value);
+            out->value.string_value = xq_qname_canonical(qn, uri);
+        }
+        out->atomic_type = "xs:QName";
     }
     free(qn);
     return out;
