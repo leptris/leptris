@@ -602,7 +602,11 @@ enum {
     /* LEPTRIS_PARSE_KEEP_ENTITY_REFS yields entity references as
      * first-class ENTITY_REF nodes (segments split around the five
      * built-ins and custom named references; leptris#1904). */
-    LEPTRIS_CAP_ENTITY_REF_NODES = 1ULL << 24
+    LEPTRIS_CAP_ENTITY_REF_NODES = 1ULL << 24,
+    /* Batch subtree/tree construction (leptris#2609):
+     * leptris_build_subtree / _packed and leptris_document_build /
+     * _packed — flat preorder row table in one call. */
+    LEPTRIS_CAP_BATCH_BUILD = 1ULL << 25
 };
 
 /* Descriptor shape version: 1. Bump when the STRUCT changes or a

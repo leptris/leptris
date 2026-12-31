@@ -42,6 +42,9 @@ set(LEPTRIS_SOURCES
     leptris/dom/elem_pos.c
     leptris/dom/element_query.c
     leptris/dom/element_modify.c
+    # leptris#2609: batch subtree/tree construction (flat preorder
+    # row table + packed blob, one native pass). See dom/build.h.
+    leptris/dom/build.c
     leptris/dom/mut_recycle.c
     leptris/dom/name_intern.c
     leptris/dom/element_index.c
