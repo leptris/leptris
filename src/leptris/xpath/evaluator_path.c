@@ -348,11 +348,11 @@ struct leptris_xpath_result* leptris_pred_scalar_convert(
     return out;
 }
 
-static int evaluate_predicate_for_node(XPathContext* ctx,
-                                       void* node,
-                                       XPathASTNode* predicate,
-                                       size_t proximity_position,
-                                       size_t context_size) {
+int xpath_eval_predicate_for_node(XPathContext* ctx,
+                                  void* node,
+                                  XPathASTNode* predicate,
+                                  size_t proximity_position,
+                                  size_t context_size) {
     /* Predicates apply to ANY node kind (XPath 1.0 §2.4): element,
      * text, comment, PI. Attributes predicate on their OWNER as
      * context. The old guard skipped every non-element candidate
@@ -471,7 +471,7 @@ XPathNodeSet* apply_predicates(XPathContext* ctx, XPathNodeSet* nodes,
                      read_pos, proximity_position);
 
             /* Evaluate predicate for this node */
-            int matches = evaluate_predicate_for_node(ctx, node, predicates[p],
+            int matches = xpath_eval_predicate_for_node(ctx, node, predicates[p],
                                                      proximity_position, current_size);
 
             if (matches) {
@@ -946,9 +946,33 @@ static void merge_step_axis_result(XPathContext* ctx,
     else if (axis_id == XPATH_AXIS_NAMESPACE)
         axis_result->owns_namespaces = 1;
 
-    if (step->child_count > 1)
+    if (step->child_count > 1) {
+        /* XPath 4.0 §3.2.1: a reverse axis assigns predicate proximity
+         * positions in REVERSE document order, while the final step
+         * result stays in document order. The new *-or-self reverse
+         * axes hand back document order, so reverse for the predicate
+         * pass and restore afterwards. */
+        int rev_preds = (axis_id == XPATH_AXIS_PRECEDING_OR_SELF ||
+                         axis_id == XPATH_AXIS_PRECEDING_SIBLING_OR_SELF);
+        if (rev_preds && axis_result->count > 1) {
+            for (size_t i = 0; i < axis_result->count / 2; i++) {
+                void* t = axis_result->nodes[i];
+                axis_result->nodes[i] =
+                    axis_result->nodes[axis_result->count - 1 - i];
+                axis_result->nodes[axis_result->count - 1 - i] = t;
+            }
+        }
         apply_predicates(ctx, axis_result,
                          &step->children[1], step->child_count - 1);
+        if (rev_preds && axis_result->count > 1) {
+            for (size_t i = 0; i < axis_result->count / 2; i++) {
+                void* t = axis_result->nodes[i];
+                axis_result->nodes[i] =
+                    axis_result->nodes[axis_result->count - 1 - i];
+                axis_result->nodes[axis_result->count - 1 - i] = t;
+            }
+        }
+    }
 
     if (axis_id == XPATH_AXIS_ATTRIBUTE)
         result->owns_attributes = 1;
@@ -1160,7 +1184,11 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                            axis_id == XPATH_AXIS_PRECEDING_SIBLING ||
                            axis_id == XPATH_AXIS_FOLLOWING_SIBLING ||
                            axis_id == XPATH_AXIS_PRECEDING ||
-                           axis_id == XPATH_AXIS_FOLLOWING) {
+                           axis_id == XPATH_AXIS_FOLLOWING ||
+                           axis_id == XPATH_AXIS_PRECEDING_SIBLING_OR_SELF ||
+                           axis_id == XPATH_AXIS_FOLLOWING_SIBLING_OR_SELF ||
+                           axis_id == XPATH_AXIS_PRECEDING_OR_SELF ||
+                           axis_id == XPATH_AXIS_FOLLOWING_OR_SELF) {
                     /* Fall through: the generic walkers below use the
                      * node links, which text/comment/PI nodes carry
                      * (bug-133 — evaluated from text contexts). */
@@ -1201,7 +1229,9 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
         int reverse = (axis_id == XPATH_AXIS_ANCESTOR ||
                        axis_id == XPATH_AXIS_ANCESTOR_OR_SELF ||
                        axis_id == XPATH_AXIS_PRECEDING ||
-                       axis_id == XPATH_AXIS_PRECEDING_SIBLING);
+                       axis_id == XPATH_AXIS_PRECEDING_SIBLING ||
+                       axis_id == XPATH_AXIS_PRECEDING_OR_SELF ||
+                       axis_id == XPATH_AXIS_PRECEDING_SIBLING_OR_SELF);
                 xpath_nodeset_sort_doc_order(ctx, result, reverse);
     }
 

@@ -10,6 +10,8 @@
 #include "../leptris_internal.h"
 #include "../dom/element.h"  /* For LeptrisElement structure */
 #include "../dom/document_node.h"  /* document-node handle + ->doc */
+#include "../dom/pi.h"       /* LeptrisPINode (PI ctor materialization) */
+#include "../dom/comment.h"  /* LeptrisCommentNode (comment ctor) */
 #include <math.h>
 #include <ctype.h>
 #include <string.h>
@@ -161,13 +163,38 @@ extern int xq_anchor_on_source(XPathContext* ctx,
 
 /* #181: a materialized ctor node splices its MARKUP into a
  * parent's serialized content — get_node_text would yield only its
- * string value and the element would vanish. Non-element members
- * keep the text fetch. Shared with the collect-items family
- * (functions_ext31.c). */
+ * string value and the element would vanish. Comment and PI nodes
+ * (real nodes since the node-materializing PI/comment ctor) splice
+ * their markup forms too. Other members keep the text fetch. Shared
+ * with the collect-items family (functions_ext31.c). */
 char* ctor_member_markup(void* node) {
     if (node && (int)XPATH_NODE_TYPE(node) ==
                     (int)LEPTRIS_NODE_TYPE_ELEMENT)
         return leptris_element_serialize((LeptrisElement)node, NULL);
+    if (node && (int)XPATH_NODE_TYPE(node) ==
+                    (int)LEPTRIS_NODE_TYPE_PI) {
+        LeptrisPINode* p = (LeptrisPINode*)node;
+        const char* t = leptris_pi_get_target(p);
+        const char* d = leptris_pi_get_data(p);
+        if (!t) t = "";
+        if (!d) d = "";
+        size_t tl = strlen(t), dl = strlen(d);
+        char* out = (char*)malloc(tl + dl + 7);
+        if (!out) return NULL;
+        snprintf(out, tl + dl + 7, "<?%s%s%s?>", t, dl ? " " : "", d);
+        return out;
+    }
+    if (node && (int)XPATH_NODE_TYPE(node) ==
+                    (int)LEPTRIS_NODE_TYPE_COMMENT) {
+        LeptrisCommentNode* c = (LeptrisCommentNode*)node;
+        const char* d = leptris_comment_get_content(c);
+        if (!d) d = "";
+        size_t dl = strlen(d);
+        char* out = (char*)malloc(dl + 8);
+        if (!out) return NULL;
+        snprintf(out, dl + 8, "<!--%s-->", d);
+        return out;
+    }
     return get_node_text(node);
 }
 
@@ -838,6 +865,82 @@ static char xq_atomic_family_mark(const char* t) {
         if (strcmp(xq_family_table[i].type, t) == 0)
             return xq_family_table[i].mark;
     return 0;
+}
+
+/* One-item atomic carrier (XPath 4.0 filter expressions over atomic
+ * sequences: `1[. = 1]`, `'a'[. = 'a']`). Mirrors the synthetic
+ * \x03-marked text node the sequence folds materialize for an atomic
+ * result, so the predicate's focus `.` binds the atom itself with
+ * its type marker intact. Returns NULL for non-atomic results. */
+XPathTextNode* xpath_atomic_carrier(XPathContext* ctx,
+                                    const struct leptris_xpath_result* r) {
+    if (!r) return NULL;
+    char* piece =
+        r->decimal_lex
+            ? leptris_strdup(r->decimal_lex)
+            : (ctx && ctx->xquery_spelling &&
+               r->type == XPATH_RESULT_NUMBER && !r->is_int)
+                  ? xpath_number_to_string_xq_typed(
+                        r->value.number_value,
+                        r->atomic_type &&
+                            strcmp(r->atomic_type, "xs:float") == 0)
+                  : xpath_to_string((struct leptris_xpath_result*)r);
+    if (!piece) return NULL;
+    if (r->type == XPATH_RESULT_NUMBER) {
+        size_t pl = strlen(piece);
+        char* marked = (char*)malloc(pl + 3);
+        XPathTextNode* tn = NULL;
+        if (marked) {
+            marked[0] = '\x03';
+            marked[1] = (r->atomic_type &&
+                         strcmp(r->atomic_type, "xs:float") == 0)
+                            ? 'F'
+                        : (r->atomic_type &&
+                           strcmp(r->atomic_type, "xs:decimal") == 0)
+                            ? 'D'
+                        : (r->atomic_type &&
+                           strcmp(r->atomic_type, "xs:double") == 0)
+                            ? 'O' : 'N';
+            if (pl) memcpy(marked + 2, piece, pl);
+            marked[2 + pl] = 0;
+            tn = xpath_synth_text(marked, pl + 2);
+            free(marked);
+        }
+        free(piece);
+        return tn;
+    }
+    if (r->type == XPATH_RESULT_BOOLEAN) {
+        const char* bp = r->value.boolean_value ? "true" : "false";
+        char marked[8];
+        marked[0] = '\x03';
+        marked[1] = 'B';
+        memcpy(marked + 2, bp, strlen(bp) + 1);
+        free(piece);
+        return xpath_synth_text(marked, strlen(bp) + 2);
+    }
+    if (r->type == XPATH_RESULT_STRING) {
+        char fam = r->atomic_type
+            ? xq_atomic_family_mark(r->atomic_type) : 0;
+        XPathTextNode* tn;
+        if (fam) {
+            size_t pl = strlen(piece);
+            char* marked = (char*)malloc(pl + 3);
+            tn = NULL;
+            if (marked) {
+                marked[0] = '\x03';
+                marked[1] = fam;
+                memcpy(marked + 2, piece, pl + 1);
+                tn = xpath_synth_text(marked, pl + 2);
+                free(marked);
+            }
+        } else {
+            tn = xpath_synth_text(piece, strlen(piece));
+        }
+        free(piece);
+        return tn;
+    }
+    free(piece);
+    return NULL;
 }
 
 int leptris_atom_seq_eq_n(const char* a, const char* b, int nan_equal) {
@@ -3006,10 +3109,16 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
      * escape &<"', text content escapes &<; raw expression content
      * passes through (a nested constructor's result is already
      * markup; arbitrary-string escaping is a value-model limit). */
-    /* Computed PI/comment constructors (string-level ctor model):
-     * serialize to the XML markup form. PI data is raw (no
-     * entity-escaping in the data position); empty content drops
-     * the data and the separating space. */
+    /* Computed PI/comment constructors: yield a REAL processing-
+     * instruction / comment node (XDM: these constructors make
+     * nodes, not strings). The markup is wrapped in a throwaway root
+     * and parsed; the node child is returned and its document is
+     * anchored on the source tree like the element ctor's. Same
+     * (AST, markup) repeats reuse the cached node (stable identity).
+     * Markup the parser rejects keeps the serialized-string
+     * spelling (legacy carriers). PI data is raw (no entity-escaping
+     * in the data position); empty content drops the data and the
+     * separating space. */
     if (op == XPATH_OP_PI_CTOR || op == XPATH_OP_COMMENT_CTOR) {
         char* s = NULL;
         if (ast->child_count >= 1) {
@@ -3019,12 +3128,6 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             xpath_result_free_ctx(ctx,v);
         }
         if (!s) s = leptris_strdup("");
-        struct leptris_xpath_result* out =
-            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
-        if (!out) {
-            free(s);
-            return NULL;
-        }
         const char* target =
             op == XPATH_OP_PI_CTOR && ast->value ? ast->value : "";
         size_t tl = strlen(target);
@@ -3032,7 +3135,6 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         char* buf = (char*)malloc(tl + dl + 8);
         if (!buf) {
             free(s);
-            xpath_result_free_ctx(ctx,out);
             return NULL;
         }
         if (op == XPATH_OP_PI_CTOR)
@@ -3040,8 +3142,109 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                      dl ? " " : "", s);
         else
             snprintf(buf, dl + 8, "<!--%s-->", s);
-        out->value.string_value = buf;
         free(s);
+
+        for (size_t mi = 0; mi < ctx->n_ctor_cache; mi++) {
+            if (ctx->ctor_cache[mi].ast == (void*)ast &&
+                strcmp(ctx->ctor_cache[mi].key, buf) == 0) {
+                XPathNodeSet* mns = xpath_nodeset_new_ctx(ctx);
+                struct leptris_xpath_result* mr =
+                    mns ? xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET)
+                        : NULL;
+                if (mr) {
+                    mr->value.nodeset_value = mns;
+                    xpath_nodeset_add(
+                        mns, (LeptrisNode*)ctx->ctor_cache[mi].root);
+                    free(buf);
+                    return mr;
+                }
+                if (mns) xpath_nodeset_free_ctx(ctx, mns);
+                break;
+            }
+        }
+        {
+            size_t blen = strlen(buf);
+            char* wrap = (char*)malloc(blen + 10);
+            if (wrap) {
+                memcpy(wrap, "<_r>", 4);
+                memcpy(wrap + 4, buf, blen);
+                memcpy(wrap + 4 + blen, "</_r>", 6);
+                LeptrisStatus pst = LEPTRIS_OK;
+                LeptrisDocument pdoc =
+                    leptris_parse_string(wrap, blen + 9, &pst);
+                free(wrap);
+                if (pdoc) {
+                    LeptrisElement root = leptris_document_root(pdoc);
+                    LeptrisNode* node = NULL;
+                    if (root) {
+                        for (LeptrisNode* c =
+                                 leptris_node_first_child_internal(
+                                     (LeptrisNode*)root);
+                             c; c = leptris_node_get_next_sibling(c)) {
+                            int ty = (int)XPATH_NODE_TYPE(c);
+                            if ((op == XPATH_OP_PI_CTOR &&
+                                 ty == LEPTRIS_NODE_TYPE_PI) ||
+                                (op == XPATH_OP_COMMENT_CTOR &&
+                                 ty == LEPTRIS_NODE_TYPE_COMMENT)) {
+                                node = c;
+                                break;
+                            }
+                        }
+                    }
+                    int anchored = node
+                        ? xq_anchor_on_source(ctx, pdoc) : -1;
+                    if (anchored == 0) {
+                        if (ctx->n_ctor_cache == ctx->cap_ctor_cache) {
+                            size_t nc = ctx->cap_ctor_cache
+                                ? ctx->cap_ctor_cache * 2 : 8;
+                            XPathCtorCacheEntry* ne =
+                                (XPathCtorCacheEntry*)realloc(
+                                    ctx->ctor_cache,
+                                    nc * sizeof(XPathCtorCacheEntry));
+                            if (ne) {
+                                ctx->ctor_cache = ne;
+                                ctx->cap_ctor_cache = nc;
+                            }
+                        }
+                        if (ctx->n_ctor_cache < ctx->cap_ctor_cache) {
+                            char* nkey = leptris_strdup(buf);
+                            if (nkey) {
+                                ctx->ctor_cache[ctx->n_ctor_cache].ast =
+                                    (void*)ast;
+                                ctx->ctor_cache[ctx->n_ctor_cache].key =
+                                    nkey;
+                                ctx->ctor_cache[ctx->n_ctor_cache].doc =
+                                    pdoc;
+                                ctx->ctor_cache[ctx->n_ctor_cache].root =
+                                    (void*)node;
+                                ctx->n_ctor_cache++;
+                            }
+                        }
+                        XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
+                        struct leptris_xpath_result* nout =
+                            ns ? xpath_result_new_ctx(
+                                     ctx, XPATH_RESULT_NODESET)
+                               : NULL;
+                        if (nout) {
+                            nout->value.nodeset_value = ns;
+                            xpath_nodeset_add(ns, node);
+                            free(buf);
+                            return nout;
+                        }
+                        if (ns) xpath_nodeset_free_ctx(ctx, ns);
+                        return NULL;
+                    }
+                    if (!node) leptris_document_free(pdoc);
+                }
+            }
+        }
+        struct leptris_xpath_result* out =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
+        if (!out) {
+            free(buf);
+            return NULL;
+        }
+        out->value.string_value = buf;
         return out;
     }
 
@@ -3127,6 +3330,27 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (!buf) return NULL;
         buf[0] = 0;
         const char* name = ast->value ? ast->value : "e";
+        char dyn_name[256];
+        size_t child_start = 0;
+        /* Computed element constructor with a dynamic name
+         * (element { NAME-EXPR } { content }): children[0] is the
+         * name expression and ast->value carries the "\x01DYN"
+         * sentinel. */
+        if (ast->value && strcmp(ast->value, "\x01" "DYN") == 0) {
+            dyn_name[0] = 0;
+            if (ast->child_count >= 1) {
+                struct leptris_xpath_result* nv =
+                    evaluate_expr(ctx, ast->children[0]);
+                char* ns = nv ? xpath_to_string(nv) : NULL;
+                if (nv) xpath_result_free_ctx(ctx, nv);
+                if (ns) {
+                    snprintf(dyn_name, sizeof dyn_name, "%s", ns);
+                    free(ns);
+                }
+            }
+            child_start = 1;
+            name = dyn_name[0] ? dyn_name : "e";
+        }
         len += (size_t)snprintf(buf, cap, "<%s", name);
         /* XQuery default element namespace: unprefixed constructed
          * elements carry it (serialized as the xmlns declaration). */
@@ -3143,7 +3367,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                     " xmlns=\"%s\"",
                                     ctx->xquery_default_ns);
         }
-        for (size_t i = 0; i < ast->child_count; i++) {
+        for (size_t i = child_start; i < ast->child_count; i++) {
             XPathASTNode* c = ast->children[i];
             size_t attr_n = 1;
             XPathASTNode** attrs = &c;
@@ -3189,7 +3413,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         /* Comma-separated ctor bodies arrive as SEQUENCE nodes —
          * flatten one level so attribute/content children are seen
          * directly. */
-        for (size_t i = 0; i < ast->child_count; i++) {
+        for (size_t i = child_start; i < ast->child_count; i++) {
             XPathASTNode* c = ast->children[i];
             size_t item_n = 1;
             XPathASTNode** items = &c;
@@ -4875,6 +5099,16 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         const char* a;
                         if (is_equality_op) {
                             a = a_owned = op_node_raw_text(lns->nodes[i]);
+                        } else if (lns->nodes[i] &&
+                                   XPATH_NODE_TYPE(lns->nodes[i]) ==
+                                       LEPTRIS_NODE_TEXT) {
+                            /* Relational arm: keep the raw \x03
+                             * type marker so a typed numeric
+                             * sequence item (`1 to 10`) is told
+                             * apart from an untyped node value
+                             * before choosing numeric vs string
+                             * comparison. */
+                            a = a_owned = op_node_raw_text(lns->nodes[i]);
                         } else {
                             a = xpath_node_text_borrowed(lns->nodes[i]);
                             if (!a) a = a_owned = get_node_text(lns->nodes[i]);
@@ -4884,6 +5118,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             char* b_owned = NULL;
                             const char* b;
                             if (is_equality_op) {
+                                b = b_owned = op_node_raw_text(rns->nodes[j]);
+                            } else if (rns->nodes[j] &&
+                                       XPATH_NODE_TYPE(rns->nodes[j]) ==
+                                           LEPTRIS_NODE_TEXT) {
                                 b = b_owned = op_node_raw_text(rns->nodes[j]);
                             } else {
                                 b = xpath_node_text_borrowed(rns->nodes[j]);
@@ -4915,10 +5153,46 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                         eb && *eb == 0 && eb != b + 2)
                                         eq = (da == db);
                                 }
+                                if (!eq && a[0] == '\x03' &&
+                                    strchr("NFDO", a[1]) &&
+                                    b[0] != '\x03') {
+                                    /* Symmetric case: a typed numeric
+                                     * carrier on the LEFT vs a plain
+                                     * node atom (untypedAtomic) —
+                                     * e.g. the single-atom filter
+                                     * focus `1[. = <_>1</_>]`. */
+                                    char* ea = NULL;
+                                    char* eb = NULL;
+                                    double da = strtod(a + 2, &ea);
+                                    double db = strtod(b, &eb);
+                                    if (ea && *ea == 0 && ea != a + 2 &&
+                                        eb && *eb == 0 && eb != b)
+                                        eq = (da == db);
+                                }
                                 matches = negate ? !eq : eq;
                             } else {
-                                matches = op_relational_cmp(
-                                    op, atof(a), atof(b));
+                                int a_marked = (a[0] == '\x03');
+                                int b_marked = (b[0] == '\x03');
+                                if (ctx->xquery_spelling &&
+                                    !a_marked && !b_marked) {
+                                    /* XQuery general comparison: two
+                                     * untypedAtomic node values are
+                                     * cast to xs:string and compared
+                                     * as strings (codepoint). */
+                                    int cmp = strcmp(a, b);
+                                    matches = op == XPATH_OP_LESS
+                                                  ? cmp < 0
+                                        : op == XPATH_OP_LESS_EQUAL
+                                                  ? cmp <= 0
+                                        : op == XPATH_OP_GREATER
+                                                  ? cmp > 0
+                                                  : cmp >= 0;
+                                } else {
+                                    matches = op_relational_cmp(
+                                        op,
+                                        atof(a_marked ? a + 2 : a),
+                                        atof(b_marked ? b + 2 : b));
+                                }
                             }
                             LEPTRIS_FREE(b_owned);
                         }
@@ -4983,6 +5257,42 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                                     nv);
                         }
                         LEPTRIS_FREE(a);
+                    }
+                    if (scalar) LEPTRIS_FREE(scalar);
+                    result->value.boolean_value = matches;
+                } else if (!is_equality_op && ctx->xquery_spelling &&
+                           other->type == XPATH_RESULT_STRING &&
+                           (!other->atomic_type ||
+                            strcmp(other->atomic_type, "xs:string") == 0 ||
+                            strcmp(other->atomic_type,
+                                   "xs:untypedAtomic") == 0)) {
+                    /* XQuery general comparison: a node atomizes to
+                     * xs:untypedAtomic, and against an xs:string
+                     * operand the untyped value is cast to xs:string
+                     * — both sides compare as strings under the
+                     * codepoint collation. The numeric coercion
+                     * below is the XPath 1.0 rule (and is kept for
+                     * the XPath 1.0 spelling). */
+                    char* scalar = xpath_to_string(other);
+                    for (size_t i = 0; !matches && ns && scalar &&
+                             i < ns->count; i++) {
+                        const char* a = xpath_node_text_borrowed(ns->nodes[i]);
+                        char* a_owned = NULL;
+                        if (!a) a = a_owned = get_node_text(ns->nodes[i]);
+                        if (!a) continue;
+                        int cmp = strcmp(a, scalar);
+                        if (ns_is_left) {
+                            matches = op == XPATH_OP_LESS ? cmp < 0
+                                : op == XPATH_OP_LESS_EQUAL ? cmp <= 0
+                                : op == XPATH_OP_GREATER ? cmp > 0
+                                : cmp >= 0;
+                        } else {
+                            matches = op == XPATH_OP_LESS ? cmp > 0
+                                : op == XPATH_OP_LESS_EQUAL ? cmp >= 0
+                                : op == XPATH_OP_GREATER ? cmp < 0
+                                : cmp <= 0;
+                        }
+                        LEPTRIS_FREE(a_owned);
                     }
                     if (scalar) LEPTRIS_FREE(scalar);
                     result->value.boolean_value = matches;

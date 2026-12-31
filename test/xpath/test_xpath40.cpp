@@ -1474,4 +1474,91 @@ TEST(XPath40Maps, SequenceValuedEntries) {
     leptris_document_free(doc);
 }
 
+/* ---------- slice 14: atomic-filter focus, XQuery general
+ * comparisons, PI/comment node constructors, XPath 4.0 *-or-self
+ * axes ---------- */
+
+TEST(XPath40EngineFixes, FilterFocusOnSingleAtomicItem) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* A filter over a single atomic item binds `.` to the atom
+     * (synthetic atomic carrier): `1[. = 1]`, `'a'[. = 'a']`. */
+    EXPECT_EQ(eval_items(doc, "1[. = 1]"), "1");
+    EXPECT_EQ(eval_items(doc, "1[. = 2]"), "");
+    EXPECT_EQ(eval_string(doc, "'a'[. = 'a']"), "a");
+    EXPECT_EQ(eval_string(doc, "'a'[. = 'b']"), "");
+    EXPECT_EQ(eval_items(doc, "(1)[. + 1 = 2]"), "1");
+    EXPECT_EQ(eval_string(doc, "'ab'[string-length(.) = 2]"), "ab");
+    EXPECT_EQ(xq_string(doc, "insert-separator(1[. = 1], '-')"), "1");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40EngineFixes, XqueryGeneralComparisonNodeVsString) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* XQuery general comparison: a node's untypedAtomic value against
+     * an xs:string compares as strings (codepoint), not numerically. */
+    EXPECT_EQ(xq_string(doc,
+        "string-join(('a','b')[. < 'c'], ' ')"), "a b");
+    EXPECT_EQ(xq_string(doc,
+        "string-join(('b','a')[. > 'a'], ' ')"), "b");
+    EXPECT_EQ(xq_string(doc, "parse-xml('<a>a</a>')/a < 'c'"), "true");
+    EXPECT_EQ(xq_string(doc, "parse-xml('<a>a</a>')/a < '0'"), "false");
+    /* typed numeric sequence items still compare numerically */
+    EXPECT_EQ(xq_string(doc,
+        "string-join((1,2)[. > 1] ! string(), ' ')"), "2");
+    EXPECT_EQ(xq_string(doc, "1[. = <_>1</_>]"), "1");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40EngineFixes, ProcessingInstructionAndCommentCtorsAreNodes) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* The computed PI/comment constructors yield real nodes: string
+     * value = PI data / comment content; characters() sees the data. */
+    EXPECT_EQ(xq_string(doc, "string(<?_ UP?>)"), "UP");
+    EXPECT_EQ(xq_string(doc,
+        "string-join(characters(<?_ UP?>) ! string(), '')"), "UP");
+    EXPECT_EQ(xq_string(doc, "string-join(characters(<?_ ABC?>), ',')"),
+              "A,B,C");
+    EXPECT_EQ(xq_string(doc, "string(comment { 'hello' })"), "hello");
+    EXPECT_EQ(xq_string(doc,
+        "let $p := processing-instruction target { 'data' } "
+        "return count($p/self::processing-instruction())"), "1");
+    EXPECT_EQ(xq_string(doc,
+        "deep-equal(<?a b?>, <?a b?>) and not(deep-equal(<?a b?>, <?a c?>))"),
+        "true");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40EngineFixes, OrSelfAxesXPath40) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* XPath 4.0 axes: the step result is in document order; the
+     * reverse axes (preceding-or-self, preceding-sibling-or-self)
+     * assign predicate proximity positions in reverse document
+     * order. kXml's root children are a, b, a. */
+    EXPECT_EQ(eval_string(doc,
+        "string-join(/root/*[3]/preceding-sibling-or-self::* ! local-name(), ' ')"),
+        "a b a");
+    EXPECT_EQ(eval_string(doc,
+        "string-join(/root/*[3]/preceding-sibling-or-self::*[1]/@id, ' ')"),
+        "3");
+    EXPECT_EQ(eval_string(doc,
+        "string-join(/root/*[3]/preceding-or-self::* ! local-name(), ' ')"),
+        "a b a");
+    EXPECT_EQ(eval_string(doc,
+        "string-join(/root/*[2]/following-sibling-or-self::* ! local-name(), ' ')"),
+        "b a");
+    EXPECT_EQ(eval_string(doc,
+        "string-join(/root/*[2]/following-or-self::* ! local-name(), ' ')"),
+        "b a");
+    EXPECT_EQ(eval_string(doc,
+        "count(/root/a[1]/preceding-sibling-or-self::none)"), "0");
+    EXPECT_EQ(eval_string(doc,
+        "string-join(/root/b/following-or-self::* ! local-name(), ' ')"),
+        "b a");
+    leptris_document_free(doc);
+}
+
 }  // namespace

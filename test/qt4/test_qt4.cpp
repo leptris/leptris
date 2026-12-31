@@ -882,6 +882,26 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
                     }
                     continue;
                 }
+                /* Document node (document{} ctor result): serialize
+                 * its element children — the infoset the assert-xml
+                 * expectation describes. */
+                LeptrisNodeRef nr = leptris_xpath_result_get_node(r, i);
+                if (nr && leptris_node_get_type(nr) ==
+                              LEPTRIS_NODE_TYPE_DOCUMENT) {
+                    for (LeptrisNodeRef c = leptris_node_first_child(nr);
+                         c; c = leptris_node_next_sibling(c)) {
+                        if (leptris_node_get_type(c) ==
+                            LEPTRIS_NODE_TYPE_ELEMENT) {
+                            char* s = leptris_element_serialize(
+                                (LeptrisElement)c, NULL);
+                            if (s) {
+                                got += s;
+                                leptris_free_string(s);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 const char* v = leptris_xpath_result_node_value(r, i);
                 if (v) got += v;
             }
@@ -1398,13 +1418,12 @@ TEST(Qt4Subset, FnTrunk) {
     run_test_set("fn/trunk.xml", kCtxEnvs, kParamEnvs, 7, {}, {"trunk-006"});
 }
 
-/* fn:characters — 12 cases: 8 adopt.
- * Deferred (named excludes): characters-006..009 — XQuery processing-
- * instruction direct constructor `<?_ ...?>` (P4). */
+/* fn:characters — 12 cases: all 12 run/adopt. Cases 006..009 use
+ * XQuery processing-instruction direct constructors `<?_ ...?>`
+ * (the computed-PI ctor now yields a real PI node whose string
+ * value is its data — characters() sees "UP"/"ABC"/""). */
 TEST(Qt4Subset, FnCharacters) {
-    run_test_set("fn/characters.xml", kCtxEnvs, kParamEnvs, 8, {},
-                 {"characters-006", "characters-007", "characters-008",
-                  "characters-009"});
+    run_test_set("fn/characters.xml", kCtxEnvs, kParamEnvs, 12, {}, {});
 }
 
 /* fn:is-NaN — 16 cases: 15 adopt.
@@ -1432,14 +1451,14 @@ TEST(Qt4Subset, FnParseInteger) {
                  {"parse-integer-916"});
 }
 
-/* fn:insert-separator — 13 cases: 10 adopt.
- * Deferred: insert-separator-010/012/013 — XQuery direct element
- * constructors (`<_>1</_>`) in predicates and function items in the
- * input sequence (P4). */
+/* fn:insert-separator — 13 cases: all 13 run/adopt. Cases 010/012/
+ * 013 use XQuery direct element constructors in predicates and
+ * function items (`1[. = <_>1</_>]`, `'a'[. = <_/>]`) — the
+ * single-atom filter focus binds `.` to the atom via the synthetic
+ * carrier, and the XQuery general comparison compares a node value
+ * with a string as xs:string. */
 TEST(Qt4Subset, FnInsertSeparator) {
-    run_test_set("fn/insert-separator.xml", kCtxEnvs, kParamEnvs, 10, {},
-                 {"insert-separator-010", "insert-separator-012",
-                  "insert-separator-013"});
+    run_test_set("fn/insert-separator.xml", kCtxEnvs, kParamEnvs, 13, {}, {});
 }
 
 /* fn:replicate — 21 cases: 18 adopt.
@@ -1476,9 +1495,13 @@ TEST(Qt4Subset, FnTakeWhile) {
 
 /* fn:index-where — 22 cases: 20 run/adopt (range-shorthand
  * assert-deep-eq supported; 03/05/07/08 adopt).
- * Deferred: index-where-50 — XQuery direct constructors inside inline
- * functions (P4); index-where-110 — focus-function closure `fn{…}`
- * invoked through a higher-order callback without a bound focus. */
+ * Deferred: index-where-50 — the worked example wraps its result in
+ * a document{} constructor inside an inline function
+ * (`function($x){document{$x}}`); the function-item call carrier
+ * returns a synthetic text carrier, not the document node, so the
+ * assert-xml over the returned document sees nothing; index-where-110
+ * — focus-function closure `fn{…}` invoked through a higher-order
+ * callback without a bound focus. */
 TEST(Qt4Subset, FnIndexWhere) {
     run_test_set("fn/index-where.xml", kCtxEnvs, kParamEnvs, 20, {},
                  {"index-where-50", "index-where-110"});
@@ -1514,35 +1537,28 @@ TEST(Qt4Subset, FnDuplicateValues) {
 
 /* fn:partition — 25 cases: 22 run/adopt (array-literal assert-deep-eq
  * compared against the engine's dense-array carrier).
- * Deferred: partition-021/901 — XQuery direct element constructors
- * around the partition loop (P4); partition-100 — deep-equal over
- * arrays built with `?*` lookup / dynamic function calls. */
+ * Deferred: partition-021 — direct element constructors around the
+ * partition loop whose enclosed content is an array carrier `$group`
+ * (the ctor content model does not expand dense-array node members);
+ * partition-901 — the callback's non-boolean result error is
+ * swallowed by the enclosing direct constructor's enclosed
+ * expression; partition-100 — deep-equal over arrays built with `?*`
+ * lookup / dynamic function calls. */
 TEST(Qt4Subset, FnPartition) {
     run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 22, {},
                  {"partition-021", "partition-100", "partition-901"});
 }
 
-/* fn:slice — 104 cases: 78 run/adopt (paren-sequence assert-deep-eq
- * ("c", "d", "e") supported; slice-02 adopts; keyword `start :=` /
- * `end :=` / `step :=` cases adopt).
- * Deferred (named excludes):
- *   predicate-filtered atomic sequences `('a','b',…)[. < 'c']`:
- *     slice-127..156 minus the six whose empty input already satisfies
- *     an empty expectation (135, 140, 150, 151, 154, 155), plus
- *     slice-183 (keyword + predicate) — the engine's predicate
- *     evaluation over synthetic sequence items yields an empty
- *     sequence.
- *   slice-185 — XQuery direct element constructor around the for loop
- *     (P4 direct-constructor rewrite). */
+/* fn:slice — 104 cases: all 104 run/adopt. The predicate-filtered
+ * atomic sequences `('a','b',…)[. < 'c']` (slice-127..156, slice-183)
+ * adopt now that a filter over a single atomic item binds the
+ * predicate focus `.` to the atom (synthetic atomic carrier) and the
+ * XQuery general comparison compares a node value with a string as
+ * xs:string; slice-185 adopts with the XPath 4.0
+ * `preceding-sibling-or-self` axis (document-order step result,
+ * reverse-axis predicate proximity). */
 TEST(Qt4Subset, FnSlice) {
-    run_test_set("fn/slice.xml", kCtxEnvs, kParamEnvs, 78, {},
-                 {"slice-127", "slice-128", "slice-129",
-                  "slice-130", "slice-131", "slice-132", "slice-133",
-                  "slice-134", "slice-136", "slice-137", "slice-138",
-                  "slice-139", "slice-141", "slice-142", "slice-143",
-                  "slice-144", "slice-145", "slice-146", "slice-147",
-                  "slice-148", "slice-149", "slice-152", "slice-153",
-                  "slice-156", "slice-183", "slice-185"});
+    run_test_set("fn/slice.xml", kCtxEnvs, kParamEnvs, 104, {}, {});
 }
 
 /* fn:trim-space — 49 cases: 43 adopt (keyword `options :=` cases

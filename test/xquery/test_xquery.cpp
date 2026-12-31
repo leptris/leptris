@@ -1444,9 +1444,12 @@ TEST(XQueryCtors, PIConstructor) {
         const char* q;
         const char* want;
     } cases[] = {
-        {"processing-instruction target { \"data\" }", "<?target data?>"},
-        {"processing-instruction target { \"\" }", "<?target?>"},
-        {"processing-instruction target { () }", "<?target?>"},
+        /* The computed PI constructor yields a real processing-
+         * instruction NODE; its string value is the PI data (empty
+         * for empty / () content). */
+        {"processing-instruction target { \"data\" }", "data"},
+        {"processing-instruction target { \"\" }", ""},
+        {"processing-instruction target { () }", ""},
     };
     for (auto& c : cases) {
         LeptrisXQuery xq = leptris_xquery_parse(c.q, strlen(c.q));
@@ -1460,6 +1463,23 @@ TEST(XQueryCtors, PIConstructor) {
         leptris_xpath_result_free(r);
         leptris_xquery_free(xq);
     }
+    /* Node identity/kind: the ctor result is a PI node, so an axis
+     * step over it matches processing-instruction(). */
+    {
+        const char* q =
+            "let $p := processing-instruction target { \"data\" } "
+            "return count($p/self::processing-instruction())";
+        LeptrisXQuery xq = leptris_xquery_parse(q, strlen(q));
+        ASSERT_NE(xq, nullptr) << q;
+        LeptrisXPathResult r = leptris_xquery_eval(xq, doc, NULL);
+        ASSERT_NE(r, nullptr) << q;
+        char* s = leptris_xpath_result_string(r);
+        ASSERT_NE(s, nullptr);
+        EXPECT_STREQ(s, "1");
+        leptris_free_string(s);
+        leptris_xpath_result_free(r);
+        leptris_xquery_free(xq);
+    }
     leptris_document_free(doc);
 }
 
@@ -1467,6 +1487,7 @@ TEST(XQueryCtors, CommentConstructor) {
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisDocument doc = leptris_parse_string("<e/>", 4, &st);
     ASSERT_NE(doc, nullptr);
+    /* A real comment NODE: the result string is the comment content. */
     const char* cq = "comment { \"hello\" }";
     LeptrisXQuery xq = leptris_xquery_parse(cq, strlen(cq));
     ASSERT_NE(xq, nullptr);
@@ -1474,7 +1495,7 @@ TEST(XQueryCtors, CommentConstructor) {
     ASSERT_NE(r, nullptr);
     char* s = leptris_xpath_result_string(r);
     ASSERT_NE(s, nullptr);
-    EXPECT_STREQ(s, "<!--hello-->");
+    EXPECT_STREQ(s, "hello");
     leptris_free_string(s);
     leptris_xpath_result_free(r);
     leptris_xquery_free(xq);

@@ -61,6 +61,18 @@ int xpath_result_is_float(const struct leptris_xpath_result* r);
 /* From evaluator_operators.c — synthetic sequence members and the
  * storage-independent nodeset copy (let unwind safety). */
 XPathTextNode* xpath_synth_text(const char* content, size_t len);
+/* One-item atomic carrier: wrap a scalar result as the synthetic
+ * \x03-marked text node the sequence folds use, so a filter
+ * expression over a single atomic item (`1[. = 1]`) gives the
+ * predicate focus `.` the atom itself. NULL for non-atomic results. */
+XPathTextNode* xpath_atomic_carrier(XPathContext* ctx,
+                                    const struct leptris_xpath_result* r);
+/* From evaluator_path.c — evaluate one predicate for one candidate
+ * item (exported for the atomic-sequence filter path). */
+int xpath_eval_predicate_for_node(XPathContext* ctx, void* node,
+                                  XPathASTNode* predicate,
+                                  size_t proximity_position,
+                                  size_t context_size);
 XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 XPathNodeSet* xpath_map_fn_over(XPathContext* ctx, XPathNodeSet* ns,
                                 XPathASTNode* fc);

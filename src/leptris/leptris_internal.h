@@ -768,7 +768,12 @@ typedef enum {
     XPATH_AXIS_PARENT,
     XPATH_AXIS_PRECEDING,
     XPATH_AXIS_PRECEDING_SIBLING,
-    XPATH_AXIS_SELF
+    XPATH_AXIS_SELF,
+    /* XPath 4.0 axes (the four *-or-self axes). */
+    XPATH_AXIS_PRECEDING_OR_SELF,
+    XPATH_AXIS_PRECEDING_SIBLING_OR_SELF,
+    XPATH_AXIS_FOLLOWING_OR_SELF,
+    XPATH_AXIS_FOLLOWING_SIBLING_OR_SELF
 } XPathAxisType;
 
 /* XPath AST node - Matches ext/leptris/xpath.h _xpath_ast_node */
