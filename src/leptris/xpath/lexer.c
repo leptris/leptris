@@ -64,6 +64,8 @@ const char* xpath_token_type_names[] = {
     "ASSIGN",
     "BANG",
     "ARROW",
+    "MAPPING_ARROW",
+    "PIPELINE",
     "CONCAT",
     "LBRACE",
     "RBRACE",
@@ -116,6 +118,26 @@ static int is_ncname_start(char c) {
 static int is_ncname_char(char c) {
     unsigned char u = (unsigned char)c;
     return isalnum(u) || u == '_' || u == '-' || u == '.' || u >= 0x80;
+}
+
+/* XPath 4.0 numeric-literal digits with `_` separators:
+ * Digits ::= DecDigit ((DecDigit | "_")* DecDigit)?. A run of `_`
+ * is consumed only when a digit follows it — a trailing underscore
+ * (or one before a non-digit) ends the token, so `1_000_` and
+ * `1_.5` fail to parse instead of lexing a number. */
+static const char* scan_digits_us(const char* p, const char* end) {
+    if (p >= end || !isdigit((unsigned char)*p)) return p;
+    p++;
+    while (p < end) {
+        if (isdigit((unsigned char)*p)) { p++; continue; }
+        if (*p == '_') {
+            const char* q = p;
+            while (q < end && *q == '_') q++;
+            if (q < end && isdigit((unsigned char)*q)) { p = q; continue; }
+        }
+        break;
+    }
+    return p;
 }
 
 /* Skip whitespace and XPath 2.0+ comments (: ... :) (nestable,
@@ -419,6 +441,15 @@ XPathToken xpath_lexer_next_token(XPathLexer* lexer) {
             return token;
 
         case '-':
+            /* XPath 4.0 pipeline operator `->`. */
+            if (lexer->pos + 1 < lexer->end && lexer->pos[1] == '>') {
+                token.type = TOK_PIPELINE;
+                token.value = lexer->pos;
+                token.value_len = 2;
+                lexer->pos += 2;
+                lexer->column += 2;
+                return token;
+            }
             token.type = TOK_MINUS;
             token.value = lexer->pos;
             token.value_len = 1;
@@ -535,6 +566,16 @@ XPathToken xpath_lexer_next_token(XPathLexer* lexer) {
 
     /* Comparison operators */
     if (c == '=') {
+        /* XPath 4.0 mapping arrow `=!>` before `=>` / `=`. */
+        if (lexer->pos + 2 < lexer->end && lexer->pos[1] == '!' &&
+            lexer->pos[2] == '>') {
+            token.type = TOK_MAPPING_ARROW;
+            token.value = lexer->pos;
+            token.value_len = 3;
+            lexer->pos += 3;
+            lexer->column += 3;
+            return token;
+        }
         /* XPath 3.1 arrow `=>` before plain equality. */
         if (lexer->pos + 1 < lexer->end && lexer->pos[1] == '>') {
             token.type = TOK_ARROW;
@@ -687,10 +728,56 @@ parse_number:
     if (isdigit((unsigned char)c) || c == '.') {
         const char* start = lexer->pos;
 
-        while (lexer->pos < lexer->end &&
-               (isdigit((unsigned char)*lexer->pos) || *lexer->pos == '.')) {
+        /* XPath 4.0 §4.3.1.1: hexadecimal and binary integer literals
+         * (0x..., 0b...) with `_` digit separators. The prefix only
+         * forms a token when at least one digit follows; otherwise
+         * the plain decimal scan below leaves the `x`/`b` to fail as
+         * a stray name (`0x` / `0x_ff` are syntax errors). */
+        if (c == '0' && lexer->pos + 1 < lexer->end &&
+            (lexer->pos[1] == 'x' || lexer->pos[1] == 'X' ||
+             lexer->pos[1] == 'b' || lexer->pos[1] == 'B')) {
+            int bin = (lexer->pos[1] == 'b' || lexer->pos[1] == 'B');
+            const char* p = lexer->pos + 2;
+            int digits = 0;
+            while (p < lexer->end) {
+                char d = *p;
+                int ok = bin ? (d == '0' || d == '1')
+                             : (isdigit((unsigned char)d) ||
+                                (d >= 'a' && d <= 'f') ||
+                                (d >= 'A' && d <= 'F'));
+                if (ok) { digits++; p++; continue; }
+                /* `_` separates digits only: never leading, never
+                 * trailing, never doubled onto a non-digit. */
+                if (d == '_' && digits > 0) {
+                    const char* q = p;
+                    while (q < lexer->end && *q == '_') q++;
+                    if (q < lexer->end) {
+                        char n = *q;
+                        int nok = bin ? (n == '0' || n == '1')
+                                      : (isdigit((unsigned char)n) ||
+                                         (n >= 'a' && n <= 'f') ||
+                                         (n >= 'A' && n <= 'F'));
+                        if (nok) { p = q; continue; }
+                    }
+                }
+                break;
+            }
+            if (digits > 0) {
+                lexer->column += (size_t)(p - lexer->pos);
+                lexer->pos = p;
+                token.type = TOK_NUMBER;
+                token.value = start;
+                token.value_len = lexer->pos - start;
+                return token;
+            }
+        }
+
+        /* Decimal / double. Underscores are allowed between digits
+         * (4.0 Digits ::= DecDigit ((DecDigit | "_")* DecDigit)?). */
+        lexer->pos = scan_digits_us(lexer->pos, lexer->end);
+        if (lexer->pos < lexer->end && *lexer->pos == '.') {
             lexer->pos++;
-            lexer->column++;
+            lexer->pos = scan_digits_us(lexer->pos, lexer->end);
         }
         /* XPath 2.0+/XQuery double literals: exponent suffix
          * (0E0, 1.5e0, 5.2E-3). XPath 1.0 has no such token
@@ -699,10 +786,10 @@ parse_number:
         if (lexer->pos < lexer->end &&
             (*lexer->pos == 'e' || *lexer->pos == 'E')) {
             const char* probe = lexer->pos + 1;
-            if (*probe == '+' || *probe == '-') probe++;
-            if (isdigit((unsigned char)*probe)) {
+            if (probe < lexer->end && (*probe == '+' || *probe == '-'))
+                probe++;
+            if (probe < lexer->end && isdigit((unsigned char)*probe)) {
                 lexer->pos++;
-                lexer->column++;
                 /* The SIGN is part of the literal (1E+1, 5.2E-3):
                  * without consuming it the token truncates at 'E'
                  * and the parser reads "1E + 1" as arithmetic
@@ -710,15 +797,11 @@ parse_number:
                 if (lexer->pos < lexer->end &&
                     (*lexer->pos == '+' || *lexer->pos == '-')) {
                     lexer->pos++;
-                    lexer->column++;
                 }
-                while (lexer->pos < lexer->end &&
-                       isdigit((unsigned char)*lexer->pos)) {
-                    lexer->pos++;
-                    lexer->column++;
-                }
+                lexer->pos = scan_digits_us(lexer->pos, lexer->end);
             }
         }
+        lexer->column += (size_t)(lexer->pos - start);
 
         token.type = TOK_NUMBER;
         token.value = start;

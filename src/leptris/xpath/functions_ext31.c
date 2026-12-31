@@ -542,6 +542,35 @@ static struct leptris_xpath_result* fn_unordered(XPathContext* ctx,
 static struct leptris_xpath_result* fn_data(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     if (n == 0) {
+        /* XPath 4.0 context value (pipeline `->`, focus functions):
+         * data() atomizes every item of the context value. */
+        if (ctx->context_value) {
+            XPathNodeSet* cv = (XPathNodeSet*)ctx->context_value;
+            struct leptris_xpath_result* out = seq_new();
+            if (!out) return NULL;
+            char** items = (char**)calloc(cv->count ? cv->count : 1,
+                                          sizeof(char*));
+            if (!items) { xpath_result_free(out); return NULL; }
+            size_t cnt = 0;
+            for (size_t k = 0; k < cv->count; k++) {
+                char* t = get_node_text(cv->nodes[k]);
+                items[cnt++] = t ? t : leptris_strdup("");
+            }
+            seq_from_items(out, items, cnt, 1, -1);
+            free_items(items, cnt);
+            return out;
+        }
+        if (ctx->context_node) {
+            char* t = get_node_text(ctx->context_node);
+            char** items = (char**)calloc(1, sizeof(char*));
+            if (!items) { free(t); return NULL; }
+            items[0] = t ? t : leptris_strdup("");
+            struct leptris_xpath_result* out = seq_new();
+            if (!out) { free_items(items, 1); return NULL; }
+            seq_from_items(out, items, 1, 1, -1);
+            free_items(items, 1);
+            return out;
+        }
         if (ctx->context_size == 0) {
             snprintf(ctx->error_code, sizeof(ctx->error_code),
                      "XPDY0002");
@@ -1425,6 +1454,23 @@ static struct leptris_xpath_result* fn_pi(XPathContext* ctx,
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_NUMBER);
     if (out) out->value.number_value = 3.141592653589793;
     return out;
+}
+
+/* F&O 4.0 math:e() — the mathematical constant e (0-arity). */
+static struct leptris_xpath_result* fn_e(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)ctx; (void)args; (void)n;
+    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_NUMBER);
+    if (out) out->value.number_value = 2.718281828459045;
+    return out;
+}
+
+/* F&O 4.0 fn:identity($arg) — returns its argument unchanged
+ * (including the empty sequence). */
+static struct leptris_xpath_result* fn_identity(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    return xpath_evaluate(ctx, args[0]);
 }
 
 static struct leptris_xpath_result* fn_abs(XPathContext* ctx,
@@ -7475,7 +7521,9 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "math:atan", fn_atan, 1, 1);
     xpath_function_registry_register(registry, "math:atan2", fn_atan2, 2, 2);
     xpath_function_registry_register(registry, "math:pi", fn_pi, 0, 0);
+    xpath_function_registry_register(registry, "math:e", fn_e, 0, 0);
     xpath_function_registry_register(registry, "abs", fn_abs, 1, 1);
+    xpath_function_registry_register(registry, "identity", fn_identity, 1, 1);
     xpath_function_registry_register(registry, "round-half-to-even", fn_round_half_even, 1, 2);
 
     xpath_function_registry_register(registry, "format-integer", fn_format_integer, 2, 3);

@@ -1555,7 +1555,10 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                 op == XPATH_OP_STRING_TEMPLATE ||
                 op == XPATH_OP_IS_NOT ||
                 op == XPATH_OP_PRECEDES_OR_IS ||
-                op == XPATH_OP_FOLLOWS_OR_IS) {
+                op == XPATH_OP_FOLLOWS_OR_IS ||
+                /* 4.0 pipeline `->`: rebinds the context value for
+                 * the RHS — AST interpreter. */
+                op == XPATH_OP_PIPELINE) {
                 emit_op_u16(st, XPATH_BC_FALLBACK_EVAL,
                             add_const_ast(st, node));
                 break;

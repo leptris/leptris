@@ -1114,6 +1114,14 @@ typedef struct xpath_context {
      * document node of the scratch document carrying the copy. Set
      * only by the CONTEXT_IS_ROOT eval flag. */
     int xquery_context_is_root;
+
+    /* XPath 4.0 context value (PR #368): a sequence-capable context
+     * value set by the pipeline operator `->` and focus functions
+     * `fn { … }`. Borrowed XPathNodeSet*; NULL in the classic
+     * single-item model (then ctx->context_node is the context item).
+     * When set, `.` (and a relative path's starting step) reads its
+     * members instead of ctx->context_node. */
+    void* context_value;
 } XPathContext;
 
 /* XPath operator types - From ext/leptris/xpath.h */
@@ -1255,7 +1263,11 @@ typedef enum {
      * the empty sequence. */
     XPATH_OP_IS_NOT,
     XPATH_OP_PRECEDES_OR_IS,
-    XPATH_OP_FOLLOWS_OR_IS
+    XPATH_OP_FOLLOWS_OR_IS,
+    /* 4.0 pipeline operator `E1 -> E2`: E1's result sequence becomes
+     * the context value for evaluating E2 in a fixed focus (context
+     * position 1, size 1). children[0] = E1, children[1] = E2. */
+    XPATH_OP_PIPELINE
 } XPathOperatorType;
 
 /* XPathAxisType defined above (near XPathASTType) so it's in scope
