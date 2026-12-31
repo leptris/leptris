@@ -78,6 +78,28 @@ jobs:
           git config user.name "leptris-ci"
           git config user.email "leptris-ci@users.noreply.github.com"
 
+      # A release run cancelled after pushing release/vX.Y.Z leaves the
+      # branch behind with no PR; the next dispatch for the same version
+      # then dies on `git push` (non-fast-forward, because the stale tip
+      # is not an ancestor of the fresh bump commit). Clear a stale branch
+      # only when no open PR uses it; an open release PR blocks instead.
+      - name: Clear stale release branch without an open PR
+        env:
+          GH_TOKEN: ${{ secrets.LEPTRIS_CI_PAT_TOKEN }}
+        run: |
+          VERSION="${{ steps.get_version.outputs.version }}"
+          BRANCH="release/v${VERSION}"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            OPEN=$(gh pr list --repo "${{ github.repository }}" --head "$BRANCH" --state open --json number --jq 'length')
+            if [ "$OPEN" = "0" ]; then
+              echo "Removing stale $BRANCH (no open PR) left by a failed or cancelled release run"
+              git push origin --delete "$BRANCH"
+            else
+              echo "::error::$BRANCH already has an open release PR; merge or close it before re-dispatching"
+              exit 1
+            fi
+          fi
+
       - name: Create release branch
         id: create_branch
         run: |
