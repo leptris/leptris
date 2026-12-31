@@ -626,8 +626,8 @@ TEST(Qt4Subset, IsNotSameNode) {
 /* String templates (the 4.0 backtick grammar). XQ40-only cases using
  * XQuery element constructors run through the value-level ctor model
  * where possible; the rest are pinned by the adopted-count gate.
+ * EQName `Q{uri}local` function names inside templates adopt (023).
  * Deferred (named excludes):
- *   string-template-023 — Q{uri}local EQName literal (P1).
  *   string-template-913 — template literal as a direct-constructor
  *     attribute value must raise XPST0003 (XQuery direct-constructor
  *     validation, P4).
@@ -637,12 +637,12 @@ TEST(Qt4Subset, IsNotSameNode) {
  *     so the regex trio is unavailable on Windows (issue #686 family). */
 TEST(Qt4Subset, StringTemplate) {
 #ifdef _WIN32
-    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 47, {},
-                 {"string-template-023", "string-template-913",
+    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 48, {},
+                 {"string-template-913",
                   "string-template-919", "string-template-021"});
 #else
-    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 48, {},
-                 {"string-template-023", "string-template-913",
+    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 49, {},
+                 {"string-template-913",
                   "string-template-919"});
 #endif
 }
@@ -675,20 +675,26 @@ TEST(Qt4Subset, PipelineExpr) {
 /* Mapping arrow `=!>` (4.15, PR447): 71 cases (66 runnable + 116
  * unsupported assert-deep-eq "[3,4,5]") — `E =!> f(a)` is
  * `E ! f(., a)`: the function is applied to each item of E in turn.
+ * EQName function targets (`Q{uri}local`) and `?` partial-application
+ * arrows are supported (009/012/013 adopt).
  * Deferred (named excludes):
- *   MappingArrow-009/012/013 — `Q{uri}local` EQName function names
- *     (URIQualifiedName lexing, P1 remainder).
- *   MappingArrow-010/013 — partial application placeholder `?` (P1).
+ *   MappingArrow-010 — partial-application closure must capture the
+ *     map focus value (`'$' =!> concat(?)`; closure focus capture is
+ *     a P2 item).
+ *   MappingArrow-047/049/051 — partial application of an unknown
+ *     function must raise XPST0017 at creation (engine resolves the
+ *     function name when the closure body runs, P2).
  *   MappingArrow-032..038/106..108/111/112/117/118 — arrays and maps
  *     as function items (lookup applied to the call argument, P3).
  *   MappingArrow-052 — calling a non-function item must raise
  *     XPTY0004 (engine returns the empty sequence; P2 value model). */
 TEST(Qt4Subset, MappingArrow) {
     run_test_set("prod/MappingArrow.xml", kCtxEnvs, kParamEnvs, 47, {},
-                 {"MappingArrow-009", "MappingArrow-010", "MappingArrow-012",
-                  "MappingArrow-013", "MappingArrow-032", "MappingArrow-033",
+                 {"MappingArrow-010",
+                  "MappingArrow-032", "MappingArrow-033",
                   "MappingArrow-034", "MappingArrow-035", "MappingArrow-036",
                   "MappingArrow-037", "MappingArrow-038", "MappingArrow-052",
+                  "MappingArrow-047", "MappingArrow-049", "MappingArrow-051",
                   "MappingArrow-106", "MappingArrow-107", "MappingArrow-108",
                   "MappingArrow-111", "MappingArrow-112", "MappingArrow-117",
                   "MappingArrow-118"});
@@ -714,10 +720,9 @@ TEST(Qt4Subset, MappingArrow) {
  *     no external variables).
  *   focus-function-035 — XQuery user-declared function (P4).
  *   focus-function-037 — higher-order fn:filter calling a focus
- *     function (HOF call path has no focus-value binding, P2).
- *   focus-function-042 — fn:head()/fn:foot() (F&O 4.0, P2). */
+ *     function (HOF call path has no focus-value binding, P2). */
 TEST(Qt4Subset, InlineFunctionFocus) {
-    run_test_set("prod/InlineFunctionExpr.focus.xml", kCtxEnvs, kParamEnvs, 24,
+    run_test_set("prod/InlineFunctionExpr.focus.xml", kCtxEnvs, kParamEnvs, 25,
                  {},
                  {"focus-function-011", "focus-function-014",
                   "focus-function-015", "focus-function-017",
@@ -726,7 +731,7 @@ TEST(Qt4Subset, InlineFunctionFocus) {
                   "focus-function-028", "focus-function-030",
                   "focus-function-031", "focus-function-034",
                   "focus-function-035", "focus-function-036",
-                  "focus-function-037", "focus-function-042"});
+                  "focus-function-037"});
 }
 
 /* Braced actions `if (C) { T }` (4.11, PR284/PR1712): 34 cases —
@@ -835,20 +840,15 @@ TEST(Qt4Subset, FnIndexWhere) {
                  {"index-where-50", "index-where-110"});
 }
 
-/* fn:all-equal — 35 cases: 32 run/adopt (1 case uses a keyword
- * argument, 2 arrays as items).
- * Deferred: all-equal-030 — keyword argument `collation:=()` (P1
- * remainder: keyword arguments). */
+/* fn:all-equal — 35 cases: 33 run/adopt (keyword `collation :=`
+ * adopts; 2 cases have array-literal assert-deep-eq). */
 TEST(Qt4Subset, FnAllEqual) {
-    run_test_set("fn/all-equal.xml", kCtxEnvs, kParamEnvs, 32, {},
-                 {"all-equal-030"});
+    run_test_set("fn/all-equal.xml", kCtxEnvs, kParamEnvs, 33, {}, {});
 }
 
-/* fn:all-different — 35 cases: 33 adopt.
- * Deferred: all-different-030/031 — keyword argument `collation:=()`. */
+/* fn:all-different — 35 cases: 35 adopt (keyword `collation :=`). */
 TEST(Qt4Subset, FnAllDifferent) {
-    run_test_set("fn/all-different.xml", kCtxEnvs, kParamEnvs, 33, {},
-                 {"all-different-030", "all-different-031"});
+    run_test_set("fn/all-different.xml", kCtxEnvs, kParamEnvs, 35, {}, {});
 }
 
 /* fn:partition — 25 cases: 10 run/adopt.
@@ -860,43 +860,45 @@ TEST(Qt4Subset, FnPartition) {
                  {"partition-021", "partition-100", "partition-901"});
 }
 
-/* fn:slice — 104 cases: 66 run/adopt (1 skipped: unsupported
- * assertion). Deferred (named excludes):
- *   keyword arguments (`start :=`, `end :=`, `step :=`): slice-01,
- *     171-173, 176-181, 183-185 (P1 remainder: keyword arguments).
+/* fn:slice — 104 cases: 77 run/adopt (1 skipped: unsupported
+ * assertion; keyword `start :=` / `end :=` / `step :=` cases adopt).
+ * Deferred (named excludes):
  *   predicate-filtered atomic sequences `('a','b',…)[. < 'c']`:
  *     slice-127..156 minus the six whose empty input already satisfies
- *     an empty expectation (135, 140, 150, 151, 154, 155) — the
- *     engine's predicate evaluation over synthetic sequence items
- *     yields an empty sequence. */
+ *     an empty expectation (135, 140, 150, 151, 154, 155), plus
+ *     slice-183 (keyword + predicate) — the engine's predicate
+ *     evaluation over synthetic sequence items yields an empty
+ *     sequence.
+ *   slice-185 — XQuery direct element constructor around the for loop
+ *     (P4 direct-constructor rewrite). */
 TEST(Qt4Subset, FnSlice) {
-    run_test_set("fn/slice.xml", kCtxEnvs, kParamEnvs, 66, {},
-                 {"slice-01", "slice-171", "slice-172", "slice-173",
-                  "slice-176", "slice-177", "slice-178", "slice-179",
-                  "slice-180", "slice-181", "slice-183", "slice-184",
-                  "slice-185", "slice-127", "slice-128", "slice-129",
+    run_test_set("fn/slice.xml", kCtxEnvs, kParamEnvs, 77, {},
+                 {"slice-127", "slice-128", "slice-129",
                   "slice-130", "slice-131", "slice-132", "slice-133",
                   "slice-134", "slice-136", "slice-137", "slice-138",
                   "slice-139", "slice-141", "slice-142", "slice-143",
                   "slice-144", "slice-145", "slice-146", "slice-147",
                   "slice-148", "slice-149", "slice-152", "slice-153",
-                  "slice-156"});
+                  "slice-156", "slice-183", "slice-185"});
 }
 
-/* fn:trim-space — 49 cases: 39 adopt.
+/* fn:trim-space — 49 cases: 41 adopt (keyword `options :=` cases
+ * 033/041/042/045 adopt).
  * Deferred: trim-space-014/027 — F&O 4.0 fn:char() (P2 next);
- * trim-space-033/041/042/045/050 — keyword arguments / partial
- * application; trim-space-047 — fn:partial-apply(); trim-space-035 —
- * error required for the dynamic 0-arity call `$f()` (the engine keeps
- * the active context value for named 0-arity references);
- * trim-space-037 — the harness always supplies a context item, so the
- * no-context error cannot be observed. */
+ * trim-space-035 — error required for the dynamic 0-arity call `$f()`
+ * (the engine keeps the active context value for named 0-arity
+ * references); trim-space-037/043 — the harness always supplies a
+ * context item, so the no-context error cannot be observed;
+ * trim-space-044 — defaulted `$value` from an array context must
+ * raise FOTY0014 (engine coerces the array to a string);
+ * trim-space-047 — fn:partial-apply(); trim-space-050 — keyword
+ * placeholder bound to a closure that must capture the pipeline
+ * context value (focus capture deferred, P2). */
 TEST(Qt4Subset, FnTrimSpace) {
-    run_test_set("fn/trim-space.xml", kCtxEnvs, kParamEnvs, 39, {},
-                 {"trim-space-014", "trim-space-027", "trim-space-033",
-                  "trim-space-035", "trim-space-037", "trim-space-041",
-                  "trim-space-042", "trim-space-045", "trim-space-047",
-                  "trim-space-050"});
+    run_test_set("fn/trim-space.xml", kCtxEnvs, kParamEnvs, 41, {},
+                 {"trim-space-014", "trim-space-027", "trim-space-035",
+                  "trim-space-037", "trim-space-043", "trim-space-044",
+                  "trim-space-047", "trim-space-050"});
 }
 
 /* fn:distinct-ordered-nodes — 10 cases: 7 adopt.

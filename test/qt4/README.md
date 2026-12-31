@@ -76,12 +76,12 @@ widening the adopted set.
 |---|---|---|---|---|
 | `OtherwiseExpr` | 28 | 24 | 3 | 1 (`assert-deep-eq` non-literal item) |
 | `is-not-same-node` | 38 | 37 | 1 | — |
-| `StringTemplate` | 53 | 48 | 3 | 2 (`assert-type xs:integer`, `assert`) |
+| `StringTemplate` | 53 | 49 | 2 | 2 (`assert-type xs:integer`, `assert`) |
 | `node-before` | 46 | 39 | 3 | 4 (dep-spec `XP30 XP31 XQ30 XQ31` + 3 cases without `<test>`/`<result>`) |
 | `node-after` | 43 | 38 | 1 | 4 (same) |
 | `PipelineExpr` | 17 | 17 | 0 | — |
 | `MappingArrow` | 71 | 47 | 19 | 5 (1 `assert-deep-eq` array literal + 4 dep/missing) |
-| `InlineFunctionExpr.focus` | 41 | 24 | 16 | 1 (`assert-type function(*)`) |
+| `InlineFunctionExpr.focus` | 41 | 25 | 15 | 1 (`assert-type function(*)`) |
 | `BracedActions` | 34 | 34 | 0 | — |
 | `foot` | 8 | 8 | 0 | — |
 | `trunk` | 8 | 7 | 0 | 1 (XQuery user-declared function) |
@@ -94,49 +94,52 @@ widening the adopted set.
 | `items-at` | 30 | 24 | 1 | 5 (`assert-deep-eq` xs:float items) |
 | `take-while` | 18 | 8 | 1 | 9 (`assert-deep-eq` range shorthand + empty-predicate) |
 | `index-where` | 22 | 16 | 2 | 4 (`assert-deep-eq` range shorthand) |
-| `all-equal` | 35 | 32 | 1 | 2 (`assert-deep-eq` arrays) |
-| `all-different` | 35 | 33 | 2 | — |
+| `all-equal` | 35 | 33 | 0 | 2 (`assert-deep-eq` arrays) |
+| `all-different` | 35 | 35 | 0 | — |
 | `partition` | 25 | 10 | 3 | 12 (`assert-deep-eq` array literals) |
-| `slice` | 104 | 66 | 37 | 1 (unsupported assertion) |
-| `trim-space` | 49 | 39 | 10 | — |
+| `slice` | 104 | 77 | 26 | 1 (unsupported assertion) |
+| `trim-space` | 49 | 41 | 8 | — |
 | `distinct-ordered-nodes` | 10 | 7 | 3 | — |
-| **total** | **857** | **686** | **119** | **52** |
+| **total** | **857** | **704** | **101** | **52** |
 
 Deferred cases are listed with rationale next to each `TEST(Qt4Subset,
 …)` in `test_qt4.cpp`. They are XPath/XQuery 4.0 features not yet
 implemented: empty-sequence propagation through arithmetic
 (`otherwise-008`, `otherwise-033` — engine keeps the XPath 1.0 NaN
-model), `Q{uri}local` EQName literals/function names
-(`string-template-023`, `MappingArrow-009/012/013`), `jtree()`/map-literal
+model), `jtree()`/map-literal
 syntax (`precedes-416`, `precedes-417`), XQuery user-declared functions
 (`is-not-303`, `focus-function-035`), XQuery direct-constructor
 template validation/tokenization and pathexpr after a direct element
 constructor (`string-template-913`, `string-template-919`,
 `otherwise-050`), absolute paths rooted at the pipeline context value's
-tree (`precedes-414`, `follows-414`), partial application placeholders
-(`MappingArrow-010/013`), arrays and maps as function items
+tree (`precedes-414`, `follows-414`), partial application of an unknown
+function at creation (`MappingArrow-047/049/051`, XPST0017) and closure
+focus capture (`MappingArrow-010`, `trim-space-050`), arrays and maps
+as function items
 (`MappingArrow-032..038/106..108/111/112/117/118`,
 `focus-function-023/027`), function-item atomization errors
 (`focus-function-028/030/031`), multi-item arithmetic / range integer
 type errors (`focus-function-011/036`, `MappingArrow-052`), lexical
 closure capture (`focus-function-014`), XQuery 4.0 function annotations
 (`focus-function-015/017/018/019a`), higher-order functions calling a
-focus function (`focus-function-037`), `fn:head()`/`fn:foot()`
-(`focus-function-042`), and unbound external parameters
+focus function (`focus-function-037`), and unbound external parameters
 (`focus-function-034`).
 
-The F&O 4.0 function sets (P2) additionally defer: keyword arguments
-(`all-equal-030`, `all-different-030/031`, `slice-01/171-185`,
-`trim-space-033/041/042/045/050`) and partial application
-(`trim-space-045/047/050`); F&O 4.0 `fn:char()` (`parse-integer-024`,
-`trim-space-014/027`); XQuery direct element / PI constructors
+Keyword arguments (`name := value`), `Q{uri}local` EQName function names
+and `?` partial application (positional, keyword-argument, and arrow
+targets) are implemented for the static-call surface (P1 remainder).
+
+The F&O 4.0 function sets (P2) additionally defer: F&O 4.0 `fn:char()`
+(`parse-integer-024`, `trim-space-014/027`); XQuery direct element / PI
+constructors
 (`characters-006..009`, `insert-separator-010/012/013`,
 `partition-021/901`, `index-where-50`); random-number-generator
 `?permute()` and `jtree()` (`d-o-n-007/008/009`); `?*` / dynamic call
 forms (`replicate-019/020`, `partition-100`); the 4M-member nodeset
 capacity guard (`replicate-009`); focus-function closure call through a
 higher-order callback (`index-where-110`); the engine's predicate
-evaluation over synthetic atomic sequence items (`slice-127..156`); and
+evaluation over synthetic atomic sequence items (`slice-127..156`,
+`slice-183`); and
 a handful of assertion-harness/value-model limits (`is-NaN-011`,
 `parse-integer-916`, `items-at-043`, `take-while-903`,
 `trim-space-035/037`).
