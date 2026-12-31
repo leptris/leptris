@@ -590,4 +590,170 @@ TEST(XPath40Pipeline, PathsAndFunctionsOverContextValue) {
     leptris_document_free(doc);
 }
 
+/* ---------- F&O 4.0 function family (QT4 P2, #2612) ---------- */
+
+TEST(XPath40Functions, FootTrunk) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "foot((1, 2, 3))"), "3");
+    EXPECT_EQ(eval_items(doc, "foot(())"), "");
+    EXPECT_EQ(eval_items(doc, "trunk((1, 2, 3))"), "1 2");
+    EXPECT_EQ(eval_items(doc, "trunk(1 to 4)"), "1 2 3");
+    EXPECT_EQ(eval_string(doc, "count(trunk('a'))"), "0");
+    /* node identity survives foot() */
+    EXPECT_EQ(eval_string(doc, "(foot(//a) is (//a)[last()])"), "true");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, Characters) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "characters('UP')"), "U P");
+    EXPECT_EQ(eval_items(doc, "characters('')"), "");
+    EXPECT_EQ(eval_items(doc, "characters(())"), "");
+    EXPECT_EQ(eval_string(doc, "count(characters('äöüẞ'))"), "4");
+    EXPECT_EQ(eval_string(doc, "subsequence(characters('இ௵'), 2)"), "௵");
+    EXPECT_TRUE(eval_fails(doc, "characters(1)"));
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, IsNaN) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "is-NaN(number('NaN'))"), "true");
+    EXPECT_EQ(eval_string(doc, "is-NaN(xs:float('NaN'))"), "true");
+    EXPECT_EQ(eval_string(doc, "is-NaN(23)"), "false");
+    EXPECT_EQ(eval_string(doc, "is-NaN('xyz')"), "false");
+    EXPECT_EQ(eval_string(doc, "is-NaN([number('NaN')])"), "true");
+    EXPECT_TRUE(eval_fails(doc, "is-NaN(())"));
+    EXPECT_TRUE(eval_fails(doc, "is-NaN((1, 2))"));
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, DecodeFromUri) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "decode-from-uri('A%42%20C')"), "AB C");
+    EXPECT_EQ(eval_string(doc, "decode-from-uri('+')"), "+");
+    EXPECT_EQ(eval_string(doc, "decode-from-uri('%F0%9F%92%A1')"),
+              "\xF0\x9F\x92\xA1");
+    /* malformed escapes emit U+FFFD and consume up to two bytes */
+    EXPECT_EQ(eval_string(doc, "decode-from-uri('%XX')"),
+              "\xEF\xBF\xBD");
+    EXPECT_EQ(eval_string(doc, "decode-from-uri('%XX!')"),
+              "\xEF\xBF\xBD!");
+    EXPECT_EQ(eval_string(doc, "decode-from-uri('%00')"),
+              "\xEF\xBF\xBD");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, ParseInteger) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "parse-integer('1_234')"), "1234");
+    EXPECT_EQ(eval_string(doc, "parse-integer(' +1234 ')"), "1234");
+    EXPECT_EQ(eval_string(doc, "parse-integer('-fffff', 16)"), "-1048575");
+    EXPECT_EQ(eval_string(doc, "parse-integer(' 10 ', 2)"), "2");
+    EXPECT_EQ(eval_items(doc, "parse-integer(())"), "");
+    EXPECT_TRUE(eval_fails(doc, "parse-integer('1.234')"));
+    EXPECT_TRUE(eval_fails(doc, "parse-integer('+-1234')"));
+    EXPECT_TRUE(eval_fails(doc, "parse-integer('42', 42)"));
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, SequenceOps) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "insert-separator((1, 2), 'a')"), "1 a 2");
+    EXPECT_EQ(eval_items(doc, "insert-separator((1, 2), ('a', 'b'))"),
+              "1 a b 2");
+    EXPECT_EQ(eval_items(doc, "insert-separator((), 'a')"), "");
+    EXPECT_EQ(eval_items(doc, "insert-separator(1, 'a')"), "1");
+    EXPECT_EQ(eval_items(doc, "replicate(('a', 'b'), 2)"), "a b a b");
+    EXPECT_EQ(eval_string(doc, "count(replicate('a', 3))"), "3");
+    EXPECT_EQ(eval_items(doc, "replicate((), 5)"), "");
+    EXPECT_TRUE(eval_fails(doc, "replicate('a', -3)"));
+    EXPECT_EQ(eval_items(doc, "items-at(('a', 'b', 'c'), (3, 1))"), "c a");
+    EXPECT_EQ(eval_items(doc, "items-at(('a', 'b', 'c'), 2 to 9)"), "b c");
+    EXPECT_EQ(eval_items(doc, "items-at(('a', 'b'), (2, 2, 2))"), "b b b");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, HigherOrder) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "take-while(1 to 5, function($x){$x lt 3})"),
+              "1 2");
+    EXPECT_EQ(eval_items(doc, "take-while(1 to 5, fn($it, $pos){$pos le 2})"),
+              "1 2");
+    EXPECT_EQ(eval_items(doc, "index-where(1 to 6, function($x){$x mod 2 = 0})"),
+              "2 4 6");
+    EXPECT_EQ(eval_string(doc,
+        "count(partition((1, 2, 3, 4), function($s, $n){count($s) = 2}))"),
+        "2");
+    EXPECT_EQ(eval_string(doc,
+        "count(partition((1, 2, 3), function($s, $n){true()}))"), "3");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, AllEqualAllDifferent) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "all-equal((1, 1.0, 1e0))"), "true");
+    EXPECT_EQ(eval_string(doc, "all-equal((1, '1'))"), "false");
+    EXPECT_EQ(eval_string(doc, "all-equal(())"), "true");
+    EXPECT_EQ(eval_string(doc, "all-equal([1, 1])"), "true");
+    EXPECT_EQ(eval_string(doc, "all-equal([1, 2])"), "false");
+    EXPECT_EQ(eval_string(doc, "all-different((1, 2, 3))"), "true");
+    EXPECT_EQ(eval_string(doc, "all-different((1, 1))"), "false");
+    EXPECT_EQ(eval_string(doc,
+        "all-different((xs:float('1.2'), xs:double('1.2')))"), "true");
+    EXPECT_EQ(eval_string(doc,
+        "all-equal(('A', 'a'), 'http://www.w3.org/2005/xpath-functions/"
+        "collation/html-ascii-case-insensitive')"), "true");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, Slice) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "slice(('a', 'b', 'c', 'd', 'e'), 2, 4)"),
+              "b c d");
+    EXPECT_EQ(eval_items(doc, "slice(('a', 'b', 'c', 'd', 'e'), 4, 2)"),
+              "d c b");
+    EXPECT_EQ(eval_items(doc, "slice(('a', 'b', 'c'), -1)"), "c");
+    EXPECT_EQ(eval_items(doc, "slice(('a', 'b', 'c', 'd'), (), (), -1)"),
+              "d c b a");
+    EXPECT_EQ(eval_items(doc, "slice(('a', 'b', 'c', 'd'), 2, -2)"), "b c");
+    EXPECT_EQ(eval_items(doc, "slice(())"), "");
+    EXPECT_EQ(eval_string(doc, "count(slice((1 to 1000), 1001))"), "1");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, TrimSpace) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "trim-space(' abc ')"), "abc");
+    EXPECT_EQ(eval_string(doc, "trim-space(())"), "");
+    EXPECT_EQ(eval_string(doc, "trim-space(12)"), "12");
+    EXPECT_EQ(eval_string(doc, "trim-space(' abc ', {'side':'start'})"), "abc ");
+    EXPECT_EQ(eval_string(doc, "trim-space(' abc ', {'side':'end'})"), " abc");
+    EXPECT_EQ(eval_string(doc, "trim-space([ ' a ' ])"), "a");
+    EXPECT_TRUE(eval_fails(doc, "trim-space(('a', 'b'))"));
+    EXPECT_TRUE(eval_fails(doc, "trim-space('abc', {'side':'middle'})"));
+    EXPECT_EQ(eval_string(doc, "' abc ' ! trim-space()"), "abc");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, DistinctOrderedNodes) {
+    LeptrisDocument doc = parse("<x><a/><b/><c/></x>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc,
+        "string-join(distinct-ordered-nodes((//c, //a, //b, //a)) ! local-name(), ' ')"),
+        "a b c");
+    EXPECT_EQ(eval_items(doc, "distinct-ordered-nodes(())"), "");
+    EXPECT_TRUE(eval_fails(doc, "distinct-ordered-nodes(42)"));
+    leptris_document_free(doc);
+}
+
 }  // namespace
