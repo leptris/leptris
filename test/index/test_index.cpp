@@ -1273,4 +1273,127 @@ TEST(StructuralIndex, SwarShortValueBoundaries) {
     leptris_index_free(ix);
 }
 
+/* Phase 7: the single-load fast attribute scanner (short 16-byte and
+ * long 32-byte windows) must record exactly what the generic loop
+ * records: name/value spans, attribute order and the
+ * HAS_ENTITY/HAS_WS flags (any suspect byte anywhere in the window runs
+ * the exact scalar classifier over the value span only). The cases below
+ * interleave fast and generic steps inside one start tag: names of
+ * length 1..14, values of length 0..26 closing at every word boundary,
+ * single-quoted values (generic), whitespace around '=' (generic),
+ * tab-separated attributes, UTF-8 name bytes, and '&' / tab / LF in
+ * values (short and long windows). */
+static uint32_t expected_attr_flags(const std::string& v) {
+    uint32_t fl = 0;
+    for (char c : v) {
+        if (c == '&') fl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+        else if (c == '\t' || c == '\n' || c == '\r')
+            fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
+    }
+    return fl;
+}
+
+TEST(StructuralIndex, FastAttributeScannerShortAndLong) {
+    struct AttrCase {
+        const char* name;
+        const char* value;
+        char quote;        /* '"' fast path, '\'' generic fallback */
+        const char* sep;   /* separator before the attribute */
+        bool eq_ws;        /* whitespace around '=' -> generic fallback */
+    };
+    const AttrCase cases[] = {
+        /* short window: names 1..6, closing quote in the 16-byte window */
+        {"a", "1", '"', " ", false},
+        {"id", "1234", '"', " ", false},
+        {"a0", "gzzawtsawk", '"', " ", false},   /* quote in word 2 */
+        {"a7", "voutjs yyc", '"', " ", false},
+        {"abcdef", "0123456789", '"', " ", false},
+        {"nm", "", '"', " ", false},             /* empty value */
+        {"ab", "a&amp;b", '"', " ", false},      /* entity flag, short */
+        {"cd", "x\ty", '"', " ", false},         /* ws flag, short */
+        /* long window: names 7..14 and values up to 26 bytes */
+        {"abcdefg", "7", '"', " ", false},
+        {"version", "1234567890", '"', " ", false},
+        {"NlmCategory", "BACKGROUND", '"', " ", false},
+        {"MajorTopicYN", "N", '"', " ", false},
+        {"abcdefghijklmn", "x", '"', " ", false},
+        {"key", "conf/icse/2026abcdefghij", '"', " ", false}, /* quote at 31 */
+        {"longvalue", "0123456789abcdef0123", '"', " ", false}, /* closes at 31 */
+        {"abcdefghijkl", "a&amp;\tb", '"', " ", false},  /* flags, long */
+        {"efgh", "01234567890123456789", '"', " ", false}, /* short name, long value */
+        /* generic fallbacks interleaved between fast steps */
+        {"sq", "single", '\'', " ", false},
+        {"sq2", "quoted 'inner'", '"', " ", false},
+        {"wsv", "span", '"', " ", true},          /* a = "span" */
+        {"tabbed", "t", '"', "\t", false},        /* tab separator */
+        {"double", "d", '"', "  ", false},        /* two spaces */
+        /* UTF-8 name bytes in a long-window name (6 x U+00E9 = 12 bytes) */
+        {"\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9", "u", '"', " ", false},
+        /* after the generic fallbacks, fast steps still apply */
+        {"z9", "last", '"', " ", false},
+    };
+    std::string xml = "<r";
+    for (const AttrCase& ac : cases) {
+        xml += ac.sep;
+        xml += ac.name;
+        if (ac.eq_ws) xml += " = ";
+        else xml += "=";
+        xml += ac.quote;
+        xml += ac.value;
+        xml += ac.quote;
+    }
+    xml += "/>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    const size_t na = sizeof(cases) / sizeof(cases[0]);
+    size_t got = 0;
+    const LeptrisIndexAttr* a = leptris_index_element_attrs(ix, 0, &got);
+    ASSERT_EQ(got, na);
+    ASSERT_NE(a, nullptr);
+    for (size_t i = 0; i < na; i++) {
+        EXPECT_EQ(view(ix, a[i].name_off, a[i].name_len), cases[i].name)
+            << "name case " << i;
+        EXPECT_EQ(view(ix, a[i].value_off, a[i].value_len), cases[i].value)
+            << "value case " << i;
+        EXPECT_EQ(a[i].flags, expected_attr_flags(cases[i].value))
+            << "flags case " << i;
+        EXPECT_EQ(a[i].owner, 0u) << i;
+    }
+    leptris_index_free(ix);
+
+    /* Buffer-boundary shapes: a short attribute near the end of the input
+     * (len - p < 17) and long attributes that end within or past the
+     * 32-byte window all fall back cleanly to the generic loop. */
+    const struct { const char* xml; const char* value; } boundary[] = {
+        {"<r a=\"1\"/>", "1"},
+        {"<r a=\"1234567890123456\"/>", "1234567890123456"},
+        {"<r key=\"12345678901234567890123456\"/>",
+         "12345678901234567890123456"},
+        {"<r key=\"123456789012345678901234567890\"/>",
+         "123456789012345678901234567890"},
+        {"<r longvaluename=\"v\"/>", "v"},
+    };
+    for (const auto& b : boundary) {
+        LeptrisIndex* bx = parse_ok(b.xml);
+        ASSERT_NE(bx, nullptr);
+        size_t bn = 0;
+        const LeptrisIndexAttr* ba = leptris_index_element_attrs(bx, 0, &bn);
+        ASSERT_EQ(bn, 1u) << b.xml;
+        EXPECT_EQ(view(bx, ba[0].value_off, ba[0].value_len), b.value)
+            << b.xml;
+        EXPECT_EQ(ba[0].flags, 0u) << b.xml;
+        leptris_index_free(bx);
+    }
+}
+
+TEST(StructuralIndex, FastAttributeScannerRejectsInvalidNames) {
+    expect_parse_error("<r a$b=\"1\"/>");
+    expect_parse_error("<r abcdef$=\"1\"/>");
+    expect_parse_error("<r abc=\"1\" d$e=\"2\"/>");
+    expect_parse_error("<r abcdefghijklm$n=\"1\"/>");
+    expect_parse_error("<r =\"1\"/>");
+    expect_parse_error("<r a b=\"1\"/>");
+    expect_parse_error("<r abc=\"1\"=\"2\"/>");
+}
+
 }  // namespace

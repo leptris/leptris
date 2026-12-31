@@ -110,6 +110,30 @@ static const unsigned char idx_ascii_class[128] = {
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
+/* Phase 7: 256-entry Name class table for the single-load short-attribute
+ * fast loop: bit 0 = NameStartChar, bit 1 = NameChar (the ASCII rows are
+ * idx_ascii_class & 3; bytes >= 0x80 are both, matching idx_name_start /
+ * idx_name_char). Indexing by the raw byte removes the c >= 0x80 branch
+ * from the per-byte name checks. */
+static const unsigned char idx_name_class256[256] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 0, 0, 0, 0, 0,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 3,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+};
+
 static inline int idx_ws(unsigned char c) {
     return c < 0x80 && (idx_ascii_class[c] & 0x04u) != 0;
 }
@@ -524,6 +548,233 @@ static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
             fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
     }
     return 0;
+}
+
+/* Phase 7: single-load attribute run scanner. The phase-6 loop walks an
+ * attribute through ~5 dependent loads (whitespace byte, name bytes,
+ * '=', quote byte, then the SWAR value words) — a long serial
+ * load-latency chain per attribute on the record shape. This scanner
+ * starts at the attribute-loop dispatch point (the single space before
+ * an attribute name) and, for each consecutive attribute, loads the
+ * bytes at the name ONCE and derives every field from register-only
+ * masks:
+ *   [name: NameChars][=]["][value ...]["]      (double-quoted values)
+ * Two window sizes:
+ *   - short (16 bytes, hot loop): name 1..6 chars, closing quote in the
+ *     same 16-byte window — every attribute of the record shape;
+ *   - long (out of line, 32 bytes): name 7..14 chars, or a 1..6-char
+ *     name whose value runs past 16 bytes, closing quote in the 32-byte
+ *     window — covers the PubMed/DBLP-shaped names and values.
+ * Field derivation:
+ *   - the '=' is the first one in the window (names never contain '=';
+ *     whitespace around '=' is left to the generic loop);
+ *   - the value must be double-quoted (single-quoted values fall back):
+ *     the opening quote is the lowest '"' bit after the '=', so clearing
+ *     it leaves the closing quote;
+ *   - name bytes are validated against the 256-entry Name class table
+ *     (first byte NameStartChar, the rest NameChar);
+ *   - any suspect byte ('&' or a byte < 0x20) anywhere in the window runs
+ *     the exact scalar classifier over the value span only, so the
+ *     recorded flags stay exact.
+ * The run stops (returning the position after the last parsed attribute,
+ * with ix->nattrs updated) on anything else: names > 14 chars, ws around
+ * '=', values past the window, a full attribute array, a non-space
+ * separator, or the end-of-tag bytes. The caller's generic attribute
+ * loop takes over from the returned position. */
+#if defined(_MSC_VER)
+#define IDX_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define IDX_NOINLINE __attribute__((noinline))
+#else
+#define IDX_NOINLINE
+#endif
+
+/* Name bytes 1..eq-1 of the first word (1..6-char names) are NameChar. */
+static LEPTRIS_ALWAYS_INLINE int idx_fast_name_ok(unsigned eq, uint64_t w0) {
+    if (eq == 1) return 1;
+    if (eq == 2)
+        return (idx_name_class256[(unsigned)((w0 >> 8) & 0xFFu)] & 0x02u) != 0;
+    for (unsigned k = 1; k < eq; k++)
+        if (!(idx_name_class256[(unsigned)((w0 >> (k * 8)) & 0xFFu)] & 0x02u))
+            return 0;
+    return 1;
+}
+
+/* Short-attribute step: name 1..6 chars, double-quoted value closing in
+ * the 16-byte window at the name. Fills *a, sets *pnext, returns 1;
+ * returns 0 (nothing written) on any mismatch. */
+static LEPTRIS_ALWAYS_INLINE int idx_fast_attr_short(uint32_t tagidx,
+                            const char* buf, size_t len, size_t p,
+                            LeptrisIndexAttr* a, size_t* pnext) {
+    if (len - p < 17 || buf[p] != ' ') return 0;
+    size_t as = p + 1;
+    uint64_t w0, w1;
+    memcpy(&w0, buf + as, 8);
+    memcpy(&w1, buf + as + 8, 8);
+    if (!(idx_name_class256[(unsigned)(w0 & 0xFFu)] & 0x01u)) return 0;
+    /* First '=' in the first word ends the name (bytes [0, eq)). */
+    uint64_t eqm = IDX_SWAR_ZEROMASK(w0 ^ (0x3DULL * IDX_SWAR_ONES));
+    if (!eqm) return 0;
+    unsigned eq = (unsigned)(LEPTRIS_CTZ64(eqm) >> 3);
+    if (eq > 6) return 0;                /* name length 1..6 */
+    /* Fast path handles double-quoted values only; a single-quoted value
+     * (or ws after '=') falls back to the generic loop. */
+    if (((w0 >> ((eq + 1) * 8)) & 0xFFu) != '"') return 0;
+    if (!idx_fast_name_ok(eq, w0)) return 0;
+    size_t vs = eq + 2;                  /* value start, relative to as */
+    /* Closing double quote: the opening quote at eq+1 is the lowest '"'
+     * bit in the first word (names and '=' are never '"'), so clearing
+     * it leaves the closing quote when that is in w0; the second word's
+     * '"' mask otherwise. The mask constant is fixed, so this chain does
+     * not depend on the opening-quote byte. */
+    uint64_t dm0 = IDX_SWAR_ZEROMASK(w0 ^ (0x22ULL * IDX_SWAR_ONES));
+    dm0 &= dm0 - 1;
+    size_t rel;
+    if (dm0) {
+        rel = (size_t)(LEPTRIS_CTZ64(dm0) >> 3);
+    } else {
+        uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ (0x22ULL * IDX_SWAR_ONES));
+        if (!dm1) return 0;
+        rel = 8 + (size_t)(LEPTRIS_CTZ64(dm1) >> 3);
+    }
+    uint32_t fl = 0;
+    const uint64_t amp = 0x26ULL * IDX_SWAR_ONES;
+    const uint64_t sp20 = 0x20ULL * IDX_SWAR_ONES;
+    uint64_t s = IDX_SWAR_ZEROMASK(w0 ^ amp) |
+                 ((w0 - sp20) & ~w0 & IDX_SWAR_HIGHS) |
+                 IDX_SWAR_ZEROMASK(w1 ^ amp) |
+                 ((w1 - sp20) & ~w1 & IDX_SWAR_HIGHS);
+    if (s) fl = idx_attr_flags_span(buf + as + vs, rel - vs);
+    a->owner = tagidx;
+    a->name_off = (uint32_t)as;
+    a->name_len = eq;
+    a->value_off = (uint32_t)(as + vs);
+    a->value_len = (uint32_t)(rel - vs);
+    a->flags = fl;
+    *pnext = as + rel + 1;
+    return 1;
+}
+
+/* Long-attribute step (out of line — the record shape never needs it):
+ * 7..14-char names, or a 1..6-char name whose value runs past 16 bytes;
+ * double-quoted, closing quote inside the 32-byte window at the name.
+ * Same derivation as the short step over four words. */
+static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
+                            size_t len, size_t p, LeptrisIndexAttr* a,
+                            size_t* pnext) {
+    if (len - p < 33 || buf[p] != ' ') return 0;   /* ' ' + 32 bytes */
+    size_t as = p + 1;
+    uint64_t w0, w1, w2, w3;
+    memcpy(&w0, buf + as, 8);
+    memcpy(&w1, buf + as + 8, 8);
+    memcpy(&w2, buf + as + 16, 8);
+    memcpy(&w3, buf + as + 24, 8);
+    if (!(idx_name_class256[(unsigned)(w0 & 0xFFu)] & 0x01u)) return 0;
+    uint64_t e0 = IDX_SWAR_ZEROMASK(w0 ^ (0x3DULL * IDX_SWAR_ONES));
+    uint64_t e1 = IDX_SWAR_ZEROMASK(w1 ^ (0x3DULL * IDX_SWAR_ONES));
+    unsigned eq;
+    if (e0) eq = (unsigned)(LEPTRIS_CTZ64(e0) >> 3);
+    else if (e1) eq = 8 + (unsigned)(LEPTRIS_CTZ64(e1) >> 3);
+    else return 0;
+    if (eq > 14) return 0;
+    const uint64_t dq = 0x22ULL * IDX_SWAR_ONES;
+    size_t rel;
+    if (eq <= 6) {
+        /* Short name whose value runs past the 16-byte window: the short
+         * step already checked name and quote; the closing quote is in
+         * w2 or w3. */
+        if (((w0 >> ((eq + 1) * 8)) & 0xFFu) != '"') return 0;
+        if (!idx_fast_name_ok(eq, w0)) return 0;
+        uint64_t dm0 = IDX_SWAR_ZEROMASK(w0 ^ dq);
+        dm0 &= dm0 - 1;
+        uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ dq);
+        if (dm0 || dm1) return 0;        /* short step would have taken it */
+        uint64_t dm2 = IDX_SWAR_ZEROMASK(w2 ^ dq);
+        if (dm2) {
+            rel = 16 + (size_t)(LEPTRIS_CTZ64(dm2) >> 3);
+        } else {
+            uint64_t dm3 = IDX_SWAR_ZEROMASK(w3 ^ dq);
+            if (!dm3) return 0;
+            rel = 24 + (size_t)(LEPTRIS_CTZ64(dm3) >> 3);
+        }
+    } else {
+        /* 7..14-char name: '=' at eq, opening quote at eq+1 (in w1;
+         * w0 bytes 0..7 are all name chars or '=', never '"'). */
+        if (((w1 >> ((eq - 7) * 8)) & 0xFFu) != '"') return 0;
+        unsigned ok = 1;
+        for (unsigned k = 1; k < eq && k < 8; k++)
+            if (!(idx_name_class256[(unsigned)((w0 >> (k * 8)) & 0xFFu)]
+                  & 0x02u)) {
+                ok = 0;
+                break;
+            }
+        for (unsigned k = 8; ok && k < eq; k++)
+            if (!(idx_name_class256[(unsigned)((w1 >> ((k - 8) * 8)) & 0xFFu)]
+                  & 0x02u)) {
+                ok = 0;
+                break;
+            }
+        if (!ok) return 0;
+        uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ dq);
+        dm1 &= dm1 - 1;
+        if (dm1) {
+            rel = 8 + (size_t)(LEPTRIS_CTZ64(dm1) >> 3);
+        } else {
+            uint64_t dm2 = IDX_SWAR_ZEROMASK(w2 ^ dq);
+            if (dm2) {
+                rel = 16 + (size_t)(LEPTRIS_CTZ64(dm2) >> 3);
+            } else {
+                uint64_t dm3 = IDX_SWAR_ZEROMASK(w3 ^ dq);
+                if (!dm3) return 0;
+                rel = 24 + (size_t)(LEPTRIS_CTZ64(dm3) >> 3);
+            }
+        }
+    }
+    size_t vs = eq + 2;                  /* value start, relative to as */
+    uint32_t fl = 0;
+    const uint64_t amp = 0x26ULL * IDX_SWAR_ONES;
+    const uint64_t sp20 = 0x20ULL * IDX_SWAR_ONES;
+    uint64_t s = IDX_SWAR_ZEROMASK(w0 ^ amp) |
+                 ((w0 - sp20) & ~w0 & IDX_SWAR_HIGHS) |
+                 IDX_SWAR_ZEROMASK(w1 ^ amp) |
+                 ((w1 - sp20) & ~w1 & IDX_SWAR_HIGHS) |
+                 IDX_SWAR_ZEROMASK(w2 ^ amp) |
+                 ((w2 - sp20) & ~w2 & IDX_SWAR_HIGHS) |
+                 IDX_SWAR_ZEROMASK(w3 ^ amp) |
+                 ((w3 - sp20) & ~w3 & IDX_SWAR_HIGHS);
+    if (s) fl = idx_attr_flags_span(buf + as + vs, rel - vs);
+    a->owner = tagidx;
+    a->name_off = (uint32_t)as;
+    a->name_len = eq;
+    a->value_off = (uint32_t)(as + vs);
+    a->value_len = (uint32_t)(rel - vs);
+    a->flags = fl;
+    *pnext = as + rel + 1;
+    return 1;
+}
+
+static LEPTRIS_ALWAYS_INLINE size_t idx_fast_attr_run(LeptrisIndex* ix,
+                            uint32_t tagidx, const char* buf, size_t len,
+                            size_t pos) {
+    LeptrisIndexAttr* a = ix->attrs + ix->nattrs;
+    LeptrisIndexAttr* const aend = ix->attrs + ix->cattrs;
+    size_t p = pos;
+    while (len - p >= 17 && a < aend && buf[p] == ' ') {
+        size_t np;
+        if (idx_fast_attr_short(tagidx, buf, len, p, a, &np)) {
+            a++;
+            p = np;
+            continue;
+        }
+        if (len - p >= 33 && idx_fast_attr_long(tagidx, buf, len, p, a, &np)) {
+            a++;
+            p = np;
+            continue;
+        }
+        break;
+    }
+    ix->nattrs = (size_t)(a - ix->attrs);
+    return p;
 }
 
 /* Grow *arr (capacity *cap, element size elem) so need entries fit. */
@@ -1030,6 +1281,19 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
             pos = ne;
             /* attributes */
             for (;;) {
+                /* Phase 7: consecutive short ` name="value"` attributes
+                 * in one 16-byte load each. The call is guarded so
+                 * attribute-less / self-closing tags (`>`, `/>`, ` >`)
+                 * pay no call: only a space followed by a non-`>`/`/`
+                 * byte can start a short attribute. */
+                if (pos + 1 < len && buf[pos] == ' ' &&
+                    buf[pos + 1] != '>' && buf[pos + 1] != '/') {
+                    size_t np = idx_fast_attr_run(ix, tagidx, buf, len, pos);
+                    if (np != pos) {
+                        pos = np;
+                        continue;
+                    }
+                }
                 while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
                 if (pos >= len) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 unsigned char tc = (unsigned char)buf[pos];
