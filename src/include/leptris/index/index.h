@@ -1,0 +1,340 @@
+/**
+ * @file index.h
+ * @brief Structural index — a flat, DOM-free array view of a document
+ *
+ * The structural index is a parse mode that scans a whole document once
+ * and writes flat arrays instead of allocating DOM nodes: one 16-byte
+ * record per element ("tag"), a flat attribute table, a text-run table,
+ * a misc-markup table (comments, PIs, DOCTYPE, XML declaration), and an
+ * interned name table. Every string view is a byte range into one
+ * parser-owned copy of the input (no per-node pointers, no per-node
+ * headers, no per-node allocations).
+ *
+ * Coverage is the full XML 1.0 document grammar: XML declaration,
+ * elements, attributes, character data, CDATA sections, comments,
+ * processing instructions, DOCTYPE declarations (including an internal
+ * subset), and entity/character references (stored raw in text and
+ * attribute values; decoded on demand by leptris_index_string_value).
+ * Namespaces are not resolved — names are the qualified names as
+ * written. Malformed input is rejected with LEPTRIS_ERROR_PARSE.
+ *
+ * The element records are in document (pre-order) order and their
+ * open_off values are strictly increasing, which is what lets the
+ * derived relations work without storing more per tag:
+ *   - subtree of tag i = tags i .. subtree_end(i)-1 where subtree_end
+ *     is the first tag j with open_off[j] >= end_off[i] (binary search);
+ *   - first child of i = i + 1 when parent[i + 1] == i;
+ *   - next sibling of i = subtree_end(i) when that tag shares parent[i]
+ *     (leptris_index_next_sibling);
+ *   - depth of i = the length of the parent chain (leptris_index_depth).
+ *
+ * Memory layout (per tag, the "core"): LeptrisIndexTag = 16 bytes.
+ * Side tables: attributes 24 bytes each, text runs 16 bytes each, misc
+ * nodes 16 bytes each, names 8 bytes per DISTINCT element name. The
+ * input copy is one more len+1 bytes.
+ *
+ * Query facade: leptris_index_eval evaluates a small, documented
+ * XPath 1.0 subset directly over the index (no DOM): "//name" (and the
+ * any-element wildcard, "//" followed by "*"),
+ * "count(//name)", "string(//name[1])" and
+ * "contains(string(//name[1]), 'lit')". It is the first query surface
+ * over the index; a full evaluator over index-backed nodes is future
+ * work. leptris_index_count_name / leptris_index_find_name give the
+ * direct name-scan entry points.
+ */
+
+#ifndef LEPTRIS_INDEX_H
+#define LEPTRIS_INDEX_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "../types.h"
+
+/* Export macro — mirrors sax.h so this header is standalone-includable
+ * (leptris.h is not required). See TODO 80 / TODO 122. */
+#ifndef LEPTRIS_API
+#  ifdef LEPTRIS_FOR_BINDGEN
+#    define LEPTRIS_API
+#  elif defined(_WIN32)
+#    ifdef LEPTRIS_BUILD_SHARED
+#      define LEPTRIS_API __declspec(dllexport)
+#    elif defined(LEPTRIS_BUILDING_DLL)
+#      define LEPTRIS_API __declspec(dllexport)
+#    elif defined(LEPTRIS_USE_SHARED)
+#      define LEPTRIS_API __declspec(dllimport)
+#    else
+#      define LEPTRIS_API
+#    endif
+#  else
+#    if defined(__GNUC__) && !defined(__clang__)
+#      define LEPTRIS_API __attribute__((visibility("default"), used, \
+                                            externally_visible))
+#    else
+#      define LEPTRIS_API __attribute__((visibility("default"), used))
+#    endif
+#  endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** "No such tag / name id / owner" sentinel (uint32_t). */
+#define LEPTRIS_INDEX_NONE 0xFFFFFFFFu
+
+/* ------------------------------------------------------------------ */
+/* Records                                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One element. 16 bytes — the core of the index. Pre-order (document
+ * order); open_off strictly increasing.
+ *
+ * The element's start tag begins at open_off (the '<'); its end tag (or
+ * self-closing "/>") ends at end_off (the byte just past the closing
+ * '>'). Attributes are in the attribute table (owner == tag index);
+ * direct text runs are in the text-run table (owner == tag index).
+ */
+typedef struct LeptrisIndexTag {
+    uint32_t name_id;    /* interned name-table index (leptris_index_name_str) */
+    uint32_t parent;     /* parent tag index; LEPTRIS_INDEX_NONE for the document element */
+    uint32_t open_off;   /* byte offset of the '<' opening the start tag */
+    uint32_t end_off;    /* byte offset just past the element's closing '>' */
+} LeptrisIndexTag;
+
+/** Attribute flags (LeptrisIndexAttr.flags). */
+#define LEPTRIS_INDEX_ATTR_HAS_ENTITY 0x1u  /* '&' present: value holds a reference */
+#define LEPTRIS_INDEX_ATTR_HAS_WS     0x2u  /* literal \t \n \r present (3.3.3 normalization) */
+
+/**
+ * One attribute — side table, in document order (owner is ascending,
+ * several entries per element share one owner).
+ */
+typedef struct LeptrisIndexAttr {
+    uint32_t owner;      /* owning element tag index */
+    uint32_t name_off;   /* qualified attribute name, range in the index buffer */
+    uint32_t name_len;
+    uint32_t value_off;  /* raw value bytes (references NOT expanded) */
+    uint32_t value_len;
+    uint32_t flags;      /* LEPTRIS_INDEX_ATTR_* */
+} LeptrisIndexAttr;
+
+/** Text-run kinds (LeptrisIndexText.kind). */
+#define LEPTRIS_INDEX_TEXT_CHARACTER 0u  /* character data (references raw) */
+#define LEPTRIS_INDEX_TEXT_CDATA     1u  /* CDATA section content (literal) */
+
+/**
+ * One text run — side table, in document order. Character data between
+ * markup and the content of CDATA sections (the delimiters themselves
+ * are not part of the range).
+ */
+typedef struct LeptrisIndexText {
+    uint32_t owner;     /* enclosing element tag index; LEPTRIS_INDEX_NONE outside the root */
+    uint32_t off;       /* content bytes, range in the index buffer */
+    uint32_t len;
+    uint32_t kind;      /* LEPTRIS_INDEX_TEXT_* */
+} LeptrisIndexText;
+
+/** Misc-markup kinds (LeptrisIndexMisc.kind). */
+#define LEPTRIS_INDEX_MISC_XML_DECL 0u  /* <?xml ...?> — off/len = whole declaration */
+#define LEPTRIS_INDEX_MISC_COMMENT  1u  /* <!-- ... --> — off/len = content only */
+#define LEPTRIS_INDEX_MISC_PI       2u  /* <?target data?> — off/len = target+data (between <? and ?>) */
+#define LEPTRIS_INDEX_MISC_DOCTYPE  3u  /* <!DOCTYPE ...> — off/len = whole declaration */
+
+/**
+ * One non-element markup node (XML declaration, comment, processing
+ * instruction, DOCTYPE) — side table, in document order.
+ */
+typedef struct LeptrisIndexMisc {
+    uint32_t kind;      /* LEPTRIS_INDEX_MISC_* */
+    uint32_t owner;     /* enclosing element tag index; LEPTRIS_INDEX_NONE in prolog/epilog */
+    uint32_t off;       /* byte range, see the kind notes above */
+    uint32_t len;
+} LeptrisIndexMisc;
+
+/** One distinct element qualified name, interned once. */
+typedef struct LeptrisIndexName {
+    uint32_t off;       /* qname bytes, range in the index buffer */
+    uint32_t len;
+} LeptrisIndexName;
+
+/* ------------------------------------------------------------------ */
+/* Query-facade values                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Result kinds of leptris_index_eval (LeptrisIndexValue.type). */
+typedef enum {
+    LEPTRIS_INDEX_VALUE_NODESET = 0,  /* matching tag indices written to out_tags */
+    LEPTRIS_INDEX_VALUE_NUMBER   = 1, /* out->number */
+    LEPTRIS_INDEX_VALUE_STRING   = 2, /* out->string (allocated) / out->string_len */
+    LEPTRIS_INDEX_VALUE_BOOLEAN  = 3  /* out->boolean */
+} LeptrisIndexValueType;
+
+typedef struct LeptrisIndexValue {
+    LeptrisIndexValueType type;
+    double number;
+    int boolean;
+    char* string;       /* LEPTRIS_INDEX_VALUE_STRING: allocate + leptris_free_string */
+    size_t string_len;
+    size_t count;       /* NODESET: total number of matching tags */
+    size_t written;     /* NODESET: tag indices actually stored in out_tags */
+} LeptrisIndexValue;
+
+/* ------------------------------------------------------------------ */
+/* Parse / free                                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Parse a whole document into a structural index (ONE pass, no DOM).
+ *
+ * Accepts the full XML 1.0 document grammar (see the file comment).
+ * The input is copied into a parser-owned buffer; every view in the
+ * index is a range into that buffer and stays valid until
+ * leptris_index_free. Inputs of 2 GiB or more are rejected
+ * (LEPTRIS_ERROR_NOT_SUPPORTED): every offset is a uint32_t.
+ *
+ * @param xml   Input bytes (need not be NUL-terminated)
+ * @param len   Input length in bytes
+ * @param flags Reserved; pass 0 (the two LEPTRIS_PARSE_SKIP_* bits are
+ *              accepted as no-ops for flag uniformity, unknown bits are
+ *              LEPTRIS_ERROR_INVALID_ARG)
+ * @param out   Receives the index; set to NULL on failure
+ * @return LEPTRIS_OK, LEPTRIS_ERROR_NULL_ARG, LEPTRIS_ERROR_INVALID_ARG,
+ *         LEPTRIS_ERROR_PARSE, LEPTRIS_ERROR_NOT_SUPPORTED,
+ *         LEPTRIS_ERROR_MEMORY
+ *
+ * Memory: free with leptris_index_free.
+ */
+LEPTRIS_API LeptrisStatus leptris_index_parse(const char* xml, size_t len,
+                                              unsigned flags,
+                                              LeptrisIndex** out);
+
+/** Free an index and every view into it (NULL is a no-op). */
+LEPTRIS_API void leptris_index_free(LeptrisIndex* idx);
+
+/* ------------------------------------------------------------------ */
+/* Accessors                                                           */
+/* ------------------------------------------------------------------ */
+
+/** Number of element (tag) records. */
+LEPTRIS_API size_t leptris_index_tag_count(const LeptrisIndex* idx);
+
+/** Root (document element) tag index, or LEPTRIS_INDEX_NONE. */
+LEPTRIS_API uint32_t leptris_index_root(const LeptrisIndex* idx);
+
+/** The 16-byte element record array (tag_count entries; document order). */
+LEPTRIS_API const LeptrisIndexTag* leptris_index_tags(const LeptrisIndex* idx);
+
+/** Attribute table (count via out_count). */
+LEPTRIS_API const LeptrisIndexAttr* leptris_index_attrs(const LeptrisIndex* idx,
+                                                        size_t* out_count);
+
+/** Text-run table (count via out_count). */
+LEPTRIS_API const LeptrisIndexText* leptris_index_texts(const LeptrisIndex* idx,
+                                                        size_t* out_count);
+
+/** Misc-markup table (count via out_count). */
+LEPTRIS_API const LeptrisIndexMisc* leptris_index_miscs(const LeptrisIndex* idx,
+                                                        size_t* out_count);
+
+/** Name table (count via out_count). */
+LEPTRIS_API const LeptrisIndexName* leptris_index_names(const LeptrisIndex* idx,
+                                                        size_t* out_count);
+
+/** The backing copy: every off/len in the tables indexes into this buffer. */
+LEPTRIS_API const char* leptris_index_buffer(const LeptrisIndex* idx);
+
+/** Bytes of the interned name (NUL-terminated in the buffer) + length. */
+LEPTRIS_API const char* leptris_index_name_str(const LeptrisIndex* idx,
+                                               uint32_t name_id,
+                                               size_t* out_len);
+
+/** Name-table id for a qualified name, or LEPTRIS_INDEX_NONE if absent. */
+LEPTRIS_API uint32_t leptris_index_name_id(const LeptrisIndex* idx,
+                                           const char* qname);
+
+/** The attributes of one element (contiguous slice of the attr table), or
+ * NULL when the element has none. */
+LEPTRIS_API const LeptrisIndexAttr* leptris_index_element_attrs(
+    const LeptrisIndex* idx, uint32_t tag, size_t* out_count);
+
+/** Element depth: 0 for the document element, +1 per parent level. */
+LEPTRIS_API uint32_t leptris_index_depth(const LeptrisIndex* idx, uint32_t tag);
+
+/** Next sibling element of tag, or LEPTRIS_INDEX_NONE. */
+LEPTRIS_API uint32_t leptris_index_next_sibling(const LeptrisIndex* idx,
+                                                uint32_t tag);
+
+/** Total bytes owned by the index: tables + name hash + input copy. */
+LEPTRIS_API size_t leptris_index_memory_bytes(const LeptrisIndex* idx);
+
+/* ------------------------------------------------------------------ */
+/* Text                                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * XPath string-value of an element: every text and CDATA run owned by
+ * the element or a descendant, in document order, with the five
+ * predefined entities and numeric character references decoded.
+ *
+ * @param out_len Receives the byte length (may be NULL)
+ * @return Malloc'd NUL-terminated string ("" when the element has no
+ *         text); NULL on allocation failure or invalid tag
+ *
+ * Memory: caller-owned; release with leptris_free_string.
+ */
+LEPTRIS_API char* leptris_index_string_value(const LeptrisIndex* idx,
+                                             uint32_t tag,
+                                             size_t* out_len);
+
+/* ------------------------------------------------------------------ */
+/* Query facade                                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Count the elements whose qualified name equals qname, anywhere in the
+ * document (the "//qname" result size). Linear scan over the tag
+ * records.
+ */
+LEPTRIS_API size_t leptris_index_count_name(const LeptrisIndex* idx,
+                                            const char* qname);
+
+/**
+ * Collect the tag indices of every element whose qualified name equals
+ * qname, in document order (the "//qname" node-set). Writes at most cap
+ * indices to out_tags; returns the TOTAL match count.
+ */
+LEPTRIS_API size_t leptris_index_find_name(const LeptrisIndex* idx,
+                                           const char* qname,
+                                           uint32_t* out_tags,
+                                           size_t cap);
+
+/**
+ * Evaluate a small, documented XPath 1.0 subset directly over the index:
+ *
+ *   "//name"                          -> NODESET (tag indices)
+ *   "//" followed by "*"              -> NODESET (all tags)
+ *   "count(//name)"                   -> NUMBER
+ *   "string(//name)" / "string(//name[N])" -> STRING (Nth match, 1-based; "" if none)
+ *   "contains(string(//name[1]), 'lit')"   -> BOOLEAN
+ *
+ * (single- or double-quoted literal; no escapes). Nodesets are written
+ * to out_tags (up to out_cap entries; out_tags may be NULL with
+ * out_cap 0 to count only); out->count carries the total.
+ *
+ * @return LEPTRIS_OK; LEPTRIS_ERROR_NULL_ARG for NULL idx/xpath/out;
+ *         LEPTRIS_ERROR_NOT_SUPPORTED when the expression is outside the
+ *         subset (a STRING result is still delivered in out->string on
+ *         success — free with leptris_free_string).
+ */
+LEPTRIS_API LeptrisStatus leptris_index_eval(const LeptrisIndex* idx,
+                                             const char* xpath,
+                                             uint32_t* out_tags,
+                                             size_t out_cap,
+                                             LeptrisIndexValue* out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LEPTRIS_INDEX_H */

@@ -145,6 +145,11 @@ typedef struct {
 
 typedef struct leptris_pull_parser* LeptrisPullParser;
 
+/* Structural index (flat, DOM-free array view of a document) — the
+ * opaque handle; the records and accessors live in
+ * leptris/index/index.h. */
+typedef struct leptris_index LeptrisIndex;
+
 /* ============================================================================
  * SAX event recorder (issue #585)
  * ============================================================================

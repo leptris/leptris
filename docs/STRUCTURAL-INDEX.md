@@ -1,0 +1,191 @@
+# Structural index — the flat, DOM-free parse mode
+
+Phase 2 of leptris/leptris#2611 ("beat simdxml"). The structural index scans a
+whole document once and writes flat arrays instead of building DOM nodes —
+the same two-pass-structural-index idea simdxml adapts from simdjson, over the
+full XML 1.0 grammar and on libleptris's C99 core.
+
+## Files
+
+| file | role |
+|---|---|
+| `src/include/leptris/index/index.h` | public API (records, accessors, query facade) |
+| `src/leptris/index/index.c` | scanner + accessors + string-value + eval facade |
+| `test/index/test_index.cpp` | gtest suite (shape, all node kinds, DOCTYPE subset, malformed, footprint, facade) |
+| `benchmarks/simdxml/` | harness: `leptris_index` parse row, `leptris_index` query row, `index <file>` stats |
+
+## Memory layout
+
+The index is a set of flat arrays owned by one `LeptrisIndex` handle, all
+views are `(off, len)` byte ranges into one parser-owned copy of the input
+(`buf`, `len + 1` bytes, NUL-terminated). No per-node pointers, no per-node
+headers, no per-node allocation.
+
+### Element record — 16 bytes (`LeptrisIndexTag`)
+
+```c
+typedef struct LeptrisIndexTag {
+    uint32_t name_id;    /* interned name-table index              */
+    uint32_t parent;     /* parent tag index; NONE for the root    */
+    uint32_t open_off;   /* byte offset of the '<' opening the tag */
+    uint32_t end_off;    /* byte offset past the closing '>'       */
+} LeptrisIndexTag;       /* == 16 bytes */
+```
+
+Records are in document (pre-order) order and `open_off` is **strictly
+increasing**, which is what lets every other relation be derived without a
+single extra per-tag byte:
+
+| relation | derivation |
+|---|---|
+| subtree of tag `i` | contiguous range `i .. subtree_end(i)-1`, where `subtree_end(i)` = first tag `j` with `open_off[j] >= end_off[i]` (binary search) |
+| first child of `i` | `i + 1` when `parent[i + 1] == i` |
+| next sibling of `i` | `j = subtree_end(i)` when `j < n` and `parent[j] == parent[i]` (`leptris_index_next_sibling`) |
+| depth of `i` | length of the parent chain (`leptris_index_depth`) |
+| element end | `end_off` (self-closing `<a/>`: `open_off + 4`; the last byte before `end_off` is `>`) |
+
+**Core footprint: 16 bytes per element tag, exactly** (`sizeof(LeptrisIndexTag)`
+has a `_Static_assert`). The DOM node is 36 bytes; simdxml claims ~16 B/tag.
+
+### Side tables (proportional to tags / attributes / text, not per-tag headers)
+
+| table | record | bytes |
+|---|---|---|
+| attributes | `LeptrisIndexAttr { owner, name_off, name_len, value_off, value_len, flags }` | 24 |
+| text runs | `LeptrisIndexText { owner, off, len, kind }` (`CHARACTER` / `CDATA`) | 16 |
+| misc markup | `LeptrisIndexMisc { kind, owner, off, len }` (XML decl / comment / PI / DOCTYPE) | 16 |
+| names | `LeptrisIndexName { off, len }` — one per DISTINCT element qname | 8 |
+
+- Attribute records are in document order and therefore `owner` is ascending;
+  `leptris_index_element_attrs(idx, tag, &n)` binary-searches the owner.
+- Text runs are in document order; `owner` is the enclosing element tag index
+  (`LEPTRIS_INDEX_NONE` outside the root).
+- Element names are interned once through an open-addressing hash table kept
+  beside the name table (rehashed at 70 % load); `leptris_index_name_id` looks
+  up by qname, `leptris_index_name_str` reads back.
+
+## Grammar coverage
+
+The scanner (`idx_scan` in `index.c`) accepts the full XML 1.0 document grammar:
+
+- XML declaration (`<?xml ...?>`), optional UTF-8 BOM;
+- elements with start/end/self-closing tags;
+- attributes in single or double quotes (raw value ranges preserved; flags
+  `HAS_ENTITY` (`&`) and `HAS_WS` (literal `\t\n\r`) recorded);
+- character data runs (between markup; references left raw);
+- CDATA sections (text run with `kind = CDATA`; content literal);
+- comments and processing instructions (misc table; owner = enclosing element);
+- `<!DOCTYPE ...>` with optional `SYSTEM` / `PUBLIC` external IDs and an
+  internal subset containing markup declarations, comments, PIs and quoted
+  material (including `>` inside quote values);
+- entity/character references are **not** expanded in the tables; the five
+  predefined entities and numeric character references are decoded on demand
+  by `leptris_index_string_value`.
+
+Namespaces are not resolved: names are the qualified names as written.
+Malformed input — mismatched or missing end tag, unclosed element, unterminated
+quote / comment / CDATA / PI / DOCTYPE, second root element, non-whitespace
+text outside the root, malformed start tag — returns `LEPTRIS_ERROR_PARSE`.
+Inputs of 2 GiB or more return `LEPTRIS_ERROR_NOT_SUPPORTED` (offsets are
+`uint32_t`).
+
+## Query facade (first slice)
+
+`leptris_index_eval(idx, xpath, out_tags, out_cap, out)` evaluates a small,
+documented XPath 1.0 subset directly over the arrays — no DOM:
+
+| expression | result |
+|---|---|
+| `//name`, `//*` | `NODESET` — matching tag indices in document order (`out->count` total, `out->written` stored up to `out_cap`) |
+| `count(//name)`, `count(//*)` | `NUMBER` || `string(//name)`, `string(//name[N])` | `STRING` — string-value of the Nth match (1-based) in document order (`""` when none) |
+| `contains(string(//name[N]), 'lit')` | `BOOLEAN` — single- or double-quoted literal (`[N]` optional, default 1) |
+
+Anything else returns `LEPTRIS_ERROR_NOT_SUPPORTED`. `leptris_index_count_name`
+/ `leptris_index_find_name` are the direct name-scan entry points (linear scan
+over the 16-byte records after a hash lookup of the name id).
+
+`leptris_index_string_value(idx, tag, &len)` is the XPath string-value of an
+element: all text and CDATA runs owned by the element or a descendant (the
+contiguous tag range `[tag, subtree_end)`), in document order, references
+decoded. Returns a malloc'd string (free with `leptris_free_string`).
+
+## What sits on top (roadmap)
+
+1. **XPath evaluator over index-backed nodes** — the bytecode VM still walks
+   DOM `LeptrisNode*`; the next step is an index-backed node adapter (axes via
+   the derived relations above: `descendant` = tag range, `ancestor` = parent
+   chain, `following-sibling` = `next_sibling`, attributes via the attr table).
+2. **Inverted name posting lists** — `count(//name)` is a linear scan today;
+   per-name posting lists give O(matches); a bloom prescan can skip name
+   misses in batch.
+3. **SIMD scanner** — the first slice is a bounds-checked scalar scan using
+   `memchr` for text and quoted values. The profile from phase 1
+   (`benchmarks/simdxml/README.md`) says PubMed is 38 % UTF-8 validation +
+   23 % memmove + 26 % the inlined parse loop — widening the scan with 32-byte
+   AVX2 / unrolled NEON character-class masks and fusing validation into the
+   copy is phase 3's lever.
+4. **Parallel parse** — chunk at element boundaries across threads (index
+   mode first: parent links make merging trivial).
+5. **CLI e2e** — `leptris xpath` over the index with mmap/in-place input and
+   query pushdown (`count(//x)` without building a DOM).
+6. **Optional persistent index file** — evaluate only if the numbers justify
+   it.
+
+## Measured — first slice (Apple M1 Max, macOS 14, Apple clang, Release)
+
+CPU-time medians from `bench_simdxml` (the shared machine was heavily loaded
+during the run, so the same-session ratios are the meaningful figures).
+Shapes generated by `benchmarks/simdxml/gen_shapes.py`.
+
+### Footprint (`bench_simdxml index <file>`)
+
+| shape | input bytes | tags | attrs | texts | names | core B/tag | other B/tag (side tables + copy) | total B/tag | input B/tag |
+|---|---|---|---|---|---|---|---|---|---|
+| tiger_69kb.svg | 71,536 | 430 | 1,785 | 494 | 3 | **16.00** | 304.63 | 320.63 | 166.36 |
+| patent_1mb.xml | 1,050,307 | 5,882 | 7,198 | 11,111 | 10 | **16.00** | 262.98 | 278.98 | 178.56 |
+| attrheavy_1mb.xml | 1,048,630 | 6,999 | 62,982 | 6,999 | 2 | **16.00** | 396.12 | 412.12 | 149.83 |
+| attrheavy_10mb.xml | 10,485,847 | 69,517 | 625,644 | 69,517 | 2 | **16.00** | 557.19 | 573.19 | 150.84 |
+| textheavy_1mb.xml | 1,048,979 | 1,237 | 103 | 2,473 | 4 | **16.00** | 914.60 | 930.60 | 848.00 |
+| pubmed_like_195mb.xml | 204,475,966 | 3,320,242 | 2,214,102 | 2,662,996 | 40 | **16.00** | 116.33 | 132.33 | 61.58 |
+| dblp_like_256mb.xml | 268,435,783 | 8,366,994 | 1,593,228 | 8,366,994 | 10 | **16.00** | 54.18 | 70.18 | 32.08 |
+
+The core element array is exactly **16 bytes/tag** on every shape
+(`sizeof(LeptrisIndexTag)` asserted). "Other" is the attribute/text/name side
+tables (capacity-based) plus the parser-owned input copy; it is dominated by
+the input copy on tag-sparse documents (textheavy, tiger) and by the
+attribute table on attr-heavy ones.
+
+### Parse-only (CPU ms; MB/s for the index lane)
+
+| shape | leptris DOM | leptris_index | pugixml | libxml2 |
+|---|---|---|---|---|
+| tiger 69 KB | 0.0617 | 0.0913 | 0.0335 | 0.535 |
+| patent 1 MB | 0.325 | 0.482 | 0.514 | 4.30 |
+| attrheavy 1 MB | 0.922 | 1.582 | 0.727 | 14.18 |
+| pubmed_like 195 MB | 354.4 | **274.0** (712 MB/s) | 223.9 | — |
+| dblp_like 256 MB | 498.5 | **405.6** (631 MB/s) | 458.3 | — |
+
+The scalar first-slice scanner is already faster than the DOM parser on the
+large shapes (1.29× PubMed-like, 1.23× DBLP-like) and beats pugixml on
+DBLP-like; on small and attr-heavy documents it trails the DOM parser
+(per-attribute `memchr` + flag-scan overhead) — that is the SIMD attr-scan /
+fused-copy lever in the roadmap.
+
+### Query end-to-end (parse + compiled eval, CPU ms; leptris DOM / leptris_index / pugixml)
+
+| shape, expression | matches | DOM | index | pugixml |
+|---|---|---|---|---|
+| patent_1mb `//claim` | 2,295 | 0.472 | 0.552 | 0.530 |
+| attrheavy_1mb `//record` | 6,998 | 0.890 | 1.610 | 1.067 |
+| textheavy_1mb `//p` | 1,030 | 0.329 | **0.109** | 0.337 |
+| pubmed_like `//MeshHeading` | 346,065 | 398.6 | **238.2** | 279.3 |
+| dblp_like_256mb `//article` | 796,614 | 764.3 | **430.0** | — |
+| pubmed_like `count(//MeshHeading)` | 346,065 | 463.5 | 431.9 | 374.9 |
+| pubmed_like `contains(string(//MeshHeading[1]), 'x')` | — | 741.0 | **272.2** | 691.2 |
+
+Where the DOM+VM pays per-node work (name-select on large docs, text-heavy
+selection, `contains(string(//x[1]))`) the index lane is 1.67×–3× faster and
+beats pugixml; on attr-heavy parses the scanner overhead shows through the
+same way as parse-only. Next: wider SIMD scan (32-byte AVX2 / unrolled NEON,
+quote masking), in-place/mmap (drop the copy), parallel parse.
+

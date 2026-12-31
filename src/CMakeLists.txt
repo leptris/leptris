@@ -140,6 +140,10 @@ set(LEPTRIS_SOURCES
     # legacy parser (TODO 90 Phase 1) have been removed.
     leptris/flat/direct_parse.c
 
+    # Structural index: flat, DOM-free parse into 16-byte tag records +
+    # side tables (leptris/leptris#2611 phase 2). See docs/STRUCTURAL-INDEX.md.
+    leptris/index/index.c
+
     # Core library
     leptris/leptris.c
     leptris/error.c

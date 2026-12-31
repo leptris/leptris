@@ -38,6 +38,7 @@
 #include "leptris.h"
 #include "leptris/sax/sax.h"
 #include "leptris/flat/il_scan.h"
+#include "leptris/index/index.h"
 
 #ifdef HAVE_PUGIXML
 #include "pugixml.hpp"
@@ -135,6 +136,17 @@ static int parse_leptris_records(const char* data, size_t len, uint64_t* out) {
     if (st != LEPTRIS_OK || !recs) return 1;
     *out = (uint64_t)leptris_sax_records_count(recs);
     leptris_sax_records_free(recs);
+    return 0;
+}
+
+// Structural index (leptris/leptris#2611 phase 2): flat parse, no DOM.
+static int parse_leptris_index(const char* data, size_t len, uint64_t* out) {
+    LeptrisIndex* ix = NULL;
+    LeptrisStatus st = leptris_index_parse(data, len, 0, &ix);
+    if (st == LEPTRIS_ERROR_NOT_SUPPORTED) return 2;
+    if (st != LEPTRIS_OK || !ix) return 1;
+    *out = (uint64_t)leptris_index_tag_count(ix);
+    leptris_index_free(ix);
     return 0;
 }
 
@@ -242,6 +254,97 @@ struct LeptrisQuery : QueryTool {
         out = summarize(res);
         leptris_xpath_result_free(res);
         return out.ok;
+    }
+};
+
+// Structural index query lane: parse into the flat index and evaluate the
+// documented XPath subset directly over it (leptris_index_eval).
+struct LeptrisIndexQuery : QueryTool {
+    LeptrisIndex* parsed = NULL;
+    std::string expr_;
+    bool prepare(const char* expr, std::string& err) override {
+        expr_ = expr;
+        // Probe the expression against a tiny index so expressions outside
+        // the supported subset report a compile error like the other tools.
+        LeptrisIndex* probe = NULL;
+        if (leptris_index_parse("<p/>", 4, 0, &probe) != LEPTRIS_OK || !probe) {
+            err = "probe parse failed";
+            return false;
+        }
+        LeptrisIndexValue v;
+        std::memset(&v, 0, sizeof v);
+        LeptrisStatus st = leptris_index_eval(probe, expr, NULL, 0, &v);
+        if (v.string) leptris_free_string(v.string);
+        leptris_index_free(probe);
+        if (st != LEPTRIS_OK) {
+            err = "outside the index query subset";
+            return false;
+        }
+        return true;
+    }
+    static QueryOutcome summarize(LeptrisIndexValue& v) {
+        QueryOutcome o{true, "", ""};
+        char buf[64];
+        switch (v.type) {
+            case LEPTRIS_INDEX_VALUE_NODESET:
+                o.kind = "nodeset";
+                std::snprintf(buf, sizeof buf, "%zu", v.count);
+                o.val = buf;
+                break;
+            case LEPTRIS_INDEX_VALUE_NUMBER:
+                o.kind = "number";
+                std::snprintf(buf, sizeof buf, "%.6g", v.number);
+                o.val = buf;
+                break;
+            case LEPTRIS_INDEX_VALUE_BOOLEAN:
+                o.kind = "boolean";
+                o.val = v.boolean ? "true" : "false";
+                break;
+            case LEPTRIS_INDEX_VALUE_STRING:
+                o.kind = "string";
+                std::snprintf(buf, sizeof buf, "len=%zu", v.string_len);
+                o.val = buf;
+                if (v.string) leptris_free_string(v.string);
+                v.string = NULL;
+                break;
+            default:
+                o.kind = "other";
+                break;
+        }
+        return o;
+    }
+    bool eval_expr(const LeptrisIndex* ix, QueryOutcome& out) {
+        LeptrisIndexValue v;
+        std::memset(&v, 0, sizeof v);
+        LeptrisStatus st = leptris_index_eval(ix, expr_.c_str(), NULL, 0, &v);
+        if (st != LEPTRIS_OK) {
+            if (v.string) leptris_free_string(v.string);
+            return false;
+        }
+        out = summarize(v);
+        return out.ok;
+    }
+    bool run_e2e(const char* data, size_t len, QueryOutcome& out) override {
+        LeptrisIndex* ix = NULL;
+        if (leptris_index_parse(data, len, 0, &ix) != LEPTRIS_OK || !ix) {
+            out = {false, "error", "parse"};
+            return false;
+        }
+        bool ok = eval_expr(ix, out);
+        leptris_index_free(ix);
+        return ok;
+    }
+    bool setup_parsed(const char* data, size_t len) override {
+        parsed = NULL;
+        if (leptris_index_parse(data, len, 0, &parsed) != LEPTRIS_OK) parsed = NULL;
+        return parsed != NULL;
+    }
+    void teardown_parsed() override {
+        if (parsed) leptris_index_free(parsed);
+        parsed = NULL;
+    }
+    bool run_eval_only(QueryOutcome& out) override {
+        return parsed != NULL && eval_expr(parsed, out);
     }
 };
 
@@ -534,6 +637,7 @@ static void usage() {
     std::fprintf(stderr,
         "usage: bench_simdxml parse <file> [--label L] [--rounds R] [--tools a,b,c]\n"
         "       bench_simdxml query <file> <expr> [--label L] [--rounds R] [--tools a,b,c] [--eval-only] [--timebox SECS]\n"
+        "       bench_simdxml index <file> [--label L]\n"
         "       bench_simdxml sizes\n");
 }
 
@@ -545,6 +649,51 @@ int main(int argc, char** argv) {
         std::printf("sizes\tLeptrisSaxAttr\t%zu\n", sizeof(LeptrisSaxAttr));
         std::printf("sizes\tIlRec\t%zu\n", sizeof(IlRec));
         std::printf("sizes\tIlAttr\t%zu\n", sizeof(IlAttr));
+        std::printf("sizes\tLeptrisIndexTag\t%zu\n", sizeof(LeptrisIndexTag));
+        std::printf("sizes\tLeptrisIndexAttr\t%zu\n", sizeof(LeptrisIndexAttr));
+        std::printf("sizes\tLeptrisIndexText\t%zu\n", sizeof(LeptrisIndexText));
+        std::printf("sizes\tLeptrisIndexMisc\t%zu\n", sizeof(LeptrisIndexMisc));
+        std::printf("sizes\tLeptrisIndexName\t%zu\n", sizeof(LeptrisIndexName));
+        return 0;
+    }
+    if (cmd == "index") {
+        // structural index stats: parse once and report counts + bytes/tag
+        if (argc < 3) { usage(); return 2; }
+        const char* f = argv[2];
+        const char* lbl = f;
+        for (int i = 3; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "--label" && i + 1 < argc) lbl = argv[++i];
+        }
+        std::string err;
+        std::vector<char> buf = read_file(f, err);
+        if (buf.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        size_t n = buf.size() - 2;
+        LeptrisIndex* ix = NULL;
+        LeptrisStatus st = leptris_index_parse(buf.data(), n, 0, &ix);
+        if (st != LEPTRIS_OK || !ix) {
+            std::printf("index\t%s\t%s\t%zu\t-error\t%s\n", lbl, f, n,
+                        st == LEPTRIS_ERROR_NOT_SUPPORTED ? "unsupported" : "error");
+            return 1;
+        }
+        size_t na = 0, nt = 0, nm = 0, nn = 0;
+        leptris_index_attrs(ix, &na);
+        leptris_index_texts(ix, &nt);
+        leptris_index_miscs(ix, &nm);
+        leptris_index_names(ix, &nn);
+        const size_t ntags = leptris_index_tag_count(ix);
+        const size_t core = ntags * sizeof(LeptrisIndexTag);
+        const size_t mem = leptris_index_memory_bytes(ix);
+        const double d = ntags ? (double)ntags : 1.0;
+        // label file input_bytes tags attrs texts miscs names
+        //   bytes_per_tag_core bytes_per_tag_other bytes_per_tag_total input_bytes_per_tag
+        std::printf("index\t%s\t%s\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%.2f\t%.2f\t%.2f\t%.2f\n",
+                    lbl, f, n, ntags, na, nt, nm, nn,
+                    ntags ? (double)core / d : 0.0,
+                    ntags ? (double)(mem - core) / d : 0.0,
+                    ntags ? (double)mem / d : 0.0,
+                    ntags ? (double)n / d : 0.0);
+        leptris_index_free(ix);
         return 0;
     }
     bool is_query = cmd == "query";
@@ -555,7 +704,7 @@ int main(int argc, char** argv) {
     const char* label = file;
     int rounds = 7;
     bool eval_only = false;
-    std::string tools = "leptris,leptris_inplace,leptris_sax,leptris_pull,leptris_records,pugixml,libxml2";
+    std::string tools = "leptris,leptris_inplace,leptris_sax,leptris_pull,leptris_records,leptris_index,pugixml,libxml2";
     for (int i = need; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--rounds" && i + 1 < argc) rounds = std::atoi(argv[++i]);
@@ -590,6 +739,7 @@ int main(int argc, char** argv) {
             {"leptris_sax", parse_leptris_sax},
             {"leptris_pull", parse_leptris_pull},
             {"leptris_records", parse_leptris_records},
+            {"leptris_index", parse_leptris_index},
 #ifdef HAVE_PUGIXML
             {"pugixml", parse_pugixml},
 #endif
@@ -622,6 +772,11 @@ int main(int argc, char** argv) {
         LeptrisQuery q; std::string e;
         if (q.prepare(expr, e)) run_query_tool(&q, "leptris", file, label, expr, buf, len, rounds, eval_only);
         else std::printf("query\tleptris\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\tcompile-error:%s\n", label, expr, file, eval_only ? "evalonly" : "e2e", e.c_str());
+    }
+    if (has("leptris_index")) {
+        LeptrisIndexQuery q; std::string e;
+        if (q.prepare(expr, e)) run_query_tool(&q, "leptris_index", file, label, expr, buf, len, rounds, eval_only);
+        else std::printf("query\tleptris_index\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\tcompile-error:%s\n", label, expr, file, eval_only ? "evalonly" : "e2e", e.c_str());
     }
     return 0;
 }
