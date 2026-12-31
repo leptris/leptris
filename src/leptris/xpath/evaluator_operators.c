@@ -3400,6 +3400,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         char* val = xpath_map_lookup_result(v, ast->value);
         xpath_result_free_ctx(ctx,v);
         if (!val) val = leptris_strdup("");
+        /* Sequence-valued entry ("\x05"-marked): return the items as
+         * a sequence (#2612 slice 13). */
+        if (val[0] == '\x05') {
+            struct leptris_xpath_result* seqr =
+                xpath_map_decode_seq_value(val);
+            free(val);
+            if (seqr) return seqr;
+            val = leptris_strdup("");
+        }
         /* A stored nested aggregate ("MAP...") returns as a
          * CARRIER nodeset member so the next lookup in a chain
          * decodes it (#692). */
@@ -3509,46 +3518,12 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
              * encoding ("MAP...") so chained lookups (?k?2)
              * decode the inner aggregate (#692); get_node_text
              * strips the marker for string consumers. */
-            char* v = NULL;
-            if (vr && vr->type == XPATH_RESULT_NODESET &&
-                vr->value.nodeset_value &&
-                vr->value.nodeset_value->count == 1) {
-                void* mv = vr->value.nodeset_value->nodes[0];
-                if (mv && XPATH_NODE_TYPE(mv) == (int)LEPTRIS_NODE_TEXT) {
-                    const char* mc = ((XPathTextNode*)mv)->content;
-                    if (mc && mc[0] == '\x03' && mc[1] == 'M' &&
-                        mc[2] == 'A' && mc[3] == 'P') {
-                        /* Escape the inner entry separators so the
-                         * OUTER value scan (ends at the next \x02)
-                         * cannot stop inside the nested aggregate;
-                         * the lookup un-escapes on carrier wrap. */
-                        size_t ml = strlen(mc);
-                        v = LEPTRIS_ALLOC_N(char, ml + 1);
-                        if (v) {
-                            for (size_t mi = 0; mi < ml; mi++) {
-                                char c = mc[mi];
-                                v[mi] = c == '\x02' ? '\x0E'
-                                        : c == '\x01' ? '\x0F' : c;
-                            }
-                            v[ml] = 0;
-                        }
-                    }
-                }
-            }
-            /* Element values are REAL nodes now (#181): ride the
-             * serialized MARKUP, not the string-value — otherwise
-             * every <a>…</a> maps to its text ("23") and map
-             * deep-equality cannot see attributes at all
-             * (fn-deep-equal-maps-12). */
-            if (!v && vr && vr->type == XPATH_RESULT_NODESET &&
-                vr->value.nodeset_value &&
-                vr->value.nodeset_value->count == 1 &&
-                (int)XPATH_NODE_TYPE(vr->value.nodeset_value->nodes[0]) ==
-                    (int)LEPTRIS_NODE_TYPE_ELEMENT) {
-                v = ctor_member_markup(
-                    vr->value.nodeset_value->nodes[0]);
-            }
-            if (!v && vr) v = xpath_to_string(vr);
+            /* Shared value encoding (#2612 slice 13): nested maps/arrays
+             * keep their escaped carrier, single elements ride their
+             * markup, and multi-item / empty sequences ride the
+             * "\x05"-marked sequence encoding — one authority used by
+             * map:put / map:entry too. */
+            char* v = xpath_map_encode_value(vr);
             if (vr) xpath_result_free_ctx(ctx,vr);
             size_t kn = k ? strlen(k) : 0, vn = v ? strlen(v) : 0;
             while (len + kn + vn + 3 > cap) {

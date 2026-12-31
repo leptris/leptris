@@ -4536,6 +4536,205 @@ struct leptris_xpath_result* xpath_map_builder_finish(void* b) {
     return r;
 }
 
+/* ---- sequence-valued map entries (#2612 slice 13) ----
+ * A map entry whose value is the empty sequence or a multi-item
+ * sequence rides a "\x05"-prefixed marker: "\x05" alone for the empty
+ * sequence, otherwise "\x05" followed by one framed item per member:
+ * "\x0B" <index> "\x0C" <escaped item>.  The frame bytes (\x0B/\x0C)
+ * are distinct from the outer map entry separators (\x02/\x01), so
+ * the outer entry scan stops only at real entry boundaries; item
+ * bytes escape \x02 -> \x0E, \x01 -> \x0F, \x0B -> \x1C,
+ * \x0C -> \x1D.  Items keep their raw synthetic content (numeric
+ * marks included); element members ride their markup.  Plain
+ * single-item values are unchanged (no marker). */
+static void map_seq_append_raw(char** buf, size_t* len, size_t* cap,
+                               const char* s, size_t n) {
+    while (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 32;
+        while (nc < *len + n + 1) nc *= 2;
+        char* nb = (char*)realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb;
+        *cap = nc;
+    }
+    if (n) memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+}
+
+/* Nested map/array carrier escaping: only the outer separators. */
+static void map_seq_append_escaped(char** buf, size_t* len, size_t* cap,
+                                   const char* s, size_t n) {
+    while (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 32;
+        while (nc < *len + n + 1) nc *= 2;
+        char* nb = (char*)realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb;
+        *cap = nc;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        (*buf)[(*len)++] = c == '\x02' ? '\x0E' : c == '\x01' ? '\x0F' : c;
+    }
+    (*buf)[*len] = '\0';
+}
+
+/* Sequence-item escaping: outer separators + the envelope frame. */
+static void map_seq_append_item(char** buf, size_t* len, size_t* cap,
+                                const char* s, size_t n) {
+    while (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 32;
+        while (nc < *len + n + 1) nc *= 2;
+        char* nb = (char*)realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb;
+        *cap = nc;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        (*buf)[(*len)++] = c == '\x02' ? '\x0E'
+                         : c == '\x01' ? '\x0F'
+                         : c == '\x0B' ? '\x1C'
+                         : c == '\x0C' ? '\x1D' : c;
+    }
+    (*buf)[*len] = '\0';
+}
+
+static char* map_encode_empty_seq(void) {
+    char* e = (char*)malloc(2);
+    if (e) { e[0] = '\x05'; e[1] = '\0'; }
+    return e;
+}
+
+char* xpath_map_encode_value(struct leptris_xpath_result* vr) {
+    if (!vr) return map_encode_empty_seq();
+    if (vr->type == XPATH_RESULT_NODESET && vr->value.nodeset_value) {
+        XPathNodeSet* ns = vr->value.nodeset_value;
+        if (ns->count == 0) return map_encode_empty_seq();
+        if (ns->count == 1) {
+            void* nd = ns->nodes[0];
+            int mt = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+            if (mt == (int)LEPTRIS_NODE_TEXT) {
+                const char* mc = ((XPathTextNode*)nd)->content;
+                if (mc && strncmp(mc, "\x03MAP", 4) == 0) {
+                    /* Nested map/array: escaped carrier so the outer
+                     * entry scan cannot stop inside it; lookups
+                     * un-escape on carrier wrap (#692). */
+                    char* buf = NULL;
+                    size_t len = 0, cap = 0;
+                    map_seq_append_escaped(&buf, &len, &cap, mc,
+                                           strlen(mc));
+                    return buf ? buf : leptris_strdup("");
+                }
+            } else if (mt == (int)LEPTRIS_NODE_TYPE_ELEMENT) {
+                /* Element values ride their serialized markup (#181). */
+                return ctor_member_markup(nd);
+            }
+        } else {
+            char* buf = NULL;
+            size_t len = 0, cap = 0;
+            map_seq_append_raw(&buf, &len, &cap, "\x05", 1);
+            for (size_t j = 0; buf && j < ns->count; j++) {
+                void* nd = ns->nodes[j];
+                int mt = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+                char* owned = NULL;
+                const char* it = "";
+                if (mt == (int)LEPTRIS_NODE_TEXT) {
+                    const char* c = ((XPathTextNode*)nd)->content;
+                    it = c ? c : "";
+                } else if (mt == (int)LEPTRIS_NODE_TYPE_ELEMENT) {
+                    owned = ctor_member_markup(nd);
+                    it = owned ? owned : "";
+                } else {
+                    owned = get_node_text(nd);
+                    it = owned ? owned : "";
+                }
+                char idx[32];
+                int il = snprintf(idx, sizeof(idx), "\x0B%zu\x0C", j + 1);
+                map_seq_append_raw(&buf, &len, &cap, idx, (size_t)il);
+                map_seq_append_item(&buf, &len, &cap, it, strlen(it));
+                free(owned);
+            }
+            return buf ? buf : leptris_strdup("");
+        }
+    }
+    return xpath_to_string(vr);
+}
+
+/* Decode a "\x05"-marked sequence value: returns 1 and fills *items
+ * (malloc'd unescaped item strings, positional order) / *n.  The
+ * empty sequence is 1 with *n = 0.  Returns 0 when the value is not a
+ * sequence-marked value. */
+int xpath_map_seq_items(const char* raw, char*** items, size_t* n) {
+    *items = NULL;
+    *n = 0;
+    if (!raw || raw[0] != '\x05') return 0;
+    const char* p = raw + 1;
+    char** arr = NULL;
+    size_t cnt = 0, cap = 0;
+    while (*p == '\x0B') {
+        const char* ke = strchr(p + 1, '\x0C');
+        if (!ke) break;
+        const char* ve = ke + 1;
+        const char* en = ve;
+        while (*en && *en != '\x0B') en++;
+        size_t vn = (size_t)(en - ve);
+        char* sv = (char*)malloc(vn + 1);
+        if (!sv) break;
+        for (size_t i = 0; i < vn; i++) {
+            char c = ve[i];
+            sv[i] = c == '\x0E' ? '\x02'
+                  : c == '\x0F' ? '\x01'
+                  : c == '\x1C' ? '\x0B'
+                  : c == '\x1D' ? '\x0C' : c;
+        }
+        sv[vn] = '\0';
+        if (cnt == cap) {
+            size_t nc = cap ? cap * 2 : 8;
+            char** grown = (char**)realloc(arr, nc * sizeof(char*));
+            if (!grown) { free(sv); break; }
+            arr = grown;
+            cap = nc;
+        }
+        arr[cnt++] = sv;
+        p = en;
+    }
+    *items = arr;
+    *n = cnt;
+    return 1;
+}
+
+/* Build a sequence-valued NODESET result from a "\x05"-marked raw
+ * value (owned synthetic text nodes in item order).  Returns NULL
+ * when raw is not a sequence-marked value. */
+struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw) {
+    char** items = NULL;
+    size_t n = 0;
+    if (!xpath_map_seq_items(raw, &items, &n)) return NULL;
+    XPathNodeSet* out = xpath_nodeset_new();
+    if (!out) {
+        for (size_t i = 0; i < n; i++) free(items[i]);
+        free(items);
+        return NULL;
+    }
+    out->owns_synthetic_text = 1;
+    out->is_sequence = 1;
+    for (size_t i = 0; i < n; i++) {
+        XPathTextNode* tn = xpath_synth_text(items[i], strlen(items[i]));
+        if (tn) xpath_nodeset_add(out, tn);
+        free(items[i]);
+    }
+    free(items);
+    struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) {
+        xpath_nodeset_free(out);
+        return NULL;
+    }
+    r->value.nodeset_value = out;
+    return r;
+}
+
 static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     char* key = re_str_arg(ctx, args, 1);
@@ -4573,6 +4772,44 @@ static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
         leptris_xpath_result_free(r);
     }
     free(key);
+    /* A sequence-valued entry ("\x05"-marked) returns its items as a
+     * sequence (empty marker -> empty sequence). */
+    if (val && val[0] == '\x05') {
+        struct leptris_xpath_result* seqr = xpath_map_decode_seq_value(val);
+        free(val);
+        if (seqr) return seqr;
+        val = NULL;
+    }
+    /* A nested aggregate ("\x03MAP…") returns as a carrier nodeset
+     * member (same as the `?` lookup operator) so chained map:get /
+     * lookup calls decode the inner map (#692, #2612 slice 13). */
+    if (val && strncmp(val, "\x03MAP", 4) == 0) {
+        for (char* q = val; *q; q++) {
+            if (*q == '\x0E') *q = '\x02';
+            else if (*q == '\x0F') *q = '\x01';
+        }
+        XPathNodeSet* ns = xpath_nodeset_new();
+        if (ns) {
+            ns->owns_synthetic_text = 1;
+            ns->is_sequence = 1;
+            XPathTextNode* tn = xpath_synth_text(val, strlen(val));
+            free(val);
+            val = NULL;
+            if (tn) {
+                xpath_nodeset_add(ns, tn);
+                struct leptris_xpath_result* rr =
+                    xpath_result_new(XPATH_RESULT_NODESET);
+                if (rr) {
+                    rr->value.nodeset_value = ns;
+                    return rr;
+                }
+            }
+            xpath_nodeset_free(ns);
+        } else {
+            free(val);
+            val = NULL;
+        }
+    }
     struct leptris_xpath_result* out =
         xpath_result_new(XPATH_RESULT_STRING);
     if (out) out->value.string_value = val ? val : leptris_strdup("");
@@ -4639,20 +4876,52 @@ static struct leptris_xpath_result* fn_map_keys(XPathContext* ctx,
 
 static struct leptris_xpath_result* fn_map_contains(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
-    struct leptris_xpath_result* got = fn_map_get(ctx, args, n);
-    int found = got && got->type == XPATH_RESULT_STRING &&
-                got->value.string_value &&
-                got->value.string_value[0] != '\0';
-    if (got) leptris_xpath_result_free(got);
+    char* key = re_str_arg(ctx, args, 1);
+    int found = 0;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (r && r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+        r->value.nodeset_value->count > 0 && key) {
+        XPathTextNode* tn =
+            (XPathTextNode*)r->value.nodeset_value->nodes[0];
+        if (tn && tn->content && strncmp(tn->content, "\x03MAP", 4) == 0) {
+            const char* p = tn->content + 4;
+            size_t kl = strlen(key);
+            while (*p == '\x02') {
+                const char* ke = strchr(p + 1, '\x01');
+                if (!ke) break;
+                if ((size_t)(ke - (p + 1)) == kl &&
+                    memcmp(p + 1, key, kl) == 0) {
+                    found = 1;
+                    break;
+                }
+                const char* en = ke + 1;
+                while (*en && *en != '\x02') en++;
+                p = en;
+            }
+        }
+    }
+    if (r) leptris_xpath_result_free(r);
+    free(key);
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_BOOLEAN);
     if (out) out->value.boolean_value = found;
+    (void)n;
     return out;
 }
 
 static struct leptris_xpath_result* fn_map_put(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     char* key = re_str_arg(ctx, args, 1);
-    char* val = (n >= 3) ? re_str_arg(ctx, args, 2) : leptris_strdup("");
+    /* Value encoding preserves sequence-valued and nested-map entries
+     * (#2612 slice 13): evaluate the value expression and encode it
+     * with the shared encoder instead of stringifying. */
+    char* val = NULL;
+    if (n >= 3) {
+        struct leptris_xpath_result* vr = xpath_evaluate(ctx, args[2]);
+        val = xpath_map_encode_value(vr);
+        if (vr) leptris_xpath_result_free(vr);
+    } else {
+        val = leptris_strdup("");
+    }
     MapEntries e = {0};
     map_entries_arg(ctx, args, 0, &e);
     int replaced = 0;
@@ -4672,6 +4941,25 @@ static struct leptris_xpath_result* fn_map_put(XPathContext* ctx,
     free(key);
     struct leptris_xpath_result* out = xpath_map_value(&e);
     map_entries_free(&e);
+    return out;
+}
+
+/* map:entry(key, value) — a single-entry map (#2612 slice 13). */
+static struct leptris_xpath_result* fn_map_entry(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    char* key = re_str_arg(ctx, args, 0);
+    struct leptris_xpath_result* vr = xpath_evaluate(ctx, args[1]);
+    char* val = xpath_map_encode_value(vr);
+    if (vr) leptris_xpath_result_free(vr);
+    MapEntries e = {0};
+    if (key)
+        map_entries_push(&e, key, strlen(key), val ? val : "",
+                         val ? strlen(val) : 0);
+    free(key);
+    free(val);
+    struct leptris_xpath_result* out = xpath_map_value(&e);
+    map_entries_free(&e);
+    (void)n;
     return out;
 }
 
@@ -10897,6 +11185,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "tokenize", fn_tokenize, 1, 3);
     /* Maps (08, first slice) — canonical map: prefix. */
     xpath_function_registry_register(registry, "map:get", fn_map_get, 2, 2);
+    xpath_function_registry_register(registry, "map:entry", fn_map_entry, 2, 2);
     xpath_function_registry_register(registry, "map:size", fn_map_size, 1, 1);
     xpath_function_registry_register(registry, "map:keys", fn_map_keys, 1, 1);
     xpath_function_registry_register(registry, "map:contains", fn_map_contains, 2, 2);
