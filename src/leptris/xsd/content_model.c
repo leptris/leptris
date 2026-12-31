@@ -39,6 +39,17 @@ typedef struct {
     int overflow; /* #1894: crossed XSD_CM_NFA_MAX — abort the build */
     int no_oc;    /* #2151: particle-only build (open-content loops
                      suppressed — the greedy-attribution trace) */
+    /* #2604: per-state transition adjacency, built once after the
+     * automaton is frozen (nfa_index). eps_off[st]..eps_off[st+1]
+     * index eps_to[] (epsilon transitions leaving st, storing the
+     * target state); sym_off/sym_to likewise hold indices into
+     * trans[] for the symbol transitions leaving st. The simulation
+     * then visits only the outgoing edges of the live states instead
+     * of scanning every transition per live state. */
+    int* eps_off;
+    int* eps_to;
+    int* sym_off;
+    int* sym_to;
 } CmNfa;
 
 /* leptris#1894: a counted particle multiplies the expanded NFA (finite
@@ -78,6 +89,57 @@ static void nfa_trans(CmNfa* n, int from, int symbol, XsdCm* particle,
     n->trans[n->count].particle = particle;
     n->trans[n->count].to = to;
     n->count++;
+}
+
+/* #2604: build the per-state outgoing-edge adjacency once the
+ * automaton is frozen. Failure leaves the adjacency NULL and the
+ * simulation falls back to the whole-transition scan. */
+static void nfa_index(CmNfa* n) {
+    if (!n || n->overflow || n->eps_off) return;
+    int states = n->state_count;
+    if (states <= 0) return;
+    int* eps_off = (int*)calloc((size_t)states + 1, sizeof(int));
+    int* sym_off = (int*)calloc((size_t)states + 1, sizeof(int));
+    if (!eps_off || !sym_off) {
+        free(eps_off);
+        free(sym_off);
+        return;
+    }
+    for (size_t t = 0; t < n->count; t++) {
+        int f = n->trans[t].from;
+        if (f < 0 || f >= states) continue;
+        if (n->trans[t].symbol == -1) eps_off[f + 1]++;
+        else sym_off[f + 1]++;
+    }
+    for (int i = 0; i < states; i++) {
+        eps_off[i + 1] += eps_off[i];
+        sym_off[i + 1] += sym_off[i];
+    }
+    size_t ne = (size_t)eps_off[states];
+    size_t ns = (size_t)sym_off[states];
+    int* eps_to = ne ? (int*)malloc(ne * sizeof(int)) : NULL;
+    int* sym_to = ns ? (int*)malloc(ns * sizeof(int)) : NULL;
+    int* ecur = ne ? (int*)calloc((size_t)states, sizeof(int)) : NULL;
+    int* scur = ns ? (int*)calloc((size_t)states, sizeof(int)) : NULL;
+    if ((ne && (!eps_to || !ecur)) || (ns && (!sym_to || !scur))) {
+        free(eps_off); free(sym_off); free(eps_to); free(sym_to);
+        free(ecur); free(scur);
+        return;
+    }
+    for (size_t t = 0; t < n->count; t++) {
+        int f = n->trans[t].from;
+        if (f < 0 || f >= states) continue;
+        if (n->trans[t].symbol == -1)
+            eps_to[eps_off[f] + ecur[f]++] = n->trans[t].to;
+        else
+            sym_to[sym_off[f] + scur[f]++] = (int)t;
+    }
+    free(ecur);
+    free(scur);
+    n->eps_off = eps_off;
+    n->eps_to = eps_to;
+    n->sym_off = sym_off;
+    n->sym_to = sym_to;
 }
 
 static void cm_build(CmNfa* n, XsdCm* node, int from, int to);
@@ -420,23 +482,96 @@ static int oc_wildcard_admits(struct leptris_xsd_schema* s, XsdCm* w,
 typedef struct {
     int* states;
     size_t count, cap;
+    /* #2604: small automata (the common case — a content model's live
+     * state set is a handful of ints) ride this inline buffer instead
+     * of a malloc/realloc/free per child step; `owns` marks the heap
+     * fallback once the set outgrows it. Zero-initialised by the
+     * callers' memset (states = NULL, owns = 0). */
+    int small[32];
+    int owns;
 } StateSet;
 
 static void ss_add(StateSet* ss, int st) {
     for (size_t i = 0; i < ss->count; i++)
         if (ss->states[i] == st) return;
-    if (ss->count == ss->cap) {
-        size_t cap = ss->cap ? ss->cap * 2 : 16;
-        int* grown = (int*)realloc(ss->states, cap * sizeof(int));
-        if (!grown) return;
-        ss->states = grown;
-        ss->cap = cap;
+    if (!ss->states) {
+        ss->states = ss->small;
+        ss->cap = sizeof(ss->small) / sizeof(ss->small[0]);
+        ss->owns = 0;
+    } else if (ss->count == ss->cap) {
+        size_t cap = ss->cap * 2;
+        if (!ss->owns) {
+            int* grown = (int*)malloc(cap * sizeof(int));
+            if (!grown) return;
+            memcpy(grown, ss->small, ss->count * sizeof(int));
+            ss->states = grown;
+            ss->cap = cap;
+            ss->owns = 1;
+        } else {
+            int* grown = (int*)realloc(ss->states, cap * sizeof(int));
+            if (!grown) return;
+            ss->states = grown;
+            ss->cap = cap;
+        }
     }
     ss->states[ss->count++] = st;
 }
 
+static void ss_free(StateSet* ss) {
+    if (ss->owns) free(ss->states);
+    ss->states = NULL;
+    ss->count = 0;
+    ss->cap = 0;
+    ss->owns = 0;
+}
+
+/* Move `src` into `dst` (a struct copy is wrong when states points
+ * into src's inline buffer — the pointer would dangle once src goes
+ * out of scope). dst must already be empty/freed. */
+static void ss_move(StateSet* dst, StateSet* src) {
+    if (!src->states) {
+        dst->states = NULL;
+        dst->count = 0;
+        dst->cap = 0;
+        dst->owns = 0;
+        return;
+    }
+    if (!src->owns) {
+        memcpy(dst->small, src->small, src->count * sizeof(int));
+        dst->states = dst->small;
+        dst->count = src->count;
+        dst->cap = sizeof(dst->small) / sizeof(dst->small[0]);
+        dst->owns = 0;
+    } else {
+        dst->states = src->states;
+        dst->count = src->count;
+        dst->cap = src->cap;
+        dst->owns = 1;
+    }
+    src->states = NULL;
+    src->count = 0;
+    src->cap = 0;
+    src->owns = 0;
+}
+
 static void ss_close(StateSet* ss, CmNfa* n) {
-    /* fixpoint over epsilon edges */
+    /* fixpoint over epsilon edges — #2604: via the per-state epsilon
+     * adjacency when the automaton carries it (nfa_index), so the
+     * closure visits only the epsilon edges leaving live states
+     * instead of rescanning every transition. */
+    if (n->eps_off) {
+        size_t i = 0;
+        while (i < ss->count) {
+            int st = ss->states[i];
+            if (st >= 0 && st < n->state_count) {
+                int e = n->eps_off[st];
+                int ee = n->eps_off[st + 1];
+                for (; e < ee; e++) ss_add(ss, n->eps_to[e]);
+            }
+            i++;
+        }
+        return;
+    }
     size_t i = 0;
     while (i < ss->count) {
         int st = ss->states[i];
@@ -445,6 +580,28 @@ static void ss_close(StateSet* ss, CmNfa* n) {
                 ss_add(ss, n->trans[t].to);
         i++;
     }
+}
+
+/* #2604: iterate the symbol transitions leaving state `st`; returns
+ * the index into n->trans, or -1 when done. `*it` is the caller's
+ * cursor (start 0). Uses the per-state adjacency when built
+ * (nfa_index); falls back to the whole-transition scan otherwise. */
+static int nfa_next_sym(CmNfa* n, int st, size_t* it) {
+    if (n->sym_off) {
+        if (st < 0 || st >= n->state_count) return -1;
+        int base = n->sym_off[st];
+        int end = n->sym_off[st + 1];
+        if ((int)*it >= end - base) return -1;
+        int res = n->sym_to[base + (int)(*it)];
+        (*it)++;
+        return res;
+    }
+    while (*it < n->count) {
+        size_t t = (*it)++;
+        if (n->trans[t].from == st && n->trans[t].symbol != -1)
+            return (int)t;
+    }
+    return -1;
 }
 
 /* #2184: flatten the all's particle list — group references whose
@@ -680,7 +837,15 @@ void xsd_cm_nfa_dispose(void* cache) {
     XsdCmNfaCache* c = (XsdCmNfaCache*)cache;
     if (!c) return;
     free(c->n.trans);
+    free(c->n.eps_off);
+    free(c->n.eps_to);
+    free(c->n.sym_off);
+    free(c->n.sym_to);
     free(c->p.trans);
+    free(c->p.eps_off);
+    free(c->p.eps_to);
+    free(c->p.sym_off);
+    free(c->p.sym_to);
     free(c);
 }
 
@@ -730,6 +895,7 @@ static XsdCmNfaCache* cm_nfa_cache(struct leptris_xsd_schema* s,
             return c;
         }
     }
+    nfa_index(n);
     model->nfa_cache = c;
     return c;
 }
@@ -749,6 +915,7 @@ static CmNfa* cm_nfa_trace(struct leptris_xsd_schema* s, XsdCm* model,
         c->bound_fail = 1;
         return NULL;
     }
+    nfa_index(&c->p);
     c->p_valid = 1;
     return &c->p;
 }
@@ -824,11 +991,10 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                  * not claim it (open025.n1's mis-typed second <i>). */
                 int hit_any = 0;
                 for (size_t i = 0; i < plive.count; i++) {
-                    for (size_t t = 0; t < p->count; t++) {
-                        CmTrans* tr = &p->trans[t];
-                        if (tr->from != plive.states[i] ||
-                            tr->symbol == -1)
-                            continue;
+                    size_t it = 0;
+                    int ti;
+                    while ((ti = nfa_next_sym(p, plive.states[i], &it)) >= 0) {
+                        CmTrans* tr = &p->trans[ti];
                         XsdCm* q = tr->particle;
                         int hit = 0;
                         if (q->kind == XSD_CM_ELEMENT) {
@@ -880,12 +1046,12 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
                     }
                 }
                 if (hit_any) {
-                    free(plive.states);
-                    plive = next;
+                    ss_free(&plive);
+                    ss_move(&plive, &next);
                     ss_close(&plive, p);
                     continue;
                 }
-                free(next.states);
+                ss_free(&next);
                 /* no particle matches: the interleave wildcard may
                  * absorb the child in place (the walk stays); suffix
                  * mode ends the model's participation here — the old
@@ -923,7 +1089,7 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
             /* interleave with a dead walk: the content is invalid —
              * the walk's own attribution stands (the absorbed prefix
              * stays attributed, the killer child is governed). */
-            free(plive.states);
+            ss_free(&plive);
         }
     }
 
@@ -954,10 +1120,10 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
         XsdCm* elem_hit = NULL;
         XsdCm* wild_hit = NULL;
         for (size_t i = 0; i < live.count; i++) {
-            for (size_t t = 0; t < n->count; t++) {
-                CmTrans* tr = &n->trans[t];
-                if (tr->from != live.states[i] || tr->symbol == -1)
-                    continue;
+            size_t it = 0;
+            int ti;
+            while ((ti = nfa_next_sym(n, live.states[i], &it)) >= 0) {
+                CmTrans* tr = &n->trans[ti];
                 XsdCm* p = tr->particle;
                 if (p->kind == XSD_CM_ELEMENT) {
                     /* elemZ020: the ns gate is asymmetric — a
@@ -1067,8 +1233,8 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
          * typing walk resolves the member declaration. */
         if (hit_particle)
             hit_particle[c] = elem_hit ? elem_hit : wild_hit;
-        free(live.states);
-        live = next;
+        ss_free(&live);
+        ss_move(&live, &next);
         ss_close(&live, n);
         if (live.count == 0) return 0;
     }
@@ -1076,6 +1242,6 @@ int xsd_content_valid(struct leptris_xsd_schema* s, XsdCm* model,
     int accept = 0;
     for (size_t i = 0; i < live.count; i++)
         if (live.states[i] == n->accept) accept = 1;
-    free(live.states);
+    ss_free(&live);
     return accept;
 }
