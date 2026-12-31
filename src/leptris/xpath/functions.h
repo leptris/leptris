@@ -51,6 +51,10 @@ struct leptris_xpath_result* xpath_map_builder_finish(void* b);
 char* xpath_map_encode_value(struct leptris_xpath_result* vr);
 int xpath_map_seq_items(const char* raw, char*** items, size_t* n);
 struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw);
+/* fn:partial-apply carrier helpers (#2612 slice 13). */
+int xpath_partial_unpack(const char* cc, char** base_out, long** pos_out,
+                         char*** val_out, size_t* n_out);
+size_t xpath_fn_carrier_arity(const char* cc);
 
 /* ============================================================================
  * Function Handler Type

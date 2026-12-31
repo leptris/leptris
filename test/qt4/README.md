@@ -51,6 +51,7 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/index-of-substring.xml` | 22 | `fn:index-of-substring` (F&O 4.0) |
 | `fn/parse-uri.xml` | 76 | `fn:parse-uri` (F&O 4.0 §7.6.2; uri-structure-record) |
 | `fn/build-uri.xml` | 58 | `fn:build-uri` (F&O 4.0 §7.6.3) |
+| `fn/partial-apply.xml` | 20 | `fn:partial-apply` (XPath 4.0 function-item partial application) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
@@ -150,9 +151,10 @@ widening the adopted set.
 | `index-of-substring` | 22 | 22 | 0 | — |
 | `parse-uri` | 76 | 76 | 0 | — |
 | `build-uri` | 58 | 57 | 1 | — |
-| **total** | **1414** | **1280** | **131** | **3** |
+| `partial-apply` | 20 | 19 | 1 | — |
+| **total** | **1434** | **1299** | **132** | **3** |
 
-The 1280 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 1434 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`) and
@@ -281,7 +283,17 @@ Windows-drive/UNC filepath rules, FOUR0001 for an unclosed `[` in the
 authority); build-uri 57/58 (`fn-build-uri-030` excluded: it requires
 rejecting a string-typed `port` while an integer port is accepted, and
 scalar map values carry no type mark so both arrive as the same
-lexical).
+lexical). **`fn:partial-apply`** (XPath 4.0) returns a function item
+carrying the original carrier plus the bound positions (a `\x03FP`
+length-prefixed envelope): the reduced arity is reported by
+`fn:function-arity`, dynamic calls and `fn:apply` splice the bound
+arguments into their positions (extra provided arguments and
+out-of-range binding keys are ignored; a multi-item binding raises
+XPTY0004; bound node values atomize to their string value), and a
+dense array is callable as a one-argument function (member lookup) so
+`partial-apply(array{…}, {1: 5})()` works. 19/20 adopt
+(`fn-partial-apply-12` excluded: a string-typed map key is
+indistinguishable from the integer key in the map carrier).
 
 ## Widening
 

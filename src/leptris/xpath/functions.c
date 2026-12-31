@@ -1299,7 +1299,7 @@ static size_t de_collect(struct leptris_xpath_result* r, DeItem* out,
                     (c[1] == 'N' || c[1] == 'D' || c[1] == 'O' ||
                      (c[1] == 'F' &&
                       !((c[2] == 'N' && c[3] == '\x02') ||
-                        c[2] == 'R')))) {
+                        c[2] == 'R' || c[2] == 'P')))) {
                     out[i].kind = 1;
                     out[i].type = c[1] == 'F' ? "xs:float"
                                 : c[1] == 'D' ? "xs:decimal" : NULL;

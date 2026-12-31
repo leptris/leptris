@@ -1733,3 +1733,13 @@ TEST(Qt4Subset, FnBuildUri) {
     run_test_set("fn/build-uri.xml", kCtxEnvs, kParamEnvs, 57, {},
                  {"fn-build-uri-030"});
 }
+
+/* fn:partial-apply — 20 cases: 19 run/adopt. fn-partial-apply-12 is
+ * excluded: it requires rejecting a string-typed key ('1') in the
+ * binding map while the integer key 1 is accepted, and both encode as
+ * the identical key bytes in the value-level map carrier (scalar map
+ * keys carry no type mark). */
+TEST(Qt4Subset, FnPartialApply) {
+    run_test_set("fn/partial-apply.xml", kCtxEnvs, kParamEnvs, 19, {},
+                 {"fn-partial-apply-12"});
+}

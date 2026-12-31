@@ -5748,26 +5748,259 @@ static struct leptris_xpath_result* fn_function_name(
     return out;
 }
 
+/* ---- fn:partial-apply ($function, $args) — XPath 4.0 ----
+ * Carrier: "\x03FP" + "<base_len>:<base><nbind>:" + per binding
+ * "<pos>:<vlen>:<vbytes>".  base is the original function-item
+ * carrier (\x03FR name#arity, \x03FN closure, or a dense-array
+ * \x03MAP item callable); positions outside 1..base_arity were
+ * dropped at construction, and the resulting arity is
+ * base_arity - nbind. */
+int xpath_partial_unpack(const char* cc, char** base_out, long** pos_out,
+                         char*** val_out, size_t* n_out) {
+    if (base_out) *base_out = NULL;
+    if (pos_out) *pos_out = NULL;
+    if (val_out) *val_out = NULL;
+    if (n_out) *n_out = 0;
+    if (!cc || strncmp(cc, "\x03" "FP", 3) != 0) return 0;
+    const char* p = cc + 3;
+    char* end = NULL;
+    unsigned long bl = strtoul(p, &end, 10);
+    if (end == p || *end != ':') return 0;
+    p = end + 1;
+    if (strlen(p) < bl) return 0;
+    char* base = (char*)malloc(bl + 1);
+    if (!base) return 0;
+    memcpy(base, p, bl);
+    base[bl] = '\0';
+    p += bl;
+    unsigned long nb = strtoul(p, &end, 10);
+    if (end == p || *end != ':') { free(base); return 0; }
+    p = end + 1;
+    long* pos = nb ? (long*)calloc(nb, sizeof(long)) : NULL;
+    char** val = nb ? (char**)calloc(nb, sizeof(char*)) : NULL;
+    if (nb && (!pos || !val)) { free(base); free(pos); free(val); return 0; }
+    for (unsigned long i = 0; i < nb; i++) {
+        long k = strtol(p, &end, 10);
+        if (end == p || *end != ':') goto pa_fail;
+        p = end + 1;
+        unsigned long vl = strtoul(p, &end, 10);
+        if (end == p || *end != ':') goto pa_fail;
+        p = end + 1;
+        if (strlen(p) < vl) goto pa_fail;
+        char* v = (char*)malloc(vl + 1);
+        if (!v) goto pa_fail;
+        memcpy(v, p, vl);
+        v[vl] = '\0';
+        p += vl;
+        pos[i] = k;
+        val[i] = v;
+    }
+    if (base_out) *base_out = base; else free(base);
+    if (pos_out) *pos_out = pos; else free(pos);
+    if (val_out) *val_out = val;
+    else { for (unsigned long i = 0; i < nb; i++) free(val[i]); free(val); }
+    if (n_out) *n_out = (size_t)nb;
+    return 1;
+pa_fail:
+    free(base);
+    if (pos) free(pos);
+    if (val) { for (unsigned long i = 0; i < nb; i++) free(val[i]); free(val); }
+    return 0;
+}
+
+/* Arity of a function-item carrier: FR name#arity, FN closure params,
+ * dense-array item (1), or a partial-application carrier (base arity
+ * minus the in-range bound positions). */
+size_t xpath_fn_carrier_arity(const char* cc) {
+    if (!cc) return 0;
+    if (strncmp(cc, "\x03" "FP", 3) == 0) {
+        char* base = NULL;
+        long* pos = NULL;
+        char** val = NULL;
+        size_t n = 0;
+        if (!xpath_partial_unpack(cc, &base, &pos, &val, &n)) return 0;
+        size_t full = xpath_fn_carrier_arity(base);
+        size_t inrange = 0;
+        for (size_t i = 0; i < n; i++)
+            if (pos[i] >= 1 && (size_t)pos[i] <= full) inrange++;
+        free(base);
+        free(pos);
+        for (size_t i = 0; i < n; i++) free(val[i]);
+        free(val);
+        return full > inrange ? full - inrange : 0;
+    }
+    if (strncmp(cc, "\x03" "FR", 3) == 0) {
+        const char* hash = strchr(cc + 3, '#');
+        return hash ? (size_t)atol(hash + 1) : 0;
+    }
+    if (strncmp(cc, "\x03" "FN", 3) == 0) {
+        const char* p = cc + 4;
+        const char* pe = strchr(p, '\x02');
+        if (pe && pe > p) {
+            if (pe - p == 1 && p[0] == '\x04') return 1;
+            size_t a = 1;
+            for (const char* q = p; q < pe; q++)
+                if (*q == '\x01') a++;
+            return a;
+        }
+        return 0;
+    }
+    if (strncmp(cc, "\x03MAP", 4) == 0) return 1;
+    return 0;
+}
+
+static int fn40_is_fn_carrier(const char* c);
+
+static struct leptris_xpath_result* fn_partial_apply(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    if (n < 2) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "partial-apply requires a function and an argument map");
+        return NULL;
+    }
+    char* base = fn_item_content(ctx, args, 0);
+    if (!base) return NULL;
+    if (!fn40_is_fn_carrier(base) && strncmp(base, "\x03MAP", 4) != 0) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "partial-apply: first argument is not a function item");
+        free(base);
+        return NULL;
+    }
+    size_t arity = xpath_fn_carrier_arity(base);
+    struct leptris_xpath_result* mr = xpath_evaluate(ctx, args[1]);
+    const char* mcar = NULL;
+    if (mr && mr->type == XPATH_RESULT_NODESET && mr->value.nodeset_value &&
+        mr->value.nodeset_value->count == 1) {
+        void* nd = mr->value.nodeset_value->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && strncmp(c, "\x03MAP", 4) == 0) mcar = c;
+        }
+    }
+    if (!mcar) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "partial-apply: second argument is not a map");
+        if (mr) leptris_xpath_result_free(mr);
+        free(base);
+        return NULL;
+    }
+    MapEntries me = {0};
+    map_entries_decode(&me, mcar + 4);
+    leptris_xpath_result_free(mr);
+    /* keep only in-range numeric positions; multi-item bindings are an
+     * error (a bound value is one item) */
+    long* pos = me.n ? (long*)calloc(me.n, sizeof(long)) : NULL;
+    char** val = me.n ? (char**)calloc(me.n, sizeof(char*)) : NULL;
+    size_t nb = 0;
+    int bad = 0;
+    for (size_t i = 0; i < me.n && !bad; i++) {
+        char* end = NULL;
+        long k = strtol(me.k[i], &end, 10);
+        if (end == me.k[i] || *end != '\0') { bad = 1; break; }
+        if (k < 1 || (size_t)k > arity) continue;
+        const char* raw = me.v[i];
+        if (raw[0] == '\x05') {
+            char** items = NULL;
+            size_t ni = 0;
+            if (xpath_map_seq_items(raw, &items, &ni)) {
+                if (ni > 1) bad = 1;
+                for (size_t q = 0; q < ni; q++) free(items[q]);
+                free(items);
+                if (bad) break;
+            }
+        }
+        pos[nb] = k;
+        /* XDM function conversion: a node-valued binding atomizes to
+         * its string value (markup -> element text; pointer carrier ->
+         * node text), so local:u($x as xs:string) sees "Banana". */
+        char* norm = NULL;
+        void* cn = xpath_carrier_node_of(raw);
+        if (cn) {
+            const char* sv = leptris_element_text((LeptrisElement)cn);
+            norm = leptris_strdup(sv ? sv : "");
+        } else if (raw[0] == '<') {
+            LeptrisStatus pst = LEPTRIS_OK;
+            LeptrisDocument nd = leptris_parse_string(raw, strlen(raw), &pst);
+            if (nd) {
+                LeptrisElement rt = leptris_document_root(nd);
+                if (rt) {
+                    const char* sv = leptris_element_text(rt);
+                    norm = leptris_strdup(sv ? sv : "");
+                }
+                leptris_document_free(nd);
+            }
+        }
+        val[nb] = norm ? norm : leptris_strdup(raw);
+        nb++;
+    }
+    map_entries_free(&me);
+    if (bad) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "partial-apply: invalid or multi-item binding");
+        free(base);
+        free(pos);
+        for (size_t i = 0; i < nb; i++) free(val[i]);
+        free(val);
+        return NULL;
+    }
+    /* encode the carrier */
+    size_t bl = strlen(base);
+    char hdr[48];
+    int hl = snprintf(hdr, sizeof(hdr), "\x03" "FP%zu:", bl);
+    size_t cap = (size_t)hl + bl + 32;
+    for (size_t i = 0; i < nb; i++) cap += 48 + strlen(val[i]);
+    char* content = (char*)malloc(cap);
+    if (!content) {
+        free(base); free(pos);
+        for (size_t i = 0; i < nb; i++) free(val[i]);
+        free(val);
+        return NULL;
+    }
+    size_t len = 0;
+    memcpy(content + len, hdr, (size_t)hl);
+    len += (size_t)hl;
+    memcpy(content + len, base, bl);
+    len += bl;
+    len += (size_t)snprintf(content + len, cap - len, "%zu:", nb);
+    for (size_t i = 0; i < nb; i++) {
+        size_t vl = strlen(val[i]);
+        len += (size_t)snprintf(content + len, cap - len, "%ld:%zu:",
+                                pos[i], vl);
+        memcpy(content + len, val[i], vl);
+        len += vl;
+    }
+    content[len] = '\0';
+    free(base);
+    free(pos);
+    for (size_t i = 0; i < nb; i++) free(val[i]);
+    free(val);
+    XPathNodeSet* out = xpath_nodeset_new();
+    if (!out) { free(content); return NULL; }
+    out->owns_synthetic_text = 1;
+    out->is_sequence = 1;
+    XPathTextNode* tn = xpath_synth_text(content, len);
+    free(content);
+    if (!tn) { xpath_nodeset_free(out); return NULL; }
+    xpath_nodeset_add(out, tn);
+    struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) { xpath_nodeset_free(out); return NULL; }
+    r->value.nodeset_value = out;
+    return r;
+}
+
 /* fn:function-arity($f): #N for named references; the closure's
- * parameter count for inline functions. */
+ * parameter count for inline functions; reduced arity for a
+ * partial-application carrier. */
 static struct leptris_xpath_result* fn_function_arity(
         XPathContext* ctx, XPathASTNode** args, size_t n) {
     (void)n;
     char* cc = fn_item_content(ctx, args, 0);
     if (!cc) return NULL;
-    double arity = 0;
-    if (strncmp(cc, "\x03" "FR", 3) == 0) {
-        const char* hash = strchr(cc + 3, '#');
-        arity = hash ? atof(hash + 1) : 0;
-    } else if (strncmp(cc, "\x03" "FN", 3) == 0) {
-        const char* p = cc + 4;
-        const char* pe = strchr(p, '\x02');
-        if (pe && pe > p) {
-            arity = 1;
-            for (const char* q = p; q < pe; q++)
-                if (*q == '\x01') arity++;
-        }
-    }
+    double arity = (double)xpath_fn_carrier_arity(cc);
     free(cc);
     struct leptris_xpath_result* out =
         xpath_result_new(XPATH_RESULT_NUMBER);
@@ -8029,6 +8262,7 @@ static int fn40_is_fn_carrier(const char* c) {
     if (!c || c[0] != '\x03' || c[1] != 'F') return 0;
     if (c[2] == 'R') return 1;
     if (c[2] == 'N' && c[3] == '\x02') return 1;
+    if (c[2] == 'P') return 1;   /* fn:partial-apply carrier */
     return 0;
 }
 
@@ -12182,6 +12416,8 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
                                      fn_decode_from_uri, 1, 1);
     xpath_function_registry_register(registry, "parse-uri", fn_parse_uri, 1, 2);
     xpath_function_registry_register(registry, "build-uri", fn_build_uri, 1, 2);
+    xpath_function_registry_register(registry, "partial-apply",
+                                     fn_partial_apply, 2, 2);
     xpath_function_registry_register(registry, "parse-integer",
                                      fn_parse_integer, 1, 2);
     xpath_function_registry_register(registry, "insert-separator",
