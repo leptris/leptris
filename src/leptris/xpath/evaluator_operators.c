@@ -273,6 +273,10 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
     struct leptris_element* saved_node = ctx->context_node;
     size_t saved_pos = ctx->context_position;
     size_t saved_size = ctx->context_size;
+    /* 4.0: a per-item focus replaces any outer sequence context
+     * value (a simple map inside a pipeline RHS: `(1,2) -> . ! (…*2)`). */
+    void* saved_cv = ctx->context_value;
+    ctx->context_value = NULL;
     for (size_t i = 0; i < n; i++) {
         ctx->context_node = (struct leptris_element*)ns->nodes[i];
         ctx->context_position = i + 1;
@@ -283,6 +287,7 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
             ctx->context_node = saved_node;
             ctx->context_position = saved_pos;
             ctx->context_size = saved_size;
+            ctx->context_value = saved_cv;
             xpath_nodeset_free_ctx(ctx,out);
             return NULL;
         }
@@ -292,15 +297,42 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
              * members in order (simple-map semantics — the fn-step
              * string map keeps its own mapper). */
             XPathNodeSet* is = item->value.nodeset_value;
-            for (size_t m = 0; m < is->count; m++)
-                xpath_nodeset_add(out, is->nodes[m]);
-            /* Members the item result OWNS transfer to `out`:
-             * freeing the item disposes owned members, which
-             * would leave `out` referencing freed nodes. #2475: an
-             * item copied from a variable binding can share its
-             * copy-on-write item array — detach before the flags
+            /* #2475: an item copied from a variable binding can share
+             * its copy-on-write item array — detach before the flags
              * (and their member refs) move to `out`. */
             if (is->share) xpath_nodeset_unshare(is);
+            for (size_t m = 0; m < is->count; m++) {
+                void* mem = is->nodes[m];
+                /* A member that IS the input context item itself
+                 * (`.` / identity-style passthrough, not owned by the
+                 * item result): clone synthetic items so the mapped
+                 * sequence outlives the input nodeset. */
+                if (mem && !is->owns_synthetic_text &&
+                    (int)XPATH_NODE_TYPE(mem) ==
+                        (int)LEPTRIS_NODE_TEXT) {
+                    int in_input = 0;
+                    for (size_t q = 0; q < n; q++)
+                        if (ns && ns->nodes[q] == mem) {
+                            in_input = 1;
+                            break;
+                        }
+                    if (in_input) {
+                        const char* cc =
+                            ((XPathTextNode*)mem)->content;
+                        XPathTextNode* cn = synth_text(
+                            cc ? cc : "", cc ? strlen(cc) : 0);
+                        if (cn) {
+                            xpath_nodeset_add(out, cn);
+                            out->owns_synthetic_text = 1;
+                            continue;
+                        }
+                    }
+                }
+                xpath_nodeset_add(out, mem);
+            }
+            /* Members the item result OWNS transfer to `out`:
+             * freeing the item disposes owned members, which
+             * would leave `out` referencing freed nodes. */
             if (is->owns_synthetic_text) out->owns_synthetic_text = 1;
             if (is->owns_attributes) out->owns_attributes = 1;
             if (is->owns_namespaces) out->owns_namespaces = 1;
@@ -322,6 +354,7 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
     ctx->context_node = saved_node;
     ctx->context_position = saved_pos;
     ctx->context_size = saved_size;
+    ctx->context_value = saved_cv;
     return out;
 }
 
@@ -1300,6 +1333,57 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (!xp40_result_is_empty(oleft)) return oleft;
         xpath_result_free_ctx(ctx, oleft);
         return evaluate_expr(ctx, ast->children[1]);
+    }
+
+    /* XPath 4.0 pipeline `E1 -> E2` (4.20): E1's result sequence is
+     * bound as the context value (fixed focus: position 1, size 1)
+     * while E2 evaluates. The sequence rides ctx->context_value; a
+     * singleton also lands in ctx->context_node so every existing
+     * context-item reader keeps working. */
+    if (op == XPATH_OP_PIPELINE) {
+        if (ast->child_count < 2) return NULL;
+        struct leptris_xpath_result* lres =
+            evaluate_expr(ctx, ast->children[0]);
+        if (!lres) return NULL;
+        XPathNodeSet* cv = NULL;
+        int cv_synth = 0;
+        if (lres->type == XPATH_RESULT_NODESET &&
+            lres->value.nodeset_value) {
+            cv = lres->value.nodeset_value;
+        } else {
+            cv = xpath_nodeset_new_ctx(ctx);
+            if (cv) {
+                char* piece = xpath_to_string(lres);
+                XPathTextNode* tn = synth_text(
+                    piece ? piece : "", piece ? strlen(piece) : 0);
+                free(piece);
+                if (tn) {
+                    xpath_nodeset_add(cv, tn);
+                    cv->owns_synthetic_text = 1;
+                }
+                cv->is_sequence = 1;
+            }
+            cv_synth = 1;
+        }
+        if (!cv) { xpath_result_free_ctx(ctx, lres); return NULL; }
+        void* saved_cv = ctx->context_value;
+        LeptrisElement saved_node = ctx->context_node;
+        size_t saved_pos = ctx->context_position;
+        size_t saved_size = ctx->context_size;
+        ctx->context_value = cv;
+        ctx->context_node = (cv->count == 1)
+                                ? (LeptrisElement)cv->nodes[0] : NULL;
+        ctx->context_position = 1;
+        ctx->context_size = 1;
+        struct leptris_xpath_result* pout =
+            evaluate_expr(ctx, ast->children[1]);
+        ctx->context_value = saved_cv;
+        ctx->context_node = saved_node;
+        ctx->context_position = saved_pos;
+        ctx->context_size = saved_size;
+        if (cv_synth) xpath_nodeset_free_ctx(ctx, cv);
+        xpath_result_free_ctx(ctx, lres);
+        return pout;
     }
 
     /* String template (`lit {expr} lit`): fixed parts append verbatim;
@@ -2293,6 +2377,101 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         const char* param = p;
         size_t ai = 1;
         size_t bound = 0;
+        /* XPath 4.0 focus function `fn { body }` / `function { body }`
+         * (4.6.6.1): the signature is omitted — one implicit `item()*`
+         * parameter bound to the context value while the body
+         * evaluates (context value = the argument sequence, context
+         * position/size = 1/1). The parser stamps the single-byte
+         * param marker "\x04". */
+        if (pe - param == 1 && param[0] == '\x04') {
+            /* 4.6.6.1: a focus function takes exactly ONE argument. */
+            if (ast->child_count != 2) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "focus function takes exactly one argument");
+                if (scratch) {
+                    ctx->variable_set = NULL;
+                    xpath_variable_set_free(scratch);
+                }
+                xpath_result_free_ctx(ctx, callee);
+                return NULL;
+            }
+            XPathNodeSet* cv = xpath_nodeset_new_ctx(ctx);
+            if (!cv) {
+                if (scratch) {
+                    ctx->variable_set = NULL;
+                    xpath_variable_set_free(scratch);
+                }
+                xpath_result_free_ctx(ctx, callee);
+                return NULL;
+            }
+            if (ai < (size_t)ast->child_count) {
+                struct leptris_xpath_result* ar =
+                    evaluate_expr(ctx, ast->children[ai]);
+                char* sv = ar ? xpath_item_arg_string(ar) : NULL;
+                if (ar) xpath_result_free_ctx(ctx, ar);
+                if (sv && sv[0] == '\x03' && sv[1] == 'M') {
+                    char** mem = NULL;
+                    size_t mn = 0;
+                    if (xpath_array_members_of(sv, &mem, &mn) && mn) {
+                        for (size_t j = 0; j < mn; j++) {
+                            void* cn = xpath_carrier_node_of(mem[j]);
+                            if (cn) {
+                                xpath_nodeset_add(cv, (LeptrisNode*)cn);
+                            } else {
+                                XPathTextNode* tn = synth_text(
+                                    mem[j], strlen(mem[j]));
+                                if (tn) {
+                                    xpath_nodeset_add(cv, tn);
+                                    cv->owns_synthetic_text = 1;
+                                }
+                            }
+                            free(mem[j]);
+                        }
+                        free(mem);
+                    }
+                } else if (sv && sv[0] == '\x03' && sv[1] == 'E') {
+                    /* empty sequence argument: empty context value */
+                } else {
+                    void* cn = xpath_carrier_node_of(sv ? sv : "");
+                    if (cn) {
+                        xpath_nodeset_add(cv, (LeptrisNode*)cn);
+                    } else {
+                        XPathTextNode* tn = synth_text(
+                            sv ? sv : "", sv ? strlen(sv) : 0);
+                        if (tn) {
+                            xpath_nodeset_add(cv, tn);
+                            cv->owns_synthetic_text = 1;
+                        }
+                    }
+                }
+                if (sv) free(sv);
+            }
+            cv->is_sequence = 1;
+            void* saved_cv = ctx->context_value;
+            LeptrisElement saved_node = ctx->context_node;
+            size_t saved_pos = ctx->context_position;
+            size_t saved_size = ctx->context_size;
+            ctx->context_value = cv;
+            ctx->context_node = (cv->count == 1)
+                                    ? (LeptrisElement)cv->nodes[0] : NULL;
+            ctx->context_position = 1;
+            ctx->context_size = 1;
+            struct leptris_xpath_result* fout =
+                body ? evaluate_expr(ctx, body) : NULL;
+            ctx->context_value = saved_cv;
+            ctx->context_node = saved_node;
+            ctx->context_position = saved_pos;
+            ctx->context_size = saved_size;
+            xpath_nodeset_free_ctx(ctx, cv);
+            if (scratch) {
+                ctx->variable_set = NULL;
+                xpath_variable_set_free(scratch);
+            }
+            xpath_result_free_ctx(ctx, callee);
+            return fout;
+        }
         /* Nested same-name closures (recursive fold-right:
          * $f(head, local:fr(tail, ...)) evaluates the recursive
          * call WHILE $a is bound) must not destroy the outer
@@ -3396,21 +3575,45 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         XPathNodeSet* ns = (left->type == XPATH_RESULT_NODESET)
                                ? left->value.nodeset_value : NULL;
         if (!ns) {
-            /* scalar left: map once over the ambient context
-             * (defensive parity with the old inline body) */
+            /* Scalar left: a single atomic item — wrap it as one
+             * synthetic text node so the RHS evaluates once with that
+             * item as the context item (4.0 mapping arrow over a
+             * singleton: `'abc' =!> upper-case()`). */
+            char* sv = xpath_to_string(left);
+            xpath_result_free_ctx(ctx, left);
             XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
-            if (one && ctx->context_node)
-                xpath_nodeset_add(one, ctx->context_node);
-            xpath_result_free_ctx(ctx,left);
-            if (!one) return NULL;
+            XPathTextNode* tn = one
+                ? synth_text(sv ? sv : "", sv ? strlen(sv) : 0) : NULL;
+            free(sv);
+            if (!one || !tn) {
+                if (one) xpath_nodeset_free_ctx(ctx, one);
+                return NULL;
+            }
+            xpath_nodeset_add(one, tn);
+            one->owns_synthetic_text = 1;
             XPathNodeSet* out = xpath_map_items_over(ctx, one,
                                                      ast->children[1]);
-            xpath_nodeset_free_ctx(ctx,one);
-            if (!out) return NULL;
+            if (!out) {
+                xpath_nodeset_free_ctx(ctx, one);
+                return NULL;
+            }
+            /* `.` inside the RHS may have put the context item itself
+             * into the result: transfer its ownership to `out`. */
+            int transferred = 0;
+            for (size_t i = 0; i < out->count; i++)
+                if ((void*)out->nodes[i] == (void*)tn) {
+                    transferred = 1;
+                    break;
+                }
+            if (transferred) {
+                one->owns_synthetic_text = 0;
+                out->owns_synthetic_text = 1;
+            }
+            xpath_nodeset_free_ctx(ctx, one);
             struct leptris_xpath_result* result =
                 xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
             if (!result) {
-                xpath_nodeset_free_ctx(ctx,out);
+                xpath_nodeset_free_ctx(ctx, out);
                 return NULL;
             }
             result->value.nodeset_value = out;

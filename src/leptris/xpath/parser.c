@@ -1081,17 +1081,25 @@ static XPathASTNode* parse_multiplicative_expr(XPathParser* parser) {
     return left;
 }
 
-/* Parse unary expressions: '-' UnaryExpr | UnionExpr */
+/* Parse unary expressions: ArrowExpr/PipelineExpr. The leading
+ * `-`/`+` signs are handled inside parse_arrow_operand, where they
+ * bind TIGHTER than the arrow/pipeline operators (4.0 grammar:
+ * ArrowExpr ::= UnaryExpr (target)* — `-1 => abs()` is
+ * `(-1) => abs()`). */
 static XPathASTNode* parse_unary_expr(XPathParser* parser) {
-    /* XPath 2.0 unary plus — numeric identity; consume and descend
-     * (QT3 +fn:year-from-date(...) hit this). */
+    return parse_arrow_expr(parser);
+}
+
+/* UnaryExpr ::= ("-" | "+")* ValueExpr — `+` is numeric identity
+ * (QT3 +fn:year-from-date(...) hit this). */
+static XPathASTNode* parse_unary_operand(XPathParser* parser) {
     if (current_token_is(parser, TOK_PLUS)) {
         advance_token(parser);
-        return parse_unary_expr(parser);
+        return parse_unary_operand(parser);
     }
     if (current_token_is(parser, TOK_MINUS)) {
         advance_token(parser);
-        XPathASTNode* expr = parse_unary_expr(parser);
+        XPathASTNode* expr = parse_unary_operand(parser);
         if (!expr) return NULL;
 
         XPathASTNode* node = ast_node_new(XPATH_AST_OPERATOR);
@@ -1105,7 +1113,7 @@ static XPathASTNode* parse_unary_expr(XPathParser* parser) {
         return node;
     }
 
-    return parse_arrow_expr(parser);
+    return parse_union_expr(parser);
 }
 
 /* Parse union expressions: PathExpr ( '|' PathExpr )* — with the
@@ -1199,50 +1207,372 @@ static XPathASTNode* parse_union_expr(XPathParser* parser) {
     return left;
 }
 
-/* XPath 3.1 ArrowExpr: UnionExpr ( '=>' Name '(' args ')' )* — the
- * accumulated left side becomes the FIRST argument of each call,
- * so `E => f(a) => g(b)` nests g(f(E, a), b). Arrow binds looser
- * than '|' and '!'. */
-static XPathASTNode* parse_arrow_expr(XPathParser* parser) {
-    XPathASTNode* left = parse_union_expr(parser);
-    if (!left) return NULL;
+/* 3.0/4.0 inline function item: `function ($a as T, …) as R { body }`,
+ * its 4.0 synonym `fn (…)`, and the 4.0 focus function `fn { body }`
+ * / `function { body }` (FunctionSignature omitted: one implicit
+ * argument of type item()* bound to the context value when the body
+ * evaluates). Consumes the keyword; returns the XPATH_OP_INLINE_FN
+ * node WITHOUT postfix ops. The focus form stamps the reserved param
+ * marker "\x04" (no QName can spell it, and it avoids the "\x02"
+ * param/body separator of the closure carrier) so the dynamic-call
+ * evaluator can tell the two shapes apart. */
+static XPathASTNode* parse_inline_function_item(XPathParser* parser) {
+    advance_token(parser);   /* consume `function` / `fn` */
+    char params[256];
+    size_t plen = 0;
+    params[0] = 0;
+    if (current_token_is(parser, TOK_LPAREN)) {
+        advance_token(parser);
+        while (!current_token_is(parser, TOK_RPAREN)) {
+            if (!current_token_is(parser, TOK_DOLLAR)) return NULL;
+            advance_token(parser);
+            XPathToken* pt = current_token(parser);
+            if (!pt || (pt->type != TOK_NCNAME && pt->type != TOK_QNAME))
+                return NULL;
+            if (plen && plen + 1 < sizeof(params))
+                params[plen++] = '\x01';   /* matches the DYN_CALL splitter */
+            if (plen + pt->value_len < sizeof(params)) {
+                memcpy(params + plen, pt->value, pt->value_len);
+                plen += pt->value_len;
+            }
+            params[plen] = 0;
+            advance_token(parser);
+            /* Optional `as SequenceType` per param — advisory
+             * (dynamic typing); parsed and discarded
+             * (fold-left-009: `$this as node()`). */
+            if (current_token(parser)->type == TOK_NCNAME &&
+                current_token(parser)->value_len == 2 &&
+                memcmp(current_token(parser)->value, "as", 2) == 0) {
+                advance_token(parser);
+                char* ty = parse_sequence_type(parser);
+                if (!ty) return NULL;
+                free(ty);
+            }
+            if (current_token_is(parser, TOK_COMMA))
+                advance_token(parser);
+            else break;
+        }
+        if (!current_token_is(parser, TOK_RPAREN)) return NULL;
+        advance_token(parser);
+        /* Optional return `as SequenceType` before '{' — also
+         * advisory (fold-left-009: `as node()*`). */
+        if (current_token(parser)->type == TOK_NCNAME &&
+            current_token(parser)->value_len == 2 &&
+            memcmp(current_token(parser)->value, "as", 2) == 0) {
+            advance_token(parser);
+            char* rty = parse_sequence_type(parser);
+            if (!rty) return NULL;
+            free(rty);
+        }
+    } else if (current_token_is(parser, TOK_LBRACE)) {
+        /* 4.0 focus function: implicit single `item()*` parameter
+         * bound to the context value (4.6.6.1). */
+        params[0] = '\x04';
+        params[1] = 0;
+        plen = 1;
+    } else {
+        return NULL;
+    }
+    if (!current_token_is(parser, TOK_LBRACE)) return NULL;
+    advance_token(parser);
+    XPathASTNode* body = NULL;
+    if (current_token_is(parser, TOK_RBRACE)) {
+        /* `{ }` — EnclosedExpr with no content expression is () */
+        body = ast_node_new(XPATH_AST_OPERATOR);
+        if (!body) return NULL;
+        body->number_value = (double)XPATH_OP_SEQUENCE;
+    } else {
+        body = parse_expr(parser);
+        if (!body) return NULL;
+        /* EnclosedExpr content is Expr ::= ExprSingle ("," ExprSingle)* —
+         * fold a comma list into a sequence (`fn { 1, 2 }`). */
+        if (current_token_is(parser, TOK_COMMA)) {
+            XPathASTNode* seq = ast_node_new(XPATH_AST_OPERATOR);
+            if (!seq) { ast_node_free(body); return NULL; }
+            seq->number_value = (double)XPATH_OP_SEQUENCE;
+            ast_node_add_child(seq, body);
+            while (current_token_is(parser, TOK_COMMA)) {
+                advance_token(parser);
+                XPathASTNode* m = parse_expr(parser);
+                if (!m) { ast_node_free(seq); return NULL; }
+                ast_node_add_child(seq, m);
+            }
+            body = seq;
+        }
+    }
+    if (!current_token_is(parser, TOK_RBRACE)) {
+        ast_node_free(body);
+        return NULL;
+    }
+    advance_token(parser);
+    XPathASTNode* fn = ast_node_new(XPATH_AST_OPERATOR);
+    if (!fn) { ast_node_free(body); return NULL; }
+    fn->number_value = (double)XPATH_OP_INLINE_FN;
+    fn->value = leptris_strdup(params);
+    ast_node_add_child(fn, body);
+    (void)plen;
+    return fn;
+}
 
-    while (current_token_is(parser, TOK_ARROW)) {
+/* The context item expression as an AST (`self::node()`), used as
+ * the injected first argument of a 4.0 mapping-arrow call. */
+static XPathASTNode* make_context_item_ast(void) {
+    XPathASTNode* node = ast_node_new(XPATH_AST_STEP);
+    if (!node) return NULL;
+    node->value = leptris_strdup("self");
+    node->axis_id = XPATH_AXIS_SELF;
+    XPathASTNode* test = ast_node_new(XPATH_AST_NODE_TEST_TYPE);
+    if (test) test->value = leptris_strdup("node");
+    ast_node_add_child(node, test);
+    return node;
+}
+
+/* RestrictedDynamicCall target base (4.0 ArrowTarget): VarRef |
+ * ParenthesizedExpr | FunctionItemExpr. Parses the callee
+ * expression only. Returns NULL when the next token starts none of
+ * these (the caller then reports the arrow syntax error). */
+static XPathASTNode* parse_arrow_dynamic_callee(XPathParser* parser) {
+    XPathToken* t = current_token(parser);
+    if (!t) return NULL;
+    if (t->type == TOK_DOLLAR) {
         advance_token(parser);
         XPathToken* nt = current_token(parser);
-        if (!nt || (nt->type != TOK_NCNAME && nt->type != TOK_QNAME)) {
-            snprintf(parser->error_msg, sizeof(parser->error_msg),
-                     "Expected function name after '=>'");
-            ast_node_free(left);
+        if (!nt || (nt->type != TOK_NCNAME && nt->type != TOK_QNAME))
             return NULL;
+        XPathASTNode* node = ast_node_new(XPATH_AST_VARIABLE_REFERENCE);
+        if (!node) return NULL;
+        node->value = LEPTRIS_ALLOC_N(char, nt->value_len + 1);
+        if (node->value) {
+            memcpy(node->value, nt->value, nt->value_len);
+            node->value[nt->value_len] = '\0';
         }
-        char* fname = token_to_string(nt);
-        if (!fname) { ast_node_free(left); return NULL; }
         advance_token(parser);
-
-        XPathASTNode* call = ast_node_new(XPATH_AST_FUNCTION_CALL);
-        if (!call) { free(fname); ast_node_free(left); return NULL; }
-        call->value = fname;
-        ast_node_add_child(call, left);   /* the arrow's first argument */
-
-        if (!consume_token(parser, TOK_LPAREN,
-                           "Expected '(' after arrow function name")) {
-            ast_node_free(call);
-            return NULL;
-        }
-        if (!current_token_is(parser, TOK_RPAREN)) {
-            do {
-                XPathASTNode* arg = parse_expr(parser);
-                if (!arg) { ast_node_free(call); return NULL; }
-                ast_node_add_child(call, arg);
-            } while (match_token(parser, TOK_COMMA));
+        return node;
+    }
+    if (t->type == TOK_LPAREN) {
+        advance_token(parser);
+        XPathASTNode* expr = NULL;
+        if (current_token_is(parser, TOK_RPAREN)) {
+            expr = ast_node_new(XPATH_AST_OPERATOR);
+            if (!expr) return NULL;
+            expr->number_value = (double)XPATH_OP_SEQUENCE;
+        } else {
+            expr = parse_expr(parser);
+            if (!expr) return NULL;
         }
         if (!consume_token(parser, TOK_RPAREN,
-                           "Expected ')' after arrow arguments")) {
-            ast_node_free(call);
+                           "Expected ')' after parenthesized arrow target")) {
+            ast_node_free(expr);
             return NULL;
         }
-        left = call;
+        return expr;
+    }
+    if (t->type == TOK_NCNAME || t->type == TOK_QNAME) {
+        XPathToken* nx = peek_token(parser, 1);
+        if (nx && nx->type == TOK_HASH) {
+            /* NamedFunctionRef: name#arity (e.g. `(-3, 3) =!> abs#1()`) */
+            char name[128];
+            size_t nl = t->value_len;
+            if (nl >= sizeof(name)) return NULL;
+            memcpy(name, t->value, nl);
+            name[nl] = 0;
+            advance_token(parser);   /* name */
+            advance_token(parser);   /* # */
+            XPathToken* at = current_token(parser);
+            if (!at || at->type != TOK_NUMBER) return NULL;
+            char arity[40];
+            size_t alen = 0;
+            for (size_t i = 0; i < at->value_len; i++) {
+                char ac = at->value[i];
+                if (ac == '_') continue;
+                if (ac < '0' || ac > '9' || alen + 1 >= sizeof(arity))
+                    return NULL;
+                arity[alen++] = ac;
+            }
+            if (alen == 0) return NULL;
+            arity[alen] = 0;
+            advance_token(parser);
+            char ref[160];
+            snprintf(ref, sizeof(ref), "%s#%s", name, arity);
+            XPathASTNode* fr = ast_node_new(XPATH_AST_OPERATOR);
+            if (!fr) return NULL;
+            fr->number_value = (double)XPATH_OP_FN_REF;
+            fr->value = leptris_strdup(ref);
+            return fr;
+        }
+    }
+    if (t->type == TOK_NCNAME &&
+        ((t->value_len == 8 && memcmp(t->value, "function", 8) == 0) ||
+         (t->value_len == 2 && memcmp(t->value, "fn", 2) == 0))) {
+        XPathToken* nx = peek_token(parser, 1);
+        if (nx && (nx->type == TOK_LPAREN || nx->type == TOK_LBRACE))
+            return parse_inline_function_item(parser);
+    }
+    return NULL;
+}
+
+/* XPath 3.1/4.0 ArrowExpr / PipelineExpr:
+ *   ArrowExpr    ::= UnaryExpr ( ('=>' | '=!>') ArrowTarget )*
+ *   PipelineExpr ::= ( ArrowExpr ++ '->' )
+ * `E => f(a)` passes E as the FIRST argument of the call;
+ * `E =!> f(a)` maps: E ! f(., a) — the function is applied to each
+ * item of E in turn (4.15 Mapping arrow); `E1 -> E2` binds E1's
+ * result sequence as the context value for E2 (4.20 Pipeline).
+ * Sequence arrows nest left (E => f() => g() is g(f(...))); pipeline
+ * also left-assoc ((A -> B) -> C). Arrow binds tighter than
+ * '|' and '!'. */
+static XPathASTNode* parse_arrow_operand(XPathParser* parser) {
+    XPathASTNode* left = parse_unary_operand(parser);
+    if (!left) return NULL;
+
+    while (current_token_is(parser, TOK_ARROW) ||
+           current_token_is(parser, TOK_MAPPING_ARROW)) {
+        int mapping = current_token_is(parser, TOK_MAPPING_ARROW);
+        advance_token(parser);
+        XPathToken* nt = current_token(parser);
+        XPathASTNode* call = NULL;
+        if (nt && (nt->type == TOK_NCNAME || nt->type == TOK_QNAME)) {
+            XPathToken* after = peek_token(parser, 1);
+            /* `fn(...) { … }` / `function(...) { … }` after an arrow
+             * is an inline function item (RestrictedDynamicCall), not
+             * a static call to a function named fn/function. */
+            int inline_kw =
+                nt->type == TOK_NCNAME &&
+                ((nt->value_len == 2 && memcmp(nt->value, "fn", 2) == 0) ||
+                 (nt->value_len == 8 &&
+                  memcmp(nt->value, "function", 8) == 0));
+            if (!inline_kw && after && after->type == TOK_LPAREN) {
+                char* fname = token_to_string(nt);
+                if (!fname) { ast_node_free(left); return NULL; }
+                advance_token(parser);
+                call = ast_node_new(XPATH_AST_FUNCTION_CALL);
+                if (!call) { free(fname); ast_node_free(left); return NULL; }
+                call->value = fname;
+                if (mapping) {
+                    /* E =!> f(a)  ==  E ! f(., a) */
+                    XPathASTNode* ci = make_context_item_ast();
+                    if (!ci) {
+                        ast_node_free(call);
+                        ast_node_free(left);
+                        return NULL;
+                    }
+                    ast_node_add_child(call, ci);
+                } else {
+                    ast_node_add_child(call, left);  /* first argument */
+                    left = NULL;                     /* now owned by call */
+                }
+                if (!consume_token(parser, TOK_LPAREN,
+                                   "Expected '(' after arrow function name")) {
+                    ast_node_free(call);
+                    ast_node_free(left);
+                    return NULL;
+                }
+                if (!current_token_is(parser, TOK_RPAREN)) {
+                    do {
+                        XPathASTNode* arg = parse_expr(parser);
+                        if (!arg) {
+                            ast_node_free(call);
+                            ast_node_free(left);
+                            return NULL;
+                        }
+                        ast_node_add_child(call, arg);
+                    } while (match_token(parser, TOK_COMMA));
+                }
+                if (!consume_token(parser, TOK_RPAREN,
+                                   "Expected ')' after arrow arguments")) {
+                    ast_node_free(call);
+                    ast_node_free(left);
+                    return NULL;
+                }
+            }
+        }
+        if (!call) {
+            /* RestrictedDynamicCall target: (expr) | $var | fn{…} */
+            XPathASTNode* callee = parse_arrow_dynamic_callee(parser);
+            if (!callee) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected function target after arrow operator");
+                ast_node_free(left);
+                return NULL;
+            }
+            call = ast_node_new(XPATH_AST_OPERATOR);
+            if (!call) {
+                ast_node_free(callee);
+                ast_node_free(left);
+                return NULL;
+            }
+            call->number_value = (double)XPATH_OP_DYN_CALL;
+            ast_node_add_child(call, callee);
+            if (mapping) {
+                XPathASTNode* ci = make_context_item_ast();
+                if (!ci) {
+                    ast_node_free(call);
+                    ast_node_free(left);
+                    return NULL;
+                }
+                ast_node_add_child(call, ci);
+            } else {
+                ast_node_add_child(call, left);
+                left = NULL;
+            }
+            if (!consume_token(parser, TOK_LPAREN,
+                               "Expected '(' after arrow function item")) {
+                ast_node_free(call);
+                ast_node_free(left);
+                return NULL;
+            }
+            if (!current_token_is(parser, TOK_RPAREN)) {
+                do {
+                    XPathASTNode* arg = parse_expr(parser);
+                    if (!arg) {
+                        ast_node_free(call);
+                        ast_node_free(left);
+                        return NULL;
+                    }
+                    ast_node_add_child(call, arg);
+                } while (match_token(parser, TOK_COMMA));
+            }
+            if (!consume_token(parser, TOK_RPAREN,
+                               "Expected ')' after arrow arguments")) {
+                ast_node_free(call);
+                ast_node_free(left);
+                return NULL;
+            }
+        }
+        if (mapping) {
+            /* `E =!> F(args)` = `E ! F(., args)` — the simple-map
+             * operator evaluates the call once per item of E with
+             * that item as the context item. */
+            XPathASTNode* map = ast_node_new(XPATH_AST_OPERATOR);
+            if (!map) {
+                ast_node_free(call);
+                ast_node_free(left);
+                return NULL;
+            }
+            map->number_value = (double)XPATH_OP_MAP;
+            ast_node_add_child(map, left);
+            ast_node_add_child(map, call);
+            left = map;
+        } else {
+            left = call;   /* `left` was consumed as call's first child */
+        }
+    }
+    return left;
+}
+
+static XPathASTNode* parse_arrow_expr(XPathParser* parser) {
+    XPathASTNode* left = parse_arrow_operand(parser);
+    if (!left) return NULL;
+    while (current_token_is(parser, TOK_PIPELINE)) {
+        advance_token(parser);
+        XPathASTNode* right = parse_arrow_operand(parser);
+        if (!right) { ast_node_free(left); return NULL; }
+        XPathASTNode* node = ast_node_new(XPATH_AST_OPERATOR);
+        if (!node) { ast_node_free(left); ast_node_free(right); return NULL; }
+        node->number_value = (double)XPATH_OP_PIPELINE;
+        ast_node_add_child(node, left);
+        ast_node_add_child(node, right);
+        left = node;
     }
     return left;
 }
@@ -1300,6 +1630,41 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
         return parse_postfix_ops(parser, ac);
     }
 
+    /* XPath 4.0 map constructor with the `map` keyword omitted:
+     * MapConstructor ::= "map"? "{" (MapConstructorEntry ++ ",") "}" —
+     * `{}` is the empty map, `{ 'a': 1 }` a singleton map. */
+    if (current_token_is(parser, TOK_LBRACE)) {
+        advance_token(parser);
+        XPathASTNode* mc = ast_node_new(XPATH_AST_OPERATOR);
+        if (!mc) return NULL;
+        mc->number_value = (double)XPATH_OP_MAP_CONSTRUCTOR;
+        while (!current_token_is(parser, TOK_RBRACE)) {
+            XPathASTNode* k = parse_expr(parser);
+            if (!k || !current_token_is(parser, TOK_COLON)) {
+                ast_node_free(k);
+                ast_node_free(mc);
+                return NULL;
+            }
+            advance_token(parser);
+            XPathASTNode* v = parse_expr(parser);
+            if (!v) {
+                ast_node_free(k);
+                ast_node_free(mc);
+                return NULL;
+            }
+            ast_node_add_child(mc, k);
+            ast_node_add_child(mc, v);
+            if (current_token_is(parser, TOK_COMMA)) advance_token(parser);
+            else break;
+        }
+        if (!current_token_is(parser, TOK_RBRACE)) {
+            ast_node_free(mc);
+            return NULL;
+        }
+        advance_token(parser);
+        return parse_path_continuation(parser, parse_postfix_ops(parser, mc));
+    }
+
     /* Check for relative paths starting with NCName/QName */
     if (current_token_is(parser, TOK_NCNAME) || current_token_is(parser, TOK_QNAME)) {
         XPathToken* next = peek_token(parser, 1);
@@ -1333,72 +1698,18 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
                  next && next->type == TOK_LBRACE) {
             /* Fall through to filter expression */
         }
-        /* 3.0 inline function item `function ($a, $b) { body }`. */
+        /* 3.0/4.0 inline function item `function ($a, $b) { body }`,
+         * the `fn (…)` synonym, and the 4.0 focus function
+         * `fn { body }` / `function { body }`. */
         else if (current_token(parser)->type == TOK_NCNAME &&
-                 current_token(parser)->value_len == 8 &&
-                 memcmp(current_token(parser)->value, "function", 8) == 0 &&
-                 next && next->type == TOK_LPAREN) {
-            advance_token(parser);
-            advance_token(parser);
-            char params[256];
-            size_t plen = 0;
-            params[0] = 0;
-            while (!current_token_is(parser, TOK_RPAREN)) {
-                if (!current_token_is(parser, TOK_DOLLAR)) return NULL;
-                advance_token(parser);
-                XPathToken* pt = current_token(parser);
-                if (!pt || (pt->type != TOK_NCNAME &&
-                            pt->type != TOK_QNAME))
-                    return NULL;
-                if (plen && plen + 1 < sizeof(params))
-                    params[plen++] = '\x01';   /* matches the DYN_CALL splitter */
-                if (plen + pt->value_len < sizeof(params)) {
-                    memcpy(params + plen, pt->value, pt->value_len);
-                    plen += pt->value_len;
-                }
-                params[plen] = 0;
-                advance_token(parser);
-                /* Optional `as SequenceType` per param — advisory
-                 * (dynamic typing); parsed and discarded
-                 * (fold-left-009: `$this as node()`). */
-                if (current_token(parser)->type == TOK_NCNAME &&
-                    current_token(parser)->value_len == 2 &&
-                    memcmp(current_token(parser)->value, "as", 2) == 0) {
-                    advance_token(parser);
-                    char* ty = parse_sequence_type(parser);
-                    if (!ty) return NULL;
-                    free(ty);
-                }
-                if (current_token_is(parser, TOK_COMMA))
-                    advance_token(parser);
-                else break;
-            }
-            if (!current_token_is(parser, TOK_RPAREN)) return NULL;
-            advance_token(parser);
-            /* Optional return `as SequenceType` before '{' — also
-             * advisory (fold-left-009: `as node()*`). */
-            if (current_token(parser)->type == TOK_NCNAME &&
-                current_token(parser)->value_len == 2 &&
-                memcmp(current_token(parser)->value, "as", 2) == 0) {
-                advance_token(parser);
-                char* rty = parse_sequence_type(parser);
-                if (!rty) return NULL;
-                free(rty);
-            }
-            if (!current_token_is(parser, TOK_LBRACE)) return NULL;
-            advance_token(parser);
-            XPathASTNode* body = parse_expr(parser);
-            if (!body) return NULL;
-            if (!current_token_is(parser, TOK_RBRACE)) {
-                ast_node_free(body);
-                return NULL;
-            }
-            advance_token(parser);
-            XPathASTNode* fn = ast_node_new(XPATH_AST_OPERATOR);
-            if (!fn) { ast_node_free(body); return NULL; }
-            fn->number_value = (double)XPATH_OP_INLINE_FN;
-            fn->value = leptris_strdup(params);
-            ast_node_add_child(fn, body);
+                 ((current_token(parser)->value_len == 8 &&
+                   memcmp(current_token(parser)->value, "function", 8) == 0) ||
+                  (current_token(parser)->value_len == 2 &&
+                   memcmp(current_token(parser)->value, "fn", 2) == 0)) &&
+                 next && (next->type == TOK_LPAREN ||
+                          next->type == TOK_LBRACE)) {
+            XPathASTNode* fn = parse_inline_function_item(parser);
+            if (!fn) return NULL;
             return parse_postfix_ops(parser, fn);
         }
         /* 3.0 named function reference `name#arity` — the name may
@@ -1415,9 +1726,23 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
             advance_token(parser);
             XPathToken* at = current_token(parser);
             if (!at || at->type != TOK_NUMBER) return NULL;
+            /* NamedFunctionRef ::= EQName "#" IntegerLiteral — plain
+             * decimal digits (with 4.0 `_` separators), never hex /
+             * binary / fractional tokens (fn:true#0x0 is a syntax
+             * error, qt4tests Literals-40-908). */
+            char arity[40];
+            size_t alen = 0;
+            for (size_t i = 0; i < at->value_len; i++) {
+                char ac = at->value[i];
+                if (ac == '_') continue;
+                if (ac < '0' || ac > '9' || alen + 1 >= sizeof(arity))
+                    return NULL;
+                arity[alen++] = ac;
+            }
+            if (alen == 0) return NULL;
+            arity[alen] = 0;
             char ref[160];
-            snprintf(ref, sizeof(ref), "%.*s#%.*s",
-                     (int)nl, name, (int)at->value_len, at->value);
+            snprintf(ref, sizeof(ref), "%s#%s", name, arity);
             advance_token(parser);
             XPathASTNode* fr = ast_node_new(XPATH_AST_OPERATOR);
             if (!fr) return NULL;
@@ -2147,6 +2472,47 @@ static XPathASTNode* parse_if_expr(XPathParser* parser) {
     advance_token(parser);
 
     XPathToken* t = current_token(parser);
+    /* XPath 4.0 braced action (IfExpr ::= "if" "(" Expr ")" (UnbracedActions
+     * | BracedAction); BracedAction ::= EnclosedExpr): if (C) { T } is
+     * by definition equivalent to if (C) then T else (). An `else`
+     * after the braced action is NOT part of the grammar — leaving
+     * the token unconsumed makes `if (C) { T } else …` a syntax
+     * error (qt4tests braced-if-001/004/005). */
+    if (t && t->type == TOK_LBRACE) {
+        advance_token(parser);   /* consume '{' */
+        XPathASTNode* then_e = NULL;
+        if (current_token_is(parser, TOK_RBRACE)) {
+            then_e = ast_node_new(XPATH_AST_OPERATOR);
+            if (!then_e) { ast_node_free(cond); return NULL; }
+            then_e->number_value = (double)XPATH_OP_SEQUENCE;
+        } else {
+            then_e = parse_expr(parser);
+            if (!then_e) { ast_node_free(cond); return NULL; }
+        }
+        if (!consume_token(parser, TOK_RBRACE,
+                           "Expected '}' after braced if action")) {
+            ast_node_free(cond);
+            ast_node_free(then_e);
+            return NULL;
+        }
+        XPathASTNode* else_e = ast_node_new(XPATH_AST_OPERATOR);
+        XPathASTNode* node = else_e
+            ? ast_node_new(XPATH_AST_OPERATOR) : NULL;
+        if (!else_e || !node) {
+            ast_node_free(cond);
+            ast_node_free(then_e);
+            ast_node_free(else_e);
+            ast_node_free(node);
+            return NULL;
+        }
+        else_e->number_value = (double)XPATH_OP_SEQUENCE;   /* () */
+        node->number_value = (double)XPATH_OP_IF;
+        ast_node_add_child(node, cond);
+        ast_node_add_child(node, then_e);
+        ast_node_add_child(node, else_e);
+        return node;
+    }
+
     if (!t || t->type != TOK_NCNAME || t->value_len != 4 ||
         memcmp(t->value, "then", 4) != 0) {
         snprintf(parser->error_msg, sizeof(parser->error_msg),
@@ -3210,6 +3576,48 @@ static XPathASTNode* parse_string_template(XPathParser* parser) {
     return node;
 }
 
+/* XPath 4.0 §4.3.1.1 numeric literal text -> value. Handles the
+ * `0x…` hex and `0b…` binary integer literals and `_` digit
+ * separators (lexer-validated; any leftover `_` is skipped). Sets
+ * *is_double / *is_decimal from the lexical kind so the evaluator
+ * labels xs:double / xs:decimal exactly as for plain literals. */
+static double parse_xpath_number_text(const char* s, size_t len,
+                                      int* is_double, int* is_decimal) {
+    *is_double = 0;
+    *is_decimal = 0;
+    if (len > 2 && s[0] == '0' &&
+        (s[1] == 'x' || s[1] == 'X' || s[1] == 'b' || s[1] == 'B')) {
+        int bin = (s[1] == 'b' || s[1] == 'B');
+        double v = 0.0;
+        for (size_t i = 2; i < len; i++) {
+            char d = s[i];
+            if (d == '_') continue;
+            int dv;
+            if (d >= '0' && d <= '9') dv = d - '0';
+            else if (d >= 'a' && d <= 'f') dv = 10 + (d - 'a');
+            else if (d >= 'A' && d <= 'F') dv = 10 + (d - 'A');
+            else break;
+            v = v * (bin ? 2.0 : 16.0) + (double)dv;
+        }
+        return v;
+    }
+    char buf[128];
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    size_t n = 0;
+    int has_e = 0, has_dot = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '_') continue;
+        if (ch == 'e' || ch == 'E') has_e = 1;
+        if (ch == '.') has_dot = 1;
+        buf[n++] = ch;
+    }
+    buf[n] = '\0';
+    *is_double = has_e;
+    *is_decimal = !has_e && has_dot;
+    return strtod(buf, NULL);
+}
+
 static XPathASTNode* parse_primary_expr(XPathParser* parser) {
     XPathToken* tok = current_token(parser);
     if (!tok) {
@@ -3242,21 +3650,19 @@ static XPathASTNode* parse_primary_expr(XPathParser* parser) {
         XPathASTNode* node = ast_node_new(XPATH_AST_NUMBER);
         if (!node) return NULL;
 
-        char* num_str = token_to_string(tok);
-        if (num_str) {
-            node->number_value = strtod(num_str, NULL);
-            /* XQuery literal typing (2.5.1): a '.' (no exponent) is
-             * xs:decimal, an exponent is xs:double, else
-             * xs:integer. The evaluator labels the result from
-             * this lexical kind (value is unused for NUMBER
-             * nodes); integers stay NULL so the hot path stays
-             * allocation-free. */
-            if (strchr(num_str, 'e') || strchr(num_str, 'E'))
-                node->value = leptris_strdup("xs:double");
-            else if (strchr(num_str, '.'))
-                node->value = leptris_strdup("xs:decimal");
-            LEPTRIS_FREE(num_str);
-        }
+        /* XQuery literal typing (2.5.1): a '.' (no exponent) is
+         * xs:decimal, an exponent is xs:double, else xs:integer.
+         * The evaluator labels the result from this lexical kind
+         * (value is unused for NUMBER nodes); integers stay NULL so
+         * the hot path stays allocation-free. Hex / binary literals
+         * (4.0) are integers. */
+        int is_double = 0, is_decimal = 0;
+        node->number_value = parse_xpath_number_text(
+            tok->value, tok->value_len, &is_double, &is_decimal);
+        if (is_double)
+            node->value = leptris_strdup("xs:double");
+        else if (is_decimal)
+            node->value = leptris_strdup("xs:decimal");
         advance_token(parser);
         return node;
     }

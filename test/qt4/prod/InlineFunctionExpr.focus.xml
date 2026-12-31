@@ -1,0 +1,494 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<test-set xmlns="http://www.w3.org/2010/09/qt-fots-catalog" name="prod-InlineFunctionExpr.focus" 
+   covers-40="prod-InlineFunctionExpr.focus">
+   <description>Tests for inline functions using focus notation (4.0 proposal)</description>
+   <link type="spec" document="http://www.w3.org/TR/xquery-30/"
+         idref="doc-xquery30-EQName"/>
+   <link type="spec" document="XQuery" section-number="H.0.0.0.0.0.0.0" idref="__HOF"/>
+   
+   <dependency type="spec" value="XP40+ XQ40+"/>
+   <dependency type="feature" value="higherOrderFunctions"/>       
+
+   <test-case name="focus-function-001">
+      <description>Basic inline function</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <modified by="Michael Kay" on="2023-05-27" change="All tests changed to use function{EXP} instead of ->{EXP}"/>
+      <test>
+        let $f := function{.+1} return $f(2)</test>
+      <result>
+         <assert-eq>3</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-004">
+      <description>Function accessing local variables</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         sum(for $i in 1 to 6 return
+             let $add := function{. + $i} return $add(4))</test>
+      <result>
+         <assert-eq>45</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-007" covers="empty-enclosed-expr">
+      <description>Function with empty body (3.1)</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>let $void := function{} return $void(3)</test>
+      <result>
+         <assert-empty/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-008">
+      <description>Nested inline functions</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $outer := fn($x) {
+            let $inner := function { . + $x }
+            return $inner(5)
+         }
+         return $outer(3)
+      </test>
+      <result>
+         <assert-eq>8</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-009">
+      <description>Nested inline functions accessing a "grandfather" variable</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $bonus := 10,
+             $outer := fn($x) {
+                let $inner := function { . + $x + $bonus }
+                return $inner(5)
+             }
+         return $outer(3)
+      </test>
+      <result>
+         <assert-eq>18</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-011">
+      <description>Function with sequence-valued argument</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $add := function{.+1}
+         return $add((3, 4.2))
+      </test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+ 
+   <test-case name="focus-function-014">
+      <description>Function returning a function containing a closure</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $process := fn($op, $x, $y) {if ($op = "+") then function{$x + $y} else function{$x - $y}}
+         return $process("+", 3, 4)(926)
+      </test>
+      <result>
+         <assert-eq>7</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-015">
+      <description>Annotations are allowed in XQuery</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test>
+         let $add := %Q{http://example.com/speed}fast %Q{http://example.com/origin}author("Mike") function{.+1} return $add(2)
+      </test>
+      <result>
+         <assert-eq>3</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-016">
+      <description>Annotations are not allowed in XPath</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <dependency type="spec" value="XP40+"/>
+      <test>
+         let $add := %Q{http://example.com/speed}fast %Q{http://example.com/origin}author("Mike") function{.+1} return $add(2,2)
+      </test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-017">
+      <description>Annotations with parentheses may have an empty parameter list</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <modified by="Gunther Rademacher" on="2026-12-21" change="4.0 allows an empty parameter list (#3135)"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test>
+         let $add := %Q{http://example.com/speed}fast() %Q{http://example.com/origin}author("Mike") function{.+1} return $add(2)
+      </test>
+      <result>
+         <assert-eq>3</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-018">
+      <description>Parameters to Annotations allow true() and false()</description>
+      <created by="Michael Kay" on="2023-09-07"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test>
+         let $add := %Q{http://example.com/speed}fast(true())  function{.+1} return $add(2)
+      </test>
+      <result>
+         <assert-eq>3</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-019a">
+      <description>Parameters to Annotations must be literals</description>
+      <created by="Michael Kay" on="2023-09-07"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test>
+         let $add := % Q{http://example.com/speed}speed (-1)  function{.+1} return $add(2)
+      </test>
+      <result>
+         <assert-eq>3</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-020">
+      <description>Parameters to Annotations must be literals</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test>
+         let $add := % Q{http://example.com/speed}speed (())  function{.+1} return $add(2)
+      </test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-021">
+      <description>Name of an inline function</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $add := function{.+1} return function-name($add)
+      </test>
+      <result>
+         <assert-empty/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-022">
+      <description>Arity of an inline function</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $add := function{.+1} return function-arity($add)
+      </test>
+      <result>
+         <assert-eq>1</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-023" covers="fn-apply">
+      <description>Apply an inline function</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $add := function{.+1} return apply($add, [12])
+      </test>
+      <result>
+         <assert-eq>13</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-024">
+      <description>An inline function is a primary</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         function{.+1} (12)
+      </test>
+      <result>
+         <assert-eq>13</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-025">
+      <description>An inline function is a primary</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         function{.+1} [function-arity(.) = 1] (12)
+      </test>
+      <result>
+         <assert-eq>13</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-027" covers="map-general">
+      <description>A map containing inline functions</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $b := 2, $calc := map{
+            "+" : function{. + $b},
+            "-" : function{. - $b},
+            "*" : function{. * $b},
+            "/" : function{. div $b}}
+         return $calc("*")(3)  
+      </test>
+      <result>
+         <assert-eq>6</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-028">
+      <description>Inline function has no string value</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         string(function{.+1})
+      </test>
+      <result>
+         <error code="FOTY0014"/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-029">
+      <description>deep-equal() comparing inline functions</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         deep-equal(function{.+1}, function{.+1})
+      </test>
+      <result>
+         <any-of>
+            <assert-false/>
+            <assert-true/>
+         </any-of>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-030">
+      <description>Inline function has no typed value</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         data(function{.+1})
+      </test>
+      <result>
+         <error code="FOTY0013"/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-031">
+      <description>Inline function has no typed value</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $x := function { . + 1 }, 
+             $y := function { . - 1 },
+             $c := fn($x, $y) { contains($x, $y) }
+         return $c($x, $y)
+      </test>
+      <result>
+         <error code="FOTY0013"/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-032">
+      <description>Type of an inline function</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <modified by="Christian Gruen" on="2026-12-01" change="PR3100"/>
+      <test>
+         function{.+1}
+      </test>
+      <result>
+         <all-of>
+            <assert-type>item()</assert-type>
+            <assert-type>function(*)</assert-type>
+            <assert-type>function(item()*) as item()*</assert-type>
+            <not>
+               <assert-type>function(item()) as item()*</assert-type>
+            </not>
+            <not>
+               <assert-type>function(item()*) as xs:integer</assert-type>
+            </not>
+            <not>
+               <assert-type>function(item()*, item()*, item()*) as item()*</assert-type>
+            </not>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-034">
+      <description>Inline function accessing global variable in XQuery</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <dependency type="spec" value="XQ40+"/>
+      <environment>
+         <param name="p" select="7" declared="true"/>
+      </environment>
+      <test>
+         declare variable $p as xs:integer external;
+         declare variable $f := function{. + $p};
+         $f(12)
+      </test>
+      <result>
+         <assert-eq>19</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-035">
+      <description>Inline function with closure accessing global variables and functions in XQuery</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <dependency type="spec" value="XQ40+"/>
+      <environment>
+         <param name="p" select="7" declared="true"/>
+      </environment>
+      <test>
+         declare variable $p as xs:integer external;
+         declare function local:negate($x) {-$x};
+         declare variable $f := let $x := $p return function{local:negate(. + $x + $p)};
+         $f(12)
+      </test>
+      <result>
+         <assert-eq>-26</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-036">
+      <description>Body of inline function fails type-checking</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         let $f := function{1 to .}
+         return $f(2.5)
+      </test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="focus-function-037">
+      <description>Used as an argument to fn:filter</description>
+      <created by="Michael Kay" on="2020-12-02"/>
+      <test>
+         filter(1 to 10, function{. mod 3 = 0})
+      </test>
+      <result>
+         <assert-deep-eq>3, 6, 9</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-038">
+      <description>The implicit parameter is not visible.</description>
+      <created by="Christian Gruen" on="2026-10-07"/>
+      <test>let $arg := 1 return fn { $arg }(2)</test>
+      <result>
+         <assert-eq>1</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-039">
+      <description>The implicit parameter is not visible.</description>
+      <created by="Christian Gruen" on="2026-10-07"/>
+      <test>fn { $arg }(2)</test>
+      <result>
+         <error code="XPST0008"/>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-040">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>fn { position(), last() }(('a', 'b', 'c'))</test>
+      <result>
+         <assert-deep-eq>1, 1</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-041">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>fn { count(.) }((1, 2, 3))</test>
+      <result>
+         <assert-eq>3</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-042">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>fn { head(.) + foot(.) }((1, 2, 3))</test>
+      <result>
+         <assert-eq>4</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-043">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>fn { count(.) }(())</test>
+      <result>
+         <assert-eq>0</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-044">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>fn { fn { . * 2 }(. + 1) }(1)</test>
+      <result>
+         <assert-eq>4</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-045">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>(1, 2) ! fn { . }(5)</test>
+      <result>
+         <assert-deep-eq>5, 5</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-046">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>fn { / }(1)</test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-047">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>function-arity(fn { 1 }), function-arity(fn() { 1 })</test>
+      <result>
+         <assert-deep-eq>1, 0</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-048">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[(1, 2, 3) => fn { sum(.) }()]]></test>
+      <result>
+         <assert-eq>6</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-049">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[(1, 2, 3) =!> fn { . * 2 }()]]></test>
+      <result>
+         <assert-deep-eq>2, 4, 6</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="focus-function-050">
+      <description>Focus of a focus function.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test>fn { . }(1, 2)</test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+
+
+   
+</test-set>

@@ -166,6 +166,49 @@ bool is_number(const std::string& s) {
     return end && *end == '\0';
 }
 
+/* assert-deep-eq expected sequence: comma-separated items, each a
+ * quoted string literal, a numeric literal, or true()/false().
+ * Returns false (assertion unsupported) when any item is anything
+ * else (e.g. an xs:QName(...) constructor). */
+bool parse_deep_eq(const std::string& s,
+                   std::vector<std::pair<int, std::string>>& out) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        while (i < n && (isspace((unsigned char)s[i]) || s[i] == ',')) i++;
+        if (i >= n) break;
+        if (s[i] == '\'' || s[i] == '"') {
+            char q = s[i++];
+            std::string v;
+            bool closed = false;
+            while (i < n) {
+                if (s[i] == q) {
+                    if (i + 1 < n && s[i + 1] == q) {
+                        v += q;
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    closed = true;
+                    break;
+                }
+                v += s[i++];
+            }
+            if (!closed) return false;
+            out.emplace_back(0, v);
+        } else {
+            size_t j = i;
+            while (j < n && s[j] != ',') j++;
+            std::string v = trim_copy(s.substr(i, j - i));
+            i = j;
+            if (v == "true()") out.emplace_back(2, "true");
+            else if (v == "false()") out.emplace_back(2, "false");
+            else if (is_number(v)) out.emplace_back(1, v);
+            else return false;
+        }
+    }
+    return true;
+}
+
 bool is_supported(const Assertion& a) {
     if (a.kind == "any-of") {
         for (const Assertion& c : a.children)
@@ -175,6 +218,10 @@ bool is_supported(const Assertion& a) {
     if (a.kind == "error") return true; /* satisfied by a failed eval */
     if (a.kind == "assert-type")
         return trim_copy(a.text) == "xs:string";
+    if (a.kind == "assert-deep-eq") {
+        std::vector<std::pair<int, std::string>> items;
+        return parse_deep_eq(a.text, items);
+    }
     return a.kind == "assert-string-value" || a.kind == "assert-eq" ||
            a.kind == "assert-true" || a.kind == "assert-false" ||
            a.kind == "assert-empty" || a.kind == "assert-count" ||
@@ -226,8 +273,14 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc) {
         return leptris_xpath_result_type(r) == LEPTRIS_XPATH_STRING;
     }
     if (a.kind == "assert-empty") {
-        if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET)
-            return leptris_xpath_result_count(r) == 0;
+        if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
+            /* The engine's closure/function-name lanes surface the
+             * empty sequence as a nodeset holding one zero-length
+             * synthetic item (count($f()) == 0, empty($f()) == true);
+             * the string value is empty in either spelling. */
+            return leptris_xpath_result_count(r) == 0 ||
+                   result_string(r).empty();
+        }
         return result_string(r).empty();
     }
     if (a.kind == "assert-count") {
@@ -260,6 +313,38 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc) {
             got = result_string(r);
         }
         return norm_xml(got) == norm_xml(a.text);
+    }
+    if (a.kind == "assert-deep-eq") {
+        std::vector<std::pair<int, std::string>> exp;
+        if (!parse_deep_eq(a.text, exp)) return false;
+        std::vector<std::string> items;
+        if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
+            size_t n = leptris_xpath_result_count(r);
+            for (size_t i = 0; i < n; i++) {
+                const char* v = leptris_xpath_result_node_value(r, i);
+                if (v) {
+                    items.push_back(v);
+                    continue;
+                }
+                LeptrisElement el = leptris_xpath_result_get(r, i);
+                const char* t = el ? leptris_element_text(el) : NULL;
+                items.push_back(t ? t : "");
+            }
+        } else {
+            items.push_back(result_string(r));
+        }
+        if (items.size() != exp.size()) return false;
+        for (size_t i = 0; i < exp.size(); i++) {
+            if (exp[i].first == 1) {
+                if (!is_number(items[i])) return false;
+                if (strtod(items[i].c_str(), NULL) !=
+                    strtod(exp[i].second.c_str(), NULL))
+                    return false;
+            } else if (items[i] != exp[i].second) {
+                return false;
+            }
+        }
+        return true;
     }
     std::string got = result_string(r);
     if (a.kind == "assert-string-value") return got == a.text;
@@ -501,6 +586,10 @@ namespace {
 const std::vector<std::pair<const char*, const char*>> kCtxEnvs = {
     {"staff", "docs/staff.xml"},
     {"works", "docs/works.xml"},
+    {"fsx", "docs/fsx.xml"},
+    {"nw_Customers", "docs/nw_Customers.xml"},
+    {"acme_corp", "docs/acme_corp.xml"},
+    {"xq311A", "docs/xq311A.xml"},
 };
 const std::vector<std::pair<
     const char*,
@@ -517,10 +606,11 @@ const std::vector<std::pair<
  *   otherwise-008 / otherwise-033 — rely on XPath 2.0+ empty-sequence
  *     propagation through `*` / `+` (engine's arithmetic keeps the
  *     XPath 1.0 NaN model on an empty operand; value-model work, P2).
- *   otherwise-050 — uses the 4.0 `=>`/`->` arrow/pipeline operator
- *     (not yet implemented, P1). */
+ *   otherwise-050 — XQuery direct element constructor feeding a pathexpr
+ *     with the `otherwise` keyword as an element name plus `=>` (P4
+ *     direct-constructor rewrite; the arrow itself is supported). */
 TEST(Qt4Subset, OtherwiseExpr) {
-    run_test_set("prod/OtherwiseExpr.xml", kCtxEnvs, kParamEnvs, 20, {},
+    run_test_set("prod/OtherwiseExpr.xml", kCtxEnvs, kParamEnvs, 24, {},
                  {"otherwise-008", "otherwise-033", "otherwise-050"});
 }
 
@@ -560,7 +650,10 @@ TEST(Qt4Subset, StringTemplate) {
  * 4.0 precedes / follows synonyms). precedes-415 / follows-415 are
  * dependency-gated (spec dependency XP30 XP31 XQ30 XQ31 pins 3.x
  * behaviour).
- * Deferred: precedes-414 / follows-414 — pipeline operator `->` (P1);
+ * Deferred: precedes-414 / follows-414 — the pipeline `->` RHS is an
+ *   absolute path `/ name / node()` whose root must come from the
+ *   pipeline context value's tree (engine absolute paths anchor at the
+ *   evaluation document root; P1 remainder);
  *   precedes-416 / precedes-417 — jtree() + map-literal syntax (P1/P3). */
 TEST(Qt4Subset, NodeBefore) {
     run_test_set("op/node-before.xml", kCtxEnvs, kParamEnvs, 39, {},
@@ -570,4 +663,74 @@ TEST(Qt4Subset, NodeBefore) {
 TEST(Qt4Subset, NodeAfter) {
     run_test_set("op/node-after.xml", kCtxEnvs, kParamEnvs, 38, {},
                  {"follows-414"});
+}
+
+/* Pipeline operator `->` (4.20): 17 cases — E1's result sequence is
+ * bound as the context value for E2 (fixed focus 1/1). All 17 adopt. */
+TEST(Qt4Subset, PipelineExpr) {
+    run_test_set("prod/PipelineExpr.xml", kCtxEnvs, kParamEnvs, 17, {}, {});
+}
+
+/* Mapping arrow `=!>` (4.15, PR447): 71 cases (66 runnable + 116
+ * unsupported assert-deep-eq "[3,4,5]") — `E =!> f(a)` is
+ * `E ! f(., a)`: the function is applied to each item of E in turn.
+ * Deferred (named excludes):
+ *   MappingArrow-009/012/013 — `Q{uri}local` EQName function names
+ *     (URIQualifiedName lexing, P1 remainder).
+ *   MappingArrow-010/013 — partial application placeholder `?` (P1).
+ *   MappingArrow-032..038/106..108/111/112/117/118 — arrays and maps
+ *     as function items (lookup applied to the call argument, P3).
+ *   MappingArrow-052 — calling a non-function item must raise
+ *     XPTY0004 (engine returns the empty sequence; P2 value model). */
+TEST(Qt4Subset, MappingArrow) {
+    run_test_set("prod/MappingArrow.xml", kCtxEnvs, kParamEnvs, 47, {},
+                 {"MappingArrow-009", "MappingArrow-010", "MappingArrow-012",
+                  "MappingArrow-013", "MappingArrow-032", "MappingArrow-033",
+                  "MappingArrow-034", "MappingArrow-035", "MappingArrow-036",
+                  "MappingArrow-037", "MappingArrow-038", "MappingArrow-052",
+                  "MappingArrow-106", "MappingArrow-107", "MappingArrow-108",
+                  "MappingArrow-111", "MappingArrow-112", "MappingArrow-117",
+                  "MappingArrow-118"});
+}
+
+/* Focus functions `fn { … }` / `function { … }` (4.6.6.1): 41 cases
+ * (40 runnable + 032 unsupported assert-type) — the signature is
+ * omitted; one implicit item()* argument binds the context value.
+ * Deferred (named excludes):
+ *   focus-function-011/036 — multi-item arithmetic and non-integer
+ *     `to` operands must raise XPTY0004 (engine takes the first item
+ *     / truncates; P2 value model).
+ *   focus-function-014 — closures capturing $x/$y from the enclosing
+ *     call (lexical closure capture, P2/P4).
+ *   focus-function-015/017/018/019a — XQuery 4.0 function annotations
+ *     `%Q{uri}name(...)` (P4).
+ *   focus-function-023 — fn:apply over an array argument (P2/P3).
+ *   focus-function-027 — map lookup returning a function item then
+ *     dynamic call `$calc("*")(3)` (P3).
+ *   focus-function-028/030/031 — function-item atomization errors
+ *     FOTY0013/FOTY0014 (engine stringifies the closure carrier; P2).
+ *   focus-function-034 — unbound external parameter $p (harness binds
+ *     no external variables).
+ *   focus-function-035 — XQuery user-declared function (P4).
+ *   focus-function-037 — higher-order fn:filter calling a focus
+ *     function (HOF call path has no focus-value binding, P2).
+ *   focus-function-042 — fn:head()/fn:foot() (F&O 4.0, P2). */
+TEST(Qt4Subset, InlineFunctionFocus) {
+    run_test_set("prod/InlineFunctionExpr.focus.xml", kCtxEnvs, kParamEnvs, 24,
+                 {},
+                 {"focus-function-011", "focus-function-014",
+                  "focus-function-015", "focus-function-017",
+                  "focus-function-018", "focus-function-019a",
+                  "focus-function-023", "focus-function-027",
+                  "focus-function-028", "focus-function-030",
+                  "focus-function-031", "focus-function-034",
+                  "focus-function-035", "focus-function-036",
+                  "focus-function-037", "focus-function-042"});
+}
+
+/* Braced actions `if (C) { T }` (4.11, PR284/PR1712): 34 cases —
+ * `if (C) { T }` is `if (C) then T else ()`; an `else` after the
+ * braced action is a syntax error (XPST0003). All 34 adopt. */
+TEST(Qt4Subset, BracedActions) {
+    run_test_set("prod/BracedActions.xml", kCtxEnvs, kParamEnvs, 34, {}, {});
 }

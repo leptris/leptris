@@ -198,6 +198,9 @@ void xpath_context_init(XPathContext* context,
     /* #2277: same per-eval discipline — the CTA root mode must not
      * leak into an ordinary query sharing the storage */
     context->xquery_context_is_root = 0;
+    /* 4.0 sequence context value (pipeline `->` / focus functions):
+     * per-eval — stale stack bytes must not pose as a context value */
+    context->context_value = NULL;
 }
 
 void xpath_context_free(XPathContext* context) {
@@ -1660,13 +1663,47 @@ struct leptris_xpath_result* evaluate_expr(XPathContext* ctx, XPathASTNode* ast)
             return base;
         }
         case XPATH_AST_STEP:
-            /* Bare step (e.g., @id, ., ..) - evaluate as relative path from context node */
+            /* Bare step (e.g., @id, ., ..) - evaluate as relative
+             * path from the context value (XPath 4.0: a sequence-
+             * capable context value set by the pipeline operator
+             * `->` and focus functions `fn { … }`). */
             {
                 XPathNodeSet* current = xpath_nodeset_new();
                 if (!current) return NULL;
 
-                /* Start from context node */
-                xpath_nodeset_add(current, ctx->context_node);
+                if (ctx->context_value) {
+                    XPathNodeSet* cv = (XPathNodeSet*)ctx->context_value;
+                    XPathASTNode* nt = (ast->child_count > 0)
+                                           ? ast->children[0] : NULL;
+                    int plain_dot =
+                        ast->axis_id == XPATH_AXIS_SELF &&
+                        ast->child_count == 1 && nt &&
+                        nt->type == XPATH_AST_NODE_TEST_TYPE &&
+                        nt->value && strcmp(nt->value, "node") == 0;
+                    if (plain_dot) {
+                        /* `.` yields the context value itself — deep
+                         * copy so the result outlives the carrier
+                         * (owned synthetic members are cloned). */
+                        XPathNodeSet* copy =
+                            xpath_nodeset_deep_copy(cv);
+                        xpath_nodeset_free(current);
+                        if (!copy) return NULL;
+                        struct leptris_xpath_result* r =
+                            xpath_result_new_ctx(ctx,
+                                                 XPATH_RESULT_NODESET);
+                        if (!r) {
+                            xpath_nodeset_free_ctx(ctx, copy);
+                            return NULL;
+                        }
+                        r->value.nodeset_value = copy;
+                        return r;
+                    }
+                    for (size_t k = 0; k < cv->count; k++)
+                        xpath_nodeset_add(current, cv->nodes[k]);
+                } else {
+                    /* Start from context node */
+                    xpath_nodeset_add(current, ctx->context_node);
+                }
 
                 /* Evaluate the step */
                 struct leptris_xpath_result* step_result = evaluate_step(ctx, ast, current);

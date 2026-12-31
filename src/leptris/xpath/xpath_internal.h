@@ -64,6 +64,8 @@ typedef enum {
     TOK_ASSIGN,  /* := — XPath 3.1 let bindings */
     TOK_BANG,   /* ! — XPath 3.0 simple map */
     TOK_ARROW,  /* => — XPath 3.1 arrow operator */
+    TOK_MAPPING_ARROW, /* =!> — XPath 4.0 mapping arrow */
+    TOK_PIPELINE, /* -> — XPath 4.0 pipeline operator */
     TOK_CONCAT, /* || — XPath 3.0 string concatenation */
     TOK_LBRACE, /* { — XPath 3.1 switch bodies */
     TOK_RBRACE, /* } */

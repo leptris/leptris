@@ -347,6 +347,7 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     size_t old_pos = ctx->context_position;
     size_t old_size = ctx->context_size;
     void* old_predicate_node = ctx->current_predicate_node;
+    void* old_cv = ctx->context_value;
 
     /* #617 scalar profile: a bare NUMBER literal predicate ([1],
      * [2], ...) is the hottest shape in select-heavy documents — it
@@ -363,6 +364,9 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     ctx->context_position = proximity_position;  /* 1-based position in candidate set */
     ctx->context_size = context_size;
     ctx->current_predicate_node = node;  /* The actual node (can be attribute) */
+    /* 4.0: the predicate's own focus is the candidate item — an outer
+     * sequence context value must not leak into `.`. */
+    ctx->context_value = NULL;
 
     /* Evaluate predicate. A NULL result with an error set (e.g. an
      * undefined variable) counts as a NON-MATCH — the filter keeps
@@ -374,7 +378,10 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     int matches = 0;
 
     pred_result = leptris_pred_scalar_convert(pred_result);
-    if (!pred_result) return 0;
+    if (!pred_result) {
+        ctx->context_value = old_cv;
+        return 0;
+    }
 
     if (pred_result) {
         /* Numeric predicate: matches position */
@@ -395,6 +402,7 @@ static int evaluate_predicate_for_node(XPathContext* ctx,
     ctx->context_position = old_pos;
     ctx->context_size = old_size;
     ctx->current_predicate_node = old_predicate_node;
+    ctx->context_value = old_cv;
 
     return matches;
 }
@@ -1586,8 +1594,17 @@ normal_absolute_path:
             xpath_nodeset_free_ctx(ctx, current);
             return NULL;
         }
-        /* Relative path - start from context node */
-        xpath_nodeset_add(current, ctx->context_node);
+        /* Relative path - start from the context value (XPath 4.0:
+         * the context value may be a sequence set by the pipeline
+         * operator `->` or a focus function `fn { … }`) or the
+         * classic single context node. */
+        if (ctx->context_value) {
+            XPathNodeSet* cv = (XPathNodeSet*)ctx->context_value;
+            for (size_t k = 0; k < cv->count; k++)
+                xpath_nodeset_add(current, cv->nodes[k]);
+        } else {
+            xpath_nodeset_add(current, ctx->context_node);
+        }
 
         /* Process steps - handle both direct steps and those in RELATIVE_PATH */
         for (size_t i = 0; i < path->child_count; i++) {

@@ -2934,6 +2934,20 @@ static struct leptris_xpath_result* xpath_func_local_name(
     /* Get context node if no argument */
     if (arg_count == 0) {
         node = context->context_node;
+        /* XPath 4.0 context value (pipeline `->` / focus functions):
+         * a multi-item context value has no context item (XPTY0004);
+         * the empty sequence yields the zero-length name. */
+        if (context->context_value) {
+            XPathNodeSet* cv = (XPathNodeSet*)context->context_value;
+            if (cv->count > 1) {
+                snprintf(context->error_code,
+                         sizeof(context->error_code), "XPTY0004");
+                snprintf(context->error_msg, sizeof(context->error_msg),
+                         "context value has more than one item");
+                return NULL;
+            }
+            node = (cv->count == 1) ? cv->nodes[0] : NULL;
+        }
         if (node) {
             node_tag = (int)XPATH_NODE_TYPE(node);
             if (node_tag == LEPTRIS_NODE_ATTRIBUTE) {
@@ -3064,6 +3078,20 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
     /* Get context node if no argument */
     if (arg_count == 0) {
         node = context->context_node;
+        /* XPath 4.0 context value (pipeline `->` / focus functions):
+         * a multi-item context value has no context item (XPTY0004);
+         * the empty sequence yields the zero-length name. */
+        if (context->context_value) {
+            XPathNodeSet* cv = (XPathNodeSet*)context->context_value;
+            if (cv->count > 1) {
+                snprintf(context->error_code,
+                         sizeof(context->error_code), "XPTY0004");
+                snprintf(context->error_msg, sizeof(context->error_msg),
+                         "context value has more than one item");
+                return NULL;
+            }
+            node = (cv->count == 1) ? cv->nodes[0] : NULL;
+        }
         if (node) {
             node_tag = (int)XPATH_NODE_TYPE(node);
             if (node_tag == LEPTRIS_NODE_ATTRIBUTE) {
@@ -3148,6 +3176,20 @@ static struct leptris_xpath_result* xpath_func_name(
     /* Get context node if no argument */
     if (arg_count == 0) {
         node = context->context_node;
+        /* XPath 4.0 context value (pipeline `->` / focus functions):
+         * a multi-item context value has no context item (XPTY0004);
+         * the empty sequence yields the zero-length name. */
+        if (context->context_value) {
+            XPathNodeSet* cv = (XPathNodeSet*)context->context_value;
+            if (cv->count > 1) {
+                snprintf(context->error_code,
+                         sizeof(context->error_code), "XPTY0004");
+                snprintf(context->error_msg, sizeof(context->error_msg),
+                         "context value has more than one item");
+                return NULL;
+            }
+            node = (cv->count == 1) ? cv->nodes[0] : NULL;
+        }
         if (node) {
             node_tag = (int)XPATH_NODE_TYPE(node);
             if (node_tag == LEPTRIS_NODE_ATTRIBUTE) {
