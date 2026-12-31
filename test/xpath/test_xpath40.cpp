@@ -839,4 +839,44 @@ TEST(XPath40EQName, FunctionCalls) {
     leptris_document_free(doc);
 }
 
+/* F&O 4.0 fn:duplicate-values (#2612): the distinct items occurring
+ * more than once; numeric promotion / NaN = NaN; optional collation;
+ * function items rejected (FOTY0013); large sequences via the
+ * canonical-key buckets. */
+TEST(XPath40Functions, DuplicateValues) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "duplicate-values((1, 2, 1, 1))"), "1");
+    EXPECT_EQ(eval_items(doc, "duplicate-values((1, 1.0e0))"), "1");
+    EXPECT_EQ(eval_items(doc,
+        "duplicate-values(('a', 'b', 'a', 'c', 'b'))"), "a b");
+    EXPECT_EQ(eval_items(doc, "duplicate-values(())"), "");
+    EXPECT_EQ(eval_items(doc,
+        "duplicate-values((xs:float('NaN'), xs:double('NaN')))"), "NaN");
+    EXPECT_EQ(eval_items(doc,
+        "duplicate-values(('A', 'a', 'B'), collation := "
+        "'http://www.w3.org/2005/xpath-functions/collation/"
+        "html-ascii-case-insensitive')"), "A");
+    EXPECT_EQ(eval_items(doc,
+        "count(duplicate-values((1 to 400, 200 to 500)))"), "201");
+    EXPECT_TRUE(eval_fails(doc, "duplicate-values((1, true#0))"));
+    EXPECT_TRUE(eval_fails(doc,
+        "duplicate-values(('a'), "
+        "'http://www.example.com/COLLATION/NOT/SUPPORTED')"));
+    EXPECT_TRUE(eval_fails(doc, "duplicate-values()"));
+    EXPECT_TRUE(eval_fails(doc, "duplicate-values((1), (), ())"));
+    leptris_document_free(doc);
+}
+
+/* fn:sort orders typed numeric items by value (20 < 100), not by their
+ * atomized string spelling. */
+TEST(XPath40Functions, SortNumericOrder) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "sort((20, 5, 100))"), "5 20 100");
+    EXPECT_EQ(eval_items(doc, "sort((1 to 3, 100))"), "1 2 3 100");
+    EXPECT_EQ(eval_items(doc, "sort(('b', 'a'))"), "a b");
+    leptris_document_free(doc);
+}
+
 }  // namespace
