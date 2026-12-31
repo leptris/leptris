@@ -125,6 +125,11 @@ endif()
 target_compile_definitions(test_sch_corpus PRIVATE
     LEPTRIS_SCH_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/sch/conformance-cases")
 leptris_add_test(test_parser     parser/test_parser.cpp)
+# leptris#2607: strict well-formedness + Namespaces in XML 1.0
+# pre-validation behind LEPTRIS_PARSE_STRICT_WF (unbound prefixes,
+# reserved xml/xmlns declarations, duplicate expanded-name attributes,
+# QName lexical rules, illegal XML characters, reference targets).
+leptris_add_test(test_strict_ns  parser/test_strict_ns.cpp)
 # #2428: recover-mode malformed entity references in text drop like
 # libxml2 XML_PARSE_RECOVER (a bare '&', &foo, &#...).
 leptris_add_test(test_recover_amp parser/test_recover_amp.cpp)

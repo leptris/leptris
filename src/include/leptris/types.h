@@ -295,7 +295,29 @@ typedef enum {
      * <!DOCTYPE before the internal subset is processed, so no entity
      * expansion can even start. OFF by default (DOCTYPE parses as
      * before). Append-only flag bit. */
-    LEPTRIS_PARSE_REJECT_DOCTYPE = 256u
+    LEPTRIS_PARSE_REJECT_DOCTYPE = 256u,
+    /* leptris#2607: strict XML 1.0 well-formedness + Namespaces in XML
+     * 1.0 pre-validation. When set, the parse FAILS (status
+     * LEPTRIS_ERROR_PARSE; leptris_last_error() + position naming the
+     * offending byte) on violations the lenient default lanes admit:
+     *   - XML 1.0 §2.2 Char: C0 controls other than TAB/LF/CR,
+     *     surrogates, U+FFFE/U+FFFF, out-of-range code points and
+     *     invalid UTF-8;
+     *   - XML 1.0 §2.3 Name / Namespaces §3 QName: a leading, trailing
+     *     or repeated ':' in an element or attribute name;
+     *   - Namespaces in XML 1.0 §2/§3: unbound element or attribute
+     *     prefixes; the xml and xmlns prefixes reserved (xmlns:xmlns
+     *     forbidden, xml: only bound to its own namespace, xmlns NS
+     *     never bound, xmlns:p="" forbidden, default xmlns never the
+     *     xml/xmlns NS, prefix xmlns never on an element or attribute);
+     *   - Namespaces §6.3: duplicate expanded-name attributes (two
+     *     attributes resolving to the same namespace URI + local name);
+     *   - XML 1.0 §4.1: character references whose target is not a
+     *     legal Char, and entity references to an undeclared entity
+     *     when no external subset can supply it.
+     * Runs before every parse lane, so RECOVER cannot soften it.
+     * OFF by default — default parses are unchanged. Append-only bit. */
+    LEPTRIS_PARSE_STRICT_WF = 512u
 } LeptrisParseFlags;
 
 /* ============================================================================
