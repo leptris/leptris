@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Added
+
+- **Strict well-formedness slice 2 — XML 1.1 character rules and
+  namespace attribute-value normalization (#2607).** With
+  `LEPTRIS_PARSE_STRICT_WF` and an XML declaration of `version="1.1"`,
+  literal restricted characters (`#x1–#x8`, `#xB`, `#xC`, `#xE–#x1F`,
+  `#x7F–#x84`, `#x86–#x9F`) are rejected while character references to
+  them (`&#x1;` …) are accepted; the parser's char-ref check follows the
+  same XML 1.1 Char production for those documents (`#x0`, surrogates,
+  `#xFFFE`/`#xFFFF` and `>#x10FFFF` stay illegal). Namespace declaration
+  values are attribute-value-normalized (line ends / literal whitespace
+  → space; character references, predefined and internal general entity
+  references expanded) before every reserved-URI test and the
+  duplicate-expanded-name comparison, so `xmlns:p="urn:x"` and
+  `xmlns:q="&#117;rn:x"` collide as duplicates. `leptris_parse_string_ex`
+  with the `recover` field no longer turns a STRICT_WF failure into an
+  empty document (the #547 fallback is bypassed for the flag: NULL +
+  status + message). Bindings expose the flag: leptris-ruby
+  `Document.parse(..., strict_wf: true)` / `ParseOptions.strict_wf`,
+  leptris-py `Document.parse(..., strict_wf=True)`.
+
 ## [1.10.32] - 2026-12-31
 
 ### Fixed

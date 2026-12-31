@@ -229,6 +229,10 @@ typedef struct {
     const char* dup_fail_name;
     size_t dup_fail_len;
     int had_declaration;
+    /* leptris#2607: XML declaration said version="1.1" — character
+     * references accept the XML 1.1 Char production (restricted chars
+     * via refs, no #x0). */
+    int xml11;
     /* First content byte after an optional BOM: the only position an
      * XML declaration may occupy (XML 1.0 §2.8, #2537). */
     char* doc_start;
@@ -2758,7 +2762,8 @@ static LEPTRIS_ALWAYS_INLINE size_t dp_fast_budget(
  * samples in prologue spill traffic). Own frame = own allocation —
  * the hot fields stay in registers; the call cost is one frame per
  * TAG, not per attribute. */
-static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg);
+static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg,
+                              int xml11);
 
 static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
                                            LeptrisElement elem) {
@@ -3426,7 +3431,8 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_parse_attrs(DParser* p,
         if (has_amp && !p->recover) {
             const char* rmsg = NULL;
             if (dp_ref_invalid_msg(val_start,
-                                   (size_t)(val_end - val_start), &rmsg)) {
+                                   (size_t)(val_end - val_start), &rmsg,
+                                   p->xml11)) {
                 snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
                          "%s", rmsg ? rmsg : "malformed entity reference");
                 return -1;
@@ -4040,13 +4046,23 @@ static int dp_is_xml_char(unsigned long cp) {
            (cp >= 0x10000 && cp <= 0x10FFFF);
 }
 
+/* XML 1.1 §2.2 Char production (leptris#2607): #x1–#xD7FF, #xE000–
+ * #xFFFD, #x10000–#x10FFFF — restricted characters are legal targets of
+ * character references. */
+static int dp_is_xml11_char(unsigned long cp) {
+    return (cp >= 0x1 && cp <= 0xD7FF) ||
+           (cp >= 0xE000 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0x10FFFF);
+}
+
 /* #2537: strict reference-syntax validation shared by text runs and
  * attribute values. Rejects malformed character references (missing
  * digits / semicolon, invalid XML Char) and malformed entity references
  * (no name, missing semicolon). Well-formed unknown named references
  * stay accepted (leptris's documented lenient decode, disposition
  * libxml2-fatal:1:26). Returns 1 with *msg naming the libxml2 class. */
-static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg) {
+static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg,
+                              int xml11) {
     size_t i = 0;
     while (i < len) {
         if (s[i] != '&') { i++; continue; }
@@ -4076,7 +4092,7 @@ static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg) {
                                : "CharRef: invalid decimal value";
                 return 1;
             }
-            if (!dp_is_xml_char(cp)) {
+            if (!(xml11 ? dp_is_xml11_char(cp) : dp_is_xml_char(cp))) {
                 if (msg) *msg = "xmlParseCharRef: invalid xmlChar value";
                 return 1;
             }
@@ -4098,7 +4114,7 @@ static int dp_ref_invalid_msg(const char* s, size_t len, const char** msg) {
     return 0;
 }
 
-static int dp_text_amp_malformed(const char* s, size_t len);
+static int dp_text_amp_malformed(const char* s, size_t len, int xml11);
 
 /* ========================================================================
  * #2544: internal entity replacement text parsed as content
@@ -4322,7 +4338,7 @@ static int dp_emit_entity_prefix(DParser* p, char* s, size_t len,
     LeptrisTextNode* tn = NULL;
     if (memchr(s, '&', len) != NULL) {
         const char* amp_src = collapsed ? collapsed : s;
-        if (!p->recover && dp_text_amp_malformed(amp_src, clen)) {
+        if (!p->recover && dp_text_amp_malformed(amp_src, clen, p->xml11)) {
             snprintf(p->strict_fail_msg, sizeof(p->strict_fail_msg),
                      "xmlParseEntityRef: malformed entity reference");
             return -1;
@@ -4483,8 +4499,8 @@ static int dp_pop_entity_frame(DParser* p) {
     return 0;
 }
 
-static int dp_text_amp_malformed(const char* s, size_t len) {
-    return dp_ref_invalid_msg(s, len, NULL);
+static int dp_text_amp_malformed(const char* s, size_t len, int xml11) {
+    return dp_ref_invalid_msg(s, len, NULL, xml11);
 }
 
 /* Internal: parse from a writable, NUL-terminated buffer.
@@ -5748,6 +5764,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     p.encoding = NULL;
     p.standalone = -1;
     p.had_declaration = 0;
+    p.xml11 = 0;
     p.elem_cursor = NULL;
     p.elem_end = NULL;
     p.raw_elem_cursor = NULL;
@@ -6295,7 +6312,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 const char* amp_src = collapsed ? collapsed : text_start;
                 char* expanded;
                 if (!p.recover &&
-                    dp_text_amp_malformed(amp_src, clen)) {
+                    dp_text_amp_malformed(amp_src, clen, p.xml11)) {
                     /* #2428: strict mode rejects a malformed entity
                      * reference (a bare '&' etc.) like libxml2. */
                     snprintf(p.strict_fail_msg,
@@ -7249,6 +7266,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
 
                     if (pname_len == 7 && memcmp(pname, "version", 7) == 0) {
                         p.version = pval;
+                        if (strcmp(pval, "1.1") == 0) p.xml11 = 1;
                     } else if (pname_len == 8 && memcmp(pname, "encoding", 8) == 0) {
                         p.encoding = pval;
                     } else if (pname_len == 10 && memcmp(pname, "standalone", 10) == 0) {

@@ -697,6 +697,11 @@ LEPTRIS_API LeptrisDocument leptris_parse_string_ex(const char* xml,
     g_leptris_max_depth = saved_depth;
     g_leptris_max_entity_expansion = saved_entity_budget;
     if (!doc && options->recover) {
+        /* #2607: strict XML/Namespaces well-formedness is a verdict,
+         * not a best-effort recovery — RECOVER never softens a
+         * STRICT_WF failure back into an empty document; the caller
+         * gets NULL with the normal error channel. */
+        if (options->flags & LEPTRIS_PARSE_STRICT_WF) return NULL;
         /* #547: no partial tree could be salvaged — return an empty
          * document with status PARSE. The failure is already recorded
          * in leptris_last_error via direct_parse. */
