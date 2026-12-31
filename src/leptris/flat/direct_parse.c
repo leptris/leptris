@@ -5293,19 +5293,19 @@ static int dp_commit_doc(DParser* p, struct leptris_document* doc,
                          LeptrisMemoryPool* pool, LeptrisArena* arena,
                          int apply_dtd_attrs) {
     /* encoding/xml_version arrive as scratch views (NUL-terminated in
-     * the scratch by the declaration scan) and are re-materialized
-     * into POOL storage (#2459: the heap strdup + free pair per parse
-     * was ~8% of a small document's parse). Pool ownership is marked
-     * in meta_pool_owned; every release goes through
-     * leptris_doc_release_{encoding,version}. */
+     * the scratch by the declaration scan). The scratch is document-
+     * owned and never restored (dp_nul's contract), so the views live
+     * exactly as long as the document — point the metadata straight at
+     * them instead of copying each value into pool storage (#2604:
+     * two strlen + pool_alloc + memcpy per parse for two short fixed
+     * strings, ~10% of a small document's parse). The meta_pool_owned
+     * bits still mark "not heap" so every release skips the free. */
     if (p->encoding) {
-        doc->encoding = leptris_pool_strdup(pool, p->encoding);
-        if (!doc->encoding) return -1;
+        doc->encoding = p->encoding;
         doc->meta_pool_owned |= 1;
     }
     if (p->version) {
-        doc->xml_version = leptris_pool_strdup(pool, p->version);
-        if (!doc->xml_version) return -1;
+        doc->xml_version = p->version;
         doc->meta_pool_owned |= 2;
     }
 
@@ -5484,9 +5484,9 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
      * tab/LF/CR (valws census == 0) has no newlines to lose and no
      * line breaks to resolve: the scratch itself answers every line
      * query (line 1 everywhere), so the carve + full-buffer memcpy
-     * drop for that class. doc->encoding/xml_version are
-     * heap-strdup'd at finalize (the comment below was stale — they
-     * never borrow xml_buffer at rest), so nothing else reads it. */
+     * drop for that class. doc->encoding/xml_version are scratch
+     * views (dp_commit_doc, #2604), not copies of xml_buffer, so
+     * nothing else reads the pristine copy. */
     int can_skip_pristine = (valws_count_in == 0);
     /* #2132: fused-copy census verdicts (bounded lane only). */
     int census_saw_high = 0;
@@ -7208,13 +7208,21 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                     goto fail;
                 }
             } else if (xml_decl_ok) {
+                p.had_declaration = 1;
+                /* #2604: the canonical fast shapes are valid XMLDecls
+                 * by construction (grammar order, exact single-space
+                 * separators, version 1.0) — try the table before the
+                 * grammar walk so the common
+                 * `version="1.0" encoding="UTF-8"` declaration costs
+                 * one memcmp instead of being validated byte-wise and
+                 * then matched again. The tokenizer path keeps the
+                 * strict grammar check. */
+                if (dp_decl_canonical(data_start, data_len, &p)) continue;
                 if (!p.recover && !dp_xml_decl_valid(data_start, data_len)) {
                     snprintf(p.strict_fail_msg, sizeof(p.strict_fail_msg),
                              "Malformed XML declaration");
                     goto fail;
                 }
-                p.had_declaration = 1;
-                if (dp_decl_canonical(data_start, data_len, &p)) continue;
                 /* Parse version/encoding/standalone from data. Values
                  * are NUL-terminated in-place by overwriting the
                  * closing quote; the final heap-strdup is required

@@ -2263,6 +2263,35 @@ TEST(Declaration, ParsedMetadataSurvivesTheSettersAndTheClear) {
     leptris_document_free(d);
 }
 
+/* #2604: the parsed declaration's encoding/version are views into the
+ * document-owned parse scratch (no pool strdup per parse) — they must
+ * stay valid after the caller's input buffer is mutated and after the
+ * document's own metadata is replaced through the setters. Both the
+ * canonical declaration shapes and the general tokenizer path. */
+TEST(Declaration, MetadataViewsSurviveInputMutationAndFree) {
+    const char* docs[] = {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r a=\"1\"><b>x</b></r>",
+        "<?xml version='1.0' encoding='UTF-8'?><r/>",
+    };
+    for (const char* src : docs) {
+        size_t n = std::strlen(src);
+        char* buf = (char*)std::malloc(n + 1);
+        ASSERT_NE(buf, nullptr);
+        std::memcpy(buf, src, n + 1);
+        LeptrisDocument d = leptris_parse_string(buf, n, nullptr);
+        ASSERT_NE(d, nullptr) << src;
+        std::memset(buf, 'Z', n);
+        EXPECT_STREQ(leptris_document_encoding(d), "UTF-8") << src;
+        EXPECT_STREQ(leptris_document_version(d), "1.0") << src;
+        EXPECT_EQ(leptris_document_set_encoding(d, "ISO-8859-1"), LEPTRIS_OK);
+        EXPECT_STREQ(leptris_document_encoding(d), "ISO-8859-1") << src;
+        EXPECT_EQ(leptris_document_clear_declaration(d), LEPTRIS_OK);
+        EXPECT_EQ(leptris_document_encoding(d), nullptr) << src;
+        leptris_document_free(d);
+        std::free(buf);
+    }
+}
+
 /* ---- #2545: strict WFC — ']]>' in CharData, duplicate attributes ----
  *
  * XML 1.0 §2.4 CharData excludes the literal ']]>' sequence and §3.1
