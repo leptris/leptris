@@ -31,7 +31,14 @@
  * Memory layout (per tag, the "core"): LeptrisIndexTag = 16 bytes.
  * Side tables: attributes 24 bytes each, text runs 16 bytes each, misc
  * nodes 16 bytes each, names 8 bytes per DISTINCT element name. The
- * input copy is one more len+1 bytes.
+ * input buffer is one more len+1 bytes in the default (copied) mode;
+ * LEPTRIS_INDEX_BORROW_INPUT borrows the caller's bytes instead.
+ *
+ * Parse modes: leptris_index_parse (single-thread, copied or borrowed
+ * input), leptris_index_parse_parallel (chunked at root-child
+ * boundaries across threads; result identical to the single-thread
+ * index), and leptris_index_stream_eval (one-scan scalar pushdown
+ * with no tables).
  *
  * Query facade: leptris_index_eval evaluates a small, documented
  * XPath 1.0 subset directly over the index (no DOM): "//name" (and the
@@ -81,6 +88,17 @@ extern "C" {
 
 /** "No such tag / name id / owner" sentinel (uint32_t). */
 #define LEPTRIS_INDEX_NONE 0xFFFFFFFFu
+
+/**
+ * leptris_index_parse flag (bit 1024u, beyond the LEPTRIS_PARSE_* bits
+ * the index entry accepts for uniformity): do NOT copy the input — the
+ * index borrows the caller's buffer. The caller must keep the bytes
+ * alive and unmodified until leptris_index_free; every view (buffer,
+ * name strings, attribute/text ranges) points into it, and the buffer
+ * is not NUL-terminated by the library (ranges carry their lengths; a
+ * name is followed by its markup delimiter in valid input).
+ */
+#define LEPTRIS_INDEX_BORROW_INPUT 1024u
 
 /* ------------------------------------------------------------------ */
 /* Records                                                             */
@@ -188,16 +206,19 @@ typedef struct LeptrisIndexValue {
  * Parse a whole document into a structural index (ONE pass, no DOM).
  *
  * Accepts the full XML 1.0 document grammar (see the file comment).
- * The input is copied into a parser-owned buffer; every view in the
- * index is a range into that buffer and stays valid until
- * leptris_index_free. Inputs of 2 GiB or more are rejected
- * (LEPTRIS_ERROR_NOT_SUPPORTED): every offset is a uint32_t.
+ * By default the input is copied into a parser-owned buffer; with
+ * LEPTRIS_INDEX_BORROW_INPUT in flags the caller's buffer is borrowed
+ * instead (see that flag). Every view in the index is a range into that
+ * buffer and stays valid until leptris_index_free. Inputs of 2 GiB or
+ * more are rejected (LEPTRIS_ERROR_NOT_SUPPORTED): every offset is a
+ * uint32_t.
  *
  * @param xml   Input bytes (need not be NUL-terminated)
  * @param len   Input length in bytes
  * @param flags Reserved; pass 0 (the two LEPTRIS_PARSE_SKIP_* bits are
- *              accepted as no-ops for flag uniformity, unknown bits are
- *              LEPTRIS_ERROR_INVALID_ARG)
+ *              accepted as no-ops for flag uniformity, and
+ *              LEPTRIS_INDEX_BORROW_INPUT selects the borrowed-buffer
+ *              mode; unknown bits are LEPTRIS_ERROR_INVALID_ARG)
  * @param out   Receives the index; set to NULL on failure
  * @return LEPTRIS_OK, LEPTRIS_ERROR_NULL_ARG, LEPTRIS_ERROR_INVALID_ARG,
  *         LEPTRIS_ERROR_PARSE, LEPTRIS_ERROR_NOT_SUPPORTED,
@@ -208,6 +229,28 @@ typedef struct LeptrisIndexValue {
 LEPTRIS_API LeptrisStatus leptris_index_parse(const char* xml, size_t len,
                                               unsigned flags,
                                               LeptrisIndex** out);
+
+/**
+ * Parse with up to n_threads worker threads (leptris/leptris#2611
+ * phase 3): a light pre-scan finds the byte offsets between the
+ * document element's children, the chunks are scanned in parallel and
+ * merged into one index.
+ *
+ * The result is IDENTICAL to leptris_index_parse (same tag order,
+ * name ids, parents, attribute/text/misc tables, root) whatever the
+ * thread count: same flags semantics (including
+ * LEPTRIS_INDEX_BORROW_INPUT). Documents below ~64 KiB, with a single
+ * child or not splittable at root-child boundaries fall back to the
+ * single-thread scan internally. n_threads <= 1 is the single-thread
+ * path; n_threads is clamped to 16.
+ *
+ * Memory: free with leptris_index_free.
+ */
+LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
+                                                       size_t len,
+                                                       unsigned flags,
+                                                       unsigned n_threads,
+                                                       LeptrisIndex** out);
 
 /** Free an index and every view into it (NULL is a no-op). */
 LEPTRIS_API void leptris_index_free(LeptrisIndex* idx);
@@ -265,7 +308,9 @@ LEPTRIS_API uint32_t leptris_index_depth(const LeptrisIndex* idx, uint32_t tag);
 LEPTRIS_API uint32_t leptris_index_next_sibling(const LeptrisIndex* idx,
                                                 uint32_t tag);
 
-/** Total bytes owned by the index: tables + name hash + input copy. */
+/** Total bytes owned by the index: tables + name hash + input copy
+ * (the copy is counted only in the default copied mode; a borrowed-input
+ * index adds 0 for the buffer). */
 LEPTRIS_API size_t leptris_index_memory_bytes(const LeptrisIndex* idx);
 
 /* ------------------------------------------------------------------ */
@@ -332,6 +377,31 @@ LEPTRIS_API LeptrisStatus leptris_index_eval(const LeptrisIndex* idx,
                                              uint32_t* out_tags,
                                              size_t out_cap,
                                              LeptrisIndexValue* out);
+
+/**
+ * Streaming scalar query pushdown (leptris/leptris#2611 phase 3): one
+ * scan over the input, NO index tables allocated.
+ *
+ * Supports the scalar subset of leptris_index_eval:
+ *   "count(//name)"                                  -> NUMBER
+ *     (name may be the any-element wildcard instead)
+ *   "string(//name)" / "string(//name[N])"           -> STRING
+ *   "contains(string(//name[N]), 'lit')"             -> BOOLEAN
+ * (single- or double-quoted literal, no escapes).
+ *
+ * count() validates the whole document. string() / contains() collect
+ * the Nth match's string-value (references decoded, CDATA literal) and
+ * stop scanning at the close of that subtree — the remainder of the
+ * input is not validated. No match: "" / false (the document is then
+ * validated to EOF). Anything outside the subset returns
+ * LEPTRIS_ERROR_NOT_SUPPORTED; malformed input returns
+ * LEPTRIS_ERROR_PARSE. A STRING result is delivered in out->string
+ * (free with leptris_free_string).
+ */
+LEPTRIS_API LeptrisStatus leptris_index_stream_eval(const char* xml,
+                                                    size_t len,
+                                                    const char* xpath,
+                                                    LeptrisIndexValue* out);
 
 #ifdef __cplusplus
 }

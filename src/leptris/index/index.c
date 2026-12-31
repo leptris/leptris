@@ -23,8 +23,35 @@
  * has no name collisions. */
 
 #include "../../include/leptris/index/index.h"
+#include "../common/port.h"
 #include <stdlib.h>
 #include <string.h>
+
+/* SIMD / threading feature detection for the phase-3 fast paths. The
+ * scanner keeps a portable scalar fallback for every platform. */
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86) && _M_IX86_FP >= 2)
+#  define IDX_SIMD_SSE2 1
+#  include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#  define IDX_SIMD_NEON 1
+#  include <arm_neon.h>
+#endif
+
+#if defined(__EMSCRIPTEN__)
+#  define IDX_SERIAL_PARTS 1
+#elif defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  define IDX_WIN_THREADS 1
+#else
+#  include <pthread.h>
+#  define IDX_PTHREADS 1
+#endif
 
 #ifdef __cplusplus
 #error "index.c is C99"
@@ -34,9 +61,15 @@
 _Static_assert(sizeof(LeptrisIndexTag) == 16, "LeptrisIndexTag must stay 16 bytes");
 #endif
 
+/* Sentinel owner used by the fragment scanners (parallel parse): the
+ * owner is the document root, which a non-head chunk does not contain.
+ * Remapped to the global root tag index during the merge. */
+#define IDX_OWNER_ROOT 0xFFFFFFFEu
+
 struct leptris_index {
-    char* buf;              /* parser-owned copy of the input, NUL-terminated */
+    char* buf;              /* input bytes (owned copy, or the caller's borrowed buffer) */
     size_t buf_len;
+    int buf_owned;          /* 0 when parsed with LEPTRIS_INDEX_BORROW_INPUT */
     LeptrisIndexTag* tags;  size_t ntags, ctags;
     LeptrisIndexAttr* attrs; size_t nattrs, cattrs;
     LeptrisIndexText* texts; size_t ntexts, ctexts;
@@ -45,23 +78,138 @@ struct leptris_index {
     uint32_t* name_slots;   /* open addressing: id + 1, 0 = empty */
     size_t name_cap;
     uint32_t root;          /* root tag index, or LEPTRIS_INDEX_NONE */
+    uint32_t root_end_off;  /* TAIL part: offset past the root close tag */
+    /* Recent-name cache for idx_intern (id + 1; 0 = empty slot). */
+    uint32_t ring_off[4], ring_len[4], ring_id[4];
+    unsigned ring_next;
 };
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-static int idx_ws(unsigned char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+/* ASCII character classes: bit 1 = NameStartChar, bit 2 = NameChar,
+ * bit 4 = whitespace. Bytes >= 0x80 are NameStartChar (the scanner
+ * treats them as name bytes; full Unicode classes are the strict-WF
+ * pass's job). */
+static const unsigned char idx_ascii_class[128] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x00, 0x00, 0x04, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x03,
+    0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static inline int idx_ws(unsigned char c) {
+    return c < 0x80 && (idx_ascii_class[c] & 0x04u) != 0;
 }
 
-static int idx_name_start(unsigned char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-           c == '_' || c == ':' || c >= 0x80;
+static inline int idx_name_start(unsigned char c) {
+    return c >= 0x80 || (idx_ascii_class[c] & 0x01u) != 0;
 }
 
-static int idx_name_char(unsigned char c) {
-    return idx_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.';
+static inline int idx_name_char(unsigned char c) {
+    return c >= 0x80 || (idx_ascii_class[c] & 0x03u) != 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Quoted-value scan: closing quote + attribute flags in one pass     */
+/* ------------------------------------------------------------------ */
+
+#if defined(IDX_SIMD_SSE2)
+static inline uint32_t idx_mask16(__m128i m) {
+    return (uint32_t)_mm_movemask_epi8(m);
+}
+#elif defined(IDX_SIMD_NEON)
+/* 16-byte lane mask (0xFF lanes -> bit set) to a 16-bit integer. */
+static inline uint32_t idx_mask16(uint8x16_t m) {
+    static const uint8_t w[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x8_t wv = vld1_u8(w);
+    uint32_t lo = (uint32_t)vaddv_u8(vand_u8(vget_low_u8(m), wv));
+    uint32_t hi = (uint32_t)vaddv_u8(vand_u8(vget_high_u8(m), wv));
+    return lo | (hi << 8);
+}
+#endif
+
+/* Scan an attribute value starting at buf[pos] (the byte after the
+ * opening quote). On success stores the offset of the closing quote in
+ * *ve (the raw value is [pos, ve)) and the LEPTRIS_INDEX_ATTR_* flags
+ * in *flags, returning 1; returns 0 when the quote is missing before
+ * len. One SIMD pass finds the closing quote and both flags (the
+ * scalar first slice ran memchr for the quote and then re-read every
+ * value byte for the flags). */
+static int idx_scan_quoted(const char* buf, size_t len, size_t pos,
+                           unsigned char q, size_t* ve, uint32_t* flags) {
+    size_t i = pos;
+    uint32_t fl = 0;
+#if defined(IDX_SIMD_SSE2)
+    const __m128i vq = _mm_set1_epi8((char)q);
+    const __m128i vamp = _mm_set1_epi8('&');
+    const __m128i vtab = _mm_set1_epi8('\t');
+    const __m128i vnl = _mm_set1_epi8('\n');
+    const __m128i vcr = _mm_set1_epi8('\r');
+    while (i + 16 <= len) {
+        __m128i c = _mm_loadu_si128((const __m128i*)(buf + i));
+        uint32_t mq = idx_mask16(_mm_cmpeq_epi8(c, vq));
+        uint32_t ma = idx_mask16(_mm_cmpeq_epi8(c, vamp));
+        uint32_t mw = idx_mask16(_mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(c, vtab), _mm_cmpeq_epi8(c, vnl)),
+            _mm_cmpeq_epi8(c, vcr)));
+        if (mq) {
+            uint32_t tz = (uint32_t)LEPTRIS_CTZ(mq);
+            uint32_t valid = tz ? ((1u << tz) - 1u) : 0u;
+            if (ma & valid) fl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+            if (mw & valid) fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
+            *ve = i + tz;
+            *flags = fl;
+            return 1;
+        }
+        if (ma) fl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+        if (mw) fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
+        i += 16;
+    }
+#elif defined(IDX_SIMD_NEON)
+    const uint8x16_t vq = vdupq_n_u8(q);
+    const uint8x16_t vamp = vdupq_n_u8('&');
+    const uint8x16_t vtab = vdupq_n_u8('\t');
+    const uint8x16_t vnl = vdupq_n_u8('\n');
+    const uint8x16_t vcr = vdupq_n_u8('\r');
+    while (i + 16 <= len) {
+        uint8x16_t c = vld1q_u8((const uint8_t*)(buf + i));
+        uint32_t mq = idx_mask16(vceqq_u8(c, vq));
+        uint32_t ma = idx_mask16(vceqq_u8(c, vamp));
+        uint32_t mw = idx_mask16(vorrq_u8(
+            vorrq_u8(vceqq_u8(c, vtab), vceqq_u8(c, vnl)),
+            vceqq_u8(c, vcr)));
+        if (mq) {
+            uint32_t tz = (uint32_t)LEPTRIS_CTZ(mq);
+            uint32_t valid = tz ? ((1u << tz) - 1u) : 0u;
+            if (ma & valid) fl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+            if (mw & valid) fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
+            *ve = i + tz;
+            *flags = fl;
+            return 1;
+        }
+        if (ma) fl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+        if (mw) fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
+        i += 16;
+    }
+#endif
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == q) {
+            *ve = i;
+            *flags = fl;
+            return 1;
+        }
+        if (c == '&') fl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+        else if (c == '\t' || c == '\n' || c == '\r')
+            fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
+    }
+    return 0;
 }
 
 /* Grow *arr (capacity *cap, element size elem) so need entries fit. */
@@ -125,8 +273,28 @@ static int idx_name_rehash(LeptrisIndex* ix) {
     return 1;
 }
 
+/* Remember a recently interned name (the id is stored + 1; 0 = empty). */
+static inline void idx_ring_put(LeptrisIndex* ix, uint32_t off, uint32_t len,
+                                uint32_t id) {
+    unsigned s = ix->ring_next & 3u;
+    ix->ring_off[s] = off;
+    ix->ring_len[s] = len;
+    ix->ring_id[s] = id + 1u;
+    ix->ring_next = (s + 1u) & 3u;
+}
+
 static int idx_intern(LeptrisIndex* ix, uint32_t off, uint32_t len,
                       uint32_t* out_id) {
+    /* Recent-name cache: element names repeat in runs (siblings, DBLP
+     * article/author patterns), so the last few names hit by memcmp
+     * before paying the FNV hash + probe. */
+    for (unsigned k = 0; k < 4; k++) {
+        if (ix->ring_id[k] && ix->ring_len[k] == len &&
+            memcmp(ix->buf + ix->ring_off[k], ix->buf + off, len) == 0) {
+            *out_id = ix->ring_id[k] - 1u;
+            return 1;
+        }
+    }
     if (ix->name_cap == 0 || (ix->nnames + 1) * 10 > ix->name_cap * 7) {
         if (!idx_name_rehash(ix)) return 0;
     }
@@ -138,6 +306,7 @@ static int idx_intern(LeptrisIndex* ix, uint32_t off, uint32_t len,
         uint32_t id = v - 1;
         if (ix->names[id].len == len &&
             memcmp(ix->buf + ix->names[id].off, ix->buf + off, len) == 0) {
+            idx_ring_put(ix, off, len, id);
             *out_id = id;
             return 1;
         }
@@ -151,6 +320,7 @@ static int idx_intern(LeptrisIndex* ix, uint32_t off, uint32_t len,
     ix->names[id].len = len;
     ix->nnames++;
     ix->name_slots[s] = id + 1;
+    idx_ring_put(ix, off, len, id);
     *out_id = id;
     return 1;
 }
@@ -265,25 +435,60 @@ typedef struct IdxOpen {
     uint32_t name_len;
 } IdxOpen;
 
-static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
+/* Scanner modes. FULL is the whole-document single-thread scan; the
+ * three part modes scan a byte range of the document for the parallel
+ * parser (see leptris_index_parse_parallel): */
+#define IDX_PART_FULL 0  /* full document */
+#define IDX_PART_HEAD 1  /* prolog + root start tag + children; root left open */
+#define IDX_PART_MID  2  /* a run of complete root children */
+#define IDX_PART_TAIL 3  /* a run of complete root children + root close + epilog */
+
+static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
+                                    int mode, uint32_t rn_off, uint32_t rn_len) {
     const char* buf = ix->buf;
-    size_t pos = 0;
-    if (len >= 3 && (unsigned char)buf[0] == 0xEF &&
+    size_t len = end;   /* every scan is bounded by the part's end offset;
+                         * all offsets stay absolute into buf */
+    size_t pos = start;
+    int epilog = 0;     /* TAIL: the root close tag has been consumed */
+    int is_full_head = (mode == IDX_PART_FULL || mode == IDX_PART_HEAD);
+    if (is_full_head && len >= 3 && (unsigned char)buf[0] == 0xEF &&
         (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF)
         pos = 3;
-    const size_t markup_start = pos;
+    const size_t markup_start = is_full_head ? pos : (size_t)-1;
 
     IdxOpen* stack = NULL;
     size_t depth = 0, scap = 0;
 
 #define IDX_FAIL_(st) do { free(stack); return (st); } while (0)
+#define IDX_OWNER_AT(d) ((d) ? stack[(d) - 1].tag :                                   \
+    ((mode == IDX_PART_MID || (mode == IDX_PART_TAIL && !epilog))                     \
+         ? IDX_OWNER_ROOT : LEPTRIS_INDEX_NONE))
 
     while (pos < len) {
         unsigned char c = (unsigned char)buf[pos];
         if (c != '<') {
             if (depth == 0) {
-                if (!idx_ws(c)) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-                pos++;
+                if (is_full_head || (mode == IDX_PART_TAIL && epilog)) {
+                    if (!idx_ws(c)) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                    pos++;
+                    continue;
+                }
+                /* MID / TAIL before the root close: character data
+                 * inside the root whose owner is the root (outside this
+                 * chunk) — recorded with the root sentinel. */
+                const char* lt = memchr(buf + pos, '<', len - pos);
+                size_t tend = lt ? (size_t)(lt - buf) : len;
+                if (tend > pos) {
+                    if (!idx_grow((void**)&ix->texts, &ix->ctexts,
+                                  ix->ntexts + 1, sizeof(LeptrisIndexText)))
+                        IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
+                    LeptrisIndexText* t = &ix->texts[ix->ntexts++];
+                    t->owner = IDX_OWNER_ROOT;
+                    t->off = (uint32_t)pos;
+                    t->len = (uint32_t)(tend - pos);
+                    t->kind = LEPTRIS_INDEX_TEXT_CHARACTER;
+                }
+                pos = tend;
                 continue;
             }
             const char* lt = memchr(buf + pos, '<', len - pos);
@@ -318,7 +523,7 @@ static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
                 IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
             LeptrisIndexMisc* m = &ix->miscs[ix->nmiscs++];
             m->kind = kind;
-            m->owner = depth ? stack[depth - 1].tag : LEPTRIS_INDEX_NONE;
+            m->owner = IDX_OWNER_AT(depth);
             m->off = (uint32_t)(pos + 2);
             m->len = (uint32_t)clen;
             pos = (size_t)end + 2;
@@ -331,27 +536,30 @@ static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
                     IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
                 LeptrisIndexMisc* m = &ix->miscs[ix->nmiscs++];
                 m->kind = LEPTRIS_INDEX_MISC_COMMENT;
-                m->owner = depth ? stack[depth - 1].tag : LEPTRIS_INDEX_NONE;
+                m->owner = IDX_OWNER_AT(depth);
                 m->off = (uint32_t)(pos + 4);
                 m->len = (uint32_t)((size_t)end - (pos + 4));
                 pos = (size_t)end + 3;
             } else if (len - pos >= 9 &&
                        memcmp(buf + pos, "<![CDATA[", 9) == 0) {
-                if (depth == 0) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                if (depth == 0 &&
+                    (is_full_head || (mode == IDX_PART_TAIL && epilog)))
+                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 long end = idx_find_seq(buf, len, pos + 9, "]]>", 3);
                 if (end < 0) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 if (!idx_grow((void**)&ix->texts, &ix->ctexts, ix->ntexts + 1,
                               sizeof(LeptrisIndexText)))
                     IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
                 LeptrisIndexText* t = &ix->texts[ix->ntexts++];
-                t->owner = stack[depth - 1].tag;
+                t->owner = IDX_OWNER_AT(depth);
                 t->off = (uint32_t)(pos + 9);
                 t->len = (uint32_t)((size_t)end - (pos + 9));
                 t->kind = LEPTRIS_INDEX_TEXT_CDATA;
                 pos = (size_t)end + 3;
             } else if (len - pos >= 9 &&
                        memcmp(buf + pos, "<!DOCTYPE", 9) == 0) {
-                if (depth != 0) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                if (depth != 0 || !is_full_head)
+                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 size_t after = pos;
                 LeptrisStatus st = idx_scan_doctype(buf, len, pos, &after);
                 if (st != LEPTRIS_OK) IDX_FAIL_(st);
@@ -368,13 +576,23 @@ static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
                 IDX_FAIL_(LEPTRIS_ERROR_PARSE);
             }
         } else if (c1 == '/') {
-            if (depth == 0) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
             size_t ns = pos + 2, ne = ns;
             while (ne < len && idx_name_char((unsigned char)buf[ne])) ne++;
             if (ne == ns) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
             size_t p = ne;
             while (p < len && idx_ws((unsigned char)buf[p])) p++;
             if (p >= len || buf[p] != '>') IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+            if (depth == 0) {
+                /* TAIL: the document element's close tag */
+                if (mode != IDX_PART_TAIL || epilog ||
+                    rn_len == 0 || ne - ns != rn_len ||
+                    memcmp(buf + ns, buf + rn_off, rn_len) != 0)
+                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                ix->root_end_off = (uint32_t)(p + 1);
+                epilog = 1;
+                pos = p + 1;
+                continue;
+            }
             IdxOpen top = stack[depth - 1];
             if (top.name_len != (uint32_t)(ne - ns) ||
                 memcmp(buf + ns, buf + top.name_off, top.name_len) != 0)
@@ -385,8 +603,14 @@ static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
         } else {
             /* start tag */
             if (!idx_name_start(c1)) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-            if (depth == 0 && ix->root != LEPTRIS_INDEX_NONE)
-                IDX_FAIL_(LEPTRIS_ERROR_PARSE); /* second document element */
+            if (depth == 0) {
+                if (is_full_head) {
+                    if (ix->root != LEPTRIS_INDEX_NONE)
+                        IDX_FAIL_(LEPTRIS_ERROR_PARSE); /* second document element */
+                } else if (epilog) {
+                    IDX_FAIL_(LEPTRIS_ERROR_PARSE); /* content after root close */
+                }
+            }
             size_t ns = pos + 1, ne = ns;
             while (ne < len && idx_name_char((unsigned char)buf[ne])) ne++;
             uint32_t name_id = 0;
@@ -404,7 +628,7 @@ static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
                 tg->open_off = (uint32_t)pos;
                 tg->end_off = 0;
             }
-            if (depth == 0) ix->root = tagidx;
+            if (depth == 0 && is_full_head) ix->root = tagidx;
             if (!idx_grow((void**)&stack, &scap, depth + 1, sizeof(IdxOpen)))
                 IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
             stack[depth].tag = tagidx;
@@ -441,16 +665,10 @@ static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
                     IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 unsigned char q = (unsigned char)buf[pos];
                 size_t vs = pos + 1;
-                const char* qe = memchr(buf + vs, q, len - vs);
-                if (!qe) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-                size_t ve = (size_t)(qe - buf);
+                size_t ve = 0;
                 uint32_t afl = 0;
-                for (size_t i = vs; i < ve; i++) {
-                    unsigned char vc = (unsigned char)buf[i];
-                    if (vc == '&') afl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
-                    else if (vc == '\t' || vc == '\n' || vc == '\r')
-                        afl |= LEPTRIS_INDEX_ATTR_HAS_WS;
-                }
+                if (!idx_scan_quoted(buf, len, vs, q, &ve, &afl))
+                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 if (!idx_grow((void**)&ix->attrs, &ix->cattrs, ix->nattrs + 1,
                               sizeof(LeptrisIndexAttr)))
                     IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
@@ -465,14 +683,30 @@ static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
             }
         }
     }
+#undef IDX_OWNER_AT
 #undef IDX_FAIL_
 
-    if (depth != 0 || ix->root == LEPTRIS_INDEX_NONE) {
-        free(stack);
-        return LEPTRIS_ERROR_PARSE;
+    int bad;
+    switch (mode) {
+    case IDX_PART_HEAD:
+        bad = (depth != 1 || ix->root != 0);
+        break;
+    case IDX_PART_MID:
+        bad = (depth != 0);
+        break;
+    case IDX_PART_TAIL:
+        bad = (depth != 0 || !epilog);
+        break;
+    default:
+        bad = (depth != 0 || ix->root == LEPTRIS_INDEX_NONE);
+        break;
     }
     free(stack);
-    return LEPTRIS_OK;
+    return bad ? LEPTRIS_ERROR_PARSE : LEPTRIS_OK;
+}
+
+static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
+    return idx_scan_range(ix, 0, len, IDX_PART_FULL, 0, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -485,20 +719,27 @@ LEPTRIS_API LeptrisStatus leptris_index_parse(const char* xml, size_t len,
     if (out) *out = NULL;
     if (!xml || !out) return LEPTRIS_ERROR_NULL_ARG;
     if (flags & ~(LEPTRIS_PARSE_SKIP_DUP_DETECTION |
-                  LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS))
+                  LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS |
+                  LEPTRIS_INDEX_BORROW_INPUT))
         return LEPTRIS_ERROR_INVALID_ARG;
     if (len > 0xFFFFFF00u) return LEPTRIS_ERROR_NOT_SUPPORTED;
 
     LeptrisIndex* ix = (LeptrisIndex*)calloc(1, sizeof(*ix));
     if (!ix) return LEPTRIS_ERROR_MEMORY;
     ix->root = LEPTRIS_INDEX_NONE;
-    ix->buf = (char*)malloc(len + 1);
-    if (!ix->buf) {
-        free(ix);
-        return LEPTRIS_ERROR_MEMORY;
+    if (flags & LEPTRIS_INDEX_BORROW_INPUT) {
+        ix->buf = (char*)xml;
+        ix->buf_owned = 0;
+    } else {
+        ix->buf = (char*)malloc(len + 1);
+        if (!ix->buf) {
+            free(ix);
+            return LEPTRIS_ERROR_MEMORY;
+        }
+        if (len) memcpy(ix->buf, xml, len);
+        ix->buf[len] = '\0';
+        ix->buf_owned = 1;
     }
-    if (len) memcpy(ix->buf, xml, len);
-    ix->buf[len] = '\0';
     ix->buf_len = len;
 
     LeptrisStatus st = idx_scan(ix, len);
@@ -518,8 +759,692 @@ LEPTRIS_API void leptris_index_free(LeptrisIndex* idx) {
     free(idx->miscs);
     free(idx->names);
     free(idx->name_slots);
-    free(idx->buf);
+    if (idx->buf_owned) free(idx->buf);
     free(idx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Parallel parse (leptris_index_parse_parallel)                      */
+/* ------------------------------------------------------------------ */
+
+/* Below this input size the pre-scan + thread hand-off does not pay
+ * off; the single-thread path runs instead. */
+#define IDX_PARALLEL_MIN_LEN (64u * 1024u)
+#define IDX_PARALLEL_MAX_THREADS 16u
+
+typedef struct IdxSplit {
+    size_t* bounds;       /* offsets between document-element children */
+    size_t nbounds, cbounds;
+    uint32_t root_name_off, root_name_len;
+    int root_selfclosed;
+} IdxSplit;
+
+static int idx_split_push(IdxSplit* sp, size_t off) {
+    if (sp->nbounds == sp->cbounds) {
+        size_t ncap = sp->cbounds ? sp->cbounds * 2 : 64;
+        size_t* nb = (size_t*)realloc(sp->bounds, ncap * sizeof(size_t));
+        if (!nb) return 0;
+        sp->bounds = nb;
+        sp->cbounds = ncap;
+    }
+    sp->bounds[sp->nbounds++] = off;
+    return 1;
+}
+
+/* Skip the rest of a start tag whose name ends at *ppos. A 16-byte
+ * block SIMD state machine over the quote characters and '>' (only the
+ * blocks' set bits are iterated): quote-aware end-of-tag scan in one
+ * pass over the tag bytes. On success *ppos is just past the '>' and
+ * *selfclose reports a "/>" ending. Returns 0 on an unterminated tag. */
+static int idx_skip_tag(const char* buf, size_t len, size_t* ppos,
+                        int* selfclose) {
+    size_t start = *ppos;
+    size_t p = *ppos;
+    unsigned char quote = 0;
+#if defined(IDX_SIMD_SSE2)
+    const __m128i vdq = _mm_set1_epi8('"');
+    const __m128i vsq = _mm_set1_epi8('\'');
+    const __m128i vgt = _mm_set1_epi8('>');
+    while (p + 16 <= len) {
+        __m128i c = _mm_loadu_si128((const __m128i*)(buf + p));
+        uint32_t dq = idx_mask16(_mm_cmpeq_epi8(c, vdq));
+        uint32_t sq = idx_mask16(_mm_cmpeq_epi8(c, vsq));
+        uint32_t gt = idx_mask16(_mm_cmpeq_epi8(c, vgt));
+        uint32_t ev = dq | sq | gt;
+        while (ev) {
+            uint32_t b = (uint32_t)LEPTRIS_CTZ(ev);
+            uint32_t bit = 1u << b;
+            ev &= ev - 1u;
+            if (quote) {
+                if ((quote == '"' && (dq & bit)) ||
+                    (quote == '\'' && (sq & bit)))
+                    quote = 0;
+            } else if (dq & bit) {
+                quote = '"';
+            } else if (sq & bit) {
+                quote = '\'';
+            } else {
+                *selfclose = (p + b > start && buf[p + b - 1] == '/');
+                *ppos = p + b + 1;
+                return 1;
+            }
+        }
+        p += 16;
+    }
+#elif defined(IDX_SIMD_NEON)
+    const uint8x16_t vdq = vdupq_n_u8('"');
+    const uint8x16_t vsq = vdupq_n_u8('\'');
+    const uint8x16_t vgt = vdupq_n_u8('>');
+    while (p + 16 <= len) {
+        uint8x16_t c = vld1q_u8((const uint8_t*)(buf + p));
+        uint32_t dq = idx_mask16(vceqq_u8(c, vdq));
+        uint32_t sq = idx_mask16(vceqq_u8(c, vsq));
+        uint32_t gt = idx_mask16(vceqq_u8(c, vgt));
+        uint32_t ev = dq | sq | gt;
+        while (ev) {
+            uint32_t b = (uint32_t)LEPTRIS_CTZ(ev);
+            uint32_t bit = 1u << b;
+            ev &= ev - 1u;
+            if (quote) {
+                if ((quote == '"' && (dq & bit)) ||
+                    (quote == '\'' && (sq & bit)))
+                    quote = 0;
+            } else if (dq & bit) {
+                quote = '"';
+            } else if (sq & bit) {
+                quote = '\'';
+            } else {
+                *selfclose = (p + b > start && buf[p + b - 1] == '/');
+                *ppos = p + b + 1;
+                return 1;
+            }
+        }
+        p += 16;
+    }
+#endif
+    for (; p < len; p++) {
+        unsigned char c = (unsigned char)buf[p];
+        if (quote) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            *selfclose = (p > start && buf[p - 1] == '/');
+            *ppos = p + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Lightweight pre-scan (no tables): finds the document element's name
+ * and the offsets at which a depth-1 child element ends — the only
+ * positions the parallel parser splits at, so every chunk boundary
+ * falls between complete root children. Returns 1 when the document is
+ * splittable enough to report (even with zero boundaries / self-closed
+ * root); 0 means "fall back to the single-thread scan", which is also
+ * how malformed input is reported. */
+/* Root-content structural scan for the parallel pre-scan: 16-byte SIMD
+ * blocks carry a tiny state machine (in-tag / quote / close-vs-open
+ * tag); only the '<' '>' quote events of a block are iterated, so the
+ * pre-scan's per-token cost is a bit-test rather than a libc call.
+ * Records the depth-1 child boundaries and returns 1 when the root
+ * closed cleanly (0 = fall back to the single-thread scan). */
+static int idx_prescan_content(const char* buf, size_t len, size_t pos,
+                               IdxSplit* sp) {
+    size_t level = 1;
+    int in_tag = 0, close_tag = 0;
+    unsigned char quote = 0;
+    size_t tag_start = 0;
+
+    while (pos < len) {
+        if (pos + 16 <= len) {
+            const uint8_t* bp = (const uint8_t*)(buf + pos);
+            uint32_t lt, gt, dq, sq;
+#if defined(IDX_SIMD_SSE2)
+            __m128i c = _mm_loadu_si128((const __m128i*)bp);
+            lt = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('<')));
+            gt = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('>')));
+            dq = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('"')));
+            sq = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('\'')));
+#elif defined(IDX_SIMD_NEON)
+            uint8x16_t c = vld1q_u8(bp);
+            lt = idx_mask16(vceqq_u8(c, vdupq_n_u8('<')));
+            gt = idx_mask16(vceqq_u8(c, vdupq_n_u8('>')));
+            dq = idx_mask16(vceqq_u8(c, vdupq_n_u8('"')));
+            sq = idx_mask16(vceqq_u8(c, vdupq_n_u8('\'')));
+#else
+            lt = gt = dq = sq = 0;
+            for (uint32_t k = 0; k < 16; k++) {
+                unsigned char ch = bp[k];
+                if (ch == '<') lt |= 1u << k;
+                else if (ch == '>') gt |= 1u << k;
+                else if (ch == '"') dq |= 1u << k;
+                else if (ch == '\'') sq |= 1u << k;
+            }
+#endif
+            uint32_t ev = lt | gt | dq | sq;
+            int jumped = 0;
+            while (ev) {
+                uint32_t b = (uint32_t)LEPTRIS_CTZ(ev);
+                uint32_t bit = 1u << b;
+                size_t q = pos + b;
+                ev &= ev - 1u;
+                if (!in_tag) {
+                    if (!(lt & bit)) continue;
+                    if (q + 1 >= len) return 0;
+                    unsigned char c1 = (unsigned char)buf[q + 1];
+                    if (c1 == '?') {
+                        long e = idx_find_seq(buf, len, q + 2, "?>", 2);
+                        if (e < 0) return 0;
+                        pos = (size_t)e + 2;
+                        jumped = 1;
+                        break;
+                    }
+                    if (c1 == '!') {
+                        if (len - q >= 4 && memcmp(buf + q, "<!--", 4) == 0) {
+                            long e = idx_find_seq(buf, len, q + 4, "-->", 3);
+                            if (e < 0) return 0;
+                            pos = (size_t)e + 3;
+                            jumped = 1;
+                            break;
+                        }
+                        if (len - q >= 9 && memcmp(buf + q, "<![CDATA[", 9) == 0) {
+                            long e = idx_find_seq(buf, len, q + 9, "]]>", 3);
+                            if (e < 0) return 0;
+                            pos = (size_t)e + 3;
+                            jumped = 1;
+                            break;
+                        }
+                        if (len - q >= 9 && memcmp(buf + q, "<!DOCTYPE", 9) == 0) {
+                            size_t after = q;
+                            if (idx_scan_doctype(buf, len, q, &after) != LEPTRIS_OK)
+                                return 0;
+                            pos = after;
+                            jumped = 1;
+                            break;
+                        }
+                        return 0;
+                    }
+                    if (c1 == '/') {
+                        in_tag = 1;
+                        close_tag = 1;
+                        quote = 0;
+                        tag_start = q;
+                    } else {
+                        if (!idx_name_start(c1)) return 0;
+                        in_tag = 1;
+                        close_tag = 0;
+                        quote = 0;
+                        tag_start = q;
+                    }
+                    continue;
+                }
+                if (dq & bit) {
+                    if (quote == '"') quote = 0;
+                    else if (!quote) quote = '"';
+                } else if (sq & bit) {
+                    if (quote == '\'') quote = 0;
+                    else if (!quote) quote = '\'';
+                } else if ((gt & bit) && !quote) {
+                    in_tag = 0;
+                    size_t after = q + 1;
+                    if (close_tag) {
+                        level--;
+                        if (level == 0) return 1;   /* root closed */
+                        if (level == 1 && !idx_split_push(sp, after)) return 0;
+                    } else {
+                        int selfclose = (q > tag_start && buf[q - 1] == '/');
+                        if (selfclose) {
+                            if (level == 1 && !idx_split_push(sp, after)) return 0;
+                        } else {
+                            level++;
+                        }
+                    }
+                }
+            }
+            if (jumped) {
+                in_tag = 0;
+                close_tag = 0;
+                quote = 0;
+                continue;
+            }
+            pos += 16;
+            continue;
+        }
+        /* scalar tail (and the portable path) */
+        {
+            unsigned char c = (unsigned char)buf[pos];
+            if (!in_tag) {
+                if (c != '<') {
+                    pos++;
+                    continue;
+                }
+                if (pos + 1 >= len) return 0;
+                unsigned char c1 = (unsigned char)buf[pos + 1];
+                if (c1 == '?') {
+                    long e = idx_find_seq(buf, len, pos + 2, "?>", 2);
+                    if (e < 0) return 0;
+                    pos = (size_t)e + 2;
+                    continue;
+                }
+                if (c1 == '!') {
+                    if (len - pos >= 4 && memcmp(buf + pos, "<!--", 4) == 0) {
+                        long e = idx_find_seq(buf, len, pos + 4, "-->", 3);
+                        if (e < 0) return 0;
+                        pos = (size_t)e + 3;
+                        continue;
+                    }
+                    if (len - pos >= 9 && memcmp(buf + pos, "<![CDATA[", 9) == 0) {
+                        long e = idx_find_seq(buf, len, pos + 9, "]]>", 3);
+                        if (e < 0) return 0;
+                        pos = (size_t)e + 3;
+                        continue;
+                    }
+                    if (len - pos >= 9 && memcmp(buf + pos, "<!DOCTYPE", 9) == 0) {
+                        size_t after = pos;
+                        if (idx_scan_doctype(buf, len, pos, &after) != LEPTRIS_OK)
+                            return 0;
+                        pos = after;
+                        continue;
+                    }
+                    return 0;
+                }
+                if (c1 == '/') {
+                    in_tag = 1;
+                    close_tag = 1;
+                    quote = 0;
+                    tag_start = pos;
+                } else {
+                    if (!idx_name_start(c1)) return 0;
+                    in_tag = 1;
+                    close_tag = 0;
+                    quote = 0;
+                    tag_start = pos;
+                }
+                pos++;
+                continue;
+            }
+            if (quote) {
+                if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                in_tag = 0;
+                size_t after = pos + 1;
+                if (close_tag) {
+                    level--;
+                    if (level == 0) return 1;
+                    if (level == 1 && !idx_split_push(sp, after)) return 0;
+                } else {
+                    int selfclose = (pos > tag_start && buf[pos - 1] == '/');
+                    if (selfclose) {
+                        if (level == 1 && !idx_split_push(sp, after)) return 0;
+                    } else {
+                        level++;
+                    }
+                }
+            }
+            pos++;
+        }
+    }
+    return 0;
+}
+
+static int idx_prescan(const char* buf, size_t len, IdxSplit* sp) {
+    size_t pos = 0;
+    if (len >= 3 && (unsigned char)buf[0] == 0xEF &&
+        (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF)
+        pos = 3;
+    /* prolog: find the root start tag */
+    for (;;) {
+        if (pos >= len) return 0;
+        unsigned char c = (unsigned char)buf[pos];
+        if (c != '<') {
+            if (!idx_ws(c)) return 0;
+            pos++;
+            continue;
+        }
+        if (pos + 1 >= len) return 0;
+        unsigned char c1 = (unsigned char)buf[pos + 1];
+        if (c1 == '?') {
+            long e = idx_find_seq(buf, len, pos + 2, "?>", 2);
+            if (e < 0) return 0;
+            pos = (size_t)e + 2;
+            continue;
+        }
+        if (c1 == '!') {
+            if (len - pos >= 4 && memcmp(buf + pos, "<!--", 4) == 0) {
+                long e = idx_find_seq(buf, len, pos + 4, "-->", 3);
+                if (e < 0) return 0;
+                pos = (size_t)e + 3;
+                continue;
+            }
+            if (len - pos >= 9 && memcmp(buf + pos, "<!DOCTYPE", 9) == 0) {
+                size_t after = pos;
+                if (idx_scan_doctype(buf, len, pos, &after) != LEPTRIS_OK)
+                    return 0;
+                pos = after;
+                continue;
+            }
+            return 0;
+        }
+        if (c1 == '/' || !idx_name_start(c1)) return 0;
+        {
+            size_t ns = pos + 1, ne = ns;
+            while (ne < len && idx_name_char((unsigned char)buf[ne])) ne++;
+            if (ne == ns) return 0;
+            sp->root_name_off = (uint32_t)ns;
+            sp->root_name_len = (uint32_t)(ne - ns);
+            size_t p = ne;
+            int selfclose = 0;
+            if (!idx_skip_tag(buf, len, &p, &selfclose)) return 0;
+            if (selfclose) {
+                sp->root_selfclosed = 1;
+                return 1;   /* empty root: nothing to split */
+            }
+            pos = p;
+        }
+        break;
+    }
+    return idx_prescan_content(buf, len, pos, sp);
+}
+
+/* Choose up to want-1 split boundaries closest to even byte targets. */
+static size_t idx_pick_bounds(const IdxSplit* sp, size_t len, unsigned want,
+                              size_t* out) {
+    size_t chosen = 0, prev = 0, k = 0;
+    for (unsigned j = 1; j < want; j++) {
+        size_t target = (size_t)(((double)len * (double)j) / (double)want);
+        while (k < sp->nbounds && sp->bounds[k] < target) k++;
+        size_t idx = (k < sp->nbounds) ? k : sp->nbounds - 1;
+        if (k > 0 && k < sp->nbounds &&
+            (target - sp->bounds[k - 1]) < (sp->bounds[k] - target))
+            idx = k - 1;
+        while (idx < sp->nbounds && sp->bounds[idx] <= prev) idx++;
+        if (idx >= sp->nbounds) break;
+        out[chosen++] = sp->bounds[idx];
+        prev = sp->bounds[idx];
+        k = idx + 1;
+    }
+    return chosen;
+}
+
+typedef struct IdxPartJob {
+    size_t start, end;
+    int mode;
+    uint32_t root_name_off, root_name_len;
+    LeptrisIndex* part;
+    LeptrisStatus st;
+} IdxPartJob;
+
+static void idx_run_job(IdxPartJob* j) {
+    j->st = idx_scan_range(j->part, j->start, j->end, j->mode,
+                           j->root_name_off, j->root_name_len);
+}
+
+#if defined(IDX_PTHREADS)
+static void* idx_part_main(void* arg) {
+    idx_run_job((IdxPartJob*)arg);
+    return NULL;
+}
+#elif defined(IDX_WIN_THREADS)
+static DWORD WINAPI idx_part_main(LPVOID arg) {
+    idx_run_job((IdxPartJob*)arg);
+    return 0;
+}
+#endif
+
+static void idx_free_parts(LeptrisIndex** parts, unsigned nparts) {
+    for (unsigned i = 0; i < nparts; i++) {
+        if (parts[i]) {
+            parts[i]->buf_owned = 0;   /* dst owns the shared buffer */
+            leptris_index_free(parts[i]);
+        }
+    }
+}
+
+/* Concatenate the chunk tables into dst (exact-size arrays): tag
+ * indices shift by the chunk base, chunk-local name ids remap through
+ * a shared interner (document first-encounter order preserved), the
+ * root sentinel / NONE parents resolve against the global root (tag 0,
+ * the HEAD chunk's local root). */
+static int idx_merge_parts(LeptrisIndex* dst, LeptrisIndex** parts,
+                           unsigned nparts) {
+    size_t ntags = 0, nattrs = 0, ntexts = 0, nmiscs = 0;
+    for (unsigned p = 0; p < nparts; p++) {
+        ntags += parts[p]->ntags;
+        nattrs += parts[p]->nattrs;
+        ntexts += parts[p]->ntexts;
+        nmiscs += parts[p]->nmiscs;
+    }
+    if (ntags == 0 || ntags > 0xFFFFFFFFu || nattrs > 0xFFFFFFFFu ||
+        ntexts > 0xFFFFFFFFu || nmiscs > 0xFFFFFFFFu)
+        return 0;
+    dst->tags = (LeptrisIndexTag*)malloc(ntags * sizeof(LeptrisIndexTag));
+    if (!dst->tags) return 0;
+    if (nattrs) {
+        dst->attrs = (LeptrisIndexAttr*)malloc(nattrs * sizeof(LeptrisIndexAttr));
+        if (!dst->attrs) return 0;
+    }
+    if (ntexts) {
+        dst->texts = (LeptrisIndexText*)malloc(ntexts * sizeof(LeptrisIndexText));
+        if (!dst->texts) return 0;
+    }
+    if (nmiscs) {
+        dst->miscs = (LeptrisIndexMisc*)malloc(nmiscs * sizeof(LeptrisIndexMisc));
+        if (!dst->miscs) return 0;
+    }
+    dst->ctags = ntags;
+    dst->cattrs = nattrs;
+    dst->ctexts = ntexts;
+    dst->cmiscs = nmiscs;
+    dst->ntags = dst->nattrs = dst->ntexts = dst->nmiscs = 0;
+    dst->root = 0;
+    const uint32_t root_tag = 0;
+    uint32_t base = 0;
+    for (unsigned p = 0; p < nparts; p++) {
+        LeptrisIndex* part = parts[p];
+        uint32_t* nmap = NULL;
+        if (part->nnames) {
+            nmap = (uint32_t*)malloc(part->nnames * sizeof(uint32_t));
+            if (!nmap) return 0;
+            for (size_t i = 0; i < part->nnames; i++) {
+                uint32_t gid = 0;
+                if (!idx_intern(dst, part->names[i].off, part->names[i].len,
+                                &gid)) {
+                    free(nmap);
+                    return 0;
+                }
+                nmap[i] = gid;
+            }
+        }
+        for (size_t t = 0; t < part->ntags; t++) {
+            const LeptrisIndexTag* s = &part->tags[t];
+            LeptrisIndexTag* d = &dst->tags[base + t];
+            d->name_id = nmap ? nmap[s->name_id] : 0;
+            if (s->parent == LEPTRIS_INDEX_NONE)
+                d->parent = (p == 0) ? LEPTRIS_INDEX_NONE : root_tag;
+            else
+                d->parent = base + s->parent;
+            d->open_off = s->open_off;
+            d->end_off = s->end_off;
+        }
+        for (size_t a = 0; a < part->nattrs; a++) {
+            LeptrisIndexAttr* d = &dst->attrs[dst->nattrs++];
+            *d = part->attrs[a];
+            d->owner = base + part->attrs[a].owner;
+        }
+        for (size_t x = 0; x < part->ntexts; x++) {
+            LeptrisIndexText* d = &dst->texts[dst->ntexts++];
+            *d = part->texts[x];
+            if (d->owner == IDX_OWNER_ROOT) d->owner = root_tag;
+            else d->owner = base + d->owner;
+        }
+        for (size_t m = 0; m < part->nmiscs; m++) {
+            LeptrisIndexMisc* d = &dst->miscs[dst->nmiscs++];
+            *d = part->miscs[m];
+            if (d->owner == IDX_OWNER_ROOT) d->owner = root_tag;
+            else if (d->owner != LEPTRIS_INDEX_NONE) d->owner = base + d->owner;
+        }
+        free(nmap);
+        base += (uint32_t)part->ntags;
+    }
+    dst->ntags = ntags;
+    /* The document element's end offset comes from the TAIL part's root
+     * close tag (the HEAD part leaves the root open). */
+    if (parts[nparts - 1]->root_end_off)
+        dst->tags[root_tag].end_off = parts[nparts - 1]->root_end_off;
+    return 1;
+}
+
+LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
+                                                       size_t len,
+                                                       unsigned flags,
+                                                       unsigned n_threads,
+                                                       LeptrisIndex** out) {
+    if (out) *out = NULL;
+    if (!xml || !out) return LEPTRIS_ERROR_NULL_ARG;
+    if (flags & ~(LEPTRIS_PARSE_SKIP_DUP_DETECTION |
+                  LEPTRIS_PARSE_SKIP_SOURCE_POSITIONS |
+                  LEPTRIS_INDEX_BORROW_INPUT))
+        return LEPTRIS_ERROR_INVALID_ARG;
+    if (len > 0xFFFFFF00u) return LEPTRIS_ERROR_NOT_SUPPORTED;
+    if (n_threads <= 1 || len < IDX_PARALLEL_MIN_LEN)
+        return leptris_index_parse(xml, len, flags, out);
+    if (n_threads > IDX_PARALLEL_MAX_THREADS)
+        n_threads = IDX_PARALLEL_MAX_THREADS;
+
+    IdxSplit sp;
+    memset(&sp, 0, sizeof(sp));
+    int ok = idx_prescan(xml, len, &sp);
+    if (!ok || sp.root_selfclosed || sp.nbounds == 0) {
+        free(sp.bounds);
+        return leptris_index_parse(xml, len, flags, out);
+    }
+    size_t bounds[IDX_PARALLEL_MAX_THREADS];
+    size_t nb = idx_pick_bounds(&sp, len, n_threads, bounds);
+    free(sp.bounds);
+    if (nb == 0) return leptris_index_parse(xml, len, flags, out);
+    unsigned nparts = (unsigned)nb + 1u;
+
+    LeptrisIndex* dst = (LeptrisIndex*)calloc(1, sizeof(*dst));
+    if (!dst) return LEPTRIS_ERROR_MEMORY;
+    dst->root = LEPTRIS_INDEX_NONE;
+    if (flags & LEPTRIS_INDEX_BORROW_INPUT) {
+        dst->buf = (char*)xml;
+        dst->buf_owned = 0;
+    } else {
+        /* Allocated now; the copy itself runs on the calling thread after
+         * the workers are launched — they scan the caller's bytes (same
+         * offsets), so the copy overlaps the chunk scans. */
+        dst->buf = (char*)malloc(len + 1);
+        if (!dst->buf) {
+            free(dst);
+            return LEPTRIS_ERROR_MEMORY;
+        }
+        dst->buf_owned = 1;
+    }
+    dst->buf_len = len;
+
+    IdxPartJob jobs[IDX_PARALLEL_MAX_THREADS];
+    LeptrisIndex* parts[IDX_PARALLEL_MAX_THREADS];
+    memset(jobs, 0, sizeof(jobs));
+    memset(parts, 0, sizeof(parts));
+    int oom = 0;
+    for (unsigned i = 0; i < nparts; i++) {
+        LeptrisIndex* part = (LeptrisIndex*)calloc(1, sizeof(*part));
+        if (!part) {
+            oom = 1;
+            break;
+        }
+        /* Workers scan the caller's bytes (identical offsets to the copy
+         * dst->buf receives on the calling thread); merge interns names
+         * against dst->buf once the copy is complete. */
+        part->buf = (char*)xml;
+        part->buf_len = len;
+        part->buf_owned = 0;
+        part->root = LEPTRIS_INDEX_NONE;
+        parts[i] = part;
+        jobs[i].start = (i == 0) ? 0 : bounds[i - 1];
+        jobs[i].end = (i == nparts - 1) ? len : bounds[i];
+        jobs[i].mode = (i == 0) ? IDX_PART_HEAD
+                                : (i == nparts - 1 ? IDX_PART_TAIL
+                                                   : IDX_PART_MID);
+        jobs[i].root_name_off = sp.root_name_off;
+        jobs[i].root_name_len = sp.root_name_len;
+        jobs[i].part = part;
+        jobs[i].st = LEPTRIS_OK;
+    }
+    if (oom) {
+        idx_free_parts(parts, nparts);
+        leptris_index_free(dst);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+
+#if defined(IDX_PTHREADS)
+    pthread_t tids[IDX_PARALLEL_MAX_THREADS];
+    int spawned[IDX_PARALLEL_MAX_THREADS];
+    memset(spawned, 0, sizeof(spawned));
+    for (unsigned i = 1; i < nparts; i++) {
+        if (pthread_create(&tids[i], NULL, idx_part_main, &jobs[i]) == 0)
+            spawned[i] = 1;
+    }
+    if (dst->buf_owned) {
+        if (len) memcpy(dst->buf, xml, len);
+        dst->buf[len] = '\0';
+    }
+    idx_run_job(&jobs[0]);
+    for (unsigned i = 1; i < nparts; i++) {
+        if (spawned[i]) pthread_join(tids[i], NULL);
+        else idx_run_job(&jobs[i]);
+    }
+#elif defined(IDX_WIN_THREADS)
+    HANDLE hs[IDX_PARALLEL_MAX_THREADS];
+    for (unsigned i = 1; i < nparts; i++)
+        hs[i] = CreateThread(NULL, 0, idx_part_main, &jobs[i], 0, NULL);
+    if (dst->buf_owned) {
+        if (len) memcpy(dst->buf, xml, len);
+        dst->buf[len] = '\0';
+    }
+    idx_run_job(&jobs[0]);
+    for (unsigned i = 1; i < nparts; i++) {
+        if (hs[i]) {
+            WaitForSingleObject(hs[i], INFINITE);
+            CloseHandle(hs[i]);
+        } else {
+            idx_run_job(&jobs[i]);
+        }
+    }
+#else
+    if (dst->buf_owned) {
+        if (len) memcpy(dst->buf, xml, len);
+        dst->buf[len] = '\0';
+    }
+    for (unsigned i = 0; i < nparts; i++) idx_run_job(&jobs[i]);
+#endif
+
+    LeptrisStatus st = LEPTRIS_OK;
+    for (unsigned i = 1; i < nparts; i++) {
+        if (jobs[i].st != LEPTRIS_OK) {
+            st = jobs[i].st;
+            break;
+        }
+    }
+    if (st == LEPTRIS_OK && jobs[0].st != LEPTRIS_OK) st = jobs[0].st;
+    if (st != LEPTRIS_OK) {
+        idx_free_parts(parts, nparts);
+        leptris_index_free(dst);
+        return st;
+    }
+    if (!idx_merge_parts(dst, parts, nparts)) {
+        idx_free_parts(parts, nparts);
+        leptris_index_free(dst);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+    idx_free_parts(parts, nparts);
+    *out = dst;
+    return LEPTRIS_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -644,7 +1569,7 @@ LEPTRIS_API size_t leptris_index_memory_bytes(const LeptrisIndex* idx) {
     b += idx->cmiscs * sizeof(LeptrisIndexMisc);
     b += idx->cnames * sizeof(LeptrisIndexName);
     b += idx->name_cap * sizeof(uint32_t);
-    b += idx->buf_len + 1;
+    if (idx->buf_owned) b += idx->buf_len + 1;
     return b;
 }
 
@@ -1021,3 +1946,286 @@ LEPTRIS_API LeptrisStatus leptris_index_eval(const LeptrisIndex* idx,
     out->written = (out_tags && total < out_cap) ? total : (out_tags ? out_cap : 0);
     return LEPTRIS_OK;
 }
+
+/* ------------------------------------------------------------------ */
+/* Streaming scalar pushdown (leptris_index_stream_eval)              */
+/* ------------------------------------------------------------------ */
+
+typedef struct IdxStreamRes {
+    size_t matches;
+    int found;
+} IdxStreamRes;
+
+static void idx_str_putn(IdxStr* s, const char* p, size_t n) {
+    if (s->oom || n == 0) return;
+    if (!idx_str_reserve(s, n)) return;
+    memcpy(s->p + s->len, p, n);
+    s->len += n;
+}
+
+/* One scanning pass for the streaming scalar pushdown: same grammar
+ * validation as the index scanner (matching close tags, attribute
+ * syntax, comments/CDATA/PI/DOCTYPE, prolog/epilog rules) without
+ * writing any table. count mode counts every matching element and
+ * validates the whole document; collect mode gathers the nth match's
+ * string-value (decoded text + literal CDATA of its subtree) and stops
+ * at the subtree close (empty subtree for a self-closing match). */
+static LeptrisStatus idx_stream_scan(const char* buf, size_t len,
+                                     const char* name, size_t nlen,
+                                     int wildcard, size_t nth, int collect,
+                                     IdxStr* text, IdxStreamRes* res) {
+    typedef struct IdxSOpen {
+        uint32_t off, len;
+    } IdxSOpen;
+    size_t pos = 0;
+    if (len >= 3 && (unsigned char)buf[0] == 0xEF &&
+        (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF)
+        pos = 3;
+    IdxSOpen* stack = NULL;
+    size_t depth = 0, scap = 0, target_depth = 0;
+    int root_seen = 0;
+    res->matches = 0;
+    res->found = 0;
+
+#define STR_FAIL_(st) do { free(stack); return (st); } while (0)
+
+    while (pos < len) {
+        unsigned char c = (unsigned char)buf[pos];
+        if (c != '<') {
+            if (depth == 0) {
+                if (!idx_ws(c)) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                pos++;
+                continue;
+            }
+            const char* lt = memchr(buf + pos, '<', len - pos);
+            size_t tend = lt ? (size_t)(lt - buf) : len;
+            if (collect && res->found && depth >= target_depth && tend > pos)
+                idx_append_decoded(text, buf + pos, tend - pos);
+            pos = tend;
+            continue;
+        }
+        if (pos + 1 >= len) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+        unsigned char c1 = (unsigned char)buf[pos + 1];
+        if (c1 == '?') {
+            long end = idx_find_seq(buf, len, pos + 2, "?>", 2);
+            if (end < 0) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            pos = (size_t)end + 2;
+        } else if (c1 == '!') {
+            if (len - pos >= 4 && memcmp(buf + pos, "<!--", 4) == 0) {
+                long end = idx_find_seq(buf, len, pos + 4, "-->", 3);
+                if (end < 0) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                pos = (size_t)end + 3;
+            } else if (len - pos >= 9 && memcmp(buf + pos, "<![CDATA[", 9) == 0) {
+                if (depth == 0) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                long end = idx_find_seq(buf, len, pos + 9, "]]>", 3);
+                if (end < 0) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                if (collect && res->found && depth >= target_depth)
+                    idx_str_putn(text, buf + pos + 9,
+                                 (size_t)end - (pos + 9));
+                pos = (size_t)end + 3;
+            } else if (len - pos >= 9 && memcmp(buf + pos, "<!DOCTYPE", 9) == 0) {
+                if (depth != 0) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                size_t after = pos;
+                LeptrisStatus st = idx_scan_doctype(buf, len, pos, &after);
+                if (st != LEPTRIS_OK) STR_FAIL_(st);
+                pos = after;
+            } else {
+                STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            }
+        } else if (c1 == '/') {
+            if (depth == 0) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            size_t ns = pos + 2, ne = ns;
+            while (ne < len && idx_name_char((unsigned char)buf[ne])) ne++;
+            if (ne == ns) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            size_t p = ne;
+            while (p < len && idx_ws((unsigned char)buf[p])) p++;
+            if (p >= len || buf[p] != '>') STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            IdxSOpen top = stack[depth - 1];
+            if (top.len != (uint32_t)(ne - ns) ||
+                memcmp(buf + ns, buf + top.off, top.len) != 0)
+                STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            depth--;
+            pos = p + 1;
+            if (collect && res->found && depth < target_depth) break;
+        } else {
+            /* start tag */
+            if (!idx_name_start(c1)) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            if (depth == 0) {
+                if (root_seen) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                root_seen = 1;
+            }
+            size_t ns = pos + 1, ne = ns;
+            while (ne < len && idx_name_char((unsigned char)buf[ne])) ne++;
+            if (ne == ns) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+            pos = ne;
+            int selfclose = 0;
+            for (;;) {
+                while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
+                if (pos >= len) STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                if (buf[pos] == '>') {
+                    pos++;
+                    break;
+                }
+                if (buf[pos] == '/' && pos + 1 < len && buf[pos + 1] == '>') {
+                    selfclose = 1;
+                    pos += 2;
+                    break;
+                }
+                if (!idx_name_start((unsigned char)buf[pos]))
+                    STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                size_t ae = pos;
+                while (ae < len && idx_name_char((unsigned char)buf[ae])) ae++;
+                pos = ae;
+                while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
+                if (pos >= len || buf[pos] != '=') STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                pos++;
+                while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
+                if (pos >= len || (buf[pos] != '"' && buf[pos] != '\''))
+                    STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                unsigned char q = (unsigned char)buf[pos];
+                size_t ve = 0;
+                uint32_t afl = 0;
+                if (!idx_scan_quoted(buf, len, pos + 1, q, &ve, &afl))
+                    STR_FAIL_(LEPTRIS_ERROR_PARSE);
+                pos = ve + 1;
+            }
+            int match = wildcard ||
+                ((size_t)(ne - ns) == nlen &&
+                 memcmp(buf + ns, name, nlen) == 0);
+            if (!selfclose) {
+                if (!idx_grow((void**)&stack, &scap, depth + 1,
+                              sizeof(IdxSOpen)))
+                    STR_FAIL_(LEPTRIS_ERROR_MEMORY);
+                stack[depth].off = (uint32_t)ns;
+                stack[depth].len = (uint32_t)(ne - ns);
+                depth++;
+            }
+            if (match) res->matches++;
+            if (collect && !res->found && match && res->matches == nth) {
+                res->found = 1;
+                if (selfclose) break;   /* empty subtree */
+                target_depth = depth;
+            }
+        }
+    }
+#undef STR_FAIL_
+    free(stack);
+    if (collect) {
+        if (!res->found && (depth != 0 || !root_seen))
+            return LEPTRIS_ERROR_PARSE;
+        return text->oom ? LEPTRIS_ERROR_MEMORY : LEPTRIS_OK;
+    }
+    if (depth != 0 || !root_seen) return LEPTRIS_ERROR_PARSE;
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API LeptrisStatus leptris_index_stream_eval(const char* xml,
+                                                    size_t len,
+                                                    const char* xpath,
+                                                    LeptrisIndexValue* out) {
+    if (!xml || !xpath || !out) return LEPTRIS_ERROR_NULL_ARG;
+    memset(out, 0, sizeof(*out));
+    if (len > 0xFFFFFF00u) return LEPTRIS_ERROR_NOT_SUPPORTED;
+    const char* p = idx_skip_ws(xpath);
+    IdxPath path;
+    const char* q;
+
+    if (strncmp(p, "count(", 6) == 0) {
+        q = idx_parse_path(p + 6, 0, &path);
+        if (!q) return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q);
+        if (*q != ')') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q + 1);
+        if (*q != '\0') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        IdxStreamRes res;
+        res.matches = 0;
+        res.found = 0;
+        LeptrisStatus st = idx_stream_scan(xml, len, path.name, path.len,
+                                           path.wildcard, 0, 0, NULL, &res);
+        if (st != LEPTRIS_OK) return st;
+        out->type = LEPTRIS_INDEX_VALUE_NUMBER;
+        out->number = (double)res.matches;
+        return LEPTRIS_OK;
+    }
+
+    if (strncmp(p, "string(", 7) == 0) {
+        q = idx_parse_path(p + 7, 1, &path);
+        if (!q) return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q);
+        if (*q != ')') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q + 1);
+        if (*q != '\0') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        IdxStr text;
+        memset(&text, 0, sizeof(text));
+        IdxStreamRes res;
+        res.matches = 0;
+        res.found = 0;
+        LeptrisStatus st = idx_stream_scan(xml, len, path.name, path.len,
+                                           path.wildcard, path.nth ? path.nth : 1,
+                                           1, &text, &res);
+        if (st != LEPTRIS_OK) {
+            free(text.p);
+            return st;
+        }
+        if (!text.p) {
+            text.p = (char*)malloc(1);
+            if (!text.p) return LEPTRIS_ERROR_MEMORY;
+            text.len = 0;
+        }
+        text.p[text.len] = '\0';
+        out->type = LEPTRIS_INDEX_VALUE_STRING;
+        out->string = text.p;
+        out->string_len = text.len;
+        return LEPTRIS_OK;
+    }
+
+    if (strncmp(p, "contains(", 9) == 0) {
+        p = idx_skip_ws(p + 9);
+        if (strncmp(p, "string(", 7) != 0) return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_parse_path(p + 7, 1, &path);
+        if (!q) return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q);
+        if (*q != ')') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q + 1);
+        if (*q != ',') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q + 1);
+        if (*q != '\'' && *q != '"') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        char lq = *q++;
+        const char* lit = q;
+        while (*q && *q != lq) q++;
+        if (*q != lq) return LEPTRIS_ERROR_NOT_SUPPORTED;
+        size_t lit_len = (size_t)(q - lit);
+        q = idx_skip_ws(q + 1);
+        if (*q != ')') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        q = idx_skip_ws(q + 1);
+        if (*q != '\0') return LEPTRIS_ERROR_NOT_SUPPORTED;
+        IdxStr text;
+        memset(&text, 0, sizeof(text));
+        IdxStreamRes res;
+        res.matches = 0;
+        res.found = 0;
+        LeptrisStatus st = idx_stream_scan(xml, len, path.name, path.len,
+                                           path.wildcard, path.nth ? path.nth : 1,
+                                           1, &text, &res);
+        if (st != LEPTRIS_OK) {
+            free(text.p);
+            return st;
+        }
+        out->type = LEPTRIS_INDEX_VALUE_BOOLEAN;
+        if (lit_len == 0) {
+            out->boolean = 1;
+        } else if (text.p) {
+            for (size_t i = 0; i + lit_len <= text.len; i++) {
+                if (memcmp(text.p + i, lit, lit_len) == 0) {
+                    out->boolean = 1;
+                    break;
+                }
+            }
+        }
+        free(text.p);
+        return LEPTRIS_OK;
+    }
+
+    return LEPTRIS_ERROR_NOT_SUPPORTED;
+}
+
