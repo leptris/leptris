@@ -1088,4 +1088,183 @@ TEST(XPath40DefaultCollation, PrologDrivesFnoFunctions) {
     leptris_document_free(doc);
 }
 
+/* ---------- fn:scan (F&O 4.0) ---------- */
+
+TEST(XPath40Functions, Scan) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* empty input: one array holding the zero */
+    EXPECT_EQ(eval_string(doc, "count(scan((), 0, op('+')))"), "1");
+    EXPECT_EQ(eval_string(doc, "string(scan((), 0, op('+'))[1]?*)"), "0");
+    /* one array per item plus the initial one */
+    EXPECT_EQ(eval_string(doc, "count(scan(1 to 5, 0, op('+')))"), "6");
+    EXPECT_EQ(eval_string(doc, "string-join(tail(scan(1 to 5, 0, op('+'))) ! ?* ! string(), ',')"),
+              "1,3,6,10,15");
+    EXPECT_EQ(eval_string(doc, "string(foot(scan(1 to 5, 0, op('+')))?*)"),
+              "15");
+    /* two-parameter action gets (acc, item) */
+    EXPECT_EQ(eval_string(doc, "string-join(scan(1 to 3, (), fn($acc, $item) { $item, $acc })[4]?* ! string(), ',')"),
+              "3,2,1");
+    /* three-parameter action also gets the 1-based position */
+    EXPECT_EQ(eval_string(doc, "string-join(scan(('a','b','c'), (), fn($acc, $item, $pos) { $acc, $pos })[3]?* ! string(), ',')"),
+              "1,2");
+    /* string accumulator */
+    EXPECT_EQ(eval_string(doc, "string-join(tail(scan(('usr','local','bin'), '', fn($path, $step) { $path || '/' || $step })) ! ?* ! string(), ',')"),
+              "/usr,/usr/local,/usr/local/bin");
+    /* the result is a sequence of arrays */
+    EXPECT_EQ(eval_string(doc, "scan(1 to 3, 0, op('+')) instance of array(*)+"),
+              "true");
+    /* an action of the wrong arity is a type error */
+    EXPECT_TRUE(eval_fails(doc, "scan(1 to 5, 0, fn($a, $b, $c, $d) { $a })"));
+    /* scan-011: the action's declared parameter type is advisory, so
+     * the string zero reaches `+` and yields NaN (documented exclusion) */
+    EXPECT_EQ(eval_string(doc, "string(foot(scan(1 to 5, 'a', fn($acc as xs:integer, $item) { $acc + $item }))?*)"),
+              "NaN");
+    leptris_document_free(doc);
+}
+
+/* ---------- fn:pad-string (F&O 4.0) ---------- */
+
+TEST(XPath40Functions, PadString) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 5)"), "abc  ");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 5, ())"), "abc  ");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 5, {'side':'end'})"), "abc  ");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 5, {'side':'start'})"), "  abc");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 5, {'side':'both'})"), " abc ");
+    /* side 'both': the odd extra codepoint goes to the end */
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 6, {'side':'both'})"), " abc  ");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 9, {'side':'both','padding':'12'})"),
+              "121abc121");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 10, {'padding':'-='})"),
+              "abc-=-=-=-");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 8, {'side':'start','padding':'<>'})"),
+              "<><><abc");
+    /* no-op when the value is already long enough (or the length <= 0) */
+    EXPECT_EQ(eval_string(doc, "pad-string('abcdef', 3)"), "abcdef");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', 0)"), "abc");
+    EXPECT_EQ(eval_string(doc, "pad-string('abc', -5)"), "abc");
+    /* atomized value: () -> "", number / boolean / node string values */
+    EXPECT_EQ(eval_string(doc, "pad-string((), 4, {'padding':'ab'})"), "abab");
+    EXPECT_EQ(eval_string(doc, "pad-string(42, 6, {'padding':'0','side':'start'})"),
+              "000042");
+    EXPECT_EQ(eval_string(doc, "pad-string(xs:double(1.5), 6, {'padding':'0'})"),
+              "1.5000");
+    EXPECT_EQ(eval_string(doc, "pad-string(true(), 6, {'padding':'.'})"),
+              "true..");
+    EXPECT_EQ(eval_string(doc, "pad-string(//a[1], 8, {'padding':'.'})"),
+              "alpha...");
+    /* padding counts codepoints, not bytes */
+    EXPECT_EQ(eval_string(doc, "string-join(string-to-codepoints(pad-string('ab', 4, {'padding':char(128512)})) ! string(), ',')"),
+              "97,98,128512,128512");
+    EXPECT_EQ(eval_string(doc, "string-join(string-to-codepoints(pad-string(char(128512), 3, {'padding':'.'})) ! string(), ',')"),
+              "128512,46,46");
+    /* empty padding FORG0001; unknown side XPTY0004 */
+    EXPECT_TRUE(eval_fails(doc, "pad-string('abc', 6, {'padding':''})"));
+    EXPECT_TRUE(eval_fails(doc, "pad-string('abc', 6, {'side':'middle'})"));
+    leptris_document_free(doc);
+}
+
+/* ---------- fn:index-of-substring (F&O 4.0) ---------- */
+
+TEST(XPath40Functions, IndexOfSubstring) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring('banana','an') ! string(), ',')"),
+              "2,4");
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring('banana','a') ! string(), ',')"),
+              "2,4,6");
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring('banana','ana') ! string(), ',')"),
+              "2,4");
+    /* overlapping occurrences count */
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring('aaaa','aa') ! string(), ',')"),
+              "1,2,3");
+    EXPECT_EQ(eval_string(doc, "count(index-of-substring('banana','x'))"), "0");
+    EXPECT_EQ(eval_string(doc, "count(index-of-substring('banana','bananas'))"), "0");
+    EXPECT_EQ(eval_string(doc, "count(index-of-substring('', 'a'))"), "0");
+    EXPECT_EQ(eval_string(doc, "count(index-of-substring((), 'a'))"), "0");
+    /* the empty substring matches at every position 1..len+1 */
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring('abc','') ! string(), ',')"),
+              "1,2,3,4");
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring('', '') ! string(), ',')"),
+              "1");
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring((), ()) ! string(), ',')"),
+              "1");
+    /* positions are codepoints (astral character and combining mark) */
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring(char(0x1F600) || 'a' || char(0x1F600) || 'a', 'a') ! string(), ',')"),
+              "2,4");
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring('a' || char(0x301) || 'a', 'a') ! string(), ',')"),
+              "1,3");
+    /* case-sensitive; xs:untypedAtomic accepted; numeric input rejected */
+    EXPECT_EQ(eval_string(doc, "count(index-of-substring('ABC','b'))"), "0");
+    EXPECT_EQ(eval_string(doc, "string-join(index-of-substring(xs:untypedAtomic('abcab'),'b') ! string(), ',')"),
+              "2,5");
+    EXPECT_EQ(eval_string(doc, "index-of-substring('abc','c') instance of xs:integer+"),
+              "true");
+    EXPECT_EQ(eval_string(doc, "string(foot(index-of-substring('a.b.c','.')))"),
+              "4");
+    EXPECT_TRUE(eval_fails(doc, "index-of-substring(12321, '2')"));
+    leptris_document_free(doc);
+}
+
+/* ---------- XPath 4.0 ?* wildcard lookup and unary lookup ---------- */
+
+TEST(XPath40Lookup, WildcardAndUnary) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* ?* on arrays yields the members in order */
+    EXPECT_EQ(eval_string(doc, "string-join(array{10,20,30}?* ! string(), ',')"),
+              "10,20,30");
+    /* ?* on maps yields the values */
+    EXPECT_EQ(eval_string(doc, "string-join(map{'a':1,'b':2}?* ! string(), ',')"),
+              "1,2");
+    /* unary lookup over the context item (simple-map RHS) */
+    EXPECT_EQ(eval_string(doc, "string-join((array{1,2}, array{3,4}) ! ?* ! string(), ',')"),
+              "1,2,3,4");
+    EXPECT_EQ(eval_string(doc, "string(map{'k':'v'} ! ?k)"), "v");
+    /* ?* over a sequence of arrays joins all members */
+    EXPECT_EQ(eval_string(doc, "string-join(([1,2],[3]) ! ?* ! string(), ',')"),
+              "1,2,3");
+    /* empty array: no members */
+    EXPECT_EQ(eval_string(doc, "empty([]?*)"), "true");
+    /* ?* on a non-map/array item yields the empty sequence */
+    EXPECT_EQ(eval_string(doc, "empty((1,2,3) ! ?*)"), "true");
+    leptris_document_free(doc);
+}
+
+/* ---------- map(*) / array(*) instance-of ---------- */
+
+TEST(XPath40Functions, ArrayMapInstanceOf) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "array{1} instance of array(*)"), "true");
+    EXPECT_EQ(eval_string(doc, "map{'a':1} instance of map(*)"), "true");
+    EXPECT_EQ(eval_string(doc, "map{'a':1} instance of array(*)"), "false");
+    EXPECT_EQ(eval_string(doc, "array{1} instance of map(*)"), "false");
+    EXPECT_EQ(eval_string(doc, "scan(1 to 3, 0, op('+')) instance of array(*)+"),
+              "true");
+    EXPECT_EQ(eval_string(doc, "(1,2) instance of array(*)"), "false");
+    leptris_document_free(doc);
+}
+
+/* ---------- focus functions through the callback channel ---------- */
+
+TEST(XPath40Functions, FocusFunctionThroughCallback) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* a focus function passed to a higher-order function receives the
+     * item as its context value (xpath_call_function_item FN path) */
+    EXPECT_EQ(eval_string(doc, "string-join(take-while(1 to 5, fn{ . lt 3 }) ! string(), ',')"),
+              "1,2");
+    EXPECT_EQ(eval_string(doc, "string-join(for-each((1,2,3), fn{ . * 2 }) ! string(), ',')"),
+              "2,4,6");
+    EXPECT_EQ(eval_string(doc, "string-join(for-each(//a, fn{ string(.) }) ! string(), ',')"),
+              "alpha,gamma");
+    /* arrays as callback arguments stay arrays (item, not members) */
+    EXPECT_EQ(eval_string(doc, "string-join(for-each(([1,2],[3]), fn($a){ array:size($a) }) ! string(), ',')"),
+              "2,1");
+    leptris_document_free(doc);
+}
+
 }  // namespace

@@ -2426,25 +2426,26 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     evaluate_expr(ctx, ast->children[ai]);
                 char* sv = ar ? xpath_item_arg_string(ar) : NULL;
                 if (ar) xpath_result_free_ctx(ctx, ar);
-                if (sv && sv[0] == '\x03' && sv[1] == 'M') {
-                    char** mem = NULL;
-                    size_t mn = 0;
-                    if (xpath_array_members_of(sv, &mem, &mn) && mn) {
-                        for (size_t j = 0; j < mn; j++) {
-                            void* cn = xpath_carrier_node_of(mem[j]);
+                char** seq_mem = NULL;
+                size_t seq_n = 0;
+                if (sv && strncmp(sv, "\x03SEQ", 4) == 0 &&
+                    xpath_seq_members_of(sv, &seq_mem, &seq_n) && seq_n) {
+                    {
+                        for (size_t j = 0; j < seq_n; j++) {
+                            void* cn = xpath_carrier_node_of(seq_mem[j]);
                             if (cn) {
                                 xpath_nodeset_add(cv, (LeptrisNode*)cn);
                             } else {
                                 XPathTextNode* tn = synth_text(
-                                    mem[j], strlen(mem[j]));
+                                    seq_mem[j], strlen(seq_mem[j]));
                                 if (tn) {
                                     xpath_nodeset_add(cv, tn);
                                     cv->owns_synthetic_text = 1;
                                 }
                             }
-                            free(mem[j]);
+                            free(seq_mem[j]);
                         }
-                        free(mem);
+                        free(seq_mem);
                     }
                 } else if (sv && sv[0] == '\x03' && sv[1] == 'E') {
                     /* empty sequence argument: empty context value */
@@ -2522,8 +2523,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (ar) xpath_result_free_ctx(ctx,ar);
                     char** mem = NULL;
                     size_t mn = 0;
-                    if (sv && sv[0] == '\x03' && sv[1] == 'M' &&
-                        xpath_array_members_of(sv, &mem, &mn) && mn) {
+                    if (sv && strncmp(sv, "\x03SEQ", 4) == 0 &&
+                        xpath_seq_members_of(sv, &mem, &mn) && mn) {
                         for (size_t j = 0; j < mn; j++) {
                             /* carrier-by-pointer: element members
                              * decode to their NODE (identity —
@@ -3335,6 +3336,58 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     if (op == XPATH_OP_LOOKUP) {
         struct leptris_xpath_result* v = evaluate_expr(ctx, ast->children[0]);
         if (!v) return NULL;
+        if (ast->value && strcmp(ast->value, "*") == 0) {
+            /* XPath 4.0 wildcard lookup ?*: every value of a map /
+             * every member of an array (the dense-array carrier's
+             * entry values). A non-map/array operand yields the
+             * empty sequence. */
+            XPathNodeSet* wns = NULL;
+            if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value &&
+                v->value.nodeset_value->count > 0) {
+                XPathTextNode* tn = (XPathTextNode*)
+                    v->value.nodeset_value->nodes[0];
+                if (tn && tn->content &&
+                    strncmp(tn->content, "\x03MAP", 4) == 0) {
+                    wns = xpath_nodeset_new_ctx(ctx);
+                    if (wns) {
+                        wns->owns_synthetic_text = 1;
+                        wns->is_sequence = 1;
+                        const char* p = tn->content + 4;
+                        while (*p == '\x02') {
+                            const char* ke = strchr(p + 1, '\x01');
+                            if (!ke) break;
+                            const char* ve = ke + 1;
+                            const char* en = ve;
+                            while (*en && *en != '\x02') en++;
+                            size_t vn = (size_t)(en - ve);
+                            char* buf = LEPTRIS_ALLOC_N(char, vn + 1);
+                            if (buf) {
+                                memcpy(buf, ve, vn);
+                                buf[vn] = 0;
+                                for (char* q = buf; *q; q++) {
+                                    if (*q == '\x0E') *q = '\x02';
+                                    else if (*q == '\x0F') *q = '\x01';
+                                }
+                                XPathTextNode* mt = synth_text(buf, vn);
+                                if (mt) xpath_nodeset_add(wns, mt);
+                                free(buf);
+                            }
+                            p = en;
+                        }
+                    }
+                }
+            }
+            xpath_result_free_ctx(ctx, v);
+            if (!wns) wns = xpath_nodeset_new_ctx(ctx);
+            struct leptris_xpath_result* wr =
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+            if (!wr) {
+                xpath_nodeset_free_ctx(ctx, wns);
+                return NULL;
+            }
+            wr->value.nodeset_value = wns;
+            return wr;
+        }
         char* val = xpath_map_lookup_result(v, ast->value);
         xpath_result_free_ctx(ctx,v);
         if (!val) val = leptris_strdup("");
@@ -3944,6 +3997,29 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         m = tag == 2;
                     } else if (strcmp(base, "processing-instruction()") == 0) {
                         m = tag == 4;
+                    } else if (strcmp(base, "array(*)") == 0 ||
+                               strcmp(base, "map(*)") == 0) {
+                        /* XPath 3.1 map(*) / array(*): the dense-array
+                         * carrier ("\x03MAP" + positional entries) is an
+                         * array when it decodes densely with at least one
+                         * member; any other "\x03MAP" carrier (string or
+                         * non-positional keys) is a map. */
+                        int is_carrier =
+                            mc && strncmp(mc, "\x03MAP", 4) == 0;
+                        int dense_nonempty = 0;
+                        if (is_carrier) {
+                            char** am = NULL;
+                            size_t an = 0;
+                            if (xpath_array_members_of(mc, &am, &an) &&
+                                an >= 1)
+                                dense_nonempty = 1;
+                            if (am) {
+                                for (size_t q = 0; q < an; q++) free(am[q]);
+                                free(am);
+                            }
+                        }
+                        m = base[0] == 'a' ? (is_carrier && dense_nonempty)
+                                           : (is_carrier && !dense_nonempty);
                     } else if (is_string_ty) {
                         m = tag == (int)LEPTRIS_NODE_TEXT && !is_num_member;
                     } else if (is_bool_ty) {
@@ -5215,6 +5291,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
  * the duration of the call. */
 extern int xpath_array_members_of(const char* content, char*** out,
                                   size_t* out_n);
+extern int xpath_seq_members_of(const char* content, char*** out,
+                                size_t* out_n);
 
 /* F&O 4.0 fn:op() operator function items (#2612, §17.3.4): the
  * function item's carrier name is "op:<operator>" with arity 2 — a
@@ -5335,8 +5413,8 @@ struct leptris_xpath_result* xpath_call_function_item(
             memset(&argn[i], 0, sizeof(argn[i]));
             char** mem = NULL;
             size_t mn = 0;
-            if (argv[i] && argv[i][0] == '\x03' && argv[i][1] == 'M' &&
-                xpath_array_members_of(argv[i], &mem, &mn) && mn) {
+            if (argv[i] && strncmp(argv[i], "\x03SEQ", 4) == 0 &&
+                xpath_seq_members_of(argv[i], &mem, &mn) && mn) {
                 XPathASTNode* kids = (XPathASTNode*)calloc(
                     mn, sizeof(XPathASTNode));
                 XPathASTNode** karr = (XPathASTNode**)calloc(
@@ -5486,6 +5564,69 @@ struct leptris_xpath_result* xpath_call_function_item(
     XPathASTNode* body =
         (XPathASTNode*)(uintptr_t)strtoull(pe + 1, NULL, 16);
 
+    /* XPath 4.0 focus function `fn { body }` / `function { body }`
+     * reached through the callback channel (xpath_call_function_item:
+     * higher-order functions, transitive-closure's $step, …) — the
+     * same contract as the DYN_CALL path: the single argument becomes
+     * the context value with focus 1/1 while the body evaluates. The
+     * parser stamps the single-byte param marker "\x04". */
+    if (pe - p == 1 && p[0] == '\x04') {
+        XPathNodeSet* cv = xpath_nodeset_new_ctx(ctx);
+        if (!cv) return NULL;
+        if (argc >= 1 && argv && argv[0]) {
+            char* a0 = argv[0];
+            char** mem = NULL;
+            size_t mn = 0;
+            if (strncmp(a0, "\x03SEQ", 4) == 0 &&
+                xpath_seq_members_of(a0, &mem, &mn) && mn) {
+                for (size_t j = 0; j < mn; j++) {
+                    void* cn = xpath_carrier_node_of(mem[j]);
+                    if (cn) {
+                        xpath_nodeset_add(cv, (LeptrisNode*)cn);
+                    } else {
+                        XPathTextNode* tn =
+                            synth_text(mem[j], strlen(mem[j]));
+                        if (tn) {
+                            xpath_nodeset_add(cv, tn);
+                            cv->owns_synthetic_text = 1;
+                        }
+                    }
+                    free(mem[j]);
+                }
+                free(mem);
+            } else if (!(a0[0] == '\x03' && a0[1] == 'E')) {
+                void* cn = xpath_carrier_node_of(a0);
+                if (cn) {
+                    xpath_nodeset_add(cv, (LeptrisNode*)cn);
+                } else {
+                    XPathTextNode* tn = synth_text(a0, strlen(a0));
+                    if (tn) {
+                        xpath_nodeset_add(cv, tn);
+                        cv->owns_synthetic_text = 1;
+                    }
+                }
+            }
+        }
+        cv->is_sequence = 1;
+        void* saved_cv = ctx->context_value;
+        LeptrisElement saved_node = ctx->context_node;
+        size_t saved_pos = ctx->context_position;
+        size_t saved_size = ctx->context_size;
+        ctx->context_value = cv;
+        ctx->context_node =
+            (cv->count == 1) ? (LeptrisElement)cv->nodes[0] : NULL;
+        ctx->context_position = 1;
+        ctx->context_size = 1;
+        struct leptris_xpath_result* fout =
+            body ? evaluate_expr(ctx, body) : NULL;
+        ctx->context_value = saved_cv;
+        ctx->context_node = saved_node;
+        ctx->context_position = saved_pos;
+        ctx->context_size = saved_size;
+        xpath_nodeset_free_ctx(ctx, cv);
+        return fout;
+    }
+
     XPathVariableSet* scratch = NULL;
     if (!ctx->variable_set) {
         scratch = xpath_variable_set_new();
@@ -5517,8 +5658,8 @@ struct leptris_xpath_result* xpath_call_function_item(
         if (ai < argc) {
             char** mem = NULL;
             size_t mn = 0;
-            if (argv[ai][0] == '\x03' && argv[ai][1] == 'M' &&
-                xpath_array_members_of(argv[ai], &mem, &mn) && mn) {
+            if (strncmp(argv[ai], "\x03SEQ", 4) == 0 &&
+                xpath_seq_members_of(argv[ai], &mem, &mn) && mn) {
                 for (size_t j = 0; j < mn; j++) {
                     /* carrier-by-pointer: element members decode to
                      * their NODE (identity — fold-left-009/016);
