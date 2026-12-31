@@ -203,6 +203,7 @@ leptris_add_test(test_intern_names dom/test_intern_names.cpp)
 leptris_add_test(test_mut_append_contracts dom/test_mut_append_contracts.cpp)
 leptris_add_test(test_mutation_2570 dom/test_mutation_2570.cpp)
 leptris_add_test(test_mut_set_attr_contracts dom/test_mut_set_attr_contracts.cpp)
+leptris_add_test(test_batch_build dom/test_batch_build.cpp)
 leptris_add_test(test_rng        rng/test_rng.cpp)
 leptris_add_test(test_xsd_compile xsd/test_xsd_compile.cpp)
 target_compile_definitions(test_xsd_compile PRIVATE

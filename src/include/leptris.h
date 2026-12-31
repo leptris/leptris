@@ -854,6 +854,7 @@ LEPTRIS_API LeptrisStatus leptris_document_set_root_ex(
 LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length, LeptrisStatus* status);
 
 #include "leptris/html.h"
+#include "leptris/dom/build.h"
 
 /* ---- RELAX NG (#878) ------------------------------------------------
  * Phase 1: parse a RELAX NG XML-syntax schema into the compiled
