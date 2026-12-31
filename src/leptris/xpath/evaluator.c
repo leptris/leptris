@@ -1607,14 +1607,24 @@ struct leptris_xpath_result* evaluate_expr(XPathContext* ctx, XPathASTNode* ast)
                 !base->value.nodeset_value) {
                 /* Non-nodeset base: the atom is a one-item sequence
                  * — (1)[1] keeps it, (1)[true()] keeps it, (1)[2]
-                 * empties (the old code returned empty
-                 * unconditionally). The predicate sees position 1
-                 * of 1; the context node stays the outer one. */
+                 * empties. The predicate focus `.` is the atom itself
+                 * (XPath 4.0 filter expressions over atomic
+                 * sequences: `1[. = 1]`, `'a'[. = 'a']`): wrap it in
+                 * the engine's synthetic atomic carrier (the same
+                 * \x03-marked text node the sequence folds use) and
+                 * evaluate the predicate against it at position 1
+                 * of 1. */
+                XPathTextNode* carrier = xpath_atomic_carrier(ctx, base);
                 int keep = 1;
                 for (size_t p = 1; p < ast->child_count && keep; p++) {
                     XPathASTNode* pred = ast->children[p];
                     if (pred->type == XPATH_AST_NUMBER) {
                         keep = pred->number_value == 1.0;
+                        continue;
+                    }
+                    if (carrier) {
+                        keep = xpath_eval_predicate_for_node(
+                            ctx, (void*)carrier, pred, 1, 1);
                         continue;
                     }
                     LeptrisElement old_node = ctx->context_node;
@@ -1641,6 +1651,8 @@ struct leptris_xpath_result* evaluate_expr(XPathContext* ctx, XPathASTNode* ast)
                         keep = xpath_to_boolean(pr) ? 1 : 0;
                     xpath_result_free(pr);
                 }
+                if (carrier)
+                    xpath_nodeset_dispose_node_ctx(ctx, (void*)carrier);
                 if (keep) return base;
                 xpath_result_free(base);
                 struct leptris_xpath_result* empty =

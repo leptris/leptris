@@ -56,6 +56,10 @@ const char* xpath_token_type_names[] = {
     "PRECEDING",
     "PRECEDING_SIBLING",
     "SELF",
+    "PRECEDING_OR_SELF",
+    "PRECEDING_SIBLING_OR_SELF",
+    "FOLLOWING_OR_SELF",
+    "FOLLOWING_SIBLING_OR_SELF",
     "COMMENT",
     "TEXT",
     "PROCESSING_INSTRUCTION",
@@ -325,6 +329,10 @@ static XPathTokenType check_keyword(const char* str, size_t len, int peek_ahead,
         if (len == 6 && strncmp(str, "parent", 6) == 0) return TOK_PARENT;
         if (len == 9 && strncmp(str, "preceding", 9) == 0) return TOK_PRECEDING;
         if (len == 17 && strncmp(str, "preceding-sibling", 17) == 0) return TOK_PRECEDING_SIBLING;
+        if (len == 17 && strncmp(str, "preceding-or-self", 17) == 0) return TOK_PRECEDING_OR_SELF;
+        if (len == 25 && strncmp(str, "preceding-sibling-or-self", 25) == 0) return TOK_PRECEDING_SIBLING_OR_SELF;
+        if (len == 17 && strncmp(str, "following-or-self", 17) == 0) return TOK_FOLLOWING_OR_SELF;
+        if (len == 25 && strncmp(str, "following-sibling-or-self", 25) == 0) return TOK_FOLLOWING_SIBLING_OR_SELF;
         if (len == 4 && strncmp(str, "self", 4) == 0) return TOK_SELF;
     }
 

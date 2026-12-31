@@ -56,6 +56,12 @@ typedef enum {
     TOK_PRECEDING,
     TOK_PRECEDING_SIBLING,
     TOK_SELF,
+    /* XPath 4.0 axes: the four *-or-self axes (kept contiguous with
+     * the axis token range; parser.c checks TOK_ANCESTOR..this). */
+    TOK_PRECEDING_OR_SELF,
+    TOK_PRECEDING_SIBLING_OR_SELF,
+    TOK_FOLLOWING_OR_SELF,
+    TOK_FOLLOWING_SIBLING_OR_SELF,
     TOK_COMMENT,
     TOK_TEXT,
     TOK_PROCESSING_INSTRUCTION,

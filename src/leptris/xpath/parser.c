@@ -1182,6 +1182,8 @@ static int token_starts_path(XPathToken* t) {
         case TOK_NAMESPACE: case TOK_PARENT: case TOK_PRECEDING:
         case TOK_PRECEDING_SIBLING: case TOK_ANCESTOR:
         case TOK_ANCESTOR_OR_SELF:
+        case TOK_PRECEDING_OR_SELF: case TOK_PRECEDING_SIBLING_OR_SELF:
+        case TOK_FOLLOWING_OR_SELF: case TOK_FOLLOWING_SIBLING_OR_SELF:
             return 1;
         default:
             return 0;
@@ -1938,7 +1940,7 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
         current_token_is(parser, TOK_DOUBLE_DOT) ||
         current_token_is(parser, TOK_STAR) ||
         (current_token(parser) && current_token(parser)->type >= TOK_ANCESTOR &&
-         current_token(parser)->type <= TOK_SELF)) {
+         current_token(parser)->type <= TOK_FOLLOWING_SIBLING_OR_SELF)) {
         return parse_location_path(parser);
     }
 
@@ -2562,6 +2564,51 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
             tc->number_value = (double)XPATH_OP_TEXT_CTOR;
             ast_node_add_child(tc, body);
             return parse_postfix_ops(parser, tc);
+        }
+        /* Computed element constructor with a dynamic name:
+         * element { NAME-EXPR } { content } — the name expression is
+         * children[0] and value carries the "\x01DYN" sentinel. */
+        else if (current_token(parser)->type == TOK_NCNAME &&
+                 current_token(parser)->value_len == 7 &&
+                 memcmp(current_token(parser)->value, "element", 7) == 0 &&
+                 next && next->type == TOK_LBRACE) {
+            advance_token(parser);          /* element */
+            advance_token(parser);          /* { */
+            XPathASTNode* name_expr = parse_expr(parser);
+            if (!name_expr) return NULL;
+            if (!current_token_is(parser, TOK_RBRACE)) {
+                ast_node_free(name_expr);
+                return NULL;
+            }
+            advance_token(parser);
+            if (!current_token_is(parser, TOK_LBRACE)) {
+                ast_node_free(name_expr);
+                return NULL;
+            }
+            advance_token(parser);
+            XPathASTNode* ctor = ast_node_new(XPATH_AST_OPERATOR);
+            if (!ctor) { ast_node_free(name_expr); return NULL; }
+            ctor->number_value = (double)XPATH_OP_ELEMENT_CTOR;
+            ctor->value = leptris_strdup("\x01" "DYN");
+            ast_node_add_child(ctor, name_expr);
+            if (!current_token_is(parser, TOK_RBRACE)) {
+                for (;;) {
+                    XPathASTNode* item = parse_expr(parser);
+                    if (!item) { ast_node_free(ctor); return NULL; }
+                    ast_node_add_child(ctor, item);
+                    if (current_token_is(parser, TOK_COMMA)) {
+                        advance_token(parser);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (!current_token_is(parser, TOK_RBRACE)) {
+                ast_node_free(ctor);
+                return NULL;
+            }
+            advance_token(parser);
+            return parse_postfix_ops(parser, ctor);
         }
         else if (current_token(parser)->type == TOK_NCNAME &&
                  ((current_token(parser)->value_len == 7 &&
@@ -4826,7 +4873,8 @@ static XPathASTNode* parse_step(XPathParser* parser) {
     char* axis = NULL;
     XPathToken* tok = current_token(parser);
 
-    if (tok && tok->type >= TOK_ANCESTOR && tok->type <= TOK_SELF) {
+    if (tok && tok->type >= TOK_ANCESTOR &&
+        tok->type <= TOK_FOLLOWING_SIBLING_OR_SELF) {
         axis = token_to_string(tok);
         advance_token(parser);
 
