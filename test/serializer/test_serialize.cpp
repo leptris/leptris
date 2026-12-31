@@ -1786,3 +1786,36 @@ TEST(SerializePrettyFastPath, TerminatorRoomAtDocumentSeedBoundary) {
     leptris_document_free(doc);
 }
 
+/* leptris/leptris#2610: the HTML-method URI-encoded attribute path
+ * (href / src / name) budgeted 3 bytes per value byte, but the encoder
+ * emits XML entities of up to 6 bytes per byte for < > & " (&quot;).
+ * At the buffer boundary the emission plus the terminator ran past the
+ * allocation (heap-buffer-overflow, ASAN lane). The budget is now the
+ * entity worst case, 6 * vlen, like the generic attribute path. */
+TEST(SerializeHtmlMethod, UriAttrBudgetCoversEntityEscapes) {
+    /* The sweep pins the escaped output for every padding count. n = 125
+     * is the boundary shape: the attribute branch starts at offset 1005
+     * of the 1024-byte buffer, 19 bytes remain, the old 3 * vlen budget
+     * asked for 16 and the 19-byte emission + NUL landed at index 1024. */
+    for (int n = 0; n <= 300; n++) {
+        std::string xml = "<r>";
+        for (int i = 0; i < n; i++) xml += "<b/>";
+        xml += "<a href=\"&quot;&amp;\">t</a></r>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+        ASSERT_NE(doc, nullptr);
+        LeptrisSerializeOptions opts = {0};
+        opts.xml_declaration = 0;
+        LeptrisSerializeExtOptions ext = {0};
+        ext.html_method = 1;
+        char* out = leptris_document_serialize_ext(doc, &opts, &ext);
+        ASSERT_NE(out, nullptr);
+        std::string want = "<r>";
+        for (int i = 0; i < n; i++) want += "<b></b>";
+        want += "<a href=\"&quot;&amp;\">t</a></r>";
+        EXPECT_EQ(std::string(out), want) << "n=" << n;
+        leptris_free_string(out);
+        leptris_document_free(doc);
+    }
+}
+
