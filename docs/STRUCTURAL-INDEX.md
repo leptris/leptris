@@ -491,4 +491,89 @@ position for control bytes, tab/LF/CR, `&` and UTF-8 bytes).
   parallel wall-clock numbers on an idle host, direct-write merge, CLI
   `leptris xpath` over index/mmap.
 
+## Phase 6 — attr-heavy: SWAR short-value quoted scan + attribute-loop fast paths
+
+### Diagnosis
+
+Ablation on `attrheavy_1mb.xml` (6,998 records / 62,982 attributes, 10–11-byte
+values) pinned `idx_scan_quoted` at ~430 µs of the ~1.15 ms parse (37 %):
+replacing the scan with an O(1) quote lookup + no flags dropped the probe
+from ~1,160 µs to ~730 µs. The phase-5 NEON sequence ends in a vector→GPR
+reduction (`vminvq(vbslq(...))`) whose latency sits on the per-attribute
+critical path (values close in the first 16-byte block, so every attribute
+pays the round trip). `memchr` + scalar flags was much worse (1.72 ms);
+the scalar flag loop alone costs ~+240 µs if run over clean values.
+
+### Lever
+
+- **SWAR short-value fast path** (`idx_scan_quoted`): two 8-byte word loads
+  with the zero-byte idiom find the closing quote (`CTZ64` of the flagged
+  byte mask) and fold the suspect lanes (`&`, any byte < 0x20 — the same
+  over-approximation the NEON path uses, exact scalar classifier on flagged
+  spans only) into the same words. Values that close in bytes 0–15 return
+  without any vector op; values that do not close in the first 16 bytes
+  carry the folded flags into the existing block SIMD loop at `pos + 16`.
+  Portable C99 (`uint64_t` + `LEPTRIS_CTZ64`), no new intrinsics.
+- **Attribute-loop fast paths**: two-character attribute names (`id`,
+  `a0`..`a7`) resolve with one combined NameChar test instead of the scalar
+  loop's three table steps; the `=` and opening-quote checks test the byte
+  directly before entering the whitespace loops (the record shape has no
+  ws around `=`); the `>` / `/>` terminator dispatch reuses the loaded byte.
+
+### Measured (`bench_simdxml parse`, interleaved base = phase-5 main vs
+### phase-6 build, CPU-time medians; Apple M1 Max under heavy host load, so
+### ratios are same-session, absolute numbers drift a few % with load)
+
+| shape | tool | phase 5 median | phase 6 median | change |
+|---|---|---|---|---|
+| attrheavy_1mb.xml | `leptris_index` | 1.25–1.30 ms | **1.01–1.03 ms** | −19–21 % |
+| attrheavy_1mb.xml | `leptris_index_borrow` | 1.25–1.29 ms | **0.976 ms** | −22–24 % |
+| attrheavy_10mb.xml | `leptris_index` | 12.28–12.40 ms | **8.74–9.19 ms** | −27–30 % |
+| attrheavy_10mb.xml | `leptris_index_borrow` | 11.26–11.71 ms | **8.75–8.76 ms** | −23–25 % |
+| patent_1mb.xml | `leptris_index` | 0.376–0.397 ms | 0.373–0.384 ms | −2–4 % |
+| patent_1mb.xml | `leptris_index_borrow` | 0.350–0.357 ms | 0.341–0.342 ms | −3 % |
+| textheavy_1mb.xml | both | 0.091–0.102 / 0.060 ms | 0.092–0.094 / 0.060 ms | neutral |
+| tiger_69kb.svg | both | 0.044–0.052 ms | 0.043–0.047 ms | neutral |
+| pubmed_like_195mb.xml | borrow | 192–204 ms | 192–197 ms | neutral / −4 % |
+| dblp_like_256mb.xml | borrow | 342 ms | 333–357 ms | neutral (noise) |
+
+Sustained best reads: `attrheavy_1mb` ~0.94 ms copy / ~0.89 ms borrow
+(~1.07–1.13 GB/s), `attrheavy_10mb` ~8.4 ms (~1.19–1.20 GB/s) — still behind
+DOM parse (~0.90 ms) and pugixml (~0.80 ms) on `attrheavy_1mb`, ahead of the
+phase-5 build by ~20–25 %. Core layout unchanged (**16.00 B/tag**).
+
+### Measured and rejected (phase 6)
+
+- Lazy second-word load (branch on `m0` before loading `w1`): ~4 % slower
+  than the dual-word body (the two word loads + mask chains overlap in the
+  out-of-order core; the branch breaks the ILP).
+- Merging the `=` / quote checks into one `ec`/`q` variable (`v3`): no
+  change vs the direct fast-path tests (noise).
+- Phase-5's rejected "SWAR attribute-run" experiment was a *structural*
+  path (find `=`/name/quote from a word); the SWAR quote scan here is a
+  different, smaller move and is the one that pays.
+
+### Tests added (phase 6, `test/index/test_index.cpp`, 25 → 26)
+
+`SwarShortValueBoundaries`: closing quote at every byte offset 0–17 in both
+quote styles (word split at 8, SWAR window at 16, the other quote inside the
+value), suspect bytes (`&`, tab/LF/CR, non-whitespace controls) at positions
+straddling both word boundaries with exact flags recorded, and `&`/tab in the
+first word with the quote past byte 16 (no-quote branch carries flags into
+the SIMD loop). `test_index` 26/26, `test_parser` 128/128, `test_abi` 18/18,
+`test_descriptor` 61/61, `test_capabilities` 4/4; `index.c` warning-clean for
+`-arch arm64`, `-arch x86_64` (SSE2) and `-arch x86_64 -mavx2`.
+
+### Remaining toward #2611
+
+- attr-heavy: remaining gap is the per-attribute control chain (~21 cycles
+  for ws/name/`=`/quote plus record fill ~5 cycles); the block-mask
+  attribute classifier (structural masks per 16/32-byte block driving
+  names/values from bit positions) remains the next lever for a further
+  step; the materialization floor (24 B attr records for 63k attributes)
+  keeps the simdxml 0.30 ms number out of reach without a format change.
+- ≥1.5 GB/s full-index parse (now ~1.0–1.2 GB/s on pubmed_like/attr-heavy),
+  parallel wall-clock numbers on an idle host, AVX2 hardware timing,
+  direct-write merge, CLI `leptris xpath` over index/mmap.
+
 

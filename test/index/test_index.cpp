@@ -1182,4 +1182,95 @@ TEST(StructuralIndex, ManyDistinctNamesParallelDeterminism) {
     leptris_index_free(base);
 }
 
+/* Phase 6: the quoted-value scan starts with a scalar SWAR pass over the
+ * first two 8-byte words of the value (quote + suspect masks per word);
+ * values that close inside 16 bytes never touch the block SIMD loop.
+ * Pin that path's boundaries: a closing quote at every byte offset
+ * 0..17 of both quote styles (word split at 8, SWAR window at 16), the
+ * non-delimiter quote inside a value, suspect bytes ('&', tab/LF/CR,
+ * non-whitespace controls) at offsets straddling both word boundaries
+ * (exact flags recorded, a flagged span rescanned scalar), and a value
+ * whose '&' sits in the first SWAR word while the closing quote is
+ * past byte 16 (the no-quote branch must carry the flags into the SIMD
+ * loop). */
+TEST(StructuralIndex, SwarShortValueBoundaries) {
+    std::string xml = "<r>";
+    std::vector<std::string> vals;
+    for (int len = 0; len <= 17; len++) {
+        /* both quote styles, including the other quote inside */
+        std::string v((size_t)len, 'q');
+        if (len >= 2) v[(size_t)(len / 2)] = '\'';
+        vals.push_back(v);
+        xml += "<e a=\"" + v + "\"/>";
+        std::string w((size_t)len, 'p');
+        if (len >= 2) w[(size_t)(len / 2)] = '"';
+        vals.push_back(w);
+        xml += "<e a='" + w + "'/>";
+    }
+    struct FlagCase {
+        int len;
+        int pos;
+        char ch;
+        uint32_t want;
+    };
+    const FlagCase fcs[] = {
+        {10, 0, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {10, 7, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {10, 8, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {10, 9, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {16, 15, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {17, 16, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {10, 0, '\t', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {10, 7, '\n', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {10, 8, '\r', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {10, 9, '\t', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {16, 15, '\n', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {17, 16, '\r', LEPTRIS_INDEX_ATTR_HAS_WS},
+        /* control bytes outside tab/LF/CR: suspect, no flag recorded */
+        {10, 0, '\x01', 0},
+        {10, 7, '\x0b', 0},
+        {10, 8, '\x1f', 0},
+        {10, 9, '\x7f', 0},
+        {16, 15, '\x01', 0},
+        {17, 16, '\x0b', 0},
+        /* '&' in the first SWAR word, closing quote past the 16-byte
+         * window (SWAR no-quote branch -> SIMD loop) */
+        {24, 3, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {24, 15, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {24, 8, '\t', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {32, 0, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+        {33, 31, '&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+    };
+    std::vector<uint32_t> fwant;
+    for (const FlagCase& fc : fcs) {
+        std::string v((size_t)fc.len, 'x');
+        v[(size_t)fc.pos] = fc.ch;
+        vals.push_back(v);
+        fwant.push_back(fc.want);
+        xml += std::string("<e a=\"") + v + "\"/>";
+    }
+    xml += "</r>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(ix), vals.size() + 1);
+    for (size_t i = 0; i < vals.size(); i++) {
+        size_t na = 0;
+        const LeptrisIndexAttr* a =
+            leptris_index_element_attrs(ix, (uint32_t)(i + 1), &na);
+        ASSERT_EQ(na, 1u) << i;
+        EXPECT_EQ(a[0].value_len, (uint32_t)vals[i].size()) << i;
+        EXPECT_EQ(view(ix, a[0].value_off, a[0].value_len), vals[i]) << i;
+        uint32_t want = 0;
+        if (i < vals.size() - (sizeof(fcs) / sizeof(fcs[0]))) {
+            /* generated values: flags from the content itself ('&' none,
+             * tab none; quote chars are not suspects) */
+            want = 0;
+        } else {
+            want = fwant[i - (vals.size() - (sizeof(fcs) / sizeof(fcs[0])))];
+        }
+        EXPECT_EQ(a[0].flags, want) << i;
+    }
+    leptris_index_free(ix);
+}
+
 }  // namespace
