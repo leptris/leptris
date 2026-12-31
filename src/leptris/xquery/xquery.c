@@ -659,6 +659,33 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
                       XqDecl* out) {
     memset(out, 0, sizeof(*out));
     scan_ws(s);
+    /* XQuery annotations `declare %private function …` /
+     * `%public` / `%updating`: skip any `%QName[(args)]` prefixes
+     * (trans-closure-003a/004a declare %private functions). */
+    for (;;) {
+        scan_ws(s);
+        if (s->p >= s->end || *s->p != '%') break;
+        s->p++;
+        while (s->p < s->end &&
+               (isalnum((unsigned char)*s->p) || *s->p == '_' ||
+                *s->p == '-' || *s->p == '.' || *s->p == ':'))
+            s->p++;
+        scan_ws(s);
+        if (s->p < s->end && *s->p == '(') {
+            int adepth = 1;
+            s->p++;
+            while (s->p < s->end && adepth > 0) {
+                char ac = *s->p;
+                if (ac == '\'' || ac == '"') {
+                    scan_string(s);
+                    continue;
+                }
+                if (ac == '(') adepth++;
+                else if (ac == ')') adepth--;
+                s->p++;
+            }
+        }
+    }
     const char* w;
     size_t wl = scan_word(s, &w);
     s->p = w + wl;
@@ -2539,6 +2566,7 @@ static int xq_rebind(XPathContext* ctx, const XqTuple* t) {
     for (size_t i = 0; i < t->n; i++) {
         XPathNodeSet* one = xpath_nodeset_new();
         if (!one) return 0;
+        int made_synth = 0;
         for (size_t j = 0; j < t->counts[i]; j++) {
             if (t->nodes[i][j]) {
                 void* nd = t->nodes[i][j];
@@ -2567,10 +2595,18 @@ static int xq_rebind(XPathContext* ctx, const XqTuple* t) {
             } else if (t->contents[i][j]) {
                 XPathTextNode* tn = xpath_synth_text(
                     t->contents[i][j], strlen(t->contents[i][j]));
-                if (tn) xpath_nodeset_add(one, tn);
+                if (tn) {
+                    xpath_nodeset_add(one, tn);
+                    made_synth = 1;
+                }
             }
         }
-        one->owns_synthetic_text = 1;
+        /* Ownership is per-member: a tuple whose members are all real
+         * DOM nodes must NOT carry the synthetic-text flag — fn:root
+         * (and other consumers) read owns_synthetic_text as "this set
+         * is only engine-made carrier nodes" and rejected `root($x)`
+         * after a FLWOR rebind (trans-closure-003/004). */
+        one->owns_synthetic_text = made_synth;
         XPathVariable* var = xpath_variable_set_add(
             (XPathVariableSet*)ctx->variable_set, t->names[i],
             XPATH_VAR_TYPE_NODE_SET);

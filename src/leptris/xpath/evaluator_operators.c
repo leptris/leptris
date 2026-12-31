@@ -5671,9 +5671,11 @@ struct leptris_xpath_result* xpath_call_function_item(
 
         XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
         if (!one) break;
-        /* set_remove frees the nodeset — synthetic members must be
-         * owned (Linux LSan). */
-        one->owns_synthetic_text = 1;
+        /* set_remove frees owned synthetic members (Linux LSan); the
+         * flag is set per created synthetic node below — a parameter
+         * bound to a REAL node (carrier-by-pointer) must not carry
+         * owns_synthetic_text, or fn:root/$x/... consumers treat the
+         * binding as a carrier-only set (trans-closure-003/004). */
         if (ai < argc) {
             char** mem = NULL;
             size_t mn = 0;
@@ -5689,7 +5691,10 @@ struct leptris_xpath_result* xpath_call_function_item(
                     } else {
                         XPathTextNode* tn =
                             synth_text(mem[j], strlen(mem[j]));
-                        if (tn) xpath_nodeset_add(one, tn);
+                        if (tn) {
+                            xpath_nodeset_add(one, tn);
+                            one->owns_synthetic_text = 1;
+                        }
                     }
                     free(mem[j]);
                 }
@@ -5702,7 +5707,10 @@ struct leptris_xpath_result* xpath_call_function_item(
                 } else {
                     XPathTextNode* tn =
                         synth_text(argv[ai], strlen(argv[ai]));
-                    if (tn) xpath_nodeset_add(one, tn);
+                    if (tn) {
+                        xpath_nodeset_add(one, tn);
+                        one->owns_synthetic_text = 1;
+                    }
                 }
             }
             /* "\x03E": the empty sequence binds NO nodes, so

@@ -1365,4 +1365,64 @@ TEST(XPath40DefaultCollation, SortHonoursDefaultCollation) {
     leptris_document_free(doc);
 }
 
+/* ---------- slice 11 engine fixes ---------- */
+
+TEST(XPath40EngineFixes, RootAndDataOverFlworBoundNode) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* A FLWOR tuple rebind used to mark the bound variable's nodeset
+     * as synthetic-text-owned, so fn:root() rejected `root($x)` and
+     * data() refused real element nodes (trans-closure-003/004). */
+    EXPECT_EQ(xq_string(doc, "let $x := /root/a return count(root($x))"),
+              "1");
+    EXPECT_EQ(xq_string(doc,
+        "string-join(for $x in /root/a return string(count(root($x))), ',')"),
+        "1,1");
+    EXPECT_EQ(xq_string(doc,
+        "string-join(for $x in /root/a return string(data($x)), ',')"),
+        "alpha,gamma");
+    EXPECT_EQ(eval_string(doc, "string(data(/root/a[1]))"), "alpha");
+    EXPECT_EQ(eval_string(doc, "count(data(/root/*))"), "3");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40EngineFixes, ParenthesizedAndDynamicCallPathSteps) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* XPath 2.0+ StepExpr ::= PostfixExpr: `//(a|b)[pred]` and a
+     * dynamic call `$fn(.)` as path steps keep node identity through
+     * the per-item map (trans-closure-004, trans-closure-003a). */
+    EXPECT_EQ(eval_string(doc, "count(/root/(a|b))"), "3");
+    EXPECT_EQ(eval_string(doc, "count(/root//(a|b))"), "3");
+    EXPECT_EQ(eval_string(doc, "string-join(/root/(a|b) ! string(), ',')"),
+              "alpha,beta,gamma");
+    EXPECT_EQ(eval_string(doc,
+        "string-join(/root//(a|b)[@id='3'] ! string(), ',')"), "gamma");
+    EXPECT_EQ(eval_string(doc,
+        "let $step := function($n){ $n/self::a } "
+        "return count(/root/a/$step(.))"), "2");
+    EXPECT_EQ(eval_string(doc,
+        "let $step := function($n){ $n/parent::root/b } "
+        "return count(/root/a/$step(.))"), "2");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40EngineFixes, AnnotatedDeclaredFunctionAndClarkQNameLookup) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* `declare %private function …` annotations are skipped, and the
+     * Clark-form xs:QName ('{fn-uri}abs') resolves in
+     * fn:function-lookup (MappingArrow-114). */
+    EXPECT_EQ(xq_string(doc,
+        "declare %private function local:sq($n as xs:integer) "
+        "as xs:integer { $n * $n }; local:sq(7)"), "49");
+    EXPECT_EQ(xq_string(doc,
+        "(function-lookup(xs:QName('fn:abs'), 1))(-3)"), "3");
+    EXPECT_EQ(xq_string(doc,
+        "string-join(((-3, 3) =!> "
+        "(function-lookup(xs:QName('fn:abs'), 1))()) ! string(), ',')"),
+        "3,3");
+    leptris_document_free(doc);
+}
+
 }  // namespace

@@ -594,20 +594,13 @@ static struct leptris_xpath_result* fn_data(XPathContext* ctx,
     {
         struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
         if (!r) return NULL;
-        if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
-            XPathNodeSet* ns = r->value.nodeset_value;
-            for (size_t k = 0; k < ns->count; k++) {
-                void* nd = ns->nodes[k];
-                if (nd && (int)XPATH_NODE_TYPE(nd) !=
-                              (int)LEPTRIS_NODE_TEXT) {
-                    xpath_result_free(r);
-                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                             "data(): node atomization requires PSVI "
-                             "typing (unsupported)");
-                    return NULL;
-                }
-            }
-        }
+        /* Node arguments of every kind atomize to their string value:
+         * XDM gives untyped XML nodes (element / attribute / text /
+         * comment / PI / document) the xs:untypedAtomic value equal to
+         * the node's string value (fn:data on <a><b>x</b></a>/a/b is
+         * "x"). The earlier TEXT-only guard rejected real DOM nodes
+         * ("requires PSVI typing") — collect_items(atomize=1) below
+         * already atomizes node members via get_node_text(). */
         xpath_result_free(r);
     }
     size_t cnt;
@@ -5388,10 +5381,28 @@ static struct leptris_xpath_result* fn_function_lookup(
     }
 
     const char* bare = name;
-    if (strncmp(bare, "fn:", 3) == 0) bare += 3;
+    int known_ns = 1;
+    if (strncmp(bare, "fn:", 3) == 0) {
+        bare += 3;
+    } else if (bare[0] == '{') {
+        /* xs:QName('fn:abs') carries the canonical Clark form
+         * {uri}local since the XSD CTA QName work (4b3919b8); the
+         * function-lookup argument is an xs:QName, so resolve the
+         * braced URI: only the fn namespace names the default
+         * function registry. */
+        const char* close = strchr(bare + 1, '}');
+        if (close) {
+            static const char k_fn_ns[] =
+                "http://www.w3.org/2005/xpath-functions";
+            size_t ul = (size_t)(close - (bare + 1));
+            known_ns = ul == sizeof(k_fn_ns) - 1 &&
+                       strncmp(bare + 1, k_fn_ns, ul) == 0;
+            bare = close + 1;
+        }
+    }
 
     struct leptris_xpath_result* out = seq_new();
-    if (out) {
+    if (out && known_ns) {
         XPathFunctionDef* def = ctx->function_registry
             ? xpath_function_registry_get(ctx->function_registry, bare)
             : NULL;
