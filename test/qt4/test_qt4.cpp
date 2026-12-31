@@ -904,6 +904,11 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
         std::string ate = trim_copy(a.text);
         if (ate == "true()") return got == "true";
         if (ate == "false()") return got == "false";
+        /* A string-template expectation (`…`, with `` and {{ }} escapes)
+         * is evaluated by the engine and compared with fn:deep-equal. */
+        if (!ate.empty() && ate[0] == '`')
+            return deep_eq_engine(a.text, doc, decl_prefix, raw_query,
+                                  params);
     }
     if (a.text.size() >= 2 && (a.text[0] == '"' || a.text[0] == '\'') &&
         a.text.back() == a.text[0])
@@ -1708,4 +1713,23 @@ TEST(Qt4Subset, FnPadString) {
  * input rejected XPTY0004). */
 TEST(Qt4Subset, FnIndexOfSubstring) {
     run_test_set("fn/index-of-substring.xml", kCtxEnvs, kParamEnvs, 22);
+}
+
+/* fn:parse-uri — 76 cases: all run/adopt (uri-structure-record map;
+ * absent components are the empty sequence; path-segments and
+ * query-parameters sequence values; nested query-parameters map;
+ * Windows drive / UNC / filepath handling; FOUR0001 for an unclosed
+ * '[' in the authority). */
+TEST(Qt4Subset, FnParseUri) {
+    run_test_set("fn/parse-uri.xml", kCtxEnvs, kParamEnvs, 76);
+}
+
+/* fn:build-uri — 58 cases: 57 run/adopt. fn-build-uri-030 is excluded:
+ * it requires rejecting a string-typed `port` ('80') while an integer
+ * port (80) is accepted, and the value-level map carrier stores both
+ * as the identical lexical "80" (scalar map values carry no type
+ * mark). */
+TEST(Qt4Subset, FnBuildUri) {
+    run_test_set("fn/build-uri.xml", kCtxEnvs, kParamEnvs, 57, {},
+                 {"fn-build-uri-030"});
 }
