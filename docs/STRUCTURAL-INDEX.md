@@ -296,4 +296,117 @@ Stream results were identical to the index facade's (count 346065 / 796614 /
 `leptris_index_par` (4 threads); `bench_simdxml query` adds
 `leptris_index_stream`; the default tool list includes them.
 
+## Phase 4 — scanner throughput: name/text/attr block scans, fused end tags, adaptive capacity
+
+The phase-3 scanner still spent most of a parse in per-byte name/text loops,
+per-check `memcmp` calls, the doubling ladder's realloc+copy events, and the
+end-tag name scan + compare. Phase 4 lands those levers (all in
+`src/leptris/index/index.c`; the public API is unchanged):
+
+- **Name span classifier** (`idx_scan_name_end`): an 8-byte scalar prefix for
+  short local names, then a block SIMD NameChar classification (16-byte
+  NEON / SSE2, 32-byte AVX2 under `__AVX2__`) over the NameChar set
+  (letters, digits, `_`, `:`, `-`, `.`, bytes ≥ 0x80). Used at every start-tag,
+  end-tag-adjacent and attribute name (index and stream scanners).
+- **`<` finder** (`idx_find_lt`): an 8-byte scalar prefix for the many short
+  text runs, then an unrolled block loop (4 × 16-byte NEON, 2 × 16-byte SSE2,
+  2 × 32-byte AVX2) replacing the per-run `memchr` call.
+- **Quoted-value scan** (rewritten `idx_scan_quoted`): two mask extractions per
+  block (closing quote; combined `&`/whitespace) instead of three; the
+  per-flag classification runs scalar only over the span the combined mask
+  flagged; adds an AVX2 32-byte branch.
+- **Fused end-tag check**: the end tag is compared byte-for-byte against the
+  open name (stack top, or the pre-scanned root name in the TAIL part) with an
+  inline word comparison instead of scanning the name and then `memcmp`-ing
+  it; the byte after the expected name must not be a name character (a longer
+  close name is a mismatch). Same grammar acceptance, including `S?` before
+  `>`.
+- **Inline short-span equality** (`idx_memeq`, word loads at both ends) at the
+  intern cache, the hash-probe compare and the close-tag compare.
+- **Word-mix name hash** (first + last 8 bytes for names ≥ 8, FNV only for
+  shorter) replacing the per-byte FNV loop.
+- **Direct-mapped 32-slot name cache** keyed by (first byte, length) — sits
+  before the name hash/probe. It hits ~71 % on the PubMed-like name stream
+  (the phase-3 4-slot linear ring hit 32 %).
+- **Adaptive capacity projection** (`idx_project` / `idx_grow_proj`): when a
+  growing table first fills, its final record count is projected from the
+  bytes consumed so far (once ≥ 1/16 of the part is scanned, +3 % slack), so a
+  large scan pays one realloc instead of the doubling ladder; small scans keep
+  plain doubling. Record arrays also check their inline capacity before
+  calling the grow helper, and the open-element stack check is inline.
+- **AVX2**: every block kernel has an `__AVX2__` branch (runtime dispatch is
+  the compiler's `-mavx2` build selection of the translation unit; SSE2 and
+  NEON branches stay the defaults elsewhere). The x86_64 SSE2 and AVX2
+  branches were cross-compiled on this arm64 host (`cc -arch x86_64
+  [-mavx2] -O2 -c`) and are warning-clean; they have not been timed on x86
+  hardware here.
+
+### Measure — parse-only (CPU-time medians and mins, ms; same loaded M1 Max host, base = phase-3 HEAD vs phase 4, interleaved base/new runs, `bench_simdxml parse`, rounds 3–4)
+
+| shape | base copy med / min | phase-4 copy med / min | base borrow med / min | phase-4 borrow med / min | copy med change |
+|---|---|---|---|---|---|
+| tiger_69kb.svg | 0.0606 / 0.0594 | **0.0588 / 0.0551** | 0.0651 / 0.0595 | **0.0588 / 0.0494** | −3 % (borrow −10 %) |
+| patent_1mb.xml | 0.5455 / 0.5202 | **0.3494 / 0.3368** | 0.5563 / 0.4810 | **0.3924 / 0.3595** | −36 % |
+| attrheavy_1mb.xml | 1.7858 / 1.7444 | **1.4762 / 1.3850** | 1.5990 / 1.5750 | **1.4688 / 1.3039** | −17 % |
+| textheavy_1mb.xml | 0.0997 / 0.0899 | **0.0788 / 0.0742** | 0.0845 / 0.0751 | **0.0536 / 0.0503** | −21 % |
+| attrheavy_10mb.xml | 17.841 / 16.818 | **13.368 / 12.820** | 18.155 / 17.618 | **14.023 / 12.985** | −25 % |
+| pubmed_like_195mb.xml | 283.33 / 277.84 | **196.84 / 191.55** | 263.72 / 261.45 | **176.92 / 173.69** | −31 % |
+| dblp_like_256mb.xml | 515.66 / 499.69 | **344.20 / 337.95** | 474.46 / 467.15 | **326.49 / 317.50** | −33 % |
+
+Throughput: pubmed_like copy 721 → **1,039 MB/s**, borrow 1,177 MB/s
+(min 1,177); dblp_like copy 521 → **780 MB/s**, borrow 822 MB/s. Still below
+the #2611 targets (PubMed ≤ 130 ms / 1.5 GB/s; attr-heavy 1 MB ≤ 210 µs):
+the remaining cost is the per-attribute loop (attr-heavy sits at ~745 MB/s —
+SIMD attribute-run classification is the next lever) and per-token dispatch
+in the general scan loop.
+
+### Measure — query end-to-end (parse + evaluate, CPU ms; base vs phase 4)
+
+| shape, expression | tool | base med / min | phase-4 med / min | change |
+|---|---|---|---|---|
+| pubmed_like `count(//MeshHeading)` | `leptris_index` | 283.54 / 274.92 | **198.29 / 191.66** | −30 % |
+| pubmed_like `count(//MeshHeading)` | `leptris_index_stream` | 184.84 / 181.36 | **148.03 / 147.08** | −20 % (1,317 MB/s min) |
+| attrheavy_1mb `count(//record)` | `leptris_index_stream` | 1.405 / 1.394 | **1.252 / 1.210** | −11 % |
+| patent_1mb `count(//claim)` | `leptris_index_stream` | 0.416 / 0.413 | **0.321 / 0.298** | −23 % |
+
+### Footprint after phase 4 (`bench_simdxml index`, core still 16.00 B/tag)
+
+The capacity projection also lowers the side-table bytes: the doubling
+ladder's next power of two is avoided on large tables.
+
+| shape | phase-1 other B/tag | phase-4 other B/tag | phase-4 total B/tag |
+|---|---|---|---|
+| tiger_69kb.svg | 304.63 | 297.21 | 313.21 |
+| patent_1mb.xml | 262.98 | 268.82 | 284.82 |
+| attrheavy_1mb.xml | 396.12 | 391.41 | 407.41 |
+| attrheavy_10mb.xml | 557.19 | **392.00** | **408.00** |
+| textheavy_1mb.xml | 914.60 | 885.97 | 901.97 |
+| pubmed_like_195mb.xml | 116.33 | **91.80** | **107.80** |
+| dblp_like_256mb.xml | 54.18 | 53.86 | 69.86 |
+
+### Measured but not pursued in this slice
+
+- **Inverted name posting lists** — `leptris_index_eval`'s linear
+  name scan was measured at **1.4 ms** (`count(//MeshHeading)`) and **1.8 ms**
+  (`//MeshHeading` nodeset) on the 3.32 M-tag PubMed-like index, i.e. under 1 %
+  of the 190–200 ms e2e query row (parse dominates). Posting lists would not
+  move any #2611 row; they remain a convenience for repeated queries on a
+  long-lived index.
+- **Direct-write parallel merge** and **CLI `leptris xpath` over the index /
+  mmap** — not started here; the parallel CPU-sum overhead measured in phase 3
+  is pre-scan + merge, and the CLI still goes through the DOM path.
+
+### Tests added (phase 4, `test/index/test_index.cpp`, 19 → 24)
+
+`CloseTagMustMatchOpenNameExactly` (mismatched/longer/shorter/empty close
+names rejected in both index and stream scanners; `S?` before `>` accepted),
+`LongNameBoundaries` (names of length 1..40 over the full NameChar ASCII set
+and UTF-8 name bytes across the prefix/block boundaries), `TextRunBoundaries`
+(run lengths 1..80 across the 8/64/16-byte scan boundaries; index and stream),
+`AttributeValueScanBoundaries` (value lengths 0..70 and `&`/tab placements at
+every block boundary, both quote characters), `ManyDistinctNamesParallelDeterminism`
+(41 distinct names across chunks; parallel 2/4/8 byte-identical to
+single-thread). Full run: `test_index` 24/24, `test_parser` 127/127,
+`test_abi` 18/18, `test_descriptor` 61/61, `test_capabilities` 4/4.
+
 
