@@ -879,4 +879,113 @@ TEST(XPath40Functions, SortNumericOrder) {
     leptris_document_free(doc);
 }
 
+/* F&O 4.0 subsequence family (#2612): contains/starts-with/ends-with
+ * anchored/unanchored subsequence match; deep-equal default compare
+ * (exact numerics, NaN = NaN, timezone-normalized dateTime); optional
+ * 2-argument comparator (boolean required, arity/type errors); empty
+ * pattern. */
+TEST(XPath40Functions, SubsequenceFamily) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "contains-subsequence(1 to 29, 18 to 23)"),
+              "true");
+    EXPECT_EQ(eval_string(doc, "contains-subsequence(1 to 29, 18 to 30)"),
+              "false");
+    EXPECT_EQ(eval_string(doc, "contains-subsequence(1 to 29, ())"), "true");
+    EXPECT_EQ(eval_string(doc, "contains-subsequence((), 1 to 29)"), "false");
+    EXPECT_EQ(eval_string(doc, "contains-subsequence((), ())"), "true");
+    EXPECT_EQ(eval_string(doc,
+        "contains-subsequence(number('NaN'), number('NaN'))"), "true");
+    EXPECT_EQ(eval_string(doc, "contains-subsequence(1 to 10, (5e0, 6e0))"),
+              "true");
+    EXPECT_EQ(eval_string(doc, "starts-with-subsequence(1 to 29, 1 to 10)"),
+              "true");
+    EXPECT_EQ(eval_string(doc, "starts-with-subsequence(1 to 29, 2 to 10)"),
+              "false");
+    EXPECT_EQ(eval_string(doc, "ends-with-subsequence(1 to 29, 18 to 29)"),
+              "true");
+    EXPECT_EQ(eval_string(doc, "ends-with-subsequence(1 to 10, 1 to 20)"),
+              "false");
+    EXPECT_EQ(eval_string(doc,
+        "contains-subsequence(1 to 100, 290 to 295, "
+        "function($x, $y){$x mod 100 = $y mod 100})"), "true");
+    EXPECT_EQ(eval_string(doc,
+        "contains-subsequence(('Alpha','Beta','Gamma','Delta'), ('B','G'), "
+        "fn:starts-with#2)"), "true");
+    EXPECT_EQ(eval_string(doc, "contains-subsequence(1 to 3, 2, ())"),
+              "true");
+    EXPECT_TRUE(eval_fails(doc,
+        "contains-subsequence(-10 to 10, -10 to 10, "
+        "function($x, $y, $z){$x eq $y})"));
+    EXPECT_TRUE(eval_fails(doc,
+        "contains-subsequence(-10 to 10, -10 to 10, "
+        "function($x, $y){if ($x eq $y) then 1 else 0})"));
+    EXPECT_EQ(eval_string(doc,
+        "contains-subsequence((xs:dateTime('2022-10-27T12:00:00Z'), 'x'), "
+        "xs:dateTime('2022-10-27T13:00:00+01:00'))"), "true");
+    leptris_document_free(doc);
+}
+
+/* F&O 4.0 fn:char (#2612): numeric code points, HTML5 named character
+ * references, invalid code points / unknown names. */
+TEST(XPath40Functions, Char) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "char(60)"), "<");
+    EXPECT_EQ(eval_string(doc, "char('lt')"), "<");
+    EXPECT_EQ(eval_string(doc, "string-to-codepoints(char('nbsp'))"), "160");
+    EXPECT_EQ(eval_items(doc, "string-to-codepoints(char('NotEqualTilde'))"),
+              "8770 824");
+    EXPECT_EQ(eval_string(doc, "char(0x10FFFF) = codepoints-to-string(1114111)"),
+              "true");
+    EXPECT_TRUE(eval_fails(doc, "char(0)"));
+    EXPECT_TRUE(eval_fails(doc, "char(-1)"));
+    EXPECT_TRUE(eval_fails(doc, "char(0xD800)"));
+    EXPECT_TRUE(eval_fails(doc, "char(1114112)"));
+    EXPECT_TRUE(eval_fails(doc, "char('Unknown')"));
+    EXPECT_TRUE(eval_fails(doc, "char('NBSP')"));
+    EXPECT_TRUE(eval_fails(doc, "char(())"));
+    EXPECT_TRUE(eval_fails(doc, "char(('lt', 'gt'))"));
+    leptris_document_free(doc);
+}
+
+/* F&O 4.0 fn:highest / fn:lowest (#2612): items whose key equals the
+ * max/min key in input order; optional $collation and $key function
+ * item; exact numeric key order; FOTY0013/XPTY0004/FOCH0002 errors;
+ * node keys atomized as untypedAtomic cast to double. */
+TEST(XPath40Functions, HighestLowest) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "highest((1e0, 2e0))"), "2");
+    EXPECT_EQ(eval_items(doc, "highest(8 to 11)"), "11");
+    EXPECT_EQ(eval_items(doc, "lowest(8 to 11)"), "8");
+    EXPECT_EQ(eval_items(doc, "highest(reverse(8 to 11))"), "11");
+    EXPECT_EQ(eval_items(doc, "lowest(reverse(8 to 11))"), "8");
+    EXPECT_EQ(eval_items(doc, "highest((8 to 11), (), string#1)"), "9");
+    EXPECT_EQ(eval_items(doc, "lowest((8 to 11), (), string#1)"), "10");
+    EXPECT_EQ(eval_items(doc,
+        "highest((3, 2, 1), (), function($k) { true() })"), "3 2 1");
+    EXPECT_EQ(eval_items(doc,
+        "highest((8 to 11), (), function($k) { string-length(string($k)) })"),
+        "10 11");
+    EXPECT_EQ(eval_items(doc,
+        "lowest(reverse(8 to 11), (), "
+        "function($k) { string-length(string($k)) })"), "9 8");
+    EXPECT_EQ(eval_items(doc, "highest(replicate(5, 2))"), "5 5");
+    EXPECT_EQ(eval_items(doc, "lowest(replicate('a', 2))"), "a a");
+    EXPECT_EQ(eval_items(doc, "highest(())"), "");
+    EXPECT_EQ(eval_items(doc, "lowest(())"), "");
+    EXPECT_EQ(eval_items(doc,
+        "highest(('a', 'B', 'b'), "
+        "'http://www.w3.org/2005/xpath-functions/collation/"
+        "html-ascii-case-insensitive')"), "B b");
+    EXPECT_TRUE(eval_fails(doc, "highest((1, 'x'))"));
+    EXPECT_TRUE(eval_fails(doc, "highest((true#0, false#0))"));
+    EXPECT_TRUE(eval_fails(doc,
+        "highest(('a', 'b'), 'http://example.com/unknown-collation')"));
+    EXPECT_TRUE(eval_fails(doc,
+        "highest((8 to 11), (), function($a, $b) { $a eq $b })"));
+    leptris_document_free(doc);
+}
+
 }  // namespace

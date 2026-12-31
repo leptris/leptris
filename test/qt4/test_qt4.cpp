@@ -815,6 +815,29 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
     if (a.text.size() >= 2 && (a.text[0] == '"' || a.text[0] == '\'') &&
         a.text.back() == a.text[0])
         return got == a.text.substr(1, a.text.size() - 2);
+    /* Typed constructor literal, e.g. xs:gYear('9999') or
+     * xs:integer('42'): compare against its lexical content. */
+    {
+        std::string ate = trim_copy(a.text);
+        if (ate.compare(0, 3, "xs:") == 0) {
+            size_t lp = ate.find('(');
+            size_t rp = ate.rfind(')');
+            if (lp != std::string::npos && rp != std::string::npos &&
+                rp > lp) {
+                std::string inner =
+                    trim_copy(ate.substr(lp + 1, rp - lp - 1));
+                if (inner.size() >= 2 &&
+                    (inner[0] == '\'' || inner[0] == '"') &&
+                    inner.back() == inner[0]) {
+                    std::string lit = inner.substr(1, inner.size() - 2);
+                    if (got == lit) return true;
+                    if (is_number(lit) && is_number(got))
+                        return strtod(lit.c_str(), NULL) ==
+                               strtod(got.c_str(), NULL);
+                }
+            }
+        }
+    }
     if (is_number(a.text) && is_number(got))
         return strtod(a.text.c_str(), NULL) == strtod(got.c_str(), NULL);
     return got == a.text;
@@ -1403,10 +1426,9 @@ TEST(Qt4Subset, FnSlice) {
                   "slice-156", "slice-183", "slice-185"});
 }
 
-/* fn:trim-space — 49 cases: 41 adopt (keyword `options :=` cases
- * 033/041/042/045 adopt).
- * Deferred: trim-space-014/027 — F&O 4.0 fn:char() (P2 next);
- * trim-space-035 — error required for the dynamic 0-arity call `$f()`
+/* fn:trim-space — 49 cases: 43 adopt (keyword `options :=` cases
+ * 033/041/042/045 adopt; 014/027 adopt via F&O 4.0 fn:char()).
+ * Deferred: trim-space-035 — error required for the dynamic 0-arity call `$f()`
  * (the engine keeps the active context value for named 0-arity
  * references); trim-space-037/043 — the harness always supplies a
  * context item, so the no-context error cannot be observed;
@@ -1416,9 +1438,9 @@ TEST(Qt4Subset, FnSlice) {
  * placeholder bound to a closure that must capture the pipeline
  * context value (focus capture deferred, P2). */
 TEST(Qt4Subset, FnTrimSpace) {
-    run_test_set("fn/trim-space.xml", kCtxEnvs, kParamEnvs, 41, {},
-                 {"trim-space-014", "trim-space-027", "trim-space-035",
-                  "trim-space-037", "trim-space-043", "trim-space-044",
+    run_test_set("fn/trim-space.xml", kCtxEnvs, kParamEnvs, 43, {},
+                 {"trim-space-035", "trim-space-037",
+                  "trim-space-043", "trim-space-044",
                   "trim-space-047", "trim-space-050"});
 }
 
@@ -1428,4 +1450,95 @@ TEST(Qt4Subset, FnTrimSpace) {
 TEST(Qt4Subset, FnDistinctOrderedNodes) {
     run_test_set("fn/distinct-ordered-nodes.xml", kCtxEnvs, kParamEnvs, 7,
                  {}, {"d-o-n-007", "d-o-n-008", "d-o-n-009"});
+}
+
+/* fn:contains-subsequence — 32 cases: 28 run/adopt. Default pair
+ * compare is deep-equal with exact numerics (NaN = NaN) and
+ * timezone-normalized xs:dateTime instants; the optional 2-argument
+ * comparator is invoked per aligned pair (boolean result required).
+ * Deferred (named excludes):
+ *   contains-subsequence-021 — `declare default collation` prolog (not
+ *     parsed by the engine; XQuery prolog, P4).
+ *   contains-subsequence-102/103 — comparator `op("is")` (fn:op not yet
+ *     implemented, P2).
+ *   contains-subsequence-901 — FOAR0001 for `$x div $y` with integer
+ *     zero divisor inside a closure: the engine binds higher-order
+ *     callback arguments as text nodes, so the division runs in the
+ *     double lane (NaN, no error) — value model, P3. */
+TEST(Qt4Subset, FnContainsSubsequence) {
+    run_test_set("fn/contains-subsequence.xml", kCtxEnvs, kParamEnvs, 28, {},
+                 {"contains-subsequence-021", "contains-subsequence-102",
+                  "contains-subsequence-103", "contains-subsequence-901"});
+}
+
+/* fn:starts-with-subsequence — 33 cases: 27 run/adopt (anchored at
+ * position 1).
+ * Deferred (named excludes): starts-with-subsequence-021 (default
+ * collation prolog), -102/-103 (op("is")), -901 (FOAR0001 in closure),
+ * and -012/-013 — `1 to 1000000000` ranges: the engine's range
+ * expression is capped at 1,000,000 members (truncation would
+ * mis-evaluate the anchored 1e9 cases; P3 lazy ranges). */
+TEST(Qt4Subset, FnStartsWithSubsequence) {
+    run_test_set("fn/starts-with-subsequence.xml", kCtxEnvs, kParamEnvs, 27,
+                 {},
+                 {"starts-with-subsequence-021", "starts-with-subsequence-102",
+                  "starts-with-subsequence-103", "starts-with-subsequence-901",
+                  "starts-with-subsequence-012", "starts-with-subsequence-013"});
+}
+
+/* fn:ends-with-subsequence — 33 cases: 27 run/adopt (anchored at the
+ * sequence end).
+ * Deferred (named excludes): ends-with-subsequence-021 (default
+ * collation prolog), -102/-103 (op("is")), -901 (FOAR0001 in closure),
+ * and -012/-013 — `1 to 1000000000` ranges capped at 1,000,000
+ * members (the truncated tail gives the wrong answer for -012). */
+TEST(Qt4Subset, FnEndsWithSubsequence) {
+    run_test_set("fn/ends-with-subsequence.xml", kCtxEnvs, kParamEnvs, 27, {},
+                 {"ends-with-subsequence-021", "ends-with-subsequence-102",
+                  "ends-with-subsequence-103", "ends-with-subsequence-901",
+                  "ends-with-subsequence-012", "ends-with-subsequence-013"});
+}
+
+/* fn:char — 48 cases: 38 adopt (numeric code points; WHATWG HTML5
+ * named character references from the generated table).
+ * Deferred (named excludes): char-001 — the all-entities sweep needs
+ * `json-doc('char/entities.json')` (a relative file load the runner's
+ * scratch context cannot serve); char-200..206, char-310/311 — these
+ * pass backslash escapes (`'\n'`, `'\b'`, `'\\'`) in string literals,
+ * which the XPath 3.1 lexer keeps literal until XQuery 4.0 string
+ * escapes land (P4). */
+TEST(Qt4Subset, FnChar) {
+    run_test_set("fn/char.xml", kCtxEnvs, kParamEnvs, 38, {},
+                 {"char-001", "char-200", "char-201", "char-202", "char-203",
+                  "char-204", "char-205", "char-206", "char-310", "char-311"});
+}
+
+/* fn:highest — 36 cases: 26 run/adopt (collation arg, $key function
+ * item, exact numeric key ordering via the marked-numeric carriers,
+ * node keys atomized as xs:untypedAtomic cast to double, FOTY0013 on
+ * function items, XPTY0004 on mixed numeric/string keys, FOCH0002 on
+ * unknown collation).
+ * Deferred (named excludes):
+ *   highest-001..005 — doc('highest/…') relative loads: the runner
+ *     supplies no static base URI (fn:doc() falls back to the process
+ *     cwd, which is the build dir under ctest).
+ *   highest-901/902 — same doc() dependency.
+ *   highest-122/123/124 — xs:untypedAtomic constructor results do not
+ *     carry the 'U' family mark (value model, P3), so the
+ *     untypedAtomic→double FORG0001 cast error is not observable. */
+TEST(Qt4Subset, FnHighest) {
+    run_test_set("fn/highest.xml", kCtxEnvs, kParamEnvs, 26, {},
+                 {"highest-001", "highest-002", "highest-003", "highest-004",
+                  "highest-005", "highest-122", "highest-123", "highest-124",
+                  "highest-901", "highest-902"});
+}
+
+/* fn:lowest — 36 cases: 26 run/adopt (same machinery as fn:highest).
+ * Deferred (named excludes): lowest-001..005 / 901/902 (doc() relative
+ * loads), lowest-122/123/124 (xs:untypedAtomic type mark, P3). */
+TEST(Qt4Subset, FnLowest) {
+    run_test_set("fn/lowest.xml", kCtxEnvs, kParamEnvs, 26, {},
+                 {"lowest-001", "lowest-002", "lowest-003", "lowest-004",
+                  "lowest-005", "lowest-122", "lowest-123", "lowest-124",
+                  "lowest-901", "lowest-902"});
 }
