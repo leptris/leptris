@@ -118,3 +118,6 @@ point; none of that process has started.
 3. Run the per-channel validation above on the target platforms.
 4. File the upstream submission (tap PR / CCI PR / ITP bug) — each is a
    public, owner-approved action.
+
+Ready-to-file drafts (PR bodies, ITP template, vcpkg port notes) and the
+submission tracker live in [`SUBMISSIONS.md`](./SUBMISSIONS.md).
