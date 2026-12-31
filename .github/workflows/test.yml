@@ -367,3 +367,80 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure --build-config Release --parallel 4
+
+  reproducible-build:
+    # #2613 gate: the release train's byte-identity promise
+    # (build-manifests.yml `reproducibility-smoke`, #2050) must fail PRs,
+    # not only release cuts. Same configuration as that smoke — the
+    # release-manifest linux-amd64 leg shape (Release, CLI/tests OFF,
+    # iconv OFF, static + shared ON, GCC -frandom-seed=leptris) — built
+    # TWICE in fresh build dirs from identical inputs, requiring every
+    # produced library artifact byte-identical. (Not the amalgamated
+    # leg: its generated single-TU file lives inside the build dir, so
+    # the .o embeds a build-dir-dependent module path under LTO and can
+    # never be byte-identical across two build dirs.)
+    name: Reproducible build (build twice)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libutf8proc-dev
+
+      - name: Build twice from identical inputs
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          # -frandom-seed: GCC derives its local-symbol suffix seed from
+          # the input PATH, so two side-by-side build dirs produce
+          # different symbol names inside the .o files (same fix as
+          # build-manifests.yml's reproducibility-smoke).
+          cmake -B build-a -S . -G Ninja \
+            -DLEPTRIS_BUILD_CLI=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DLEPTRIS_ENABLE_ICONV=OFF \
+            -DLEPTRIS_BUILD_STATIC=ON -DLEPTRIS_BUILD_SHARED=ON \
+            -DCMAKE_C_FLAGS=-frandom-seed=leptris
+          cmake --build build-a --target leptris_static leptris_shared -j 4
+          cmake -B build-b -S . -G Ninja \
+            -DLEPTRIS_BUILD_CLI=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DLEPTRIS_ENABLE_ICONV=OFF \
+            -DLEPTRIS_BUILD_STATIC=ON -DLEPTRIS_BUILD_SHARED=ON \
+            -DCMAKE_C_FLAGS=-frandom-seed=leptris
+          cmake --build build-b --target leptris_static leptris_shared -j 4
+
+      - name: Compare artifacts byte-for-byte
+        run: |
+          set -euo pipefail
+          fail=0
+          [ -d build-a ] && [ -d build-b ]
+          (cd build-a && find . \( -name 'libleptris.a' -o -name 'libleptris.so*' \) -type f | sort) > artifacts.txt
+          while IFS= read -r rel; do
+            a="build-a/$rel"; b="build-b/$rel"
+            if [ ! -f "$b" ]; then
+              echo "::error::missing in build-b: $rel"
+              fail=1
+              continue
+            fi
+            sha256sum "$a" "$b"
+            if ! cmp "$a" "$b"; then
+              echo "::error::$rel differs between the two builds"
+              echo "--- first differing bytes (cmp -l) ---"
+              cmp -l "$a" "$b" | head -10 || true
+              fail=1
+            fi
+          done < artifacts.txt
+          n=$(wc -l < artifacts.txt)
+          if [ "$n" -eq 0 ]; then
+            echo "::error::no library artifacts found in build-a"
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "reproducible build: ${n} artifact(s) byte-identical across two fresh builds"
