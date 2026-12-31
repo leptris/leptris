@@ -33,6 +33,7 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/index-where.xml` | 22 | `fn:index-where` (F&O 4.0, HOF) |
 | `fn/all-equal.xml` | 35 | `fn:all-equal` (F&O 4.0) |
 | `fn/all-different.xml` | 35 | `fn:all-different` (F&O 4.0) |
+| `fn/duplicate-values.xml` | 128 | `fn:duplicate-values` (F&O 4.0) |
 | `fn/partition.xml` | 25 | `fn:partition` (F&O 4.0, HOF, arrays) |
 | `fn/slice.xml` | 104 | `fn:slice` (F&O 4.0) |
 | `fn/trim-space.xml` | 49 | `fn:trim-space` (F&O 4.0, options map) |
@@ -54,17 +55,27 @@ and gates **exact**: `agree == run == expected_adopted` per set.
 
 Supported assertions: `assert-string-value`, `assert-eq`,
 `assert-true`, `assert-false`, `assert-empty`, `assert-count`,
-`assert-xml`, `assert-deep-eq` (items must be quoted strings, numbers,
-or `true()`/`false()`), `assert-type` (`xs:string`), `all-of`
-(flattened), `any-of`, and `<error>` (a failed evaluation satisfies an
-error alternative — code-exact matching is the later channel, as in
-`test_qt3.cpp`).
+`assert-xml`, `assert-deep-eq` / `assert-permutation` (items: quoted
+strings, numeric literals, `true()`/`false()`, `A to B` integer ranges,
+typed `xs:float`/`xs:double`/`xs:decimal`/`xs:integer`/`xs:boolean`/
+`xs:string` constructors, `[ … ]` array literals compared against the
+engine's dense-array carrier, `{}`/`[]` empty carriers, and one
+surrounding `( … )` sequence level), `assert-type` (`xs:string`,
+`xs:integer`/`double`/`float`/`decimal` with optional `*`, `item()`,
+`function(*)` / `function(…) as …` for the focus-function signature),
+`assert` (XPath expression over `$result`, evaluated by wrapping the
+test query as `let $result := (q) return (assert)`), `all-of`
+(flattened), `any-of`, `not`, and `<error>` (a failed evaluation
+satisfies an error alternative — code-exact matching is the later
+channel, as in `test_qt3.cpp`).
 
 Environments: `staff` / `works` / `works-mod` ride their source document
 as context; `works-and-staff` binds `$works` / `$staff` as
 `parse-xml(...)` external params; `fsx`, `nw_Customers`, `acme_corp`,
-`xq311A` ride their vendored source documents (`docs/`); no environment
-= the scratch `<e/>` document.
+`xq311A` ride their vendored source documents (`docs/`); the catalog
+namespace-only environments `array` / `map` / `math` / `array-and-map`
+bind prefixes the engine already resolves (context: scratch `<e/>`);
+no environment = the scratch `<e/>` document.
 
 `QT4_REPORT=1` prints one `QT4PIN` line per skipped or red case and a
 `QT4SETSUM` line per set — the re-pin inventory channel used when
@@ -74,33 +85,40 @@ widening the adopted set.
 
 | set | cases | adopted (run = agree) | named-excluded | other skipped |
 |---|---|---|---|---|
-| `OtherwiseExpr` | 28 | 24 | 3 | 1 (`assert-deep-eq` non-literal item) |
+| `OtherwiseExpr` | 28 | 25 | 3 | — |
 | `is-not-same-node` | 38 | 37 | 1 | — |
-| `StringTemplate` | 53 | 49 | 2 | 2 (`assert-type xs:integer`, `assert`) |
+| `StringTemplate` | 53 | 49 | 3 | 1 (`assert-type element(a)`; on Windows 021 is also excluded: 48 adopted / 4 named) |
 | `node-before` | 46 | 39 | 3 | 4 (dep-spec `XP30 XP31 XQ30 XQ31` + 3 cases without `<test>`/`<result>`) |
 | `node-after` | 43 | 38 | 1 | 4 (same) |
 | `PipelineExpr` | 17 | 17 | 0 | — |
-| `MappingArrow` | 71 | 47 | 19 | 5 (1 `assert-deep-eq` array literal + 4 dep/missing) |
-| `InlineFunctionExpr.focus` | 41 | 25 | 15 | 1 (`assert-type function(*)`) |
+| `MappingArrow` | 71 | 47 | 20 | 4 (dep/missing) |
+| `InlineFunctionExpr.focus` | 41 | 26 | 15 | — |
 | `BracedActions` | 34 | 34 | 0 | — |
 | `foot` | 8 | 8 | 0 | — |
-| `trunk` | 8 | 7 | 0 | 1 (XQuery user-declared function) |
+| `trunk` | 8 | 7 | 1 | — |
 | `characters` | 12 | 8 | 4 | — |
 | `is-NaN` | 16 | 15 | 1 | — |
-| `decode-from-uri` | 29 | 28 | 0 | 1 (`assert:string-to-codepoints`) |
+| `decode-from-uri` | 29 | 29 | 0 | — |
 | `parse-integer` | 51 | 49 | 2 | — |
 | `insert-separator` | 13 | 10 | 3 | — |
 | `replicate` | 21 | 18 | 3 | — |
-| `items-at` | 30 | 24 | 1 | 5 (`assert-deep-eq` xs:float items) |
-| `take-while` | 18 | 8 | 1 | 9 (`assert-deep-eq` range shorthand + empty-predicate) |
-| `index-where` | 22 | 16 | 2 | 4 (`assert-deep-eq` range shorthand) |
-| `all-equal` | 35 | 33 | 0 | 2 (`assert-deep-eq` arrays) |
+| `items-at` | 30 | 29 | 1 | — |
+| `take-while` | 18 | 13 | 5 | — |
+| `index-where` | 22 | 20 | 2 | — |
+| `all-equal` | 35 | 35 | 0 | — |
 | `all-different` | 35 | 35 | 0 | — |
-| `partition` | 25 | 10 | 3 | 12 (`assert-deep-eq` array literals) |
-| `slice` | 104 | 77 | 26 | 1 (unsupported assertion) |
+| `duplicate-values` | 128 | 122 | 6 | — |
+| `partition` | 25 | 22 | 3 | — |
+| `slice` | 104 | 78 | 26 | — |
 | `trim-space` | 49 | 41 | 8 | — |
 | `distinct-ordered-nodes` | 10 | 7 | 3 | — |
-| **total** | **857** | **704** | **101** | **52** |
+| **total** | **985** | **858** | **114** | **13** |
+
+The 985 total includes 10 cases without `<test>`/`<result>` (3 each in
+`node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
+before counting; the other-skipped column also carries the two
+dependency-gated cases (`precedes-415`, `follows-415`) and
+`string-template-028` (`assert-type element(a)`).
 
 Deferred cases are listed with rationale next to each `TEST(Qt4Subset,
 …)` in `test_qt4.cpp`. They are XPath/XQuery 4.0 features not yet

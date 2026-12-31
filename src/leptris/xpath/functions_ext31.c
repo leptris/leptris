@@ -5675,6 +5675,45 @@ static struct leptris_xpath_result* fn_fold_right(XPathContext* ctx,
 }
 
 
+/* Numeric-aware ordering for fn:sort: two typed-numeric items compare
+ * by value (so 20 < 100), otherwise the atomized strings compare
+ * codepoint-wise. */
+static int fn_sort_cmp(const char* ra, const char* rb,
+                       const char* sa, const char* sb) {
+    int na = ra && ra[0] == '\x03' &&
+             (ra[1] == 'N' || ra[1] == 'O' || ra[1] == 'D' ||
+              (ra[1] == 'F' && !(ra[2] == 'R' ||
+                                 (ra[2] == 'N' && ra[3] == '\x02'))));
+    int nb = rb && rb[0] == '\x03' &&
+             (rb[1] == 'N' || rb[1] == 'O' || rb[1] == 'D' ||
+              (rb[1] == 'F' && !(rb[2] == 'R' ||
+                                 (rb[2] == 'N' && rb[3] == '\x02'))));
+    if (na && nb) {
+        const char* la = ra + 2;
+        const char* lb = rb + 2;
+        if (la[0] == '\x02') la++;
+        if (lb[0] == '\x02') lb++;
+        double da = 0, db = 0;
+        int oka = 1, okb = 1;
+        if (strcmp(la, "INF") == 0) da = INFINITY;
+        else if (strcmp(la, "-INF") == 0) da = -INFINITY;
+        else if (strcmp(la, "NaN") == 0) da = NAN;
+        else { char* e = NULL; da = strtod(la, &e); oka = e && *e == 0; }
+        if (strcmp(lb, "INF") == 0) db = INFINITY;
+        else if (strcmp(lb, "-INF") == 0) db = -INFINITY;
+        else if (strcmp(lb, "NaN") == 0) db = NAN;
+        else { char* e = NULL; db = strtod(lb, &e); okb = e && *e == 0; }
+        if (oka && okb) {
+            int an = isnan(da), bn = isnan(db);
+            if (an || bn) return an == bn ? 0 : (an ? -1 : 1);
+            if (da < db) return -1;
+            if (da > db) return 1;
+            return 0;
+        }
+    }
+    return strcmp(sa ? sa : "", sb ? sb : "");
+}
+
 /* fn:sort(seq, key?, collation?) — lane 07 tail: codepoint order,
  * stable; an optional key function item computes the sort key
  * per item; the collation argument is accepted and ignored
@@ -5689,6 +5728,16 @@ static struct leptris_xpath_result* fn_sort_seq(XPathContext* ctx,
         return out;
     }
     char** keys = NULL;
+    char** raw = NULL;
+    size_t raw_n = 0;
+    if (n < 2) {
+        /* Raw items keep typed-numeric markers for value ordering. */
+        raw = collect_items_raw(ctx, args, 1, 0, &raw_n);
+        if (raw && raw_n != c) {
+            free_items(raw, raw_n);
+            raw = NULL;
+        }
+    }
     if (n >= 2) {
         char* cc = fn_item_content(ctx, args, 1);
         if (cc) {
@@ -5711,6 +5760,7 @@ static struct leptris_xpath_result* fn_sort_seq(XPathContext* ctx,
     int sc_routed = 0;
     if (n > 2 &&
         collation_arg_maybe(ctx, args, 2, &sc, &sc_routed) != 0) {
+        if (raw) free_items(raw, raw_n);
         free_items(xs, c);
         return NULL;
     }
@@ -5719,6 +5769,7 @@ static struct leptris_xpath_result* fn_sort_seq(XPathContext* ctx,
         for (size_t k = 0; k < c; k++)
             if (plain_str(xs[k])) {
                 collation_needed_error(ctx);
+                if (raw) free_items(raw, raw_n);
                 free_items(xs, c);
                 return NULL;
             }
@@ -5728,36 +5779,47 @@ static struct leptris_xpath_result* fn_sort_seq(XPathContext* ctx,
 #else
     (void)n;
 #endif
-    /* stable insertion sort by key (or the item itself) */
+    /* stable insertion sort by key (or the item itself; raw items
+     * order typed numerics by value) */
     for (size_t i = 1; i < c; i++) {
         char* it = xs[i];
         char* kt = keys ? keys[i] : it;
+        char* rt = raw ? raw[i] : NULL;
         size_t j = i;
-        while (j > 0 &&
+        while (j > 0) {
+            int cmp;
 #if LEPTRIS_HAS_DUCET
-               (sc_routed
-                    ? leptris_collation_compare(keys ? keys[j - 1]
+            if (sc_routed) {
+                cmp = leptris_collation_compare(keys ? keys[j - 1]
                                                      : xs[j - 1],
                                                 strlen(keys ? keys[j - 1]
                                                            : xs[j - 1]),
-                                                kt, strlen(kt), &sc)
-                    : strcmp(keys ? keys[j - 1] : xs[j - 1], kt)) > 0
-#else
-               strcmp(keys ? keys[j - 1] : xs[j - 1], kt) > 0
+                                                kt, strlen(kt), &sc);
+            } else
 #endif
-        ) {
+            if (keys) {
+                cmp = strcmp(keys[j - 1], kt);
+            } else if (raw) {
+                cmp = fn_sort_cmp(raw[j - 1], rt, xs[j - 1], kt);
+            } else {
+                cmp = strcmp(xs[j - 1], kt);
+            }
+            if (cmp <= 0) break;
             xs[j] = xs[j - 1];
             if (keys) keys[j] = keys[j - 1];
+            if (raw) raw[j] = raw[j - 1];
             j--;
         }
         xs[j] = it;
         if (keys) keys[j] = kt;
+        if (raw) raw[j] = rt;
     }
     for (size_t k = 0; k < c; k++) seq_push_str(out, xs[k]);
     if (keys) {
         for (size_t k = 0; k < c; k++) free(keys[k]);
         free(keys);
     }
+    if (raw) free_items(raw, raw_n);
     free_items(xs, c);
     return out;
 }
@@ -8719,6 +8781,168 @@ static struct leptris_xpath_result* fn_all_different_fn(XPathContext* ctx,
     return fn_all_equal(ctx, args, n, 1);
 }
 
+/* ---- fn:duplicate-values (F&O 4.0) ----
+ * The distinct items of $values that occur more than once (deep-equal
+ * comparison: numeric promotion, NaN = NaN, strings under the optional
+ * collation argument; each duplicated value is returned once, in
+ * first-occurrence order). */
+typedef struct {
+    char* key;
+    size_t idx;
+} DvEntry;
+
+static int dv_entry_cmp(const void* a, const void* b) {
+    const DvEntry* x = (const DvEntry*)a;
+    const DvEntry* y = (const DvEntry*)b;
+    int c = strcmp(x->key, y->key);
+    if (c) return c;
+    return x->idx < y->idx ? -1 : (x->idx > y->idx ? 1 : 0);
+}
+
+static int dv_cand_cmp(const void* a, const void* b) {
+    size_t x = *(const size_t*)a;
+    size_t y = *(const size_t*)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* Canonical equality-bucket key: the exact numeric value from the
+ * Fn40Num decimal normal form (so 1 and 1.0e0 share a bucket), else
+ * the atomized string (ASCII-folded under the case-insensitive
+ * collation). */
+static char* fn40_dv_key(const char* item, int coll) {
+    Fn40Num n;
+    if (fn40_num_of_marked(item, &n)) {
+        char* k = NULL;
+        if (n.special == 1) k = leptris_strdup("N:nan");
+        else if (n.special == 2) k = leptris_strdup("N:inf");
+        else if (n.special == -2) k = leptris_strdup("N:-inf");
+        else if (n.sign == 0) k = leptris_strdup("N:0");
+        else {
+            size_t need = n.nd + 48;
+            k = (char*)malloc(need);
+            if (k)
+                snprintf(k, need, "N:%c%.*se%ld",
+                         n.sign < 0 ? '-' : '+', (int)n.nd,
+                         n.digits ? n.digits : "", n.exp10);
+        }
+        fn40_num_clear(&n);
+        return k;
+    }
+    char* s = fn40_atom_string(item);
+    if (!s) return NULL;
+    size_t sl = strlen(s);
+    char* k = (char*)malloc(sl + 3);
+    if (k) {
+        memcpy(k, "S:", 2);
+        for (size_t i = 0; i < sl; i++) {
+            char c = s[i];
+            if (coll == 1 && c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            k[2 + i] = c;
+        }
+        k[2 + sl] = 0;
+    }
+    free(s);
+    return k;
+}
+
+static struct leptris_xpath_result* fn_duplicate_values(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    size_t cnt = 0;
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
+    if (!items) return NULL;
+    int coll = 0;
+    if (n > 1 && !fn40_collation_arg(ctx, args, 1, &coll)) {
+        free_items(items, cnt);
+        return NULL;
+    }
+    for (size_t i = 0; i < cnt; i++)
+        if (fn40_is_fn_carrier(items[i])) {
+            free_items(items, cnt);
+            return fn40_err(ctx, "FOTY0013",
+                            "function item cannot be atomized");
+        }
+    struct leptris_xpath_result* out = seq_new();
+    if (!out) { free_items(items, cnt); return NULL; }
+    if (cnt <= 256) {
+        for (size_t i = 0; i < cnt; i++) {
+            int dup = 0;
+            for (size_t j = 0; j < cnt && !dup; j++)
+                if (i != j && fn40_items_equal(items[i], items[j], coll))
+                    dup = 1;
+            if (!dup) continue;
+            int seen = 0;
+            for (size_t k = 0; k < i && !seen; k++)
+                if (fn40_items_equal(items[i], items[k], coll)) seen = 1;
+            if (!seen) fn40_push_raw(out, items[i]);
+        }
+        free_items(items, cnt);
+        return out;
+    }
+    /* Large sequence: bucket by exact canonical key (1 to 50000 stays
+     * O(n log n); (1 to 50000) ! 1 collapses to one representative),
+     * then confirm equality classes inside each bucket. */
+    DvEntry* ent = (DvEntry*)malloc(cnt * sizeof(DvEntry));
+    size_t* cands = NULL;
+    size_t ncand = 0, ccap = 0;
+    int oom = !ent;
+    for (size_t i = 0; !oom && i < cnt; i++) {
+        ent[i].key = fn40_dv_key(items[i], coll);
+        ent[i].idx = i;
+        if (!ent[i].key) oom = 1;
+    }
+    if (!oom) qsort(ent, cnt, sizeof(DvEntry), dv_entry_cmp);
+    size_t g = 0;
+    while (!oom && g < cnt) {
+        size_t ge = g + 1;
+        while (ge < cnt && strcmp(ent[ge].key, ent[g].key) == 0) ge++;
+        size_t span = ge - g;
+        size_t* reps = (size_t*)malloc(span * sizeof(size_t));
+        int* counted = (int*)calloc(span, sizeof(int));
+        if (!reps || !counted) { free(reps); free(counted); oom = 1; break; }
+        size_t nreps = 0;
+        for (size_t k = g; k < ge; k++) {
+            size_t idx = ent[k].idx;
+            size_t r = 0;
+            for (; r < nreps; r++)
+                if (fn40_items_equal(items[reps[r]], items[idx], coll))
+                    break;
+            if (r < nreps) {
+                if (counted[r] == 1) {
+                    if (ncand == ccap) {
+                        size_t nc = ccap ? ccap * 2 : 16;
+                        size_t* gn = (size_t*)realloc(cands,
+                                                      nc * sizeof(size_t));
+                        if (!gn) { oom = 1; break; }
+                        cands = gn;
+                        ccap = nc;
+                    }
+                    cands[ncand++] = reps[r];
+                }
+                counted[r]++;
+            } else {
+                reps[nreps] = idx;
+                counted[nreps] = 1;
+                nreps++;
+            }
+        }
+        free(reps);
+        free(counted);
+        g = ge;
+    }
+    if (!oom && ncand) {
+        /* Output in first-occurrence order of the test sequence. */
+        qsort(cands, ncand, sizeof(size_t), dv_cand_cmp);
+        for (size_t k = 0; k < ncand; k++)
+            fn40_push_raw(out, items[cands[k]]);
+    }
+    if (ent) for (size_t i = 0; i < cnt; i++) free(ent[i].key);
+    free(ent);
+    free(cands);
+    free_items(items, cnt);
+    if (oom) { xpath_result_free(out); return NULL; }
+    return out;
+}
+
 /* ---- fn:partition (F&O 4.0) ---- */
 
 /* Dense-array carrier content ("\x03MAP" + "\x02"key"\x01"value). */
@@ -9319,4 +9543,6 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "trim-space", fn_trim_space, 0, 2);
     xpath_function_registry_register(registry, "distinct-ordered-nodes",
                                      fn_distinct_ordered_nodes, 1, 1);
+    xpath_function_registry_register(registry, "duplicate-values",
+                                     fn_duplicate_values, 1, 2);
 }

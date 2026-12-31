@@ -13,9 +13,16 @@
  *
  * Supported assertions: assert-string-value, assert-eq, assert-true,
  * assert-false, assert-empty, assert-count, assert-xml, assert-type
- * (xs:string), all-of (flattened), any-of, and <error> (a failed
- * evaluation satisfies an error alternative; code-exact matching is a
- * later channel — the qt3 runner's rule).
+ * (xs:string, numeric xs:integer/double/float/decimal with optional *,
+ * item(), function(*) / function(…) as … for the focus-function
+ * signature), assert-deep-eq / assert-permutation (strings, numbers,
+ * true()/false(), `A to B` ranges, typed xs: constructors, [ … ]
+ * array literals vs the engine dense-array carrier, {}/[] empty
+ * carriers, one ( … ) sequence level), assert (XPath over $result via
+ * `let $result := (q) return (assert)`), all-of (flattened), any-of,
+ * not, and <error> (a failed evaluation satisfies an error
+ * alternative; code-exact matching is a later channel — the qt3
+ * runner's rule).
  *
  * Env refs: staff / works ride their source document as context;
  * works-and-staff binds $works / $staff documents as external params;
@@ -26,6 +33,7 @@
 #include "leptris/xquery/xquery.h"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -131,7 +139,7 @@ struct Assertion {
     std::vector<Assertion> children;
 };
 
-/* Flatten all-of; keep any-of as a group; <error> stays its own kind. */
+/* Flatten all-of; keep any-of and not as groups; <error> stays its own kind. */
 void collect(LeptrisElement e, std::vector<Assertion>* out) {
     const char* ln = local_name(leptris_element_name(e));
     if (strcmp(ln, "all-of") == 0) {
@@ -141,7 +149,7 @@ void collect(LeptrisElement e, std::vector<Assertion>* out) {
     }
     Assertion a;
     a.kind = ln;
-    if (strcmp(ln, "any-of") == 0) {
+    if (strcmp(ln, "any-of") == 0 || strcmp(ln, "not") == 0) {
         for (LeptrisElement c = first_child_elem(e); c; c = next_elem(c))
             collect(c, &a.children);
         out->push_back(a);
@@ -166,16 +174,223 @@ bool is_number(const std::string& s) {
     return end && *end == '\0';
 }
 
-/* assert-deep-eq expected sequence: comma-separated items, each a
- * quoted string literal, a numeric literal, or true()/false().
- * Returns false (assertion unsupported) when any item is anything
- * else (e.g. an xs:QName(...) constructor). */
-bool parse_deep_eq(const std::string& s,
-                   std::vector<std::pair<int, std::string>>& out) {
+/* assert-deep-eq / assert-permutation expected sequence grammar:
+ * comma-separated items separated at top level; each item is
+ *   - '...' or "..." (doubled-quote escapes) — string
+ *   - a numeric literal (strtod; INF/-INF/NaN spellings)
+ *   - true() / false()
+ *   - `A to B` integer range shorthand (expanded)
+ *   - xs:float/xs:double/xs:decimal/xs:integer/...("lexical") typed
+ *     numeric constructors and xs:boolean("1") / xs:string("...")
+ *     / xs:anyURI(...) / xs:untypedAtomic(...) constructors
+ *   - [ item, ... ] array literals (compared against the engine's
+ *     dense-array carrier "\x03MAP" + per entry "\x02key\x01value")
+ *   - {} / [] empty map/array (carrier "\x03MAP")
+ * A surrounding ( ... ) over the whole text is one sequence-literal
+ * level.  Returns false (assertion unsupported) on any other form. */
+struct DeepItem {
+    int kind; /* 0 string, 1 number, 2 bool, 3 array, 4 empty carrier */
+    std::string text;
+    std::vector<DeepItem> elems;
+};
+
+bool parse_num_token(const std::string& s, double* out) {
+    std::string t = trim_copy(s);
+    if (t.empty()) return false;
+    if (t == "NaN") {
+        *out = NAN;
+        return true;
+    }
+    if (t == "INF" || t == "+INF" || t == "inf" || t == "+inf") {
+        *out = INFINITY;
+        return true;
+    }
+    if (t == "-INF" || t == "-inf") {
+        *out = -INFINITY;
+        return true;
+    }
+    char* end = NULL;
+    double v = strtod(t.c_str(), &end);
+    if (!end || *end != '\0') return false;
+    *out = v;
+    return true;
+}
+
+bool num_equal(const std::string& a, const std::string& b) {
+    double da = 0, db = 0;
+    if (!parse_num_token(a, &da) || !parse_num_token(b, &db)) return false;
+    if (std::isnan(da) || std::isnan(db))
+        return std::isnan(da) && std::isnan(db);
+    return da == db;
+}
+
+bool deep_parse_seq(const std::string& in, std::vector<DeepItem>* out);
+
+bool deep_parse_atom(const std::string& tok, std::vector<DeepItem>* out) {
+    std::string t = trim_copy(tok);
+    if (t.empty()) return false;
+    if (t == "true()") {
+        DeepItem d;
+        d.kind = 2;
+        d.text = "true";
+        out->push_back(d);
+        return true;
+    }
+    if (t == "false()") {
+        DeepItem d;
+        d.kind = 2;
+        d.text = "false";
+        out->push_back(d);
+        return true;
+    }
+    if (t == "{}") {
+        DeepItem d;
+        d.kind = 4;
+        out->push_back(d);
+        return true;
+    }
+    if (t.compare(0, 3, "xs:") == 0) {
+        size_t lp = t.find('(');
+        size_t rp = t.rfind(')');
+        if (lp == std::string::npos || rp == std::string::npos || rp < lp)
+            return false;
+        std::string ty = trim_copy(t.substr(3, lp - 3));
+        std::string inner = trim_copy(t.substr(lp + 1, rp - lp - 1));
+        if (inner.size() >= 2 &&
+            (inner[0] == '\'' || inner[0] == '"') &&
+            inner.back() == inner[0]) {
+            char q = inner[0];
+            std::string dec;
+            for (size_t i = 1; i + 1 < inner.size(); i++) {
+                if (inner[i] == q && i + 2 < inner.size() &&
+                    inner[i + 1] == q) {
+                    dec += q;
+                    i++;
+                } else {
+                    dec += inner[i];
+                }
+            }
+            inner = dec;
+        }
+        DeepItem d;
+        if (ty == "float" || ty == "double" || ty == "decimal" ||
+            ty == "integer" || ty == "long" || ty == "int" ||
+            ty == "short" || ty == "byte" || ty == "nonNegativeInteger" ||
+            ty == "positiveInteger") {
+            double v = 0;
+            if (!parse_num_token(inner, &v)) return false;
+            d.kind = 1;
+            d.text = inner;
+        } else if (ty == "boolean") {
+            d.kind = 2;
+            d.text = (inner == "1" || inner == "true") ? "true" : "false";
+        } else if (ty == "string" || ty == "anyURI" ||
+                   ty == "untypedAtomic" || ty == "normalizedString" ||
+                   ty == "token" || ty == "NCName") {
+            d.kind = 0;
+            d.text = inner;
+        } else {
+            return false;
+        }
+        out->push_back(d);
+        return true;
+    }
+    /* Range shorthand: A to B (integer, ascending). */
+    {
+        size_t tp = t.find(" to ");
+        if (tp != std::string::npos) {
+            double da = 0, db = 0;
+            if (!parse_num_token(t.substr(0, tp), &da) ||
+                !parse_num_token(t.substr(tp + 4), &db))
+                return false;
+            if (std::isnan(da) || std::isnan(db) || std::isinf(da) ||
+                std::isinf(db))
+                return false;
+            long long ia = (long long)da, ib = (long long)db;
+            if ((double)ia != da || (double)ib != db) return false;
+            if (ib < ia || (ib - ia) > 100000) return false;
+            for (long long k = ia; k <= ib; k++) {
+                DeepItem d;
+                d.kind = 1;
+                d.text = std::to_string(k);
+                out->push_back(d);
+            }
+            return true;
+        }
+    }
+    double v = 0;
+    if (parse_num_token(t, &v)) {
+        DeepItem d;
+        d.kind = 1;
+        d.text = t;
+        out->push_back(d);
+        return true;
+    }
+    return false;
+}
+
+bool deep_parse_seq(const std::string& in, std::vector<DeepItem>* out) {
+    std::string s = trim_copy(in);
+    if (s.empty()) return true;
+    /* one enclosing paren level spanning the whole text: a sequence
+     * literal like ("c", "d", "e") */
+    if (s.front() == '(') {
+        int depth = 0, q = 0;
+        bool whole = true;
+        for (size_t i = 0; i < s.size(); i++) {
+            char c = s[i];
+            if (q) {
+                if (c == q) q = 0;
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                q = c;
+                continue;
+            }
+            if (c == '(') depth++;
+            else if (c == ')') {
+                depth--;
+                if (depth == 0 && i + 1 != s.size()) {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if (whole && depth == 0)
+            return deep_parse_seq(s.substr(1, s.size() - 2), out);
+    }
     size_t i = 0, n = s.size();
     while (i < n) {
         while (i < n && (isspace((unsigned char)s[i]) || s[i] == ',')) i++;
         if (i >= n) break;
+        if (s[i] == '[') {
+            size_t j = i + 1;
+            int depth = 1, q = 0;
+            for (; j < n; j++) {
+                char c = s[j];
+                if (q) {
+                    if (c == q) q = 0;
+                    continue;
+                }
+                if (c == '\'' || c == '"') {
+                    q = c;
+                    continue;
+                }
+                if (c == '[') depth++;
+                else if (c == ']') {
+                    depth--;
+                    if (depth == 0) break;
+                }
+            }
+            if (j >= n) return false;
+            DeepItem d;
+            d.kind = 3;
+            if (!deep_parse_seq(s.substr(i + 1, j - i - 1), &d.elems))
+                return false;
+            out->push_back(d);
+            i = j + 1;
+            continue;
+        }
         if (s[i] == '\'' || s[i] == '"') {
             char q = s[i++];
             std::string v;
@@ -194,19 +409,204 @@ bool parse_deep_eq(const std::string& s,
                 v += s[i++];
             }
             if (!closed) return false;
-            out.emplace_back(0, v);
+            DeepItem d;
+            d.kind = 0;
+            d.text = v;
+            out->push_back(d);
+            continue;
+        }
+        /* bare token: may contain (...) and quoted strings (xs:float("-INF"),
+         * `1 to 9`, true()) and runs to the next top-level comma */
+        size_t j = i;
+        int depth = 0, q = 0;
+        for (; j < n; j++) {
+            char c = s[j];
+            if (q) {
+                if (c == q) q = 0;
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                q = c;
+                continue;
+            }
+            if (c == '(' || c == '[') depth++;
+            else if (c == ')' || c == ']') depth--;
+            else if (c == ',' && depth == 0) break;
+        }
+        if (q || depth != 0) return false;
+        if (!deep_parse_atom(s.substr(i, j - i), out)) return false;
+        i = j;
+    }
+    return true;
+}
+
+/* Dense-array carrier decode: "\x03MAP" then per entry "\x02<key>\x01<value>".
+ * Entry keys are decimal positions; a value runs to the next "\x02<digits>\x01"
+ * (or the end).  An empty array is the bare "\x03MAP" marker. */
+bool decode_carrier(const std::string& s, std::vector<std::string>* vals) {
+    if (s.size() < 4 || s.compare(0, 4, "\x03MAP") != 0) return false;
+    size_t i = 4;
+    while (i < s.size()) {
+        if (s[i] != '\x02') return false;
+        size_t ks = i + 1;
+        size_t sep = s.find('\x01', ks);
+        if (sep == std::string::npos || sep == ks) return false;
+        for (size_t k = ks; k < sep; k++)
+            if (s[k] < '0' || s[k] > '9') return false;
+        size_t vs = sep + 1;
+        size_t ve = s.size();
+        for (size_t j = vs; j < s.size(); j++) {
+            if (s[j] == '\x02') {
+                size_t k = j + 1;
+                while (k < s.size() && s[k] >= '0' && s[k] <= '9') k++;
+                if (k > j + 1 && k < s.size() && s[k] == '\x01') {
+                    ve = j;
+                    break;
+                }
+            }
+        }
+        vals->push_back(s.substr(vs, ve - vs));
+        i = ve;
+    }
+    return true;
+}
+
+/* Strip the engine's synthetic-item type marker from a carrier value:
+ * "\x03N1" / "\x03F2.5" / "\x03D…" / "\x03O…" are numeric lexicals
+ * (closures "\x03FN"/"\x03FR" are not); "\x03B…" is boolean;
+ * "\x03A<name>\x01<value>" is an attribute carrier. */
+std::string strip_marker_for_deep(const std::string& v) {
+    if (v.size() >= 2 && v[0] == '\x03') {
+        char c = v[1];
+        if (c == 'B')
+            return (v.size() > 2 && v[2] == 't') ? "true" : "false";
+        if (c == 'A') {
+            size_t p = v.find('\x01');
+            return p == std::string::npos ? "" : v.substr(p + 1);
+        }
+        if (c == 'N' || c == 'O' || c == 'D' ||
+            (c == 'F' && !(v.size() > 2 &&
+                           (v[2] == 'R' ||
+                            (v[2] == 'N' && v.size() > 3 && v[3] == '\x02')))))
+            return v.substr(2);
+    }
+    return v;
+}
+
+bool deep_item_eq(const DeepItem& e, const std::string& eng);
+
+bool deep_array_eq(const DeepItem& e, const std::string& eng) {
+    std::vector<std::string> vals;
+    if (!decode_carrier(eng, &vals)) return false;
+    if (vals.size() != e.elems.size()) return false;
+    for (size_t i = 0; i < e.elems.size(); i++) {
+        const DeepItem& ex = e.elems[i];
+        if (ex.kind == 3) {
+            if (!deep_array_eq(ex, vals[i])) return false;
+            continue;
+        }
+        std::string sv = strip_marker_for_deep(vals[i]);
+        if (ex.kind == 1) {
+            if (!num_equal(ex.text, sv)) return false;
+        } else if (ex.kind == 4) {
+            if (vals[i] != "\x03MAP") return false;
         } else {
-            size_t j = i;
-            while (j < n && s[j] != ',') j++;
-            std::string v = trim_copy(s.substr(i, j - i));
-            i = j;
-            if (v == "true()") out.emplace_back(2, "true");
-            else if (v == "false()") out.emplace_back(2, "false");
-            else if (is_number(v)) out.emplace_back(1, v);
-            else return false;
+            if (sv != ex.text) return false;
         }
     }
     return true;
+}
+
+bool deep_item_eq(const DeepItem& e, const std::string& eng) {
+    switch (e.kind) {
+        case 0:
+            return eng == e.text;
+        case 1:
+            return num_equal(e.text, eng);
+        case 2: {
+            std::string s = eng;
+            if (s.size() >= 2 && s[0] == '\x03' && s[1] == 'B')
+                s = (s.size() > 2 && s[2] == 't') ? "true" : "false";
+            return s == e.text;
+        }
+        case 3:
+            return deep_array_eq(e, eng);
+        case 4:
+            return eng == "\x03MAP";
+    }
+    return false;
+}
+
+std::vector<std::string> result_items(LeptrisXPathResult r) {
+    std::vector<std::string> items;
+    if (!r) return items;
+    if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
+        size_t n = leptris_xpath_result_count(r);
+        for (size_t i = 0; i < n; i++) {
+            const char* v = leptris_xpath_result_node_value(r, i);
+            if (v) {
+                items.push_back(v);
+                continue;
+            }
+            LeptrisElement el = leptris_xpath_result_get(r, i);
+            const char* t = el ? leptris_element_text(el) : NULL;
+            items.push_back(t ? t : "");
+        }
+    } else {
+        items.push_back(result_string(r));
+    }
+    return items;
+}
+
+bool deep_eq_items(const std::string& expect,
+                   const std::vector<std::string>& got) {
+    std::vector<DeepItem> exp;
+    if (!deep_parse_seq(expect, &exp)) return false;
+    if (exp.size() != got.size()) return false;
+    for (size_t i = 0; i < exp.size(); i++)
+        if (!deep_item_eq(exp[i], got[i])) return false;
+    return true;
+}
+
+bool permutation_eq_items(const std::string& expect,
+                          const std::vector<std::string>& got) {
+    std::vector<DeepItem> exp;
+    if (!deep_parse_seq(expect, &exp)) return false;
+    if (exp.size() != got.size()) return false;
+    std::vector<bool> used(got.size(), false);
+    for (const DeepItem& e : exp) {
+        bool found = false;
+        for (size_t j = 0; j < got.size(); j++) {
+            if (!used[j] && deep_item_eq(e, got[j])) {
+                used[j] = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+bool is_function_type_name(const std::string& t) {
+    if (t == "function(*)") return true;
+    return t.compare(0, 9, "function(") == 0;
+}
+
+std::string squeeze_ws(const std::string& s) {
+    std::string out;
+    for (char c : s)
+        if (!isspace((unsigned char)c)) out += c;
+    return out;
+}
+
+/* Function-item type assertion: the engine exposes no signature beyond
+ * the carrier; a focus function `fn { … }` carries the implicit
+ * `function(item()*) as item()*` signature. */
+bool function_type_matches(const std::string& t) {
+    std::string n = squeeze_ws(t);
+    if (n == "function(*)") return true;
+    return n == "function(item()*)asitem()*";
 }
 
 bool is_supported(const Assertion& a) {
@@ -215,12 +615,25 @@ bool is_supported(const Assertion& a) {
             if (is_supported(c)) return true;
         return false;
     }
+    if (a.kind == "not") {
+        if (a.children.empty()) return false;
+        for (const Assertion& c : a.children)
+            if (!is_supported(c)) return false;
+        return true;
+    }
     if (a.kind == "error") return true; /* satisfied by a failed eval */
-    if (a.kind == "assert-type")
-        return trim_copy(a.text) == "xs:string";
-    if (a.kind == "assert-deep-eq") {
-        std::vector<std::pair<int, std::string>> items;
-        return parse_deep_eq(a.text, items);
+    if (a.kind == "assert") return true; /* wrapped query judged at run time */
+    if (a.kind == "assert-type") {
+        std::string t = trim_copy(a.text);
+        return t == "xs:string" || t == "xs:integer" || t == "xs:integer*" ||
+               t == "xs:double" || t == "xs:double*" ||
+               t == "xs:float" || t == "xs:float*" ||
+               t == "xs:decimal" || t == "xs:decimal*" ||
+               t == "item()" || is_function_type_name(t);
+    }
+    if (a.kind == "assert-deep-eq" || a.kind == "assert-permutation") {
+        std::vector<DeepItem> items;
+        return deep_parse_seq(a.text, &items);
     }
     return a.kind == "assert-string-value" || a.kind == "assert-eq" ||
            a.kind == "assert-true" || a.kind == "assert-false" ||
@@ -254,23 +667,94 @@ std::string norm_xml(const std::string& s) {
     return out;
 }
 
-bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc) {
+/* `<assert>expr</assert>`: the assertion expression's EBV must be true,
+ * usually over `$result` bound to the test expression's value.  Evaluated
+ * by wrapping the test query as `let $result := (<query>) return (<assert>)`
+ * on the same document/environment. */
+bool eval_wrapped_assert(
+    const std::string& decl_prefix, const std::string& raw_query,
+    const std::vector<std::pair<std::string, std::string>>* params,
+    const std::string& astext, LeptrisDocument doc) {
+    std::string wrapped = decl_prefix + "let $result := (" + raw_query +
+                          ") return (" + astext + ")";
+    LeptrisXQuery xq = leptris_xquery_parse(wrapped.c_str(), wrapped.size());
+    if (!xq) return false;
+    LeptrisXPathResult r = NULL;
+    if (params && !params->empty()) {
+        std::vector<const char*> pnames, pselects;
+        for (const auto& pr : *params) {
+            pnames.push_back(pr.first.c_str());
+            pselects.push_back(pr.second.c_str());
+        }
+        r = leptris_xquery_eval_params(xq, doc, NULL, pnames.data(),
+                                       pselects.data(), pnames.size());
+    } else {
+        r = leptris_xquery_eval(xq, doc, NULL);
+    }
+    bool ok = r && leptris_xpath_result_boolean(r);
+    if (r) leptris_xpath_result_free(r);
+    leptris_xquery_free(xq);
+    return ok;
+}
+
+bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
+           const std::string* decl_prefix = nullptr,
+           const std::string* raw_query = nullptr,
+           const std::vector<std::pair<std::string, std::string>>* params = nullptr) {
     if (a.kind == "any-of") {
         for (const Assertion& c : a.children) {
             if (c.kind == "error" && r == NULL) return true;
-            if (c.kind != "error" && is_supported(c) && check(c, r, doc))
+            if (c.kind != "error" && is_supported(c) &&
+                check(c, r, doc, decl_prefix, raw_query, params))
                 return true;
         }
         return false;
     }
+    if (a.kind == "not") {
+        for (const Assertion& c : a.children)
+            if (check(c, r, doc, decl_prefix, raw_query, params))
+                return false;
+        return true;
+    }
     if (a.kind == "error") return r == NULL;
+    if (a.kind == "assert") {
+        if (!raw_query) return false;
+        return eval_wrapped_assert(decl_prefix ? *decl_prefix : std::string(),
+                                   *raw_query, params, a.text, doc);
+    }
     if (!r) return false;
     if (a.kind == "assert-true") return leptris_xpath_result_boolean(r);
     if (a.kind == "assert-false") return !leptris_xpath_result_boolean(r);
     if (a.kind == "assert-type") {
+        std::string t = trim_copy(a.text);
         /* xs:string: the result is an xs:string (templates, concat,
          * string literals all land on the STRING result type). */
-        return leptris_xpath_result_type(r) == LEPTRIS_XPATH_STRING;
+        if (t == "xs:string")
+            return leptris_xpath_result_type(r) == LEPTRIS_XPATH_STRING;
+        if (t == "xs:integer" || t == "xs:integer*" ||
+            t == "xs:double" || t == "xs:double*" ||
+            t == "xs:float" || t == "xs:float*" ||
+            t == "xs:decimal" || t == "xs:decimal*") {
+            bool want_int = t.compare(0, 10, "xs:integer") == 0;
+            bool star = !t.empty() && t.back() == '*';
+            std::vector<std::string> items = result_items(r);
+            if (items.empty()) return star;
+            if (!star && items.size() != 1) return false;
+            for (const std::string& v : items) {
+                double d = 0;
+                if (!parse_num_token(v, &d)) return false;
+                if (want_int &&
+                    (std::isnan(d) || std::isinf(d) ||
+                     (double)(long long)d != d))
+                    return false;
+            }
+            return true;
+        }
+        if (t == "item()") return true;
+        if (is_function_type_name(t))
+            return leptris_xpath_result_type(r) == LEPTRIS_XPATH_FUNCTION &&
+                   function_type_matches(t);
+        return false;
     }
     if (a.kind == "assert-empty") {
         if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
@@ -314,42 +798,20 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc) {
         }
         return norm_xml(got) == norm_xml(a.text);
     }
-    if (a.kind == "assert-deep-eq") {
-        std::vector<std::pair<int, std::string>> exp;
-        if (!parse_deep_eq(a.text, exp)) return false;
-        std::vector<std::string> items;
-        if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
-            size_t n = leptris_xpath_result_count(r);
-            for (size_t i = 0; i < n; i++) {
-                const char* v = leptris_xpath_result_node_value(r, i);
-                if (v) {
-                    items.push_back(v);
-                    continue;
-                }
-                LeptrisElement el = leptris_xpath_result_get(r, i);
-                const char* t = el ? leptris_element_text(el) : NULL;
-                items.push_back(t ? t : "");
-            }
-        } else {
-            items.push_back(result_string(r));
-        }
-        if (items.size() != exp.size()) return false;
-        for (size_t i = 0; i < exp.size(); i++) {
-            if (exp[i].first == 1) {
-                if (!is_number(items[i])) return false;
-                if (strtod(items[i].c_str(), NULL) !=
-                    strtod(exp[i].second.c_str(), NULL))
-                    return false;
-            } else if (items[i] != exp[i].second) {
-                return false;
-            }
-        }
-        return true;
-    }
+    if (a.kind == "assert-deep-eq")
+        return deep_eq_items(a.text, result_items(r));
+    if (a.kind == "assert-permutation")
+        return permutation_eq_items(a.text, result_items(r));
     std::string got = result_string(r);
     if (a.kind == "assert-string-value") return got == a.text;
-    /* assert-eq: a quoted literal compares verbatim; numeric literals
+    /* assert-eq: a quoted literal compares verbatim; true()/false()
+     * literals compare to the boolean spelling; numeric literals
      * numerically; other literals verbatim. */
+    {
+        std::string ate = trim_copy(a.text);
+        if (ate == "true()") return got == "true";
+        if (ate == "false()") return got == "false";
+    }
     if (a.text.size() >= 2 && (a.text[0] == '"' || a.text[0] == '\'') &&
         a.text.back() == a.text[0])
         return got == a.text.substr(1, a.text.size() - 2);
@@ -474,6 +936,24 @@ static void run_test_set(
                 ok_kinds = false;
                 why = std::string("query-exclude:") + ex;
             }
+        /* `<assert>` needs the test expression wrapped as
+         * `let $result := (q) return (assert)` — a query shape the
+         * parser must accept, else the case stays unsupported. */
+        for (const Assertion& a : asserts) {
+            if (!ok_kinds) break;
+            if (a.kind != "assert") continue;
+            std::string wrapped =
+                std::string("let $result := (") + q + ") return (" +
+                a.text + ")";
+            LeptrisXQuery probe_xq =
+                leptris_xquery_parse(wrapped.c_str(), wrapped.size());
+            if (!probe_xq) {
+                ok_kinds = false;
+                why = "assert-unsupported:assert-wrap";
+            } else {
+                leptris_xquery_free(probe_xq);
+            }
+        }
         if (!ok_kinds) {
             skipped++;
             if (report)
@@ -513,7 +993,14 @@ static void run_test_set(
                         }
                     }
                 }
-                bool known = (doc != scratch) || params != nullptr;
+                /* Namespace-only catalog environments (array / map /
+                 * math / array-and-map bind prefixes the engine already
+                 * resolves) carry no context document. */
+                bool ns_only = strcmp(ref, "array") == 0 ||
+                               strcmp(ref, "map") == 0 ||
+                               strcmp(ref, "math") == 0 ||
+                               strcmp(ref, "array-and-map") == 0;
+                bool known = (doc != scratch) || params != nullptr || ns_only;
                 if (!known) {
                     skipped++;
                     if (report)
@@ -525,14 +1012,15 @@ static void run_test_set(
         }
 
         run++;
-        std::string qtext;
+        std::string qprefix;
         if (params) {
             for (const auto& pr : *params)
                 if (!strstr(q, ("declare variable $" + pr.first).c_str()))
-                    qtext += "declare variable $" + pr.first +
-                             " external; ";
+                    qprefix += "declare variable $" + pr.first +
+                               " external; ";
         }
-        qtext += q;
+        const std::string qraw = q;
+        std::string qtext = qprefix + qraw;
         LeptrisXQuery xq = leptris_xquery_parse(qtext.c_str(), qtext.size());
         LeptrisXPathResult r = NULL;
         if (xq && params) {
@@ -554,11 +1042,13 @@ static void run_test_set(
         } else if (r != NULL) {
             pass = true;
             for (const Assertion& a : asserts)
-                if (!check(a, r, doc)) pass = false;
+                if (!check(a, r, doc, &qprefix, &qraw, params)) pass = false;
         } else {
             pass = false;
             for (const Assertion& a : asserts)
-                if (a.kind == "any-of" && check(a, r, doc)) pass = true;
+                if (a.kind == "any-of" &&
+                    check(a, r, doc, &qprefix, &qraw, params))
+                    pass = true;
         }
         if (r) leptris_xpath_result_free(r);
         if (xq) leptris_xquery_free(xq);
@@ -602,7 +1092,8 @@ const std::vector<std::pair<
 }  // namespace
 
 /* OtherwiseExpr: 28 cases. The 4.0 OtherwiseExpr production and its
- * short-circuit / precedence rules.
+ * short-circuit / precedence rules; otherwise-043 (`{}, []`) adopts via
+ * the empty-carrier assert-deep-eq forms.
  * Deferred (named excludes):
  *   otherwise-008 / otherwise-033 — rely on XPath 2.0+ empty-sequence
  *     propagation through `*` / `+` (engine's arithmetic keeps the
@@ -611,7 +1102,7 @@ const std::vector<std::pair<
  *     with the `otherwise` keyword as an element name plus `=>` (P4
  *     direct-constructor rewrite; the arrow itself is supported). */
 TEST(Qt4Subset, OtherwiseExpr) {
-    run_test_set("prod/OtherwiseExpr.xml", kCtxEnvs, kParamEnvs, 24, {},
+    run_test_set("prod/OtherwiseExpr.xml", kCtxEnvs, kParamEnvs, 25, {},
                  {"otherwise-008", "otherwise-033", "otherwise-050"});
 }
 
@@ -634,16 +1125,19 @@ TEST(Qt4Subset, IsNotSameNode) {
  *   string-template-919 — the XQuery 3.1 `` `` `` delimiter
  *     disambiguation tokenization rule (P4).
  *   string-template-021 — uses matches(); MSVC has no POSIX <regex.h>,
- *     so the regex trio is unavailable on Windows (issue #686 family). */
+ *     so the regex trio is unavailable on Windows (issue #686 family).
+ *   string-template-034 — `<assert>matches($result, …)</assert>` now
+ *     wraps, but the query calls fn:char('\r') (P2 next). */
 TEST(Qt4Subset, StringTemplate) {
 #ifdef _WIN32
     run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 48, {},
                  {"string-template-913",
-                  "string-template-919", "string-template-021"});
+                  "string-template-919", "string-template-021",
+                  "string-template-034"});
 #else
     run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 49, {},
                  {"string-template-913",
-                  "string-template-919"});
+                  "string-template-919", "string-template-034"});
 #endif
 }
 
@@ -687,7 +1181,10 @@ TEST(Qt4Subset, PipelineExpr) {
  *   MappingArrow-032..038/106..108/111/112/117/118 — arrays and maps
  *     as function items (lookup applied to the call argument, P3).
  *   MappingArrow-052 — calling a non-function item must raise
- *     XPTY0004 (engine returns the empty sequence; P2 value model). */
+ *     XPTY0004 (engine returns the empty sequence; P2 value model).
+ *   MappingArrow-116 — random-number-generator()?next()?permute()
+ *     (rng function items, P3); the array-literal expected form is
+ *     supported but the query evaluates to no result. */
 TEST(Qt4Subset, MappingArrow) {
     run_test_set("prod/MappingArrow.xml", kCtxEnvs, kParamEnvs, 47, {},
                  {"MappingArrow-010",
@@ -696,8 +1193,8 @@ TEST(Qt4Subset, MappingArrow) {
                   "MappingArrow-037", "MappingArrow-038", "MappingArrow-052",
                   "MappingArrow-047", "MappingArrow-049", "MappingArrow-051",
                   "MappingArrow-106", "MappingArrow-107", "MappingArrow-108",
-                  "MappingArrow-111", "MappingArrow-112", "MappingArrow-117",
-                  "MappingArrow-118"});
+                  "MappingArrow-111", "MappingArrow-112", "MappingArrow-116",
+                  "MappingArrow-117", "MappingArrow-118"});
 }
 
 /* Focus functions `fn { … }` / `function { … }` (4.6.6.1): 41 cases
@@ -722,7 +1219,7 @@ TEST(Qt4Subset, MappingArrow) {
  *   focus-function-037 — higher-order fn:filter calling a focus
  *     function (HOF call path has no focus-value binding, P2). */
 TEST(Qt4Subset, InlineFunctionFocus) {
-    run_test_set("prod/InlineFunctionExpr.focus.xml", kCtxEnvs, kParamEnvs, 25,
+    run_test_set("prod/InlineFunctionExpr.focus.xml", kCtxEnvs, kParamEnvs, 26,
                  {},
                  {"focus-function-011", "focus-function-014",
                   "focus-function-015", "focus-function-017",
@@ -742,7 +1239,7 @@ TEST(Qt4Subset, BracedActions) {
 }
 
 /* ---- F&O 4.0 function family (QT4 P2, #2612) ----
- * The fn/* sets below are vendored from the pinned qt4tests commit
+ * The fn/ test sets below are vendored from the pinned qt4tests commit
  * (test/qt4/PIN). Cases outside the engine's reach are named-excluded
  * with the construct they need; the adopted counts are the exact gate. */
 
@@ -752,10 +1249,11 @@ TEST(Qt4Subset, FnFoot) {
     run_test_set("fn/foot.xml", kCtxEnvs, kParamEnvs, 8, {}, {});
 }
 
-/* fn:trunk — 8 cases: 7 run (trunk-006 needs XQuery user-declared
- * functions, P4); all 7 adopt. */
+/* fn:trunk — 8 cases: 7 run/adopt.
+ * Deferred: trunk-006 — XQuery user-declared functions (`declare
+ * function local:sum`) (P4). */
 TEST(Qt4Subset, FnTrunk) {
-    run_test_set("fn/trunk.xml", kCtxEnvs, kParamEnvs, 7, {}, {});
+    run_test_set("fn/trunk.xml", kCtxEnvs, kParamEnvs, 7, {}, {"trunk-006"});
 }
 
 /* fn:characters — 12 cases: 8 adopt.
@@ -775,11 +1273,11 @@ TEST(Qt4Subset, FnIsNaN) {
                  {"is-NaN-011"});
 }
 
-/* fn:decode-from-uri — 29 cases: 28 run (case 19 uses the
- * assert:string-to-codepoints assertion the harness does not
- * support); all 28 adopt. */
+/* fn:decode-from-uri — 29 cases: all 29 adopt.
+ * Case 19 uses `<assert>string-to-codepoints($result) eq 1</assert>`
+ * (wrapped `let $result := (…) return (…)` evaluation). */
 TEST(Qt4Subset, FnDecodeFromUri) {
-    run_test_set("fn/decode-from-uri.xml", kCtxEnvs, kParamEnvs, 28, {}, {});
+    run_test_set("fn/decode-from-uri.xml", kCtxEnvs, kParamEnvs, 29, {}, {});
 }
 
 /* fn:parse-integer — 51 cases: 49 adopt.
@@ -812,38 +1310,42 @@ TEST(Qt4Subset, FnReplicate) {
                  {"replicate-009", "replicate-019", "replicate-020"});
 }
 
-/* fn:items-at — 30 cases: 24 run/adopt (5 assert-deep-eq cases spell
- * xs:float(...) items the harness literal parser rejects).
+/* fn:items-at — 30 cases: 29 run/adopt (assert-deep-eq xs:float /
+ * xs:double typed literals supported; 5 cases 010/012/013/014/016 now
+ * adopt).
  * Deferred: fn-items-at-043 — 2^53+ integer arithmetic (`9007199254740995
  * - 9007199254740993` loses precision in the double carrier). */
 TEST(Qt4Subset, FnItemsAt) {
-    run_test_set("fn/items-at.xml", kCtxEnvs, kParamEnvs, 24, {},
+    run_test_set("fn/items-at.xml", kCtxEnvs, kParamEnvs, 29, {},
                  {"fn-items-at-043"});
 }
 
-/* fn:take-while — 18 cases: 8 run/adopt (9 assert-deep-eq cases use
- * the `1 to 9` range shorthand the harness literal parser rejects, and
- * take-while-904 is the empty-predicate case).
- * Deferred: take-while-903 — the predicate's mixed-type comparison
- * `$x gt $y` returns false in this engine rather than raising. */
+/* fn:take-while — 18 cases: 13 run/adopt (range-shorthand assert-deep-eq
+ * `1 to 9` supported; 001/002/005/009/013 adopt).
+ * Deferred (named excludes): take-while-903 — the predicate's mixed-type
+ * comparison `$x gt $y` returns false in this engine rather than raising;
+ * take-while-006 — map as callable predicate (P3); take-while-010/011/012
+ * — fn:op('eq') operator function items (fn:op, P2). */
 TEST(Qt4Subset, FnTakeWhile) {
-    run_test_set("fn/take-while.xml", kCtxEnvs, kParamEnvs, 8, {},
-                 {"take-while-903"});
+    run_test_set("fn/take-while.xml", kCtxEnvs, kParamEnvs, 13, {},
+                 {"take-while-903", "take-while-006", "take-while-010",
+                  "take-while-011", "take-while-012"});
 }
 
-/* fn:index-where — 22 cases: 16 run/adopt.
+/* fn:index-where — 22 cases: 20 run/adopt (range-shorthand
+ * assert-deep-eq supported; 03/05/07/08 adopt).
  * Deferred: index-where-50 — XQuery direct constructors inside inline
  * functions (P4); index-where-110 — focus-function closure `fn{…}`
  * invoked through a higher-order callback without a bound focus. */
 TEST(Qt4Subset, FnIndexWhere) {
-    run_test_set("fn/index-where.xml", kCtxEnvs, kParamEnvs, 16, {},
+    run_test_set("fn/index-where.xml", kCtxEnvs, kParamEnvs, 20, {},
                  {"index-where-50", "index-where-110"});
 }
 
-/* fn:all-equal — 35 cases: 33 run/adopt (keyword `collation :=`
- * adopts; 2 cases have array-literal assert-deep-eq). */
+/* fn:all-equal — 35 cases: all 35 run/adopt (keyword `collation :=`
+ * adopts; the two `array` catalog environments are namespace-only). */
 TEST(Qt4Subset, FnAllEqual) {
-    run_test_set("fn/all-equal.xml", kCtxEnvs, kParamEnvs, 33, {}, {});
+    run_test_set("fn/all-equal.xml", kCtxEnvs, kParamEnvs, 35, {}, {});
 }
 
 /* fn:all-different — 35 cases: 35 adopt (keyword `collation :=`). */
@@ -851,17 +1353,36 @@ TEST(Qt4Subset, FnAllDifferent) {
     run_test_set("fn/all-different.xml", kCtxEnvs, kParamEnvs, 35, {}, {});
 }
 
-/* fn:partition — 25 cases: 10 run/adopt.
+/* fn:duplicate-values — 128 cases: 122 run/adopt. The distinct items
+ * occurring more than once (deep-equal comparison: numeric promotion,
+ * NaN = NaN; optional collation argument; each duplicated value
+ * returned once, in first-occurrence order; large sequences bucketed
+ * by exact canonical key).
+ * Deferred (named excludes): duplicate-values-405/406, cbcl-003/007/013
+ * — typed xs:dateTime/xs:time/xs:duration value equality across
+ * timezones/duration kinds (P3 value model); cbcl-duplicate-values-002c
+ * — XQuery user-declared function plus date/duration typed constructors
+ * (P4/P3). */
+TEST(Qt4Subset, FnDuplicateValues) {
+    run_test_set("fn/duplicate-values.xml", kCtxEnvs, kParamEnvs, 122, {},
+                 {"cbcl-duplicate-values-002c", "cbcl-duplicate-values-003",
+                  "cbcl-duplicate-values-007", "cbcl-duplicate-values-013",
+                  "duplicate-values-405", "duplicate-values-406"});
+}
+
+/* fn:partition — 25 cases: 22 run/adopt (array-literal assert-deep-eq
+ * compared against the engine's dense-array carrier).
  * Deferred: partition-021/901 — XQuery direct element constructors
  * around the partition loop (P4); partition-100 — deep-equal over
  * arrays built with `?*` lookup / dynamic function calls. */
 TEST(Qt4Subset, FnPartition) {
-    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 10, {},
+    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 22, {},
                  {"partition-021", "partition-100", "partition-901"});
 }
 
-/* fn:slice — 104 cases: 77 run/adopt (1 skipped: unsupported
- * assertion; keyword `start :=` / `end :=` / `step :=` cases adopt).
+/* fn:slice — 104 cases: 78 run/adopt (paren-sequence assert-deep-eq
+ * ("c", "d", "e") supported; slice-02 adopts; keyword `start :=` /
+ * `end :=` / `step :=` cases adopt).
  * Deferred (named excludes):
  *   predicate-filtered atomic sequences `('a','b',…)[. < 'c']`:
  *     slice-127..156 minus the six whose empty input already satisfies
@@ -872,7 +1393,7 @@ TEST(Qt4Subset, FnPartition) {
  *   slice-185 — XQuery direct element constructor around the for loop
  *     (P4 direct-constructor rewrite). */
 TEST(Qt4Subset, FnSlice) {
-    run_test_set("fn/slice.xml", kCtxEnvs, kParamEnvs, 77, {},
+    run_test_set("fn/slice.xml", kCtxEnvs, kParamEnvs, 78, {},
                  {"slice-127", "slice-128", "slice-129",
                   "slice-130", "slice-131", "slice-132", "slice-133",
                   "slice-134", "slice-136", "slice-137", "slice-138",

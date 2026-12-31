@@ -1352,6 +1352,7 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"trim-space", 2, {"value", "options", NULL, NULL}, 1},
     {"all-equal", 2, {"values", "collation", NULL, NULL}, 0},
     {"all-different", 2, {"values", "collation", NULL, NULL}, 0},
+    {"duplicate-values", 2, {"values", "collation", NULL, NULL}, 0},
 };
 
 /* `()` as an AST: an empty XPATH_OP_SEQUENCE operator node. */
