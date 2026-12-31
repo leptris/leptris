@@ -3071,6 +3071,10 @@ TYPED_STRING_CTOR(fn_nmtoken_ctor, "xs:NMTOKEN")
 TYPED_STRING_CTOR(fn_id_ctor, "xs:ID")
 TYPED_STRING_CTOR(fn_idref_ctor, "xs:IDREF")
 TYPED_STRING_CTOR(fn_entity_ctor, "xs:ENTITY")
+/* NOTE: xs:untypedAtomic() stays fn_passthrough_ctor (no 'U' family
+ * mark): tagging its sequence members with 'U' changes fn:max/min
+ * type promotion (QT3 K-SeqMAXFunc-13/15/18) — the value-model work
+ * for the untypedAtomic constructor is P3. */
 
 /* Extract an integer field from an ISO date/dateTime/time/duration
  * string. which: 1 year 2 month 3 day 4 hours 5 minutes
@@ -9005,6 +9009,31 @@ static struct leptris_xpath_result* fn_char(XPathContext* ctx,
     char* name = fn40_atom_string(it);
     free_items(items, cnt);
     if (!name) return NULL;
+    /* F&O 4.0 fn:char backslash escapes (PR2622/PR546): the two-byte
+     * sequences \n \r \t \b \f denote the control character itself
+     * (U+000A, U+000D, U+0009, U+0008, U+000C). Every other
+     * backslash spelling falls through to the HTML5 entity-name
+     * lookup, so "\\" and a lone "\" raise FOCH0001 (no such
+     * character name). */
+    if (name[0] == '\\' && name[1] && name[2] == '\0') {
+        char esc = 0;
+        switch (name[1]) {
+        case 'n': esc = '\n'; break;
+        case 'r': esc = '\r'; break;
+        case 't': esc = '\t'; break;
+        case 'b': esc = '\b'; break;
+        case 'f': esc = '\f'; break;
+        default: break;
+        }
+        if (esc) {
+            char s[2] = { esc, 0 };
+            free(name);
+            struct leptris_xpath_result* out =
+                xpath_result_new(XPATH_RESULT_STRING);
+            if (out) out->value.string_value = leptris_strdup(s);
+            return out;
+        }
+    }
     const Fn40Entity* ent = (const Fn40Entity*)bsearch(
         name, fn40_html_entities,
         sizeof(fn40_html_entities) / sizeof(fn40_html_entities[0]),
@@ -9263,6 +9292,11 @@ static int fn40_num_order(const Fn40Num* a, const Fn40Num* b) {
         return a->sign == 0 ? (b->sign > 0 ? -1 : 1)
                             : (a->sign > 0 ? 1 : -1);
     }
+    /* Both non-zero: opposite signs order by sign, ignoring magnitude
+     * (the magnitude compare below then flips only when BOTH are
+     * negative — a negative a versus a positive b is always smaller,
+     * however large its magnitude). */
+    if (a->sign != b->sign) return a->sign < b->sign ? -1 : 1;
     int c = 0;
     long oa = a->exp10 + (long)a->nd;
     long ob = b->exp10 + (long)b->nd;
@@ -9283,7 +9317,10 @@ static int fn40_key_order(const char* ka, const char* kb, int coll,
     *errcode = NULL;
     char ma = (ka && ka[0] == '\x03') ? ka[1] : 0;
     char mb = (kb && kb[0] == '\x03') ? kb[1] : 0;
-    if (ma == 'U' || mb == 'U') {
+    /* Untyped keys: xs:untypedAtomic values ('U') and atomized nodes
+     * ('P' pointer carriers — node atomization yields xs:untypedAtomic)
+     * cast to xs:double; an invalid cast raises FORG0001. */
+    if (ma == 'U' || mb == 'U' || ma == 'P' || mb == 'P') {
         char* sa = fn40_atom_string(ka);
         char* sb = fn40_atom_string(kb);
         char* ea = NULL;
@@ -9850,6 +9887,280 @@ static struct leptris_xpath_result* fn_distinct_ordered_nodes(
     return out;
 }
 
+/* ---- fn:siblings (F&O 4.0 §12.2.11) ----
+ * siblings($node := .): the supplied GNode together with its siblings,
+ * in document order. A node that is a child of some parent returns
+ * all the children of that parent (itself included); a parentless node
+ * (the document node, a detached tree), an attribute or namespace node
+ * returns itself. Empty argument -> empty sequence; absent context ->
+ * XPDY0002; an atomic value or a sequence of more than one node ->
+ * XPTY0004. */
+
+/* Head of the document-level sibling chain a parentless element sits
+ * on (the document's prolog/root/epilog children) — NULL when the node
+ * is not on it. */
+static LeptrisNodeRef fn40_top_level_head(LeptrisNodeRef node) {
+    if (leptris_node_get_type(node) != LEPTRIS_NODE_TYPE_ELEMENT)
+        return NULL;
+    struct leptris_document* d =
+        (struct leptris_document*)leptris_element_get_document(
+            (LeptrisElement)node);
+    if (!d) return NULL;
+    LeptrisNodeRef head = (LeptrisNodeRef)d->doc_children_head;
+    if (!head) head = (LeptrisNodeRef)d->new_dom_root;
+    if (!head) head = (LeptrisNodeRef)d->root;
+    if (!head) return NULL;
+    for (LeptrisNodeRef c = head; c; c = leptris_node_get_next_sibling(c))
+        if (c == node) return head;
+    return NULL;
+}
+
+/* Resolve one nodeset member to its node: a pointer carrier text node
+ * decodes to the node; an owned synthetic-text member (atomic value)
+ * yields NULL; real nodes pass through. */
+static void* fn40_node_member(void* nd, const XPathNodeSet* ns) {
+    if (!nd) return NULL;
+    if ((int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT) {
+        const char* c = ((XPathTextNode*)nd)->content;
+        void* cn = c ? xpath_carrier_node_of(c) : NULL;
+        if (cn) return cn;
+        if (ns && ns->owns_synthetic_text) return NULL;
+    }
+    return nd;
+}
+
+static struct leptris_xpath_result* fn_siblings(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_NODESET);
+    if (!out) return NULL;
+    out->value.nodeset_value = xpath_nodeset_new();
+    if (!out->value.nodeset_value) {
+        xpath_result_free(out);
+        return NULL;
+    }
+    XPathNodeSet* dst = out->value.nodeset_value;
+    void* nd = NULL;
+    struct leptris_xpath_result* r = NULL;
+    if (n >= 1) {
+        r = xpath_evaluate(ctx, args[0]);
+        if (!r) { xpath_result_free(out); return NULL; }
+        if (r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value) {
+            xpath_result_free(r);
+            xpath_result_free(out);
+            return fn40_err(ctx, "XPTY0004",
+                            "siblings() requires a node()? argument");
+        }
+        XPathNodeSet* src = r->value.nodeset_value;
+        if (src->count > 1) {
+            xpath_result_free(r);
+            xpath_result_free(out);
+            return fn40_err(ctx, "XPTY0004",
+                            "siblings() requires at most one node");
+        }
+        if (src->count == 1) {
+            nd = fn40_node_member(src->nodes[0], src);
+            if (!nd) {
+                xpath_result_free(r);
+                xpath_result_free(out);
+                return fn40_err(ctx, "XPTY0004",
+                                "siblings() requires a node");
+            }
+        }
+    } else if (ctx->context_value) {
+        XPathNodeSet* cv = (XPathNodeSet*)ctx->context_value;
+        if (!cv || cv->count == 0) return out;
+        if (cv->count > 1) {
+            xpath_result_free(out);
+            return fn40_err(ctx, "XPTY0004",
+                            "siblings(): the context value must be a single node");
+        }
+        nd = fn40_node_member(cv->nodes[0], cv);
+        if (!nd) {
+            xpath_result_free(out);
+            return fn40_err(ctx, "XPTY0004",
+                            "siblings(): the context value is not a node");
+        }
+    } else if (ctx->context_node) {
+        nd = ctx->context_node;
+    } else {
+        xpath_result_free(out);
+        return fn40_err(ctx, "XPDY0002", "siblings() has no context item");
+    }
+    if (!nd) {
+        if (r) xpath_result_free(r);
+        return out;
+    }
+    int kind = (int)XPATH_NODE_TYPE(nd);
+    if (kind == LEPTRIS_NODE_ATTRIBUTE || kind == LEPTRIS_NODE_NAMESPACE) {
+        /* attribute / namespace node: returns itself; ownership of the
+         * synthetic node passes from the input nodeset to the result. */
+        if (r && r->value.nodeset_value) {
+            if (kind == LEPTRIS_NODE_ATTRIBUTE)
+                r->value.nodeset_value->owns_attributes = 0;
+            else
+                r->value.nodeset_value->owns_namespaces = 0;
+        }
+        if (kind == LEPTRIS_NODE_ATTRIBUTE)
+            dst->owns_attributes = 1;
+        else
+            dst->owns_namespaces = 1;
+        xpath_nodeset_add(dst, nd);
+        if (r) xpath_result_free(r);
+        return out;
+    }
+    if (kind == LEPTRIS_NODE_TEXT) {
+        if (r) xpath_result_free(r);
+        xpath_result_free(out);
+        return fn40_err(ctx, "XPTY0004", "siblings() requires a node");
+    }
+    if (kind == LEPTRIS_NODE_TYPE_DOCUMENT) {
+        xpath_nodeset_add(dst, nd);
+        if (r) xpath_result_free(r);
+        return out;
+    }
+    LeptrisNodeRef head = NULL;
+    LeptrisElement parent = leptris_node_parent((LeptrisNodeRef)nd);
+    if (parent)
+        head = leptris_node_first_child(leptris_element_as_node(parent));
+    else
+        head = fn40_top_level_head((LeptrisNodeRef)nd);
+    if (!head) {
+        /* parentless (detached) node: returns itself */
+        xpath_nodeset_add(dst, nd);
+        if (r) xpath_result_free(r);
+        return out;
+    }
+    for (LeptrisNodeRef c = head; c; c = leptris_node_get_next_sibling(c))
+        xpath_nodeset_add(dst, c);
+    if (r) xpath_result_free(r);
+    return out;
+}
+
+/* ---- fn:transitive-closure (F&O 4.0 §2.5.23) ----
+ * transitive-closure($node as node()?, $step as function(node()) as node()*)
+ *   as node()*
+ * The set of GNodes reachable from $node by applying $step one or more
+ * times (duplicates ignored, document order). Empty $node -> empty
+ * sequence. The traversal is a breadth-first fixpoint over node
+ * identity, so cycles terminate. */
+static struct leptris_xpath_result* fn_transitive_closure(
+        XPathContext* ctx, XPathASTNode** args, size_t n) {
+    (void)n;
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_NODESET);
+    if (!out) return NULL;
+    out->value.nodeset_value = xpath_nodeset_new();
+    if (!out->value.nodeset_value) {
+        xpath_result_free(out);
+        return NULL;
+    }
+    XPathNodeSet* dst = out->value.nodeset_value;
+    struct leptris_xpath_result* rn = xpath_evaluate(ctx, args[0]);
+    if (!rn) { xpath_result_free(out); return NULL; }
+    if (rn->type != XPATH_RESULT_NODESET || !rn->value.nodeset_value) {
+        xpath_result_free(rn);
+        xpath_result_free(out);
+        return fn40_err(ctx, "XPTY0004",
+                        "transitive-closure() requires a node()? first argument");
+    }
+    XPathNodeSet* ns = rn->value.nodeset_value;
+    if (ns->count > 1) {
+        xpath_result_free(rn);
+        xpath_result_free(out);
+        return fn40_err(ctx, "XPTY0004",
+                        "transitive-closure() requires a single start node");
+    }
+    void* start = ns->count ? fn40_node_member(ns->nodes[0], ns) : NULL;
+    if (ns->count && !start) {
+        xpath_result_free(rn);
+        xpath_result_free(out);
+        return fn40_err(ctx, "XPTY0004",
+                        "transitive-closure() requires a node");
+    }
+    if (!start) { xpath_result_free(rn); return out; }
+    char* cc = fn_item_content(ctx, args, 1);
+    if (!cc) {
+        xpath_result_free(rn);
+        xpath_result_free(out);
+        return NULL;
+    }
+    void** frontier = (void**)malloc(sizeof(void*));
+    void** seen = NULL;
+    size_t fcount = 1, scount = 0, scap = 0;
+    int oom = !frontier;
+    if (frontier) frontier[0] = start;
+    while (!oom && fcount) {
+        void** next = NULL;
+        size_t ncount = 0, ncap = 0;
+        for (size_t fi = 0; fi < fcount && !oom; fi++) {
+            char pc[24];
+            snprintf(pc, sizeof(pc), "\x03P%016llx",
+                     (unsigned long long)(uintptr_t)frontier[fi]);
+            char* argv[1] = { pc };
+            struct leptris_xpath_result* r =
+                xpath_call_function_item(ctx, cc, argv, 1);
+            if (!r) { oom = 2; break; }  /* callback error: propagate */
+            if (r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value) {
+                xpath_result_free(r);
+                oom = 3;
+                break;
+            }
+            XPathNodeSet* rns = r->value.nodeset_value;
+            for (size_t k = 0; k < rns->count; k++) {
+                void* nd = fn40_node_member(rns->nodes[k], rns);
+                if (!nd) {
+                    if (rns->owns_synthetic_text) { oom = 3; break; }
+                    continue;
+                }
+                int already = 0;
+                for (size_t j = 0; j < scount; j++)
+                    if (seen[j] == nd) { already = 1; break; }
+                if (already) continue;
+                if (scount == scap) {
+                    size_t nc = scap ? scap * 2 : 16;
+                    void** gs = (void**)realloc(seen, nc * sizeof(void*));
+                    if (!gs) { oom = 1; break; }
+                    seen = gs;
+                    scap = nc;
+                }
+                seen[scount++] = nd;
+                if (ncount == ncap) {
+                    size_t nc = ncap ? ncap * 2 : 16;
+                    void** gn = (void**)realloc(next, nc * sizeof(void*));
+                    if (!gn) { oom = 1; break; }
+                    next = gn;
+                    ncap = nc;
+                }
+                next[ncount++] = nd;
+            }
+            xpath_result_free(r);
+        }
+        free(frontier);
+        frontier = next;
+        fcount = ncount;
+    }
+    free(frontier);
+    free(cc);
+    xpath_result_free(rn);
+    if (oom == 2 || oom == 1) {
+        free(seen);
+        xpath_result_free(out);
+        return NULL;
+    }
+    if (oom == 3) {
+        free(seen);
+        xpath_result_free(out);
+        return fn40_err(ctx, "XPTY0004",
+                        "transitive-closure(): $step must return nodes");
+    }
+    for (size_t j = 0; j < scount; j++)
+        xpath_nodeset_add(dst, seen[j]);
+    free(seen);
+    xpath_nodeset_sort_doc_order(ctx, dst, 0);
+    return out;
+}
+
 void xpath_register_fn31(XPathFunctionRegistry* registry) {
     if (!registry) return;
     xpath_function_registry_register(registry, "exists", fn_exists, 1, 1);
@@ -10093,6 +10404,9 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "trim-space", fn_trim_space, 0, 2);
     xpath_function_registry_register(registry, "distinct-ordered-nodes",
                                      fn_distinct_ordered_nodes, 1, 1);
+    xpath_function_registry_register(registry, "siblings", fn_siblings, 0, 1);
+    xpath_function_registry_register(registry, "transitive-closure",
+                                     fn_transitive_closure, 2, 2);
     xpath_function_registry_register(registry, "duplicate-values",
                                      fn_duplicate_values, 1, 2);
     xpath_function_registry_register(registry, "contains-subsequence",
