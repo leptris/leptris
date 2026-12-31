@@ -1621,13 +1621,42 @@ TEST(Qt4Subset, FnSiblings) {
  *   trans-closure-003a / 004a — XQuery declared functions (`declare
  *     function`).
  *   trans-closure-008 / 009 — focus-function steps (`function{child::*}`)
- *     invoked through xpath_call_function_item: its FN path binds the
- *     focus marker as a plain parameter instead of the context value.
+ *     invoked through xpath_call_function_item (the FN path now binds
+ *     the focus marker "\x04" as the context value, same contract as
+ *     DYN_CALL — adopted).
  *   trans-closure-025 — JNode / jtree / jnode forms (XDM 4.0 JNodes). */
 TEST(Qt4Subset, FnTransitiveClosure) {
-    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 5, {},
+    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 7, {},
                  {"trans-closure-002", "trans-closure-003",
                   "trans-closure-003a", "trans-closure-004",
-                  "trans-closure-004a", "trans-closure-008",
-                  "trans-closure-009", "trans-closure-025"});
+                  "trans-closure-004a", "trans-closure-025"});
+}
+
+/* fn:scan — 11 cases: 10 run/adopt (partial-fold arrays: array{ $zero }
+ * then one dense array per item holding the accumulator after
+ * action($acc, $item, $pos); 2- or 3-parameter action; empty input ->
+ * array{ $zero }; members via `?*` lookup).
+ * Deferred (named excludes):
+ *   scan-011 — the action's declared parameter type (`$acc as
+ *     xs:integer`) is advisory in the engine (inline-function
+ *     parameter annotations are parsed and discarded), so the string
+ *     zero reaches `+` and yields NaN instead of raising XPTY0004. */
+TEST(Qt4Subset, FnScan) {
+    run_test_set("fn/scan.xml", kCtxEnvs, kParamEnvs, 10, {},
+                 {"scan-011"});
+}
+
+/* fn:pad-string — 22 cases: all run/adopt (side start|end|both,
+ * padding pattern repeated and truncated in codepoints; empty padding
+ * FORG0001, unknown side XPTY0004; value at/over length unchanged). */
+TEST(Qt4Subset, FnPadString) {
+    run_test_set("fn/pad-string.xml", kCtxEnvs, kParamEnvs, 22);
+}
+
+/* fn:index-of-substring — 22 cases: all run/adopt (1-based codepoint
+ * positions, overlapping matches counted, empty substring matches
+ * every position 1..len+1, string/untypedAtomic accepted, numeric
+ * input rejected XPTY0004). */
+TEST(Qt4Subset, FnIndexOfSubstring) {
+    run_test_set("fn/index-of-substring.xml", kCtxEnvs, kParamEnvs, 22);
 }

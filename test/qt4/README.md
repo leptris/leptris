@@ -46,6 +46,9 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/lowest.xml` | 36 | `fn:lowest` (F&O 4.0) |
 | `fn/siblings.xml` | 19 | `fn:siblings` (F&O 4.0 §12.2.11) |
 | `fn/transitive-closure.xml` | 13 | `fn:transitive-closure` (F&O 4.0 §2.5.23) |
+| `fn/scan.xml` | 11 | `fn:scan` (F&O 4.0 partial folds) |
+| `fn/pad-string.xml` | 22 | `fn:pad-string` (F&O 4.0) |
+| `fn/index-of-substring.xml` | 22 | `fn:index-of-substring` (F&O 4.0) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
@@ -136,8 +139,11 @@ widening the adopted set.
 | `highest` | 36 | 33 | 3 | — |
 | `lowest` | 36 | 33 | 3 | — |
 | `siblings` | 19 | 12 | 7 | — |
-| `transitive-closure` | 13 | 5 | 8 | — |
-| **total** | **1225** | **1086** | **136** | **3** |
+| `transitive-closure` | 13 | 7 | 6 | — |
+| `scan` | 11 | 10 | 1 | — |
+| `pad-string` | 22 | 22 | 0 | — |
+| `index-of-substring` | 22 | 22 | 0 | — |
+| **total** | **1280** | **1142** | **135** | **3** |
 
 The 1203 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
@@ -199,11 +205,24 @@ forms (`replicate-019/020`, `partition-100`); the 4M-member nodeset
 capacity guard (`replicate-009`); focus-function closure call through a
 higher-order callback (`index-where-110`); the engine's predicate
 evaluation over synthetic atomic sequence items (`slice-127..156`,
-`slice-183`); `transitive-closure` `*:local` wildcard steps and focus-fn
-steps / EQName step name tests (`trans-closure-002..004/008/009`); and
-a handful of assertion-harness/value-model limits (`is-NaN-011`,
-`parse-integer-916`, `items-at-043`, `take-while-903`,
+`slice-183`); `transitive-closure` `*:local` wildcard steps / EQName
+step name tests / XQuery `declare function` (`trans-closure-002..004`,
+`003a/004a`); and a handful of assertion-harness/value-model limits
+(`is-NaN-011`, `parse-integer-916`, `items-at-043`, `take-while-903`,
 `trim-space-035/037`).
+
+Slice 9 additions: `fn:scan`, `fn:pad-string` and
+`fn:index-of-substring` are implemented (the `scan-011` exclusion is the
+engine's advisory inline-function parameter type annotations); `?*`
+wildcard lookup and the unary context lookup `?key`/`?*` parse and
+evaluate; `array(*)`/`map(*)` are accepted in `instance of`; focus
+functions (`function{…}`) called through the higher-order callback
+channel bind the argument as the context value (trans-closure-008/009
+adopted). The callback binding now distinguishes the SEQUENCE carrier
+(`\x03SEQ`, multi-item sequence arguments: fold accumulators, apply
+members, declared-function arguments) from the dense-ARRAY item carrier
+(`\x03MAP`), so arrays passed to callbacks stay arrays (`$total?*`,
+`array:size($a)` over an array item).
 
 ## Widening
 
