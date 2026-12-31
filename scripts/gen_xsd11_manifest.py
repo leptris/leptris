@@ -278,6 +278,20 @@ def main():
     header.append("# family rows: " + "  ".join(
         "%s=%d" % (f, fam_rows[f]) for f in sorted(fam_rows)))
     header.append("# files copied: %d" % len(copied))
+    header.extend([
+        "# contested full-W3C-suite cases (outside this manifest's selection):",
+        "#   the lutaml-xsd full-suite ledger (baseline/w3c_ledger_11.json,",
+        "#   26248/26271, W3C_SCHEMA_VERSION=1.1) leaves 23 failures: 18 regex",
+        "#   category-escape tests (bug 4113, queried), 3 Unicode-version-split",
+        "#   tests (bug 13607, accepted), 1 gMonth --MM-- pattern test (bug",
+        "#   6901; intentional #1936 dual-spelling divergence), and 1",
+        "#   suite-metadata href copy bug (sg-abstract-upa2/e1bis.xml ->",
+        "#   e1.xml, excluded). Every case is dispositioned with a spec",
+        "#   citation in test/xsd/xsd11-cases/W3C-FULL-DISPOSITIONS.tsv and",
+        "#   docs/XSD11-DISPOSITIONS.md. None is a row of this manifest (the",
+        "#   selector requires effective testGroup version 1.1 and <current>",
+        "#   status accepted); this manifest's 2211 rows are unchanged.",
+    ])
 
     with open(os.path.join(out_root, "MANIFEST.tsv"), "w") as f:
         for line in header:
