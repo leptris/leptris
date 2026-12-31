@@ -293,3 +293,14 @@ jobs:
     uses: ./.github/workflows/pgo.yml
     with:
       tag: ${{ needs.tag-and-release.outputs.tag }}
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Release SBOM (#2613): the CycloneDX 1.5 SBOM rides the release next to
+  # build-manifest.json — deterministic, generated offline from the tag.
+  # ─────────────────────────────────────────────────────────────────────────
+  sbom:
+    name: Release SBOM
+    needs: tag-and-release
+    uses: ./.github/workflows/sbom.yml
+    with:
+      tag: ${{ needs.tag-and-release.outputs.tag }}
