@@ -93,7 +93,10 @@ as context; `works-and-staff` binds `$works` / `$staff` as
 their vendored sources; the catalog namespace-only environments `array`
 / `map` / `math` / `array-and-map` bind prefixes the engine already
 resolves (context: scratch `<e/>`); no environment = the scratch `<e/>`
-document. Queries that call `doc(...)` get a `declare base-uri
+document. The context item is the **document node**
+(`leptris_document_node(doc)`), so `.` is the document node and
+`$result/Q{uri}grammar` steps from it reach the root element. Queries
+that call `doc(...)` get a `declare base-uri
 "<LEPTRIS_QT4_DIR>/fn/"` prolog declaration so the vendored relative
 resources (`doc('highest/highest-001.xml')`) resolve.
 
@@ -139,11 +142,11 @@ widening the adopted set.
 | `highest` | 36 | 33 | 3 | — |
 | `lowest` | 36 | 33 | 3 | — |
 | `siblings` | 19 | 12 | 7 | — |
-| `transitive-closure` | 13 | 7 | 6 | — |
+| `transitive-closure` | 13 | 8 | 5 | — |
 | `scan` | 11 | 10 | 1 | — |
 | `pad-string` | 22 | 22 | 0 | — |
 | `index-of-substring` | 22 | 22 | 0 | — |
-| **total** | **1280** | **1142** | **135** | **3** |
+| **total** | **1280** | **1143** | **134** | **3** |
 
 The 1203 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
@@ -205,11 +208,14 @@ forms (`replicate-019/020`, `partition-100`); the 4M-member nodeset
 capacity guard (`replicate-009`); focus-function closure call through a
 higher-order callback (`index-where-110`); the engine's predicate
 evaluation over synthetic atomic sequence items (`slice-127..156`,
-`slice-183`); `transitive-closure` `*:local` wildcard steps / EQName
-step name tests / XQuery `declare function` (`trans-closure-002..004`,
-`003a/004a`); and a handful of assertion-harness/value-model limits
-(`is-NaN-011`, `parse-integer-916`, `items-at-043`, `take-while-903`,
-`trim-space-035/037`).
+`slice-183`); `transitive-closure` `root($variable)` in its step
+function body (the FLWOR return-body path answers `()` for `root($x)`
+on a bare variable reference — `trans-closure-003/004`) and XQuery
+`declare function` (`trans-closure-003a/004a`; the `*:local` wildcard
+steps and EQName `Q{uri}local` step name tests now parse and match,
+adopting `trans-closure-002`); and a handful of assertion-harness/
+value-model limits (`is-NaN-011`, `parse-integer-916`, `items-at-043`,
+`take-while-903`, `trim-space-035/037`).
 
 Slice 9 additions: `fn:scan`, `fn:pad-string` and
 `fn:index-of-substring` are implemented (the `scan-011` exclusion is the
@@ -223,6 +229,14 @@ adopted). The callback binding now distinguishes the SEQUENCE carrier
 members, declared-function arguments) from the dense-ARRAY item carrier
 (`\x03MAP`), so arrays passed to callbacks stay arrays (`$total?*`,
 `array:size($a)` over an array item).
+
+Slice 10 additions: name tests — **EQName `Q{uri}local`** (a literal
+namespace URI: `Q{}local` is the no-namespace test) and the
+any-namespace wildcard **`*:local`** — parse and match on element and
+attribute axes (interpreter, VM buckets and the `//` fast paths; the
+`//*` fusion no longer swallows a following `:local`), and the runner's
+context item is the **document node** (`leptris_document_node`), so `.`
+is the document node. `trans-closure-002` adopts (8/13).
 
 ## Widening
 

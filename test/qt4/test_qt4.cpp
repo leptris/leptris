@@ -724,10 +724,12 @@ bool eval_wrapped_assert(
             pnames.push_back(pr.first.c_str());
             pselects.push_back(pr.second.c_str());
         }
-        r = leptris_xquery_eval_params(xq, doc, NULL, pnames.data(),
-                                       pselects.data(), pnames.size());
+        r = leptris_xquery_eval_params(
+            xq, doc, (LeptrisElement)leptris_document_node(doc),
+            pnames.data(), pselects.data(), pnames.size());
     } else {
-        r = leptris_xquery_eval(xq, doc, NULL);
+        r = leptris_xquery_eval(xq, doc,
+                                (LeptrisElement)leptris_document_node(doc));
     }
     bool ok = r && leptris_xpath_result_boolean(r);
     if (r) leptris_xpath_result_free(r);
@@ -1108,10 +1110,12 @@ static void run_test_set(
                 pnames.push_back(pr.first.c_str());
                 pselects.push_back(pr.second.c_str());
             }
-            r = leptris_xquery_eval_params(xq, doc, NULL, pnames.data(),
-                                           pselects.data(), pnames.size());
+            r = leptris_xquery_eval_params(
+                xq, doc, (LeptrisElement)leptris_document_node(doc),
+                pnames.data(), pselects.data(), pnames.size());
         } else if (xq) {
-            r = leptris_xquery_eval(xq, doc, NULL);
+            r = leptris_xquery_eval(
+                xq, doc, (LeptrisElement)leptris_document_node(doc));
         }
         std::string got = r ? result_string(r)
                             : std::string("(no result)");
@@ -1604,20 +1608,23 @@ TEST(Qt4Subset, FnSiblings) {
                   "fn-siblings-106"});
 }
 
-/* fn:transitive-closure — 13 cases: 5 run/adopt (empty start, the spec
+/* fn:transitive-closure — 13 cases: 8 run/adopt (empty start, the spec
  * example over parse-xml with an inline-function step, non-node start
- * XPTY0004 via root#1, non-node step result XPTY0004 via fn{1}, and
- * the arity-2 $step XPTY0004 raised before any call —
- * trans-closure-911).
+ * XPTY0004 via root#1, non-node step result XPTY0004 via fn{1}, the
+ * arity-2 $step XPTY0004 raised before any call — trans-closure-911 —
+ * and trans-closure-002, which now adopts: the runner's context item is
+ * the document node (leptris_document_node) and the assertion's
+ * `$result/Q{uri}grammar` step is an EQName name test resolving the
+ * braced URI literally).
  * Deferred (named excludes):
- *   trans-closure-002 — identity#1 as $step with the document node:
- *     the closure returns the document node, but the assertion's
- *     `$result/Q{uri}grammar` step uses an EQName name test (braced
- *     URI, no prefix), which the parser's step matching does not
- *     resolve yet.
- *   trans-closure-003 / 004 — queries use the star-prefix wildcard
- *     name test (wildcard prefix, local name), which the parser does
- *     not support yet.
+ *   trans-closure-003 / 004 — the closure's step function body calls
+ *     `root($prod)` on its variable parameter; fn:root with a bare
+ *     variable-reference argument inside a FLWOR return body yields the
+ *     empty sequence (`let $x := /a/b return count(root($x))` = (), while
+ *     `count(root($x/self::node()))` and `declare variable $x := …;
+ *     count(root($x))` both answer 1) — a pre-existing fn:root/FLWOR
+ *     evaluation gap, not the name tests (the `*:local` wildcard steps
+ *     in these queries now parse and match).
  *   trans-closure-003a / 004a — XQuery declared functions (`declare
  *     function`).
  *   trans-closure-008 / 009 — focus-function steps (`function{child::*}`)
@@ -1626,10 +1633,10 @@ TEST(Qt4Subset, FnSiblings) {
  *     DYN_CALL — adopted).
  *   trans-closure-025 — JNode / jtree / jnode forms (XDM 4.0 JNodes). */
 TEST(Qt4Subset, FnTransitiveClosure) {
-    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 7, {},
-                 {"trans-closure-002", "trans-closure-003",
-                  "trans-closure-003a", "trans-closure-004",
-                  "trans-closure-004a", "trans-closure-025"});
+    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 8, {},
+                 {"trans-closure-003", "trans-closure-003a",
+                  "trans-closure-004", "trans-closure-004a",
+                  "trans-closure-025"});
 }
 
 /* fn:scan — 11 cases: 10 run/adopt (partial-fold arrays: array{ $zero }

@@ -14,7 +14,9 @@
  *     item()* argument bound to the context value, fixed focus 1/1)
  *   - pipeline operator `->` (E1's sequence becomes the context value)
  *   - keyword arguments `name := ExprSingle` in static calls
- *   - EQName function names `Q{uri}local`
+ *   - EQName function names `Q{uri}local` and name tests `Q{uri}local`
+ *     (literal namespace URI; Q{} = no namespace) + `*:local` wildcard
+ *     steps (any namespace, given local name)
  *   - partial application `?`: positional, keyword-argument, and
  *     arrow-target placeholders
  *   - F&O 4.0 helpers exercised here: fn:identity, math:e, fn:op
@@ -1264,6 +1266,55 @@ TEST(XPath40Functions, FocusFunctionThroughCallback) {
     /* arrays as callback arguments stay arrays (item, not members) */
     EXPECT_EQ(eval_string(doc, "string-join(for-each(([1,2],[3]), fn($a){ array:size($a) }) ! string(), ',')"),
               "2,1");
+    leptris_document_free(doc);
+}
+
+/* ---------- XPath 4.0 name tests: EQName Q{uri}local and *:local ---------- */
+
+TEST(XPath40NameTests, EqNameAndStarLocalSteps) {
+    LeptrisDocument doc = parse(
+        "<root xmlns='urn:x' xmlns:z='urn:y'>"
+        "<a/><z:item/><item/>"
+        "</root>");
+    ASSERT_NE(doc, nullptr);
+    /* Q{uri}local matches the element's namespace URI literally,
+     * whatever prefix the document spells it with. */
+    EXPECT_EQ(eval_string(doc, "count(/Q{urn:x}root/Q{urn:x}a)"), "1");
+    EXPECT_EQ(eval_string(doc, "count(/Q{urn:x}root/Q{urn:y}item)"), "1");
+    /* Q{}local is the no-namespace test: <item/> here is in urn:x. */
+    EXPECT_EQ(eval_string(doc, "count(/Q{urn:x}root/Q{}item)"), "0");
+    EXPECT_EQ(eval_string(doc, "count(/Q{}root)"), "0");
+    EXPECT_EQ(eval_string(doc, "name(/Q{urn:x}root/Q{urn:y}item)"), "z:item");
+    /* *:local is the any-namespace wildcard for one local name. */
+    EXPECT_EQ(eval_string(doc, "count(/Q{urn:x}root/*:item)"), "2");
+    EXPECT_EQ(eval_string(doc, "count(//*:item)"), "2");
+    EXPECT_EQ(eval_string(doc, "count(/*:root)"), "1");
+    EXPECT_EQ(eval_string(doc, "count(//*:item[@id])"), "0");
+    EXPECT_EQ(eval_string(doc, "count(/Q{urn:x}root/*:a)"), "1");
+    /* descendant steps from a variable-bound document node */
+    EXPECT_EQ(xq_string(doc,
+        "let $d := . return count($d//Q{urn:y}item)"), "1");
+    EXPECT_EQ(xq_string(doc,
+        "let $d := . return count($d//*:item)"), "2");
+    EXPECT_EQ(xq_string(doc,
+        "count(/Q{urn:x}root/Q{urn:y}item)"), "1");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40NameTests, EqNameAndStarLocalAttributes) {
+    LeptrisDocument doc = parse(
+        "<r xmlns:n='urn:n' n:attr='v' attr2='w' n:other='o'/>");
+    ASSERT_NE(doc, nullptr);
+    /* attribute EQName tests compare the literal URI + local name */
+    EXPECT_EQ(eval_string(doc, "count(/Q{}r/@Q{urn:n}attr)"), "1");
+    EXPECT_EQ(eval_string(doc, "count(/Q{}r/@Q{urn:n}attr2)"), "0");
+    EXPECT_EQ(eval_string(doc, "count(/Q{}r/@Q{}attr2)"), "1");
+    EXPECT_EQ(eval_string(doc, "string(/Q{}r/@Q{urn:n}attr)"), "v");
+    /* @*:local matches the local name in any namespace */
+    EXPECT_EQ(eval_string(doc, "count(/Q{}r/@*:attr)"), "1");
+    EXPECT_EQ(eval_string(doc, "count(/Q{}r/@*:other)"), "1");
+    EXPECT_EQ(eval_string(doc, "string(/Q{}r/@*:other)"), "o");
+    EXPECT_EQ(eval_string(doc, "count(/Q{}r/@*:missing)"), "0");
     leptris_document_free(doc);
 }
 

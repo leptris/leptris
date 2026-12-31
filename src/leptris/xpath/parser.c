@@ -4446,7 +4446,8 @@ static XPathASTNode* parse_location_path(XPathParser* parser) {
          * evaluator/compiler already lower per-parent (#645). */
         if (current_token_is(parser, TOK_STAR) &&
             !(peek_token(parser, 1) &&
-              peek_token(parser, 1)->type == TOK_LBRACKET)) {
+              (peek_token(parser, 1)->type == TOK_LBRACKET ||
+               peek_token(parser, 1)->type == TOK_COLON))) {
             /* Create single step: descendant-or-self::* */
             XPathASTNode* desc_step = ast_node_new(XPATH_AST_STEP);
             if (!desc_step) {
@@ -4871,8 +4872,70 @@ static XPathASTNode* parse_node_test(XPathParser* parser) {
 
     /* Wildcard */
     if (tok->type == TOK_STAR) {
+        /* XPath 4.0 wildcard `*:local` (any-namespace, given local
+         * name): lexed as STAR COLON NCNAME. Represented as a
+         * NODE_TEST_ALL carrying local_name (prefix stays NULL, the
+         * evaluator matches the local name and ignores the namespace);
+         * `value` keeps "*" for the legacy wildcard checks. */
+        XPathToken* colon = peek_token(parser, 1);
+        XPathToken* local = peek_token(parser, 2);
+        if (colon && colon->type == TOK_COLON && local &&
+            local->type == TOK_NCNAME) {
+            XPathASTNode* node = ast_node_new(XPATH_AST_NODE_TEST_ALL);
+            if (!node) return NULL;
+            node->local_name = token_to_string(local);
+            if (!node->local_name) {
+                ast_node_free(node);
+                return NULL;
+            }
+            node->local_hash = leptris_name_hash_compute(node->local_name);
+            node->local_hash_set = 1;
+            node->value = leptris_strdup("*");
+            advance_token(parser); /* * */
+            advance_token(parser); /* : */
+            advance_token(parser); /* local */
+            return node;
+        }
         advance_token(parser);
         return ast_node_new(XPATH_AST_NODE_TEST_ALL);
+    }
+
+    /* XPath 4.0 EQName name test `Q{uri}local`: the lexer emits the
+     * whole braced-URI name as one TOK_QNAME. No prefix binding is
+     * involved: the URI between the braces is stored in `prefix` behind
+     * a "\x01" sentinel (so every prefix-nonnull test keeps it off the
+     * unprefixed fast paths) and matches_node_test compares it
+     * literally against the element's namespace URI. Q{}local is the
+     * no-namespace test. */
+    if (tok->type == TOK_QNAME && tok->value && tok->value_len > 3 &&
+        tok->value[0] == 'Q' && tok->value[1] == '{') {
+        const char* src = tok->value;
+        const char* close =
+            (const char*)memchr(src + 2, '}', tok->value_len - 2);
+        if (close) {
+            size_t uri_len = (size_t)(close - (src + 2));
+            const char* local = close + 1;
+            size_t local_len = tok->value_len - (size_t)(local - src);
+            XPathASTNode* node = ast_node_new(XPATH_AST_NODE_TEST_NAME);
+            if (!node) return NULL;
+            node->prefix = LEPTRIS_ALLOC_N(char, uri_len + 2);
+            node->local_name = LEPTRIS_ALLOC_N(char, local_len + 1);
+            if (!node->prefix || !node->local_name) {
+                ast_node_free(node);
+                return NULL;
+            }
+            node->prefix[0] = '\x01';
+            memcpy(node->prefix + 1, src + 2, uri_len);
+            node->prefix[uri_len + 1] = '\0';
+            memcpy(node->local_name, local, local_len);
+            node->local_name[local_len] = '\0';
+            node->local_hash =
+                leptris_name_hash_compute(node->local_name);
+            node->local_hash_set = 1;
+            node->value = token_to_string(tok);
+            advance_token(parser);
+            return node;
+        }
     }
 
     /* Name test */
