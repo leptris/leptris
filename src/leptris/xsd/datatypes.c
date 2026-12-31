@@ -275,6 +275,16 @@ int xsd_builtin_exists(const char* type) {
 
 int xsd_builtin_valid(const char* type, const char* v) {
     if (!type || !v) return 0;
+    /* #2604: the two hottest built-in spellings get a direct
+     * pre-dispatch instead of walking the ~20-long strcmp ladder
+     * (xs:string and xs:int dominate the serialbench validation
+     * fixture: ~100k values per validate run). */
+    if (type[0] == 'x' && type[1] == 's' && type[2] == ':') {
+        const char* t = type + 3;
+        if (t[0] == 's' && strcmp(t, "string") == 0) return 1;
+        if (t[0] == 'i' && strcmp(t, "int") == 0)
+            return value_in_range(v, -2147483648LL, 2147483647LL);
+    }
     if (strcmp(type, "xs:string") == 0) return 1;
     if (strcmp(type, "xs:normalizedString") == 0) return 1;
     if (strcmp(type, "xs:token") == 0) {
@@ -376,7 +386,8 @@ int xsd_builtin_valid(const char* type, const char* v) {
         return lead || frac;
     }
     for (const NumType* t = k_numerics; t->name; t++) {
-        if (strcmp(type, t->name) != 0) continue;
+        /* #2604: first local-name character filter before strcmp. */
+        if (type[3] != t->name[3] || strcmp(type, t->name) != 0) continue;
         /* #1883: the integer family is arbitrary precision — the
          * sign class applies, the magnitude does not. */
         if (t->bounded == 0)
