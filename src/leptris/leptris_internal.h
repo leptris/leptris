@@ -935,11 +935,14 @@ struct leptris_xpath_result {
      * round-trip E form instead of the libxml2-parity XPath
      * spelling. Cleared in result_new (free-list recycle). */
     int xq_spelling;
-    /* Canonical decimal lexical: set by the xs:decimal ctor — the
+    /* Canonical comparison lexical: set by the xs:decimal ctor — the
      * double carrier cannot hold 30 significant digits, so
      * eq-based functions (distinct-values, index-of, deep-equal)
-     * key on the canonical form instead (decimal-lex slice). OWNED
-     * — freed in result_free, cleared in result_new (recycle). */
+     * key on the canonical form instead (decimal-lex slice) — and by
+     * the xs:QName / resolve-QName constructors, which store the
+     * resolved "{uri}local" expanded name here while string_value
+     * keeps the lexical QName (the F&O string value). OWNED — freed
+     * in result_free, cleared in result_new (recycle). */
     char* decimal_lex;
     /* The synthetic members a result handed to a caller frees —
      * set by xpath_result_publish when the nodeset also carries
@@ -1128,6 +1131,12 @@ typedef struct xpath_context {
      * When set, `.` (and a relative path's starting step) reads its
      * members instead of ctx->context_node. */
     void* context_value;
+
+    /* Declared-function call depth: the closure thunk increments it
+     * around the body evaluation; past the implementation limit the
+     * call fails with XPDY0130 instead of overflowing the C stack
+     * (runaway recursion). Zeroed by xpath_context_init. */
+    int xquery_fn_depth;
 } XPathContext;
 
 /* XPath operator types - From ext/leptris/xpath.h */

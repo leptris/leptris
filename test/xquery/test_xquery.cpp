@@ -1927,3 +1927,65 @@ TEST(XQueryFn, InScopePrefixesNonElementArg) {
     leptris_xquery_free(xq);
     leptris_document_free(doc);
 }
+
+/* Declared-function bodies that are an XQuery FLWOR clause chain
+ * (`let … let … return`, or same-clause comma bindings / `for`
+ * clauses) are rewritten into nested single-clause expressions the
+ * XPath body parser accepts (the rewrite is semantically identical:
+ * each later binding still sees the earlier ones). Unblocks the QT4
+ * trans-closure-003a / 004a declared functions. */
+TEST(XQueryCore, DeclaredFunctionClauseChainBody) {
+    LeptrisDocument doc = leptris_parse_string("<r/>", 4, nullptr);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(seq_string(doc,
+        "declare function local:f($a as xs:integer) as xs:integer { "
+        "let $b := $a + 1 "
+        "let $c := $b * 2 "
+        "return $c }; local:f(3)"), "8");
+    /* same-clause comma bindings */
+    EXPECT_EQ(seq_string(doc,
+        "declare function local:h($a as xs:integer) as xs:integer { "
+        "let $b := $a + 1, $c := $b * 3 return $c }; local:h(2)"), "9");
+    /* a `for` clause following a `let` clause */
+    EXPECT_EQ(seq_string(doc,
+        "declare function local:g($xs as xs:integer*) as xs:integer* { "
+        "let $ys := $xs "
+        "for $y in $ys return $y * 10 }; local:g((1, 2))"), "10 20");
+    /* positional variable `at` and a second `for` clause */
+    EXPECT_EQ(seq_string(doc,
+        "declare function local:p($xs as xs:integer*) as xs:integer* { "
+        "for $x at $i in $xs "
+        "for $j in (1, 2) return $x * $i + $j }"
+        "; local:p((3, 4))"), "4 5 9 10");
+    leptris_document_free(doc);
+}
+
+/* Runaway declared-function recursion must raise err:XPDY0130 at the
+ * implementation limit instead of overflowing the C stack (each nested
+ * declared call adds ~6 KiB of evaluate_expr / evaluate_operator /
+ * xpath_call_function_item frames; 8 MiB main stack overflows around
+ * 1200-1400 frames). */
+TEST(XQueryCore, DeclaredFunctionRecursionDepthLimit) {
+    LeptrisDocument doc = leptris_parse_string("<r/>", 4, nullptr);
+    ASSERT_NE(doc, nullptr);
+    const char* deep =
+        "declare function local:f($n as xs:integer) as xs:integer* { "
+        "if ($n eq 0) then $n else $n | local:f($n - 1) }; "
+        "count(local:f(2000))";
+    LeptrisXQuery xq = leptris_xquery_parse(deep, strlen(deep));
+    ASSERT_NE(xq, nullptr);
+    char ec[64] = "";
+    LeptrisXPathResult r = leptris_xquery_eval_params_ec(
+        xq, doc, (LeptrisElement)leptris_document_node(doc),
+        nullptr, nullptr, 0, 0, ec, sizeof(ec));
+    EXPECT_EQ(r, nullptr);
+    EXPECT_STREQ(ec, "XPDY0130");
+    leptris_xpath_result_free(r);
+    leptris_xquery_free(xq);
+    /* recursion below the limit still evaluates normally */
+    EXPECT_EQ(seq_string(doc,
+        "declare function local:g($n as xs:integer) as xs:integer { "
+        "if ($n eq 0) then 0 else 1 + local:g($n - 1) }; local:g(50)"),
+        "50");
+    leptris_document_free(doc);
+}

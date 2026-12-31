@@ -28,6 +28,16 @@ extern struct leptris_xpath_result* xpath_call_function_item(
     XPathContext* ctx, const char* cc, char** argv, size_t argc);
 extern XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 
+/* Declared-function recursion depth (XPDY0130): each nested declared
+ * call adds ~6 KiB of C stack (evaluate_expr + evaluate_operator +
+ * xpath_call_function_item frames), so runaway recursion overflows
+ * an 8 MiB main stack around 1200-1400 frames (measured: depth 1000
+ * completes, 1400 segfaults). The limit turns that into a clean
+ * err:XPDY0130 dynamic error before the stack guard page is hit
+ * (XPath 4.0 §2.5.1: an implementation-dependent limit exceeded
+ * MUST raise XPDY0130). */
+#define LEPTRIS_XQ_FN_DEPTH_LIMIT 500
+
 /* ---- query model ---- */
 
 typedef enum { XQ_DECL_VAR, XQ_DECL_NS, XQ_DECL_FN, XQ_DECL_DEFAULT_NS,
@@ -655,6 +665,110 @@ static char* parse_dollar_name(Scan* s) {
     return span_dup(w, s->p);
 }
 
+/* Emit one `let $v := E` / `for $v [at $p] in E` binding as a nested
+ * single-clause expression prefix; advances s past the binding.
+ * Returns 1 on success, 0 when the span is not a rewriteable
+ * binding. */
+static int xq_fn_emit_binding(Buf* out, Scan* s, int is_for) {
+    char* vn = parse_dollar_name(s);
+    if (!vn) return 0;
+    char* atn = NULL;
+    const char* kw = NULL;
+    size_t kwl = 0;
+    scan_ws(s);
+    if (is_for) {
+        Scan t = *s;
+        kw = NULL;
+        kwl = scan_word(&t, &kw);
+        if (kwl && word_is(kw, kwl, "at")) {
+            s->p = kw + kwl;
+            atn = parse_dollar_name(s);
+            if (!atn) { free(vn); return 0; }
+            scan_ws(s);
+        }
+        kwl = scan_word(s, &kw);
+        if (!kwl || !word_is(kw, kwl, "in")) {
+            free(vn); free(atn);
+            return 0;
+        }
+        s->p = kw + kwl;
+    } else {
+        if (s->p + 1 >= s->end || s->p[0] != ':' || s->p[1] != '=') {
+            free(vn);
+            return 0;
+        }
+        s->p += 2;
+    }
+    Scan e = *s;
+    scan_expr_segment(&e, 1, 1);
+    buf_str(out, is_for ? "for $" : "let $");
+    buf_str(out, vn);
+    if (atn) {
+        buf_str(out, " at $");
+        buf_str(out, atn);
+    }
+    buf_str(out, is_for ? " in (" : " := (");
+    buf_put(out, s->p, (size_t)(e.p - s->p));
+    buf_str(out, ") return ");
+    free(vn);
+    free(atn);
+    *s = e;
+    return 1;
+}
+
+/* Declared-function bodies are parsed by the XPath parser (the
+ * closure thunk evaluates an XPathASTNode). XQuery allows repeated
+ * FLWOR clauses (`let $a := E1 let $b := E2 return B`, or comma
+ * bindings `let $a := E1, $b := E2 return B`) that the XPath
+ * parser's single-clause `let`/`for` expressions reject — rewrite a
+ * clause chain into nested single-clause expressions (each later
+ * binding still sees the earlier ones: nesting is semantically
+ * identical to the sequential clause chain). Returns a malloc'd
+ * XPath-parseable rewrite, or NULL when the span is not a
+ * rewriteable clause chain. */
+static char* xq_fn_body_to_xpath(const char* a, const char* b) {
+    Buf out;
+    memset(&out, 0, sizeof(out));
+    Scan s = { a, b };
+    int clauses = 0;
+    for (;;) {
+        scan_ws(&s);
+        const char* w;
+        size_t wl = scan_word(&s, &w);
+        if (!wl) { free(out.s); return NULL; }
+        if (word_is(w, wl, "let") || word_is(w, wl, "for")) {
+            int is_for = word_is(w, wl, "for");
+            s.p = w + wl;
+            if (!xq_fn_emit_binding(&out, &s, is_for)) {
+                free(out.s);
+                return NULL;
+            }
+            clauses++;
+            /* same-clause comma bindings: `let $a := E1, $b := E2`
+             * rewrite to nested single-binding expressions. */
+            for (;;) {
+                scan_ws(&s);
+                if (s.p >= s.end || *s.p != ',') break;
+                s.p++;
+                if (!xq_fn_emit_binding(&out, &s, is_for)) {
+                    free(out.s);
+                    return NULL;
+                }
+                clauses++;
+            }
+            continue;
+        }
+        if (word_is(w, wl, "return")) {
+            if (!clauses) { free(out.s); return NULL; }
+            buf_put(&out, w + wl, (size_t)(s.end - (w + wl)));
+            break;
+        }
+        free(out.s);
+        return NULL;
+    }
+    return out.s;
+}
+
 static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
                       XqDecl* out) {
     memset(out, 0, sizeof(*out));
@@ -1005,6 +1119,16 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         out->params = span_dup(params, params + plen);
         out->arity = arity;
         out->ast = parse_expr_span(body, s->p);
+        if (!out->ast) {
+            /* XQuery-style repeated FLWOR clauses (let ... let ...
+             * return) — rewrite the clause chain into nested
+             * single-clause expressions the XPath parser takes. */
+            char* rw = xq_fn_body_to_xpath(body, s->p);
+            if (rw) {
+                out->ast = parse_expr_span(rw, rw + strlen(rw));
+                free(rw);
+            }
+        }
         if (s->p < s->end) s->p++;   /* '}' */
         scan_ws(s);
         if (s->p < s->end && *s->p == ';') s->p++;
@@ -2230,7 +2354,20 @@ static struct leptris_xpath_result* xq_fn_thunk(XPathContext* ctx,
         argv[i] = v ? v : strdup("");
         if (!argv[i]) ok = 0;
     }
-    if (ok) out = xpath_call_function_item(ctx, cc, argv, arg_count);
+    if (ok) {
+        if (ctx->xquery_fn_depth >= LEPTRIS_XQ_FN_DEPTH_LIMIT) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "XPDY0130");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "Too many nested function calls (implementation "
+                     "limit %d)", LEPTRIS_XQ_FN_DEPTH_LIMIT);
+            ok = 0;
+        } else {
+            ctx->xquery_fn_depth++;
+            out = xpath_call_function_item(ctx, cc, argv, arg_count);
+            ctx->xquery_fn_depth--;
+        }
+    }
     for (size_t i = 0; i < arg_count; i++) free(argv[i]);
     free(argv);
     return out;
