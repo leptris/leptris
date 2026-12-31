@@ -15,7 +15,7 @@ leptris-py#424 closed). **Re-baselined again 2026-12-30 at main
 83eccd34 (the v1.10.28 source tree, issue #2492)** after the #2474/#2478/#2484/#2487/
 #2490 wave and the 1.10.20-1.10.27 trains — every Gate B row below is
 the 2026-12-30 measurement unless it says "2026-12-18 record". The line
-is **v1.10.31** (2026-12-30); the v1.10.29–1.10.31 rides, manifests
+is **v1.10.32** (2026-12-31); the v1.10.29–1.10.32 rides, manifests
 and post-baseline binding artifacts are in the scoreboard and Gate B
 table.
 
@@ -249,7 +249,7 @@ tried levers recorded.
 |---|---|---|
 | C1 | structure-aware fuzzing | **shipped** — libFuzzer harnesses `fuzz_parse`, `fuzz_mutate`, `fuzz_xpath`, `fuzz_xslt`, `fuzz_html` + grammar-seed generators under `test/fuzz/generators`; `fuzz` and `Nightly Fuzzing` are green on main (8ab179a3, 2026-12-18). The Dec-16 nightly `fuzz_xpath` crash (arena-spill `first_attribute_off` truncation) is fixed in v1.10.2 (#2371) with the minimized input pinned as a regression spec |
 | C2 | sanitizer lanes | **green** — ASAN + Leak Check (Linux ASAN, macOS leaks), ThreadSanitizer; ILP32 x86 -m32, s390x big-endian qemu legs green |
-| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.31: build-manifest.json + all four PGO tarballs + SHA256SUMS attached; rubygems 1.10.31.0, pypi 1.10.31.0, npm 0.1.138, crates_io 1.10.34 registry-verified) |
+| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.32: build-manifest.json + all four PGO tarballs + SHA256SUMS attached; rubygems 1.10.32.0, pypi 1.10.32.0, npm 0.1.139, crates_io 1.10.35 registry-verified) |
 | C4 | security posture | **shipped 2026-10-21** — SECURITY.md (advisory channel, CVE process, hardening inventory) |
 | C5 | the memory story documented | **shipped** — docs/guide/memory-model.md (arena/pool model, leak gates, borrowed-slice lifetime contract) |
 
@@ -259,12 +259,12 @@ tried levers recorded.
 
 | # | Surface | Last known (2026-12-18) |
 |---|---|---|
-| D1 | leptris-ruby / -py / -ts rides | **green** — lockstep; v1.10.31 rides: gem 1.10.31.0, PyPI 1.10.31.0, npm 0.1.138, crates 1.10.34 (registry-verified) |
+| D1 | leptris-ruby / -py / -ts rides | **green** — lockstep; v1.10.32 rides: gem 1.10.32.0, PyPI 1.10.32.0, npm 0.1.139, crates 1.10.35 (registry-verified) |
 | D2 | leptris-rs descriptor crate | **published** — `leptris-descriptor` live on crates.io; crate 1.10.0 |
 | D3 | cross-runtime differential CI (= A6, wired) | **green** — `differential` workflow on main 8ab179a3: ruby == python == wasm == rust byte-identical (30-doc corpus) |
 | D4 | migration surface documented | **shipped** — docs/guide/migrating-from-libxml2.md + nokogiri-compat surface |
 | D5 | Cargo publish lane | **shipped** — OIDC-free trusted publishing (`crates-io-auth-action@v1`) in `.github/workflows/rust-release.yml`; publishes verified |
-| D6 | system packaging | **in-repo, unsubmitted** (owner): homebrew/conan/debian formulas under `packaging/` (recipes bumped to v1.10.31, 2026-12-30); vcpkg consumable at the repo root; channel submission is an owner decision |
+| D6 | system packaging | **in-repo, unsubmitted** (owner): homebrew/conan/debian formulas under `packaging/` (recipes bumped to v1.10.32, 2026-12-31); vcpkg consumable at the repo root; channel submission is an owner decision |
 
 Binding-face candidates: leptris-py#424 **closed** (leptris-py#426/#427
 — CI traversal 3.02 µs vs ElementTree 4.52 µs = 1.50x; site
@@ -289,16 +289,16 @@ row vs fast-xml-parser stays visible as the one structural JS loss.
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.31** (patch trains only: standing rule — never a new
+  line is **v1.10.32** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
 
-## The scoreboard of record (2026-12-18, v1.10.2; refreshed 2026-12-19, v1.10.3; Gate B re-baselined 2026-12-30, main 83eccd34, #2492; line advance v1.10.31, 2026-12-30)
+## The scoreboard of record (2026-12-18, v1.10.2; refreshed 2026-12-19, v1.10.3; Gate B re-baselined 2026-12-30, main 83eccd34, #2492; line advance v1.10.32, 2026-12-31)
 
 | Gate | Command | Last run | Verdict |
 |------|---------|----------|---------|
-| ctest | `ctest --test-dir build -j4` | 2026-12-30, v1.10.31 tree (after #2599) | **green — 3347/3347** (3 pre-existing skips) |
+| ctest | `ctest --test-dir build -j4` | 2026-12-31, v1.10.32 tree (PR #2602) | **green — 3349/3349** (ASAN lane, PR #2602; +2 serializer boundary tests) |
 | ASAN + Leak Check | `.github/workflows/asan.yml` | 2026-12-17 | **green** (Linux ASAN + macOS leaks) |
 | ThreadSanitizer | `.github/workflows/tsan.yml` | 2026-12-17 | **green** |
 | fuzz | `.github/workflows/fuzz.yml` | 2026-12-18 | **green** |
@@ -335,7 +335,9 @@ row vs fast-xml-parser stays visible as the one structural JS loss.
 | Build manifest | `v1.10.30` | 2026-12-30 | PGO tarballs + SHA256SUMS attached; build-manifest.json not attached (its macos-arm64 manifest leg starved, run cancelled to unblock the 1.10.31 dispatch — regenerate with `build-manifests.yml -f tag=v1.10.30`) |
 | Rides v1.10.31 | rubygems / PyPI / npm / crates | 2026-12-30 | **1.10.31.0 / 1.10.31.0 / 0.1.138 / 1.10.34** (registry-verified) |
 | Build manifest | `v1.10.31/build-manifest.json` | 2026-12-30 | **attached** — PGO proof green, all 4 PGO tarballs + SHA256SUMS + all manifests attached |
-| Issues | all repos | 2026-12-30 | every leptris-family issue closed — leptris #2591/#2592/#2593 fixed in v1.10.31 (PRs #2596/#2595/#2597), the SAX xml:space follow-up #2599 merged for the next patch; leptris-ts#163 closed (site campaign #299); site drift #296/#301 closed; #764/#442 closed |
+| Rides v1.10.32 | rubygems / PyPI / npm / crates | 2026-12-31 | **1.10.32.0 / 1.10.32.0 / 0.1.139 / 1.10.35** (registry-verified) |
+| Build manifest | `v1.10.32/build-manifest.json` | 2026-12-31 | **attached** — PGO proof green, all 4 PGO tarballs + SHA256SUMS + all manifests attached |
+| Issues | all repos | 2026-12-31 | every leptris-family issue closed — leptris #2601 fixed in v1.10.32 (PR #2602, serializer fast-walker NUL-terminator heap-buffer-overflow); leptris-ruby#840 closed (root cause + fix), leptris-ruby#841 fixed (PR #842, source-gem iconv build on MSVC mswin); the v1.10.31 follow-up SAX xml:space #2599 shipped in v1.10.32 |
 
 ---
 
