@@ -2577,8 +2577,24 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             param = ne + 1;
             ai++;
         }
+        /* XPath 3.1/4.0 inline function body: the focus (context item,
+         * position, size) is ABSENT inside the body — only the
+         * parameters are in scope (QT4 fn-siblings-008:
+         * `fn(){siblings()}()` raises XPDY0002 "no context value"). */
+        void* saved_body_cv = ctx->context_value;
+        LeptrisElement saved_body_node = ctx->context_node;
+        size_t saved_body_pos = ctx->context_position;
+        size_t saved_body_size = ctx->context_size;
+        ctx->context_value = NULL;
+        ctx->context_node = NULL;
+        ctx->context_position = 0;
+        ctx->context_size = 0;
         struct leptris_xpath_result* out =
             body ? evaluate_expr(ctx, body) : NULL;
+        ctx->context_value = saved_body_cv;
+        ctx->context_node = saved_body_node;
+        ctx->context_position = saved_body_pos;
+        ctx->context_size = saved_body_size;
         param = p;
         size_t bi = 0;
         while (bi < bound) {
@@ -5195,6 +5211,16 @@ struct leptris_xpath_result* xpath_call_function_item(
         char* hash = strchr(name, '#');
         if (hash) *hash = 0;
 
+        /* identity#1 returns its argument unchanged: a node argument
+         * must reach the callee as the NODE (transitive-closure's
+         * `identity#1` step), not its atomized text. Bind a temporary
+         * variable holding the pointer-carried node and pass a
+         * variable reference. */
+        int identity_fn = strcmp(name, "identity") == 0;
+        XPathVariableSet* id_scratch = NULL;
+        char id_var[32] = {0};
+        int id_var_bound = 0;
+
         /* String-literal argument nodes live on the stack and borrow
          * argv; evaluate() strdups ->value, so nothing outlives the
          * call. A dense sub-carrier member is a SEQUENCE argument
@@ -5283,7 +5309,32 @@ struct leptris_xpath_result* xpath_call_function_item(
                     argn[i].number_value = strtod(lex, NULL);
                 } else {
                     void* cn = xpath_carrier_node_of(argv[i]);
-                    if (cn) {
+                    if (cn && identity_fn && !id_var_bound) {
+                        if (!ctx->variable_set) {
+                            id_scratch = xpath_variable_set_new();
+                            if (id_scratch) ctx->variable_set = id_scratch;
+                        }
+                        if (ctx->variable_set) {
+                            snprintf(id_var, sizeof(id_var),
+                                     "\x01TCID%zu", i);
+                            XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
+                            if (one) {
+                                xpath_nodeset_add(one, (LeptrisNode*)cn);
+                                XPathVariable* var = xpath_variable_set_add(
+                                    ctx->variable_set, id_var,
+                                    XPATH_VAR_TYPE_NODE_SET);
+                                if (var) {
+                                    xpath_variable_set_nodeset(var, one);
+                                    argn[i].type =
+                                        XPATH_AST_VARIABLE_REFERENCE;
+                                    argn[i].value = id_var;
+                                    id_var_bound = 1;
+                                } else {
+                                    xpath_nodeset_free_ctx(ctx, one);
+                                }
+                            }
+                        }
+                    } else if (cn) {
                         const char* sv = leptris_element_text(
                             (LeptrisElement)cn);
                         argn[i].value = (char*)(sv ? sv : "");
@@ -5301,6 +5352,12 @@ struct leptris_xpath_result* xpath_call_function_item(
         fc.children = child_arr;
         fc.child_count = na;
         struct leptris_xpath_result* r = evaluate_function_call_inline(ctx, &fc);
+        if (id_var_bound && ctx->variable_set)
+            xpath_variable_set_remove(ctx->variable_set, id_var);
+        if (id_scratch) {
+            ctx->variable_set = NULL;
+            xpath_variable_set_free(id_scratch);
+        }
         for (size_t i = 0; i < na; i++) {
             if (seq_mem[i]) {
                 for (size_t j = 0; j < argn[i].child_count; j++)
@@ -5411,8 +5468,23 @@ struct leptris_xpath_result* xpath_call_function_item(
         ai++;
     }
 
+    /* An ordinary inline function body has ABSENT focus (XPath 3.1
+     * §3.1.5/4.0): clear the context item/position/size for the body,
+     * restoring the caller's focus afterwards. */
+    void* saved_fn_cv = ctx->context_value;
+    LeptrisElement saved_fn_node = ctx->context_node;
+    size_t saved_fn_pos = ctx->context_position;
+    size_t saved_fn_size = ctx->context_size;
+    ctx->context_value = NULL;
+    ctx->context_node = NULL;
+    ctx->context_position = 0;
+    ctx->context_size = 0;
     struct leptris_xpath_result* out = body ? evaluate_expr(ctx, body)
                                             : NULL;
+    ctx->context_value = saved_fn_cv;
+    ctx->context_node = saved_fn_node;
+    ctx->context_position = saved_fn_pos;
+    ctx->context_size = saved_fn_size;
 
     param = p;
     size_t bi = 0;
