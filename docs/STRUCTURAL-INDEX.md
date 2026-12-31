@@ -111,24 +111,23 @@ decoded. Returns a malloc'd string (free with `leptris_free_string`).
 
 ## What sits on top (roadmap)
 
+Landed in phase 3 (below): the SIMD value/tag scans, the borrowed-input
+flag, the chunked parallel parser and the streaming scalar pushdown.
+
 1. **XPath evaluator over index-backed nodes** — the bytecode VM still walks
    DOM `LeptrisNode*`; the next step is an index-backed node adapter (axes via
    the derived relations above: `descendant` = tag range, `ancestor` = parent
    chain, `following-sibling` = `next_sibling`, attributes via the attr table).
-2. **Inverted name posting lists** — `count(//name)` is a linear scan today;
-   per-name posting lists give O(matches); a bloom prescan can skip name
-   misses in batch.
-3. **SIMD scanner** — the first slice is a bounds-checked scalar scan using
-   `memchr` for text and quoted values. The profile from phase 1
-   (`benchmarks/simdxml/README.md`) says PubMed is 38 % UTF-8 validation +
-   23 % memmove + 26 % the inlined parse loop — widening the scan with 32-byte
-   AVX2 / unrolled NEON character-class masks and fusing validation into the
-   copy is phase 3's lever.
-4. **Parallel parse** — chunk at element boundaries across threads (index
-   mode first: parent links make merging trivial).
-5. **CLI e2e** — `leptris xpath` over the index with mmap/in-place input and
+2. **Inverted name posting lists** — `count(//name)` is a linear scan in
+   `leptris_index_eval` (the streaming pushdown covers the scalar forms
+   without any index); per-name posting lists give O(matches) over a built
+   index (and a bloom prescan can skip name misses in batch).
+3. **AVX2 scanner** — the 16-byte NEON/SSE2 kernels (value scan, tag skip,
+   structural prescan) have a portable scalar fallback; x86_64 rows still
+   need a 32-byte AVX2 build to measure on that hardware.
+4. **CLI e2e** — `leptris xpath` over the index with mmap/in-place input and
    query pushdown (`count(//x)` without building a DOM).
-6. **Optional persistent index file** — evaluate only if the numbers justify
+5. **Optional persistent index file** — evaluate only if the numbers justify
    it.
 
 ## Measured — first slice (Apple M1 Max, macOS 14, Apple clang, Release)
@@ -186,6 +185,115 @@ fused-copy lever in the roadmap.
 Where the DOM+VM pays per-node work (name-select on large docs, text-heavy
 selection, `contains(string(//x[1]))`) the index lane is 1.67×–3× faster and
 beats pugixml; on attr-heavy parses the scanner overhead shows through the
-same way as parse-only. Next: wider SIMD scan (32-byte AVX2 / unrolled NEON,
-quote masking), in-place/mmap (drop the copy), parallel parse.
+same way as parse-only.
+
+## Phase 3 — SIMD scanner, borrowed input, parallel parse, streaming pushdown
+
+### Scanner fast paths (single-thread, all shapes)
+
+- **ASCII class table** for whitespace / NameStartChar / NameChar
+  (`idx_ascii_class[128]`, one load per byte; bytes ≥ 0x80 stay name bytes).
+- **One-pass quoted-value scan** (`idx_scan_quoted`): a 16-byte NEON/SSE2
+  block scan finds the closing quote and both `HAS_ENTITY` / `HAS_WS` flags
+  in a single pass over the value, replacing the scalar first slice's
+  `memchr` + per-byte flag loop.
+- **Recent-name ring** in `idx_intern` (4 slots): repeated sibling names hit
+  `memcmp` before paying the FNV hash + probe.
+
+Measured on the same loaded M1 Max host as the first slice (CPU-time medians,
+ms; small shapes are tight so medians move with host load — compare mins):
+
+| shape | first slice | phase 3 | note |
+|---|---|---|---|
+| tiger 69 KB | 0.0907 | **0.0476** (min 0.0468) | table + value scan ≈ 1.9× |
+| attrheavy 1 MB | 1.487 | **1.138** (min 1.130) | one-pass value scan ≈ 1.3× |
+| attrheavy 10 MB | 15.01 | **12.56** (min 12.47) | ≈ 1.2× |
+| patent 1 MB | 0.443 | 0.488 | within noise |
+| textheavy 1 MB | 0.0938 | 0.097 | unchanged (memchr-bound) |
+| pubmed_like 204 MB | 215.5 | 224.7–263 | within noise on this host |
+
+### Borrowed input — `LEPTRIS_INDEX_BORROW_INPUT` (1024u)
+
+`leptris_index_parse(xml, len, LEPTRIS_INDEX_BORROW_INPUT, &ix)` skips the
+input copy: `ix->buf` is the caller's buffer (must outlive the index; every
+view is a range into it; no trailing NUL is added). `leptris_index_free`
+does not touch it and `leptris_index_memory_bytes` omits the buffer. Saves
+the copy on large inputs (pubmed_like: 263 → 226 ms, min 216 vs 260; the
+probe run measured 255 → 183 ms; the copy is 10–25 % of a large parse on
+this host).
+
+### Parallel parse — `leptris_index_parse_parallel(xml, len, flags, n_threads, &ix)`
+
+1. **SIMD structural pre-scan** (`idx_prescan_content`): 16-byte blocks with
+   a tiny state machine (in-tag / quote / open-vs-close); only the
+   `<` `>` `"` `'` events of a block are iterated. Finds the document
+   element's name and every offset where a depth-1 child element ends.
+   Any oddity → fall back to the single-thread scan (so malformed input is
+   reported by the full scanner).
+2. **Split** up to `n_threads - 1` (max 16) boundaries closest to even byte
+   targets. Below 64 KiB, zero boundaries, or a self-closed root the
+   single-thread path runs.
+3. **Chunk scans** share the scanner (`idx_scan_range`): HEAD (prolog + root
+   start tag + children, root left open), MID (complete root children;
+   depth-0 text/comments/CDATA are root-owned via a sentinel owner), TAIL
+   (children + the root close tag checked against the pre-scan name +
+   epilog; records the root's `end_off`). Each chunk builds its local
+   tables; for a non-borrow parse the input copy runs on the calling thread
+   **while the workers scan the caller's bytes** (same offsets), so the
+   copy overlaps the chunk work.
+4. **Merge** (`idx_merge_parts`): exact-size destination arrays; tag ids
+   shift by chunk base, parents resolve `NONE → root` for non-HEAD chunks,
+   text/misc root sentinels map to global root 0, attributes shift owners;
+   names are re-interned in chunk + first-encounter order so **name ids,
+   tag order and every table are byte-identical to the single-thread
+   parse** for any thread count. Deterministic; verified table-for-table
+   in `test_index` and against every fixture (2/3/4/8 threads).
+
+Measured (CPU-time medians, same loaded host; `bench_simdxml` rows
+`leptris_index_par`):
+
+| shape | single | parallel(4) CPU sum |
+|---|---|---|
+| pubmed_like 204 MB | 245–263 ms | 411 ms |
+| dblp_like 268 MB | 440–460 ms | 696 ms |
+
+The parallel CPU figure is the sum over all threads and includes the
+pre-scan + merge pass; on the shared host used for these runs (load
+average 300–430 on 10 cores) a pure 4-thread CPU loop shows 20 ms of work
+taking 0.75–1 s of wall time, so the wall-clock win of the chunk division
+cannot be observed locally — the remaining CPU overhead is the pre-scan
+plus the merge (and cache contention from the host load). The API is
+landed, deterministic and tested; wall-clock numbers need an idle
+multi-core host.
+
+### Streaming scalar pushdown — `leptris_index_stream_eval(xml, len, xpath, &out)`
+
+One scan, **no index tables allocated**, for the scalar forms:
+`count(//name)` (validates the whole document), `string(//name)`,
+`string(//name[N])`, `contains(string(//name[N]), 'lit')`. The string/
+contains forms collect the Nth match's string-value (references decoded,
+CDATA literal) and stop at the close of that subtree; no match → `""`/
+false (document validated to EOF). Same grammar validation as the index
+scanner, same results as `leptris_index_eval` (asserted expression by
+expression in `test_index`).
+
+End-to-end query rows (parse + evaluate, CPU-time medians, same loaded
+host; `bench_simdxml` tool `leptris_index_stream`):
+
+| shape, expression | index e2e | stream e2e | speedup |
+|---|---|---|---|
+| pubmed_like 204 MB `count(//MeshHeading)` | 271.0 ms | **163.6 ms** (1.25 GB/s validated scan) | 1.66× |
+| pubmed_like `contains(string(//MeshHeading[1]), 'x')` | 251.5 ms | **0.0025 ms** | early stop (first subtree; result false) |
+| dblp_like 268 MB `count(//article)` | 439.7 ms | **279.9 ms** (959 MB/s) | 1.57× |
+| attrheavy_10mb `count(//record)` | 18.9 ms | **12.3 ms** (852 MB/s) | 1.53× |
+
+Stream results were identical to the index facade's (count 346065 / 796614 /
+69516; contains false).
+
+### Bench tools
+
+`bench_simdxml parse` adds `leptris_index_borrow` and
+`leptris_index_par` (4 threads); `bench_simdxml query` adds
+`leptris_index_stream`; the default tool list includes them.
+
 

@@ -624,4 +624,333 @@ TEST(StructuralIndex, StringValueMixedAndCdata) {
     leptris_index_free(ix);
 }
 
+/* ------------------------------------------------------------------ */
+/* Phase 3: borrowed input, parallel parse, streaming pushdown        */
+/* ------------------------------------------------------------------ */
+
+/* Two indexes must be indistinguishable: every table byte-identical,
+ * the same names in the same ids, the same root. */
+void expect_same_index(const LeptrisIndex* a, const LeptrisIndex* b) {
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(a), leptris_index_tag_count(b));
+    ASSERT_EQ(leptris_index_root(a), leptris_index_root(b));
+    const size_t nt = leptris_index_tag_count(a);
+    if (nt) {
+        EXPECT_EQ(std::memcmp(leptris_index_tags(a), leptris_index_tags(b),
+                              nt * sizeof(LeptrisIndexTag)), 0);
+    }
+    size_t na = 0, nb = 0;
+    const LeptrisIndexAttr* aa = leptris_index_attrs(a, &na);
+    const LeptrisIndexAttr* ab = leptris_index_attrs(b, &nb);
+    ASSERT_EQ(na, nb);
+    if (na) EXPECT_EQ(std::memcmp(aa, ab, na * sizeof(LeptrisIndexAttr)), 0);
+    const LeptrisIndexText* xa = leptris_index_texts(a, &na);
+    const LeptrisIndexText* xb = leptris_index_texts(b, &nb);
+    ASSERT_EQ(na, nb);
+    if (na) EXPECT_EQ(std::memcmp(xa, xb, na * sizeof(LeptrisIndexText)), 0);
+    const LeptrisIndexMisc* ma = leptris_index_miscs(a, &na);
+    const LeptrisIndexMisc* mb = leptris_index_miscs(b, &nb);
+    ASSERT_EQ(na, nb);
+    if (na) EXPECT_EQ(std::memcmp(ma, mb, na * sizeof(LeptrisIndexMisc)), 0);
+    const LeptrisIndexName* qa = leptris_index_names(a, &na);
+    const LeptrisIndexName* qb = leptris_index_names(b, &nb);
+    ASSERT_EQ(na, nb);
+    for (size_t i = 0; i < na; i++) {
+        size_t la = 0, lb = 0;
+        const char* sa = leptris_index_name_str(a, (uint32_t)i, &la);
+        const char* sb = leptris_index_name_str(b, (uint32_t)i, &lb);
+        ASSERT_EQ(la, lb) << "name " << i;
+        EXPECT_EQ(std::memcmp(sa, sb, la), 0) << "name " << i;
+    }
+    /* string-value of the root and of a middle tag must agree too */
+    size_t la = 0, lb = 0;
+    char* sa = leptris_index_string_value(a, leptris_index_root(a), &la);
+    char* sb = leptris_index_string_value(b, leptris_index_root(b), &lb);
+    ASSERT_NE(sa, nullptr);
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(la, lb);
+    EXPECT_EQ(std::memcmp(sa, sb, la), 0);
+    leptris_free_string(sa);
+    leptris_free_string(sb);
+    if (nt > 1) {
+        sa = leptris_index_string_value(a, 1, &la);
+        sb = leptris_index_string_value(b, 1, &lb);
+        ASSERT_NE(sa, nullptr);
+        ASSERT_NE(sb, nullptr);
+        EXPECT_EQ(la, lb);
+        EXPECT_EQ(std::memcmp(sa, sb, la), 0);
+        leptris_free_string(sa);
+        leptris_free_string(sb);
+    }
+}
+
+TEST(StructuralIndex, BorrowedInputMode) {
+    /* LEPTRIS_INDEX_BORROW_INPUT: no copy; views point into the caller's
+     * buffer; the free must not touch it. */
+    const std::string xml =
+        "<r><a k=\"1\">hello &amp; bye</a><b><![CDATA[raw]]></b><c/></r>";
+    LeptrisIndex* copy = parse_ok(xml);
+    ASSERT_NE(copy, nullptr);
+    LeptrisIndex* bor = nullptr;
+    ASSERT_EQ(leptris_index_parse(xml.data(), xml.size(),
+                                  LEPTRIS_INDEX_BORROW_INPUT, &bor),
+              LEPTRIS_OK);
+    ASSERT_NE(bor, nullptr);
+    EXPECT_EQ(leptris_index_buffer(bor), xml.data());
+    expect_same_index(copy, bor);
+    /* The borrowed index does not own a buffer copy: smaller footprint. */
+    EXPECT_LT(leptris_index_memory_bytes(bor),
+              leptris_index_memory_bytes(copy));
+    /* Query facade works the same over the borrowed buffer. */
+    LeptrisIndexValue v;
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_eval(bor, "string(//a)", nullptr, 0, &v),
+              LEPTRIS_OK);
+    ASSERT_NE(v.string, nullptr);
+    EXPECT_EQ(strv(v.string), "hello & bye");
+    leptris_free_string(v.string);
+    leptris_index_free(bor);
+    leptris_index_free(copy);
+    /* Unknown flag bits are still rejected. */
+    LeptrisIndex* bad = nullptr;
+    EXPECT_EQ(leptris_index_parse(xml.data(), xml.size(), 0x8000u, &bad),
+              LEPTRIS_ERROR_INVALID_ARG);
+    EXPECT_EQ(bad, nullptr);
+}
+
+std::string make_big_doc() {
+    std::string d =
+        "<?xml version=\"1.0\"?>\n<!-- prolog comment -->\n<?pi data?>\n"
+        "<root>\n";
+    for (int i = 0; i < 1500; i++) {
+        d += "  <item id=\"" + std::to_string(i) +
+             "\" kind=\"k\"><label>value " + std::to_string(i) +
+             " &amp; more</label><note/><![CDATA[raw <tag> " +
+             std::to_string(i) + "]]></item>\n";
+    }
+    d += "</root>\n<!-- epilog -->\n";
+    return d;
+}
+
+std::string make_mixed_doc() {
+    std::string d = "<r>lead";
+    for (int i = 0; i < 1200; i++) {
+        std::string n = "a" + std::to_string(i % 7);
+        d += "alpha";
+        d += "<" + n + ">x</" + n + ">";
+        d += "beta<!-- c -->gamma<?pi z?>delta<![CDATA[cd]]>epsilon";
+        if (i % 5 == 0) d += "<s/>";
+    }
+    d += "tail</r>";
+    return d;
+}
+
+TEST(StructuralIndex, ParallelParseMatchesSingleThread) {
+    const std::string big = make_big_doc();
+    ASSERT_GT(big.size(), 64u * 1024u);   /* above the parallel threshold */
+    const std::string mixed = make_mixed_doc();
+    ASSERT_GT(mixed.size(), 64u * 1024u);
+
+    struct Case {
+        const char* what;
+        std::string xml;
+    };
+    Case cases[] = {
+        {"big", big},
+        {"mixed", mixed},
+        /* one child + long whitespace: still split HEAD/TAIL */
+        {"single-child",
+         "<r>" + std::string(70000, ' ') +
+             "<only><deep>x</deep></only>      </r>"},
+        /* zero children: no boundary, single-thread fallback */
+        {"empty-root", "<r>   </r>"},
+        /* DOCTYPE with internal subset in the prolog (HEAD chunk) */
+        {"doctype",
+         "<!DOCTYPE root [<!ENTITY e \"v\">]>\n<root>"
+         + big.substr(big.find("<item"), big.size() - big.find("<item") -
+                                              std::string("\n</root>\n<!-- epilog -->\n").size())
+         + "</root>"},
+    };
+    for (const Case& c : cases) {
+        LeptrisIndex* base = nullptr;
+        ASSERT_EQ(leptris_index_parse(c.xml.data(), c.xml.size(), 0, &base),
+                  LEPTRIS_OK)
+            << c.what;
+        ASSERT_NE(base, nullptr) << c.what;
+        const unsigned threads[] = {2, 3, 4, 8};
+        for (unsigned nt : threads) {
+            LeptrisIndex* par = nullptr;
+            ASSERT_EQ(leptris_index_parse_parallel(c.xml.data(), c.xml.size(),
+                                                   0, nt, &par),
+                      LEPTRIS_OK)
+                << c.what << " threads=" << nt;
+            ASSERT_NE(par, nullptr) << c.what;
+            EXPECT_NO_FATAL_FAILURE(expect_same_index(base, par))
+                << c.what << " threads=" << nt;
+            /* The parallel result answers the query facade identically. */
+            LeptrisIndexValue va, vb;
+            std::memset(&va, 0, sizeof va);
+            std::memset(&vb, 0, sizeof vb);
+            ASSERT_EQ(leptris_index_eval(base, "count(//item)", nullptr, 0, &va),
+                      LEPTRIS_OK);
+            ASSERT_EQ(leptris_index_eval(par, "count(//item)", nullptr, 0, &vb),
+                      LEPTRIS_OK);
+            EXPECT_DOUBLE_EQ(va.number, vb.number) << c.what;
+            leptris_index_free(par);
+        }
+        leptris_index_free(base);
+    }
+
+    /* Borrow + parallel: buffer stays the caller's, result identical. */
+    const std::string doc = make_big_doc();
+    LeptrisIndex* bor = nullptr;
+    ASSERT_EQ(leptris_index_parse_parallel(doc.data(), doc.size(),
+                                           LEPTRIS_INDEX_BORROW_INPUT, 4, &bor),
+              LEPTRIS_OK);
+    ASSERT_NE(bor, nullptr);
+    EXPECT_EQ(leptris_index_buffer(bor), doc.data());
+    LeptrisIndex* ref = parse_ok(doc);
+    ASSERT_NE(ref, nullptr);
+    EXPECT_NO_FATAL_FAILURE(expect_same_index(ref, bor));
+    leptris_index_free(bor);
+    leptris_index_free(ref);
+}
+
+TEST(StructuralIndex, ParallelParseErrorsAndFallbacks) {
+    /* n_threads 0 and 1 are the single-thread path. */
+    const std::string small = "<r><a/><b>x</b></r>";
+    LeptrisIndex* ix = nullptr;
+    ASSERT_EQ(leptris_index_parse_parallel(small.data(), small.size(), 0, 1,
+                                           &ix),
+              LEPTRIS_OK);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_EQ(leptris_index_tag_count(ix), 3u);
+    leptris_index_free(ix);
+    ASSERT_EQ(leptris_index_parse_parallel(small.data(), small.size(), 0, 0,
+                                           &ix),
+              LEPTRIS_OK);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_EQ(leptris_index_tag_count(ix), 3u);
+    leptris_index_free(ix);
+
+    /* Malformed input is rejected on the parallel path too. */
+    std::string bad = make_big_doc();
+    size_t tail = bad.rfind("</root>");
+    ASSERT_NE(tail, std::string::npos);
+    bad.replace(tail, 7, "</roox>");
+    LeptrisIndex* perr = reinterpret_cast<LeptrisIndex*>(1);
+    EXPECT_EQ(leptris_index_parse_parallel(bad.data(), bad.size(), 0, 4,
+                                           &perr),
+              LEPTRIS_ERROR_PARSE);
+    EXPECT_EQ(perr, nullptr);
+
+    /* Unknown flag bits and NULL arguments. */
+    EXPECT_EQ(leptris_index_parse_parallel(small.data(), small.size(), 0,
+                                           0, nullptr),
+              LEPTRIS_ERROR_NULL_ARG);
+    EXPECT_EQ(leptris_index_parse_parallel(nullptr, 0, 0, 4, &perr),
+              LEPTRIS_ERROR_NULL_ARG);
+    EXPECT_EQ(leptris_index_parse_parallel(small.data(), small.size(), 0x8000u,
+                                           4, &perr),
+              LEPTRIS_ERROR_INVALID_ARG);
+}
+
+/* The streaming scalar pushdown must agree with leptris_index_eval on
+ * every supported expression, and reject what the facade rejects. */
+void expect_stream_matches_index(const std::string& xml, const char* expr) {
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr) << expr;
+    LeptrisIndexValue a;
+    std::memset(&a, 0, sizeof a);
+    ASSERT_EQ(leptris_index_eval(ix, expr, nullptr, 0, &a), LEPTRIS_OK) << expr;
+    LeptrisIndexValue b;
+    std::memset(&b, 0, sizeof b);
+    ASSERT_EQ(leptris_index_stream_eval(xml.data(), xml.size(), expr, &b),
+              LEPTRIS_OK)
+        << expr;
+    EXPECT_EQ(a.type, b.type) << expr;
+    if (a.type == LEPTRIS_INDEX_VALUE_NUMBER)
+        EXPECT_DOUBLE_EQ(a.number, b.number) << expr;
+    if (a.type == LEPTRIS_INDEX_VALUE_BOOLEAN)
+        EXPECT_EQ(a.boolean, b.boolean) << expr;
+    if (a.type == LEPTRIS_INDEX_VALUE_STRING) {
+        EXPECT_EQ(a.string_len, b.string_len) << expr;
+        ASSERT_NE(b.string, nullptr) << expr;
+        EXPECT_EQ(std::string(a.string, a.string_len),
+                  std::string(b.string, b.string_len))
+            << expr;
+    }
+    if (a.string) leptris_free_string(a.string);
+    if (b.string) leptris_free_string(b.string);
+    leptris_index_free(ix);
+}
+
+TEST(StructuralIndex, StreamEvalMatchesIndexEval) {
+    const std::string docs[] = {
+        "<r><m>Hello</m><m>W&amp;orld &lt;x&gt; &#65;&#x42;</m>"
+        "<n><m>nest</m></n><selfc/></r>",
+        "<r><m>a<m>b</m>c</m><x><![CDATA[lit<eral>]]></x></r>",
+        "<?xml version=\"1.0\"?>\n<!-- c --><r>t<q>1</q>u<q>2</q>v</r>\n",
+    };
+    const char* exprs[] = {
+        "count(//m)",
+        "count(//*)",
+        "count(//q)",
+        "count(//zzz)",
+        "string(//m)",
+        "string(//m[2])",
+        "string(//m[3])",
+        "string(//m[4])",
+        "string(//n)",
+        "string(//x)",
+        "string(//selfc)",
+        "string(//zzz)",
+        "string(//*)",
+        "string(//q[2])",
+        "contains(string(//m[2]), '&')",
+        "contains(string(//m[2]), 'orld')",
+        "contains(string(//m[2]), '<x>')",
+        "contains(string(//m), \"Hell\")",
+        "contains(string(//m), 'zzz')",
+        "contains(string(//x), '<eral>')",
+        "contains(string(//zzz), 'x')",
+        "contains(string(//m), '')",
+        "contains(string(//q[2]), '2')",
+    };
+    for (const std::string& doc : docs) {
+        for (const char* e : exprs)
+            EXPECT_NO_FATAL_FAILURE(expect_stream_matches_index(doc, e))
+                << doc << " | " << e;
+    }
+
+    /* Outside the scalar subset -> NOT_SUPPORTED. */
+    LeptrisIndexValue v;
+    std::memset(&v, 0, sizeof v);
+    const std::string tiny = "<r><m>1</m></r>";
+    for (const char* bad : {"//m", "/r/m", "count(//m) + 1", "string(//m",
+                            "contains(string(//m))"}) {
+        EXPECT_EQ(leptris_index_stream_eval(tiny.data(), tiny.size(), bad, &v),
+                  LEPTRIS_ERROR_NOT_SUPPORTED)
+            << bad;
+    }
+    /* Malformed input: count() scans to EOF and rejects; a malformed
+     * document with no match is rejected too. */
+    const std::string broken = "<r><m>1</m><m>2</r>";
+    EXPECT_EQ(leptris_index_stream_eval(broken.data(), broken.size(),
+                                        "count(//m)", &v),
+              LEPTRIS_ERROR_PARSE);
+    EXPECT_EQ(leptris_index_stream_eval(broken.data(), broken.size(),
+                                        "string(//zzz)", &v),
+              LEPTRIS_ERROR_PARSE);
+    /* NULL contracts. */
+    EXPECT_EQ(leptris_index_stream_eval(nullptr, 0, "count(//m)", &v),
+              LEPTRIS_ERROR_NULL_ARG);
+    EXPECT_EQ(leptris_index_stream_eval(tiny.data(), tiny.size(), nullptr, &v),
+              LEPTRIS_ERROR_NULL_ARG);
+    EXPECT_EQ(leptris_index_stream_eval(tiny.data(), tiny.size(), "count(//m)",
+                                        nullptr),
+              LEPTRIS_ERROR_NULL_ARG);
+}
+
 }  // namespace

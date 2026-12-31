@@ -52,6 +52,13 @@ The `leptris_index` rows use the structural index parse
 `tags attrs texts miscs names` plus the measured bytes per tag
 (core / side tables+buffer / total / input bytes).
 
+Phase-3 tools ride the same commands: `leptris_index_borrow` (borrowed
+input, no copy), `leptris_index_par` (`leptris_index_parse_parallel`, 4
+threads) as parse rows, and `leptris_index_stream`
+(`leptris_index_stream_eval` — one-scan scalar pushdown for
+`count()`/`string()`/`contains()`, no index tables) as a query row. See
+`docs/STRUCTURAL-INDEX.md` for their measured numbers.
+
 `run.sh` knobs: `ROUNDS` (default 5), `TIMEBOUND` (wall-clock seconds per
 `bench_simdxml` run, default 180 — passed as `--timebox`), `CLI_TIMEOUT`
 (per-subprocess timeout in `bench_cli.py`, default 60).
