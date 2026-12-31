@@ -364,12 +364,70 @@ static inline uint32_t idx_attr_flags_span(const char* p, size_t n) {
  * clean value pays two mask extractions instead of three per block.
  * Phase 5: always_inline — the per-attribute call + the two out-pointer
  * stack slots were ~15% of an attr-heavy parse (1.48 -> 1.27 ms on the
- * 1 MB record shape); inlined, the offsets stay in registers. */
+ * 1 MB record shape); inlined, the offsets stay in registers.
+ * Phase 6: SWAR short-value fast path. Record-shaped values are 1-16
+ * bytes and close inside the first two 8-byte words; the phase-5 NEON
+ * scan paid a vector->GPR reduction (vminvq) latency chain on every
+ * attribute, which was ~37% of the attr-heavy parse. Two 64-bit word
+ * loads with the zero-byte idiom find the quote in integer ALU ops and
+ * fold the '&'/control suspect flags into the same words; values that
+ * do not close in the first 16 bytes fall through to the block SIMD
+ * loop starting at pos + 16. */
+#define IDX_SWAR_ONES 0x0101010101010101ULL
+#define IDX_SWAR_HIGHS 0x8080808080808080ULL
+/* Byte is zero: the lowest flagged byte of the result is a true zero
+ * (a borrow can only raise bytes after a real zero, never before). */
+#define IDX_SWAR_ZEROMASK(x) ((((x) - IDX_SWAR_ONES) & ~(x)) & IDX_SWAR_HIGHS)
 static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
                            size_t len, size_t pos, unsigned char q,
                            size_t* ve, uint32_t* flags) {
     size_t i = pos;
     uint32_t fl = 0;
+    if (len - pos >= 16) {
+        uint64_t w0, w1;
+        uint64_t qrep = (uint64_t)q * IDX_SWAR_ONES;
+        uint64_t amp = 0x26ULL * IDX_SWAR_ONES;      /* '&' in every lane */
+        uint64_t sp20 = 0x20ULL * IDX_SWAR_ONES;
+        memcpy(&w0, buf + pos, 8);
+        memcpy(&w1, buf + pos + 8, 8);
+        {
+            uint64_t x0 = w0 ^ qrep, x1 = w1 ^ qrep;
+            uint64_t m0 = IDX_SWAR_ZEROMASK(x0);
+            uint64_t m1 = IDX_SWAR_ZEROMASK(x1);
+            /* Suspect lanes: '&' (entity) or byte < 0x20 (tab/LF/CR and
+             * any control byte — an over-approximation; a flagged span
+             * still runs the exact scalar classifier). */
+            uint64_t s0 = IDX_SWAR_ZEROMASK(w0 ^ amp) |
+                          ((w0 - sp20) & ~w0 & IDX_SWAR_HIGHS);
+            uint64_t s1 = IDX_SWAR_ZEROMASK(w1 ^ amp) |
+                          ((w1 - sp20) & ~w1 & IDX_SWAR_HIGHS);
+            if (m0 | m1) {
+                size_t tz;
+                if (m0) {
+                    tz = (size_t)(LEPTRIS_CTZ64(m0) >> 3);
+                    if (tz) {
+                        uint64_t lim = tz >= 8 ? ~(uint64_t)0
+                                     : ((1ULL << (tz * 8)) - 1ULL);
+                        if (s0 & lim) fl |= idx_attr_flags_span(buf + pos, tz);
+                    }
+                } else {
+                    tz = 8 + (size_t)(LEPTRIS_CTZ64(m1) >> 3);
+                    if (s0) fl |= idx_attr_flags_span(buf + pos, 8);
+                    if (tz > 8) {
+                        uint64_t lim = tz >= 16 ? ~(uint64_t)0
+                                     : ((1ULL << ((tz - 8) * 8)) - 1ULL);
+                        if (s1 & lim)
+                            fl |= idx_attr_flags_span(buf + pos + 8, tz - 8);
+                    }
+                }
+                *ve = pos + tz;
+                *flags = fl;
+                return 1;
+            }
+            if (s0 | s1) fl |= idx_attr_flags_span(buf + pos, 16);
+            i = pos + 16;
+        }
+    }
 #if defined(IDX_SIMD_AVX2)
     const __m256i vq = _mm256_set1_epi8((char)q);
     const __m256i vamp = _mm256_set1_epi8('&');
@@ -974,26 +1032,42 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
             for (;;) {
                 while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
                 if (pos >= len) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-                if (buf[pos] == '>') {
+                unsigned char tc = (unsigned char)buf[pos];
+                if (tc == '>') {
                     pos++;
                     break;
                 }
-                if (buf[pos] == '/' && pos + 1 < len && buf[pos + 1] == '>') {
+                if (tc == '/') {
+                    if (pos + 1 >= len || buf[pos + 1] != '>')
+                        IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                     ix->tags[tagidx].end_off = (uint32_t)(pos + 2);
                     depth--;
                     pos += 2;
                     break;
                 }
-                if (!idx_name_start((unsigned char)buf[pos]))
-                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                if (!idx_name_start(tc)) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 size_t as = pos;
-                size_t ae = idx_scan_name_end(buf, len, as);
+                size_t ae;
+                /* Two-character attribute names (the record shape's `id`,
+                 * `a0`..`a7`) end at as + 2: one combined test instead
+                 * of the scalar name-char loop's three table steps. */
+                if (as + 2 < len && idx_name_char((unsigned char)buf[as + 1]) &&
+                    !idx_name_char((unsigned char)buf[as + 2]))
+                    ae = as + 2;
+                else
+                    ae = idx_scan_name_end(buf, len, as);
                 pos = ae;
-                while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
-                if (pos >= len || buf[pos] != '=')
-                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                /* ws before '=': the record shape has none, so test the
+                 * '=' directly and only enter the ws loop when absent. */
+                if (pos < len && buf[pos] != '=') {
+                    while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
+                }
+                if (pos >= len || buf[pos] != '=') IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 pos++;
-                while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
+                /* ws after '=': same — common shape is an immediate quote */
+                if (pos < len && buf[pos] != '"' && buf[pos] != '\'') {
+                    while (pos < len && idx_ws((unsigned char)buf[pos])) pos++;
+                }
                 if (pos >= len || (buf[pos] != '"' && buf[pos] != '\''))
                     IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 unsigned char q = (unsigned char)buf[pos];
