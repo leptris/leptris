@@ -192,6 +192,23 @@ TEST(StrictWf, RecoverCannotSoftenStrictVerdict) {
         << r.message;
 }
 
+/* The options-struct carrier (leptris_parse_string_ex: recover field +
+ * flags) must not soften it either — #547's empty-document fallback is
+ * bypassed for STRICT_WF so the caller sees NULL + status + message. */
+TEST(StrictWf, RecoverOptionStructCannotSoftenStrictVerdict) {
+    const char xml[] = "<r><p:a/></r>";
+    LeptrisParseOptions opts = {LEPTRIS_PARSE_STRICT_WF, -1, 0, 1, 0};
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string_ex(xml, sizeof(xml) - 1, &opts, &st);
+    EXPECT_EQ(doc, nullptr);
+    EXPECT_EQ(st, LEPTRIS_ERROR_PARSE);
+    const char* msg = leptris_last_error();
+    EXPECT_NE(std::string(msg ? msg : "").find("unbound namespace prefix"),
+              std::string::npos)
+        << (msg ? msg : "");
+}
+
 /* ------------------------------------------------------------------ */
 /* Namespaces in XML 1.0: unbound prefixes                             */
 /* ------------------------------------------------------------------ */
@@ -445,6 +462,129 @@ TEST(StrictWf, ErrorPositionIsLineAndColumn) {
     expect_strict_fail("<r>\n  &#8;\n</r>", "&#8;",
                        "character reference to an illegal XML character "
                        "U+0008");
+}
+
+/* ------------------------------------------------------------------ */
+/* XML 1.1 (§2.2 Char / RestrictedChar) — leptris#2607 slice 2          */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, Xml11LiteralRestrictedCharactersRejected) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    /* Restricted chars may only appear as character references. */
+    expect_strict_fail(decl + std::string("<r>") + "\x01" + "</r>", "\x01",
+                       "restricted XML 1.1 character U+0001 must be a "
+                       "character reference");
+    expect_strict_fail(decl + std::string("<r>") + "\x0B" + "</r>", "\x0B",
+                       "restricted XML 1.1 character U+000B must be a "
+                       "character reference");
+    expect_strict_fail(decl + std::string("<r>") + "\x1F" + "</r>", "\x1F",
+                       "restricted XML 1.1 character U+001F must be a "
+                       "character reference");
+    /* U+007F DEL and U+0086 (C2 86) are restricted in XML 1.1. */
+    expect_strict_fail(decl + std::string("<r>") + "\x7F" + "</r>", "\x7F",
+                       "restricted XML 1.1 character U+007F must be a "
+                       "character reference");
+    expect_strict_fail(decl + std::string("<r>") + "\xC2\x86" + "</r>",
+                       "\xC2\x86",
+                       "restricted XML 1.1 character U+0086 must be a "
+                       "character reference");
+    /* The same holds inside attribute values. */
+    expect_strict_fail(decl + std::string("<r a=\"") + "\x01" + "\"/>", "\x01",
+                       "restricted XML 1.1 character U+0001 must be a "
+                       "character reference");
+    /* NUL stays illegal in XML 1.1 (not a Char at all). */
+    const std::string nul("\x00", 1);
+    expect_strict_fail(decl + std::string("<r>") + nul + "</r>", nul,
+                       "invalid XML character U+0000");
+}
+
+TEST(StrictWf, Xml11CharacterReferencesAccepted) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    expect_strict_ok(decl + "<r>&#x1;</r>");
+    expect_strict_ok(decl + "<r a=\"&#x1;&#xB;&#x1F;&#x7F;&#x86;\"/>");
+    expect_strict_ok(decl + "<r>&#1;&#8;&#12;&#31;</r>");
+    /* NEL (U+0085) is not restricted and is an ordinary Char in 1.1. */
+    expect_strict_ok(decl + std::string("<r>") + "\xC2\x85" + "</r>");
+    /* XML 1.1 still rejects #x0, surrogates and out-of-range refs. */
+    expect_strict_fail(decl + "<r>&#0;</r>", "&#0;",
+                       "character reference to an illegal XML character "
+                       "U+0000");
+    expect_strict_fail(decl + "<r>&#xD800;</r>", "&#xD800;",
+                       "character reference to an illegal XML character "
+                       "U+D800");
+    expect_strict_fail(decl + "<r>&#xFFFE;</r>", "&#xFFFE;",
+                       "character reference to an illegal XML character "
+                       "U+FFFE");
+    expect_strict_fail(decl + "<r>&#x110000;</r>", "&#x110000;",
+                       "character reference to an out-of-range code point");
+}
+
+TEST(StrictWf, Xml10StillRejectsRestrictedCharacterReferences) {
+    /* No declaration / version="1.0": &#x1; stays illegal. */
+    expect_strict_fail("<r>&#x1;</r>", "&#x1;",
+                       "character reference to an illegal XML character "
+                       "U+0001");
+    expect_strict_fail("<?xml version=\"1.0\"?><r>&#x1;</r>", "&#x1;",
+                       "character reference to an illegal XML character "
+                       "U+0001");
+    /* A version="1.1" declaration that does not open the document does
+     * not unlock the XML 1.1 production. */
+    expect_strict_fail(" <!-- c --><?xml version=\"1.1\"?><r>&#x1;</r>",
+                       "&#x1;",
+                       "character reference to an illegal XML character "
+                       "U+0001");
+}
+
+/* ------------------------------------------------------------------ */
+/* Attribute-value normalization of namespace declarations              */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, NamespaceValueCharacterReferenceCollidesDuplicate) {
+    /* xmlns:q="&#117;rn:x" binds the same namespace URI as urn:x. */
+    expect_strict_fail(
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"&#117;rn:x\" p:a=\"1\" q:a=\"2\"/>",
+        "q:a=", "duplicate attribute");
+    expect_strict_fail(
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"urn:x\" p:a=\"1\" q:a=\"2\"/>",
+        "q:a=", "duplicate attribute");
+    /* &#32; is a space: xmlns:q="a&#32;b" == xmlns:p="a b". */
+    expect_strict_fail(
+        "<r xmlns:p=\"a b\" xmlns:q=\"a&#32;b\" p:a=\"1\" q:a=\"2\"/>",
+        "q:a=", "duplicate attribute");
+    /* Distinct URIs stay distinct. */
+    expect_strict_ok(
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"urn:y\" p:a=\"1\" q:a=\"2\"/>");
+    /* A character reference to TAB stays a tab: "urn:x\t" does not
+     * collide with "urn:x". */
+    expect_strict_ok(
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"urn:x&#9;\" p:a=\"1\" q:a=\"2\"/>");
+}
+
+TEST(StrictWf, NamespaceValueReservedUriViaReference) {
+    /* &#99; -> c: the XML NS is recognized under its escaped spelling. */
+    expect_strict_ok(
+        "<r xmlns:xml=\"http://www.w3.org/XML/1998/namespa&#99;e\"/>");
+    /* Literal whitespace normalizes to a space, so this is not the XML
+     * namespace URI. */
+    expect_strict_fail(
+        "<r xmlns:xml=\"http://www.w3.org/XML/1998/namespace \"/>",
+        "xmlns:xml",
+        "the xml prefix can only be bound to the XML namespace URI");
+    expect_strict_fail(
+        "<r xmlns:p=\"http://www.w3.org/XML/1998/&#110;amespace\"/>",
+        "xmlns:p=",
+        "the XML namespace URI can only be bound to the xml prefix");
+}
+
+TEST(StrictWf, NamespaceValueExpandsInternalEntities) {
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ns \"urn:x\">]>"
+        "<r xmlns:p=\"&ns;\" xmlns:q=\"urn:x\" p:a=\"1\" q:a=\"2\"/>",
+        "q:a=", "duplicate attribute");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ns \"&#117;rn:x\">]>"
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"&ns;\" p:a=\"1\" q:a=\"2\"/>",
+        "q:a=", "duplicate attribute");
 }
 
 }  // namespace

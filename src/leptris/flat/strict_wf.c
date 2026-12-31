@@ -1,5 +1,5 @@
-/* flat/strict_wf.c — strict XML 1.0 well-formedness + Namespaces in XML
- * 1.0 pre-validation (leptris#2607).
+/* flat/strict_wf.c — strict XML 1.0/1.1 well-formedness + Namespaces in
+ * XML 1.0 pre-validation (leptris#2607).
  *
  * Gated by LEPTRIS_PARSE_STRICT_WF and run at the very top of
  * direct_parse_flags, before every parse lane (bounded, interleaved,
@@ -9,6 +9,11 @@
  *
  *   - XML 1.0 §2.2 Char: C0 controls other than TAB/LF/CR, surrogates,
  *     U+FFFE/U+FFFF, out-of-range code points, invalid UTF-8;
+ *   - XML 1.1 §2.2 Char when the XML declaration says version="1.1":
+ *     literal restricted characters (#x1–#x8, #xB, #xC, #xE–#x1F,
+ *     #x7F–#x84, #x86–#x9F) are rejected, while character references
+ *     to them (&#x1; …) are accepted (and references to #x0,
+ *     surrogates, #xFFFE/#xFFFF and > #x10FFFF stay illegal);
  *   - XML 1.0 §2.3 Name / Namespaces in XML §3 QName / NCName lexical
  *     rules — a leading, trailing or repeated ':' is not a QName;
  *   - Namespaces in XML 1.0 §2/§3: unbound element / attribute
@@ -23,15 +28,24 @@
  *     Char, and entity references to an undeclared entity when neither
  *     an external subset nor a parameter entity can supply it.
  *
+ * Namespace declaration values are attributed-value-normalized
+ * (XML 1.0 §3.3.3: CRLF/CR line ends → one space, literal #x9/#xA/#xD
+ * → #x20, character references and predefined/internal general entity
+ * references expanded) before every reserved-URI comparison and before
+ * the expanded-name duplicate test, so xmlns:p="urn:x" and
+ * xmlns:q="&#117;rn:x" bind the same namespace and collide as
+ * duplicates.
+ *
  * Structural corners the pass does not model (unterminated comment /
  * PI / CDATA / DOCTYPE, mismatched tags, malformed references) STOP the
  * pass and defer to the parser proper, whose diagnostics win. The pass
  * only ever reports the violations listed above.
  *
- * Slice-1 scope (leptris#2607): XML 1.0 character rules only — XML 1.1
- * restricted-character reference ranges (&#x1;..&#x8; in a version="1.1"
- * document) are not yet distinguished; DTD/entity semantics stay with
- * the parser and the DTD subsystem. */
+ * Slice-2 scope (leptris#2607): XML 1.1 character/character-reference
+ * rules and attribute-value normalization for namespace declarations.
+ * DTD/entity semantics stay with the parser and the DTD subsystem;
+ * Namespaces in XML 1.1 prefix undeclaration (xmlns:p="") is still
+ * rejected (the 1.0 rule) for version="1.1" documents too. */
 #include "../leptris_internal.h"
 
 #include <stdint.h>
@@ -47,6 +61,15 @@ typedef struct {
     size_t off;
     size_t len;
 } SwfSpan;
+
+/* Internal-subset general entity: name span + literal replacement text
+ * span (has_val == 0 for an entity whose value is not a plain literal,
+ * e.g. SYSTEM/PUBLIC or an entity whose value carries markup). */
+typedef struct {
+    SwfSpan name;
+    SwfSpan val;
+    int has_val;
+} SwfEnt;
 
 typedef struct {
     const char* pfx;
@@ -71,6 +94,7 @@ typedef struct {
     const char* s;
     size_t len;
     int utf8;
+    int xml11; /* XML declaration says version="1.1" */
     /* open element names (stack of spans into s) */
     SwfSpan* elems;
     size_t elem_n;
@@ -90,9 +114,13 @@ typedef struct {
     size_t* ht;
     size_t ht_cap;
     /* general entities declared in the internal subset */
-    SwfSpan* ents;
+    SwfEnt* ents;
     size_t ent_n;
     size_t ent_cap;
+    /* owned buffers for normalized attribute values (freed on ctx free) */
+    char** bufs;
+    size_t buf_n;
+    size_t buf_cap;
     int has_external_subset;
     int lenient_entities; /* parameter entity present: declarations opaque */
 } SwfCtx;
@@ -121,6 +149,21 @@ static void swf_ctx_free(SwfCtx* c) {
     free(c->attrs);
     free(c->ht);
     free(c->ents);
+    for (size_t i = 0; i < c->buf_n; i++) free(c->bufs[i]);
+    free(c->bufs);
+}
+
+/* Arena for decoded/normalized attribute values; lives until ctx free. */
+static char* swf_arena_alloc(SwfCtx* c, size_t n) {
+    char* p = (char*)malloc(n ? n : 1);
+    if (!p) return NULL;
+    if (!swf_grow((void**)&c->bufs, &c->buf_cap, c->buf_n + 1,
+                  sizeof(char*))) {
+        free(p);
+        return NULL;
+    }
+    c->bufs[c->buf_n++] = p;
+    return p;
 }
 
 static int swf_err(SwfCtx* c, size_t off, const char* msg) {
@@ -231,6 +274,21 @@ static int swf_is_xml_char(uint32_t cp) {
            (cp >= 0x10000u && cp <= 0x10FFFFu);
 }
 
+/* XML 1.1 §2.2 Char: [#x1-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF] */
+static int swf_is_xml11_char(uint32_t cp) {
+    return (cp >= 0x1u && cp <= 0xD7FFu) ||
+           (cp >= 0xE000u && cp <= 0xFFFDu) ||
+           (cp >= 0x10000u && cp <= 0x10FFFFu);
+}
+
+/* XML 1.1 §2.2 RestrictedChar: [#x1-#x8] | [#xB] | [#xC] | [#xE-#x1F]
+ * | [#x7F-#x84] | [#x86-#x9F] — may appear only as character references. */
+static int swf_is_xml11_restricted(uint32_t cp) {
+    return (cp >= 0x1u && cp <= 0x8u) || cp == 0xBu || cp == 0xCu ||
+           (cp >= 0xEu && cp <= 0x1Fu) || (cp >= 0x7Fu && cp <= 0x84u) ||
+           (cp >= 0x86u && cp <= 0x9Fu);
+}
+
 /* XML 1.0 §2.3 NameStartChar (without ':') */
 static int swf_is_name_start(uint32_t c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' ||
@@ -307,18 +365,70 @@ static int swf_digit(char ch, int hex) {
     return -1;
 }
 
-/* Compare a namespace declaration value with a literal reserved URI,
- * expanding character references and the predefined entities first
- * (xmlns:p="http://www.w3.org/XML/1998/&#110;amespace" IS the XML NS). */
-static int swf_nsval_is(const char* v, size_t vl, const char* lit) {
-    size_t ll = strlen(lit);
+/* ---------------------------------------------------------------------- */
+/* Attribute-value normalization (XML 1.0 §3.3.3)                          */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    char* p;
+    size_t n;
+    size_t cap;
+} SwfBuf;
+
+static int swf_buf_reserve(SwfBuf* b, size_t need) {
+    if (need <= b->cap) return 1;
+    size_t ncap = b->cap ? b->cap : 32;
+    while (ncap < need && ncap <= (size_t)-1 / 2) ncap *= 2;
+    if (ncap < need) ncap = need;
+    char* np = (char*)realloc(b->p, ncap);
+    if (!np) return 0;
+    b->p = np;
+    b->cap = ncap;
+    return 1;
+}
+
+static int swf_buf_put(SwfBuf* b, const char* s, size_t n) {
+    if (!swf_buf_reserve(b, b->n + n)) return 0;
+    if (n) memcpy(b->p + b->n, s, n);
+    b->n += n;
+    return 1;
+}
+
+static int swf_buf_putc(SwfBuf* b, char ch) {
+    if (!swf_buf_reserve(b, b->n + 1)) return 0;
+    b->p[b->n++] = ch;
+    return 1;
+}
+
+/* Normalize an attribute (or namespace declaration) value into out:
+ *   - literal CRLF / CR / LF / TAB / SP → one SP (#x20);
+ *   - character references → the referenced code point (UTF-8), NOT
+ *     whitespace-normalized (§3.3.3: &#x9; survives as TAB);
+ *   - predefined entity references → their character;
+ *   - internal-subset general entities with a literal value → their
+ *     normalized replacement text (recursive, depth-capped);
+ *   - anything else (opaque entity, syntax already checked upstream) is
+ *     copied through verbatim.
+ * Returns 1, or 0 on allocation failure (or a malformed reference the
+ * upstream scan would already have reported). */
+static int swf_norm_into(SwfCtx* c, SwfBuf* out, const char* v, size_t vl,
+                         int depth) {
     size_t i = 0;
-    size_t k = 0;
     while (i < vl) {
-        if (v[i] != '&') {
-            if (k >= ll || v[i] != lit[k]) return 0;
+        unsigned char ch = (unsigned char)v[i];
+        if (ch == '\r') {
+            i += (i + 1 < vl && v[i + 1] == '\n') ? 2 : 1;
+            if (!swf_buf_putc(out, ' ')) return 0;
+            continue;
+        }
+        if (ch == '\n' || ch == '\t' || ch == ' ') {
+            if (!swf_buf_putc(out, ' ')) return 0;
             i++;
-            k++;
+            continue;
+        }
+        if (ch != '&') {
+            if (!swf_buf_putc(out, (char)ch)) return 0;
+            i++;
             continue;
         }
         size_t j = i + 1;
@@ -326,7 +436,6 @@ static int swf_nsval_is(const char* v, size_t vl, const char* lit) {
             j++;
             int hex = j < vl && v[j] == 'x';
             if (hex) j++;
-            size_t ds = j;
             uint32_t cp = 0;
             while (j < vl && v[j] != ';') {
                 int d = swf_digit(v[j], hex);
@@ -334,15 +443,12 @@ static int swf_nsval_is(const char* v, size_t vl, const char* lit) {
                 if (cp <= 0x10FFFFu) cp = cp * (hex ? 16u : 10u) + (uint32_t)d;
                 j++;
             }
-            if (j >= vl || j == ds) return 0;
+            if (j >= vl) return 0;
             j++;
             unsigned char enc[4];
             int n = swf_encode_utf8(cp, enc);
             if (n <= 0) return 0;
-            for (int t = 0; t < n; t++) {
-                if (k >= ll || (unsigned char)lit[k] != enc[t]) return 0;
-                k++;
-            }
+            if (!swf_buf_put(out, (const char*)enc, (size_t)n)) return 0;
             i = j;
             continue;
         }
@@ -351,32 +457,103 @@ static int swf_nsval_is(const char* v, size_t vl, const char* lit) {
         if (j >= vl || j == ns) return 0;
         const char* nm = v + ns;
         size_t nl = j - ns;
-        char ch = 0;
-        if (swf_span_is(nm, nl, "amp")) ch = '&';
-        else if (swf_span_is(nm, nl, "lt")) ch = '<';
-        else if (swf_span_is(nm, nl, "gt")) ch = '>';
-        else if (swf_span_is(nm, nl, "quot")) ch = '"';
-        else if (swf_span_is(nm, nl, "apos")) ch = '\'';
-        else return 0;
-        if (k >= ll || lit[k] != ch) return 0;
-        k++;
+        char rep = 0;
+        int predefined = 1;
+        if (swf_span_is(nm, nl, "amp")) rep = '&';
+        else if (swf_span_is(nm, nl, "lt")) rep = '<';
+        else if (swf_span_is(nm, nl, "gt")) rep = '>';
+        else if (swf_span_is(nm, nl, "quot")) rep = '"';
+        else if (swf_span_is(nm, nl, "apos")) rep = '\'';
+        else predefined = 0;
+        if (predefined) {
+            if (!swf_buf_putc(out, rep)) return 0;
+            i = j + 1;
+            continue;
+        }
+        int expanded = 0;
+        if (depth < 4) {
+            for (size_t k = 0; k < c->ent_n; k++) {
+                SwfEnt* e = &c->ents[k];
+                if (!e->has_val) continue;
+                if (swf_span_eq(nm, nl, c->s + e->name.off, e->name.len)) {
+                    if (!swf_norm_into(c, out, c->s + e->val.off, e->val.len,
+                                       depth + 1))
+                        return 0;
+                    expanded = 1;
+                    break;
+                }
+            }
+        }
+        if (!expanded) {
+            if (!swf_buf_put(out, v + i, j + 1 - i)) return 0;
+        }
         i = j + 1;
     }
-    return k == ll;
+    return 1;
+}
+
+/* Attribute-value-normalize v[0..vl) and return the bytes. Fast path:
+ * nothing to normalize → the original span (zero copy). Otherwise the
+ * arena owns the normalized copy until ctx free. NULL on OOM. */
+static const char* swf_norm_value(SwfCtx* c, const char* v, size_t vl,
+                                  size_t* out_len) {
+    int needs = 0;
+    for (size_t i = 0; i < vl; i++) {
+        char ch = v[i];
+        if (ch == '&' || ch == '\r' || ch == '\n' || ch == '\t') {
+            needs = 1;
+            break;
+        }
+    }
+    if (!needs) {
+        *out_len = vl;
+        return v;
+    }
+    SwfBuf b;
+    memset(&b, 0, sizeof b);
+    if (!swf_norm_into(c, &b, v, vl, 0)) {
+        free(b.p);
+        return NULL;
+    }
+    char* owned = swf_arena_alloc(c, b.n ? b.n : 1);
+    if (!owned) {
+        free(b.p);
+        return NULL;
+    }
+    if (b.n) memcpy(owned, b.p, b.n);
+    *out_len = b.n;
+    free(b.p);
+    return owned;
 }
 
 /* ---------------------------------------------------------------------- */
 /* §2.2 character pass over the whole input                                */
 /* ---------------------------------------------------------------------- */
 
-static int swf_check_chars(const char* xml, size_t len, int utf8) {
+static int swf_check_chars(const char* xml, size_t len, int utf8, int xml11) {
     size_t i = 0;
-    char msg[96];
+    char msg[128];
     while (i < len) {
         unsigned char b = (unsigned char)xml[i];
         if (b < 0x80) {
             if (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D) {
-                snprintf(msg, sizeof msg, "invalid XML character U+%04X",
+                if (xml11 && b != 0) {
+                    snprintf(msg, sizeof msg,
+                             "restricted XML 1.1 character U+%04X must be a "
+                             "character reference",
+                             (unsigned)b);
+                } else {
+                    snprintf(msg, sizeof msg, "invalid XML character U+%04X",
+                             (unsigned)b);
+                }
+                leptris_set_parse_error_at(xml, len, i, msg);
+                return 0;
+            }
+            /* U+007F DEL is a restricted character in XML 1.1. */
+            if (xml11 && swf_is_xml11_restricted((uint32_t)b)) {
+                snprintf(msg, sizeof msg,
+                         "restricted XML 1.1 character U+%04X must be a "
+                         "character reference",
                          (unsigned)b);
                 leptris_set_parse_error_at(xml, len, i, msg);
                 return 0;
@@ -395,8 +572,16 @@ static int swf_check_chars(const char* xml, size_t len, int utf8) {
                                        "invalid UTF-8 byte sequence");
             return 0;
         }
-        if (!swf_is_xml_char(cp)) {
+        if (!(xml11 ? swf_is_xml11_char(cp) : swf_is_xml_char(cp))) {
             snprintf(msg, sizeof msg, "invalid XML character U+%04X",
+                     (unsigned)cp);
+            leptris_set_parse_error_at(xml, len, i, msg);
+            return 0;
+        }
+        if (xml11 && swf_is_xml11_restricted(cp)) {
+            snprintf(msg, sizeof msg,
+                     "restricted XML 1.1 character U+%04X must be a "
+                     "character reference",
                      (unsigned)cp);
             leptris_set_parse_error_at(xml, len, i, msg);
             return 0;
@@ -441,7 +626,8 @@ static int swf_ref_check(SwfCtx* c, size_t off, size_t* next) {
         }
         if (i >= len || i == ds) return 0;
         i++;
-        if (overflow || !swf_is_xml_char(v)) {
+        if (overflow ||
+            !(c->xml11 ? swf_is_xml11_char(v) : swf_is_xml_char(v))) {
             char msg[96];
             if (overflow)
                 snprintf(msg, sizeof msg,
@@ -481,7 +667,8 @@ static int swf_ref_check(SwfCtx* c, size_t off, size_t* next) {
         return 1;
     }
     for (size_t k = 0; k < c->ent_n; k++) {
-        if (swf_span_eq(nm, nlen, s + c->ents[k].off, c->ents[k].len)) {
+        if (swf_span_eq(nm, nlen, s + c->ents[k].name.off,
+                        c->ents[k].name.len)) {
             *next = i;
             return 1;
         }
@@ -579,11 +766,31 @@ static int swf_doctype_scan(SwfCtx* c, size_t off, size_t* next) {
             size_t ns = j;
             while (j < len && !swf_is_ws(s[j]) && s[j] != '>') j++;
             if (j > ns) {
+                /* Literal replacement text (EntityValue in quotes) when
+                 * the declaration has one; SYSTEM/PUBLIC entities keep
+                 * has_val = 0 and are not expanded by normalization. */
+                size_t vs = 0, vl = 0;
+                int has_val = 0;
+                size_t k = j;
+                while (k < len && swf_is_ws(s[k])) k++;
+                if (k < len && (s[k] == '"' || s[k] == '\'')) {
+                    char q = s[k++];
+                    size_t v0 = k;
+                    while (k < len && s[k] != q) k++;
+                    if (k < len) {
+                        vs = v0;
+                        vl = k - v0;
+                        has_val = 1;
+                    }
+                }
                 if (!swf_grow((void**)&c->ents, &c->ent_cap, c->ent_n + 1,
-                              sizeof(SwfSpan)))
+                              sizeof(SwfEnt)))
                     return 0;
-                c->ents[c->ent_n].off = ns;
-                c->ents[c->ent_n].len = j - ns;
+                c->ents[c->ent_n].name.off = ns;
+                c->ents[c->ent_n].name.len = j - ns;
+                c->ents[c->ent_n].val.off = vs;
+                c->ents[c->ent_n].val.len = vl;
+                c->ents[c->ent_n].has_val = has_val;
                 c->ent_n++;
             }
             i = j;
@@ -747,7 +954,11 @@ static int swf_scan_start_tag(SwfCtx* c, size_t lt, size_t* next) {
         return 0;
     c->frames[c->frame_n++] = c->bind_n;
 
-    /* Pass 1: namespace declarations. */
+    /* Pass 1: namespace declarations. Values are attribute-value-
+     * normalized (character references, predefined/internal entities,
+     * literal whitespace) before every reserved-URI test and before the
+     * binding is recorded, so xmlns:p="urn:x" and xmlns:q="&#117;rn:x"
+     * bind the same namespace. */
     for (size_t k = 0; k < c->attr_n; k++) {
         SwfAttr* a = &c->attrs[k];
         const char* an = s + a->name_off;
@@ -756,56 +967,62 @@ static int swf_scan_start_tag(SwfCtx* c, size_t lt, size_t* next) {
         size_t vl = a->val_len;
         if (swf_span_is(an, alen, "xmlns")) {
             a->is_ns = 1;
-            if (swf_nsval_is(v, vl, SWF_XML_NS)) {
+            size_t nl = 0;
+            const char* nv = swf_norm_value(c, v, vl, &nl);
+            if (!nv) return 0;
+            if (swf_span_is(nv, nl, SWF_XML_NS)) {
                 swf_err(c, a->name_off,
                         "the default namespace cannot be the XML namespace "
                         "URI");
                 return -1;
             }
-            if (swf_nsval_is(v, vl, SWF_XMLNS_NS)) {
+            if (swf_span_is(nv, nl, SWF_XMLNS_NS)) {
                 swf_err(c, a->name_off,
                         "the default namespace cannot be the xmlns namespace "
                         "URI");
                 return -1;
             }
-            if (!swf_push_bind(c, an, 0, v, vl)) return 0;
+            if (!swf_push_bind(c, an, 0, nv, nl)) return 0;
             continue;
         }
         if (alen > 6 && memcmp(an, "xmlns:", 6) == 0) {
             const char* pn = an + 6;
             size_t pl = alen - 6;
             a->is_ns = 1;
+            size_t nl = 0;
+            const char* nv = swf_norm_value(c, v, vl, &nl);
+            if (!nv) return 0;
             if (swf_span_is(pn, pl, "xmlns")) {
                 swf_err(c, a->name_off, "the xmlns prefix cannot be declared");
                 return -1;
             }
             if (swf_span_is(pn, pl, "xml")) {
-                if (!swf_nsval_is(v, vl, SWF_XML_NS)) {
+                if (!swf_span_is(nv, nl, SWF_XML_NS)) {
                     swf_err(c, a->name_off,
                             "the xml prefix can only be bound to the XML "
                             "namespace URI");
                     return -1;
                 }
             } else {
-                if (vl == 0) {
+                if (nl == 0) {
                     swf_err(c, a->name_off,
                             "a namespace prefix cannot be bound to the empty "
                             "URI");
                     return -1;
                 }
-                if (swf_nsval_is(v, vl, SWF_XML_NS)) {
+                if (swf_span_is(nv, nl, SWF_XML_NS)) {
                     swf_err(c, a->name_off,
                             "the XML namespace URI can only be bound to the "
                             "xml prefix");
                     return -1;
                 }
-                if (swf_nsval_is(v, vl, SWF_XMLNS_NS)) {
+                if (swf_span_is(nv, nl, SWF_XMLNS_NS)) {
                     swf_err(c, a->name_off,
                             "the xmlns namespace URI cannot be bound");
                     return -1;
                 }
             }
-            if (!swf_push_bind(c, pn, pl, v, vl)) return 0;
+            if (!swf_push_bind(c, pn, pl, nv, nl)) return 0;
         }
     }
 
@@ -1027,14 +1244,57 @@ static int swf_scan(SwfCtx* c) {
     return 1;
 }
 
+/* XML 1.1 when the XML declaration's VersionInfo is exactly "1.1".
+ * The declaration must open the document (after an optional UTF-8 BOM);
+ * malformed declarations fall through to the parser proper's diagnostic
+ * and are judged by the XML 1.0 rules here. */
+static int swf_doc_is_xml11(const char* s, size_t len) {
+    size_t i = 0;
+    if (len >= 3 && (unsigned char)s[0] == 0xEF &&
+        (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+        i = 3;
+    if (len - i < 8 || memcmp(s + i, "<?xml", 5) != 0) return 0;
+    if (!swf_is_ws(s[i + 5])) return 0;
+    size_t end = swf_find_seq(s, len, i + 5, "?>", 2);
+    if (end == SWF_NONE || end - i > 512) return 0;
+    size_t j = i + 5;
+    while (j < end) {
+        while (j < end && swf_is_ws(s[j])) j++;
+        size_t ns = j;
+        while (j < end && ((s[j] >= 'a' && s[j] <= 'z') ||
+                           (s[j] >= 'A' && s[j] <= 'Z')))
+            j++;
+        size_t nl = j - ns;
+        while (j < end && swf_is_ws(s[j])) j++;
+        if (j >= end || s[j] != '=') return 0;
+        j++;
+        while (j < end && swf_is_ws(s[j])) j++;
+        if (j >= end || (s[j] != '"' && s[j] != '\'')) return 0;
+        char q = s[j++];
+        size_t vs = j;
+        while (j < end && s[j] != q) j++;
+        if (j >= end) return 0;
+        size_t vl = j - vs;
+        j++;
+        if (nl == 7 && memcmp(s + ns, "version", 7) == 0)
+            return vl == 3 && memcmp(s + vs, "1.1", 3) == 0;
+        if (nl == 0) return 0;
+    }
+    return 0;
+}
+
 int leptris_strict_wf_validate(const char* xml, size_t len, int utf8_input) {
     if (!xml || len == 0) return 1;
-    if (!swf_check_chars(xml, len, utf8_input)) return 0;
     SwfCtx c;
     memset(&c, 0, sizeof c);
     c.s = xml;
     c.len = len;
     c.utf8 = utf8_input;
+    c.xml11 = swf_doc_is_xml11(xml, len);
+    if (!swf_check_chars(xml, len, utf8_input, c.xml11)) {
+        swf_ctx_free(&c);
+        return 0;
+    }
     int ok = swf_scan(&c);
     swf_ctx_free(&c);
     return ok;

@@ -409,7 +409,10 @@ typedef struct {
      * #2548: a failure after a root element was parsed salvages the
      * partial tree instead (status OK). Policy caps stay fatal (empty
      * document + PARSE): max_depth, max_entity_expansion,
-     * REJECT_DOCTYPE, allocation failure. */
+     * REJECT_DOCTYPE, allocation failure. #2607: a
+     * LEPTRIS_PARSE_STRICT_WF violation is a verdict, not recoverable —
+     * it always returns NULL with status PARSE (never an empty or
+     * partial document). */
     int recover;
     /* Issue #2386: total expanded-bytes budget for entity expansion.
      * 0 = engine default (max(1,000,000 bytes, 5 x the input size));
