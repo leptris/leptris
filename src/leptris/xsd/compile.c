@@ -2474,6 +2474,7 @@ static int xsd_check_structure(struct leptris_xsd_schema* s,
              * default must not fail src-attribute.4). */
             if (ty && strncmp(ty, "xs:", 3) == 0 &&
                 !xsd_builtin_exists(ty) &&
+                strcmp(ty, "xs:error") != 0 &&
                 strcmp(ty, "xs:anyType") != 0 &&
                 strcmp(ty, "xs:anySimpleType") != 0 &&
                 strcmp(ty, "xs:anyAtomicType") != 0 &&

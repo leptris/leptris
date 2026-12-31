@@ -990,21 +990,28 @@ int xpath_result_matches_type(struct leptris_xpath_result* v,
             } else if (strcmp(base, "element()") == 0) {
                 if (tag != (int)LEPTRIS_NODE_ELEMENT) return 0;
             } else if (strncmp(base, "element(", 8) == 0) {
-                /* ElementTest with a NAME: element(id) matches
-                 * local-name "id" (fold-left-016 selector arms);
-                 * element(*) is any element. */
+                /* ElementTest: element(id), element(*), or
+                 * element(*, xs:untyped) / element(name, type). */
                 size_t bl = strlen(base);
                 if (tag != (int)LEPTRIS_NODE_ELEMENT || bl < 10 ||
                     base[bl - 1] != ')')
                     return 0;
-                if (!(bl == 11 && base[9] == '*')) {
+                const char* inner = base + 8;
+                size_t il = bl - 9;
+                if (!(il >= 1 && inner[0] == '*')) {
+                    size_t nl = 0;
+                    while (nl < il && inner[nl] != ',') nl++;
                     const char* en =
                         leptris_element_get_name((LeptrisElement)n);
-                    size_t nl = bl - 9;
                     if (!en || strlen(en) != nl ||
-                        strncmp(en, base + 8, nl) != 0)
+                        strncmp(en, inner, nl) != 0)
                         return 0;
                 }
+            } else if (strncmp(base, "attribute(", 10) == 0) {
+                size_t bl = strlen(base);
+                if (tag != (int)LEPTRIS_NODE_ATTRIBUTE || bl < 12 ||
+                    base[bl - 1] != ')')
+                    return 0;
             } else if (strcmp(base, "attribute()") == 0) {
                 if (tag != (int)LEPTRIS_NODE_ATTRIBUTE) return 0;
             } else if (strcmp(base, "text()") == 0) {
@@ -3988,8 +3995,18 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         m = tag >= 0 && tag <= 7;
                     } else if (strcmp(base, "element()") == 0) {
                         m = tag == (int)LEPTRIS_NODE_ELEMENT;
+                    } else if (strncmp(base, "element(", 8) == 0) {
+                        size_t bl = strlen(base);
+                        m = tag == (int)LEPTRIS_NODE_ELEMENT &&
+                            bl >= 10 && base[bl - 1] == ')' &&
+                            (base[8] == '*' || strchr(base + 8, ',') ||
+                             base[bl - 1] == ')');
                     } else if (strcmp(base, "attribute()") == 0) {
                         m = tag == (int)LEPTRIS_NODE_ATTRIBUTE;
+                    } else if (strncmp(base, "attribute(", 10) == 0) {
+                        size_t bl = strlen(base);
+                        m = tag == (int)LEPTRIS_NODE_ATTRIBUTE &&
+                            bl >= 12 && base[bl - 1] == ')';
                     } else if (strcmp(base, "text()") == 0) {
                         /* real text/cdata; NOT synthetic carriers */
                         m = tag == 1 || tag == 3;
