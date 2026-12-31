@@ -1110,7 +1110,7 @@ static int facet_check_body(const XsdSimple* s, const char* v,
                 return 0;
         }
     }
-    if (s->total_digits >= 0) {
+    if (s->total_digits >= 0 || s->fraction_digits >= 0) {
         if (terminal_base &&
             strcmp(terminal_base, "xs:precisionDecimal") == 0) {
             /* precisionDecimal's ARITHMETIC value space counts the
@@ -1132,7 +1132,8 @@ static int facet_check_body(const XsdSimple* s, const char* v,
                  * 5, "0.000000" claims 1, "1.234e-20" claims 4) */
                 long total = (long)strlen(digits);
                 long frac = exp10 < 0 ? -exp10 : 0;
-                if (total > s->total_digits) return 0;
+                if (s->total_digits >= 0 && total > s->total_digits)
+                    return 0;
                 if (s->fraction_digits >= 0 &&
                     frac > s->fraction_digits)
                     return 0;
@@ -1147,7 +1148,8 @@ static int facet_check_body(const XsdSimple* s, const char* v,
                     seen_frac = 1;
                 }
             }
-            if (total > s->total_digits) return 0;
+            if (s->total_digits >= 0 && total > s->total_digits)
+                return 0;
             if (s->fraction_digits >= 0 && frac > s->fraction_digits)
                 return 0;
         }

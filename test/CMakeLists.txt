@@ -257,6 +257,11 @@ target_compile_definitions(test_substgroup_import_locals PRIVATE
 leptris_add_test(test_xsd_713_list_builtins xsd/test_xsd_713_list_builtins.cpp)
 # #2148: the XSD 1.1 baseline lane — oracle is the pinned w3c/xsdtests
 # suite metadata (see xsd/xsd11-cases/MANIFEST.tsv header).
+# leptris#2630: compile_set error-return handles must restore base_dir
+# before free (double-free in the Ruby GC finalizer on XSD 1.1 suites).
+leptris_add_test(test_xsd_set_error_free xsd/test_xsd_set_error_free.cpp)
+# leptris#2633: fractionDigits must enforce independently of totalDigits.
+leptris_add_test(test_xsd_fraction_digits xsd/test_xsd_fraction_digits.cpp)
 leptris_add_test(test_xsd11_conformance xsd/test_xsd11_conformance.cpp)
 target_compile_definitions(test_xsd11_conformance PRIVATE
     LEPTRIS_XSD11_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xsd/xsd11-cases")
