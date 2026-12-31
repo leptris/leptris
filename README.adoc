@@ -51,11 +51,14 @@ numbers everywhere.
   as chunks arrive, memory bounded by nesting depth, not document size
   (TODO 116). All SAX parsing routes through one state machine; the
   legacy recursive parser has been removed (~840 lines deleted).
-* **XInclude 1.0** with ownership-transfer splice — included documents
+* **XInclude 1.0 / 1.1** with ownership-transfer splice — included documents
   are moved (not deep-copied) into the parent tree. Cycle detection
   via ancestor-URI tracking (TODO 117); XML Base chains, §4.5.5 base
   URI fixup, and a pluggable resolver / XML Catalog / no-network
-  policy (`TODO.assemble` 03/04).
+  policy (`TODO.assemble` 03/04). XInclude 1.1 adds `fragid` (XPointer
+  for XML, RFC 5147 line/char fragments for text), `set-xml-id`,
+  `accept` / `accept-language` validation, and attribute copying
+  (`xila` namespace without namespace, other namespaces with it).
 * **DTD validation** with content-model memoization — repeated element
   types with the same children signature skip the matcher on
   subsequent calls (TODO 119). Parameter entities, INCLUDE/IGNORE
@@ -64,7 +67,8 @@ numbers everywhere.
   `leptris_document_get_dtd` + `leptris_dtd_parse_external_subset`
   (application-supplied I/O).
 * **Canonical XML (C14N)** for digital signatures and cryptographic
-  hashing.
+  hashing — C14N 1.0, C14N 1.1, and Exclusive C14N, whole documents
+  and subtree subsets.
 * **Pool-based memory model** — every allocation reachable from a
   document is released in a single `leptris_document_free` call.  Zero
   leaks across the test suite.
@@ -603,8 +607,19 @@ char* canonical = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_0, 0);
 fputs(canonical, stdout);
 putchar('\n');  /* canonical output may not end with newline */
 leptris_free_string(canonical);
-leptris_free_string(canonical);
 ----
+
+`LEPTRIS_C14N_1_1` (REC-xml-c14n11) adds the document-subset apex
+rules to inclusive canonicalization: an element whose ancestors are
+omitted (the root passed to `leptris_c14n_canonicalize_subtree` /
+`_subtree_ex`) inherits `xml:lang` / `xml:space` from the nearest
+ancestor carrying them (`xml:id` is not inherited), keeps the omitted
+ancestors' in-scope namespace declarations, and fixes up `xml:base`
+by joining the omitted ancestors' values with the spec's
+join-URI-References function (an empty join suppresses `xml:base`).
+Whole-document output is identical to C14N 1.0. `LEPTRIS_C14N_MODE_EXCLUSIVE`
+is Exclusive C14N 1.0 and is unaffected by the version; the node-set
+entry (`leptris_c14n_canonicalize_nodeset`) is exclusive-only.
 
 === XInclude
 
@@ -613,6 +628,31 @@ leptris_free_string(canonical);
 selected element; `parse="text"` splices a text node), honours
 `xi:fallback`, supports the `element()` / `xpointer()` / `xmlns()`
 XPointer schemes plus `href` fragments, and detects include cycles.
+
+XInclude 1.1 attributes:
+
+* `fragid` — for `parse="xml"` an XPointer (same engine as
+  `xpointer`; if both are present and differ, XML uses `xpointer`);
+  for `parse="text"` an RFC 5147 fragment identifier — `line=` /
+  `char=` positions or ranges (`[start, end)`), with an optional
+  `;length=N[,charset]` integrity check (a failed check is a resource
+  error; `text(...)`-wrapped values are accepted). The `xpointer`
+  attribute on `parse="text"` remains a resource error.
+* `set-xml-id` — XML processing only: sets or replaces `xml:id` on the
+  top-level included element; the empty string removes it.
+  `parse="text"` with `set-xml-id` is a resource error.
+* `accept` / `accept-language` — validated (characters outside
+  `#x20`–`#x7E` are a resource error); otherwise ignored, since local
+  resolvers do no content negotiation.
+* Attribute copying (§4.3) — attributes in the
+  `http://www.w3.org/2001/XInclude/local-attributes` namespace copy
+  onto the top-level included element without their namespace;
+  attributes in any other namespace (except `xml:`) copy with their
+  namespace, overwriting a same-name attribute. `xml:` and
+  no-namespace attributes are not copied.
+* `href` absent or empty is handled as a resource error (§4.1 permits
+  this; no same-document source snapshot is kept), so `xi:fallback`
+  answers.
 
 Base URIs follow XML Base and XInclude 1.0 §4.5.5:
 

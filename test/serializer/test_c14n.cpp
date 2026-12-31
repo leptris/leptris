@@ -1352,3 +1352,478 @@ TEST(C14n2592, MultipleEpilogNodesSeparated) {
     expect_whole_doc_c14n_2592(
         xml, "<doc>hi</doc>\n<!-- c1 -->\n<?pi p?>\n<!-- c2 -->", 1);
 }
+
+/* ============================================================================
+ * Canonical XML 1.1 (REC-xml-c14n11, issue #2617)
+ *
+ * The W3C C14N 1.1 interop vectors (xmldsig2ed-tests c14n11 suite)
+ * select their document subsets with "ancestor-or-self::e" XPath
+ * predicates, which is a subtree selection — so
+ * leptris_c14n_canonicalize_subtree(el, LEPTRIS_C14N_1_1, 0) must
+ * reproduce the golden canonical form.
+ * ============================================================================ */
+
+namespace {
+
+LeptrisElement c14n11_find_elem(LeptrisElement root, const char* local) {
+    if (!root) return nullptr;
+    const char* n = leptris_element_name(root);
+    if (n && std::strcmp(n, local) == 0) return root;
+    for (LeptrisNodeRef c = leptris_node_first_child(leptris_element_as_node(root)); c;
+         c = leptris_node_next_sibling(c)) {
+        LeptrisElement ce = leptris_node_as_element(c);
+        if (!ce) continue;
+        LeptrisElement hit = c14n11_find_elem(ce, local);
+        if (hit) return hit;
+    }
+    return nullptr;
+}
+
+std::string c14n11_subtree(LeptrisElement e, int version) {
+    char* out = leptris_c14n_canonicalize_subtree(e, version, 0);
+    EXPECT_NE(out, nullptr);
+    std::string s = out ? out : "";
+    if (out) leptris_free_string(out);
+    return s;
+}
+
+/* xml-base-input.xml from the W3C C14N 1.1 interop suite. */
+const char kC14n11XmlBaseInput[] =
+    "<ietf:c14n11XmlBaseDoc1 xmlns:ietf=\"http://www.ietf.org\" "
+    "xmlns:w3c=\"http://www.w3.org\" "
+    "xml:base=\"http://xmlbase.example.org/xmlbase0/\">\n"
+    "  <ietf:e1 xml:base=\"/xmlbase1/\">\n"
+    "    <ietf:e11 xml:base=\"/xmlbase11/\">\n"
+    "      <ietf:e111 xml:base=\"/xmlbase111/\"/>\n"
+    "    </ietf:e11>\n"
+    "    <ietf:e12 at=\"2\">\n"
+    "      <ietf:e121 xml:base=\"/xmlbase121/\"/>\n"
+    "    </ietf:e12>\n"
+    "  </ietf:e1>\n"
+    "  <ietf:e2>\n"
+    "    <ietf:e21 xml:base=\"/xmlbase21/\"/>\n"
+    "  </ietf:e2>\n"
+    "  <ietf:e3>\n"
+    "    <ietf:e31 at=\"3\"/>\n"
+    "  </ietf:e3>\n"
+    "</ietf:c14n11XmlBaseDoc1>";
+
+}  // namespace
+
+TEST(C14n11XmlBase, W3cProp2SubtreeE1FixesBase) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(
+        kC14n11XmlBaseInput, std::strlen(kC14n11XmlBaseInput), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e1 = c14n11_find_elem(leptris_document_root(doc), "e1");
+    ASSERT_NE(e1, nullptr);
+    /* golden: xmlbase-prop-2.output */
+    const char expected[] =
+        "<ietf:e1 xmlns:ietf=\"http://www.ietf.org\" "
+        "xmlns:w3c=\"http://www.w3.org\" "
+        "xml:base=\"http://xmlbase.example.org/xmlbase1/\">\n"
+        "    <ietf:e11 xml:base=\"/xmlbase11/\">\n"
+        "      <ietf:e111 xml:base=\"/xmlbase111/\"></ietf:e111>\n"
+        "    </ietf:e11>\n"
+        "    <ietf:e12 at=\"2\">\n"
+        "      <ietf:e121 xml:base=\"/xmlbase121/\"></ietf:e121>\n"
+        "    </ietf:e12>\n"
+        "  </ietf:e1>";
+    EXPECT_EQ(c14n11_subtree(e1, LEPTRIS_C14N_1_1), expected);
+    /* C14N 1.0: no fixup — the relative own value stays verbatim. */
+    const char expected10[] =
+        "<ietf:e1 xmlns:ietf=\"http://www.ietf.org\" "
+        "xmlns:w3c=\"http://www.w3.org\" xml:base=\"/xmlbase1/\">\n"
+        "    <ietf:e11 xml:base=\"/xmlbase11/\">\n"
+        "      <ietf:e111 xml:base=\"/xmlbase111/\"></ietf:e111>\n"
+        "    </ietf:e11>\n"
+        "    <ietf:e12 at=\"2\">\n"
+        "      <ietf:e121 xml:base=\"/xmlbase121/\"></ietf:e121>\n"
+        "    </ietf:e12>\n"
+        "  </ietf:e1>";
+    EXPECT_EQ(c14n11_subtree(e1, LEPTRIS_C14N_1_0), expected10);
+    leptris_document_free(doc);
+}
+
+TEST(C14n11XmlBase, W3cProp3SubtreeE11FixesBase) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(
+        kC14n11XmlBaseInput, std::strlen(kC14n11XmlBaseInput), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e11 = c14n11_find_elem(leptris_document_root(doc), "e11");
+    ASSERT_NE(e11, nullptr);
+    /* golden: xmlbase-prop-3.output — the two omitted ancestors reduce
+     * from innermost to outermost. */
+    const char expected[] =
+        "<ietf:e11 xmlns:ietf=\"http://www.ietf.org\" "
+        "xmlns:w3c=\"http://www.w3.org\" "
+        "xml:base=\"http://xmlbase.example.org/xmlbase11/\">\n"
+        "      <ietf:e111 xml:base=\"/xmlbase111/\"></ietf:e111>\n"
+        "    </ietf:e11>";
+    EXPECT_EQ(c14n11_subtree(e11, LEPTRIS_C14N_1_1), expected);
+    leptris_document_free(doc);
+}
+
+TEST(C14n11XmlBase, W3cProp4SubtreeE111FixesBase) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(
+        kC14n11XmlBaseInput, std::strlen(kC14n11XmlBaseInput), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e111 = c14n11_find_elem(leptris_document_root(doc), "e111");
+    ASSERT_NE(e111, nullptr);
+    /* golden: xmlbase-prop-4.output */
+    const char expected[] =
+        "<ietf:e111 xmlns:ietf=\"http://www.ietf.org\" "
+        "xmlns:w3c=\"http://www.w3.org\" "
+        "xml:base=\"http://xmlbase.example.org/xmlbase111/\"></ietf:e111>";
+    EXPECT_EQ(c14n11_subtree(e111, LEPTRIS_C14N_1_1), expected);
+    leptris_document_free(doc);
+}
+
+TEST(C14n11XmlBase, W3cProp5SubtreeE21FixesBaseOverBaselessAncestor) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(
+        kC14n11XmlBaseInput, std::strlen(kC14n11XmlBaseInput), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e21 = c14n11_find_elem(leptris_document_root(doc), "e21");
+    ASSERT_NE(e21, nullptr);
+    /* golden: xmlbase-prop-5.output — <ietf:e2> has no xml:base, so the
+     * nearest omitted value is the document's. */
+    const char expected[] =
+        "<ietf:e21 xmlns:ietf=\"http://www.ietf.org\" "
+        "xmlns:w3c=\"http://www.w3.org\" "
+        "xml:base=\"http://xmlbase.example.org/xmlbase21/\"></ietf:e21>";
+    EXPECT_EQ(c14n11_subtree(e21, LEPTRIS_C14N_1_1), expected);
+    leptris_document_free(doc);
+}
+
+TEST(C14n11XmlBase, W3cProp6SubtreeE3InheritsFixedBase) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(
+        kC14n11XmlBaseInput, std::strlen(kC14n11XmlBaseInput), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e3 = c14n11_find_elem(leptris_document_root(doc), "e3");
+    ASSERT_NE(e3, nullptr);
+    /* golden: xmlbase-prop-6.output — e3 has no own xml:base; the fixup
+     * adds the omitted ancestors' value. */
+    const char expected[] =
+        "<ietf:e3 xmlns:ietf=\"http://www.ietf.org\" "
+        "xmlns:w3c=\"http://www.w3.org\" "
+        "xml:base=\"http://xmlbase.example.org/xmlbase0/\">\n"
+        "    <ietf:e31 at=\"3\"></ietf:e31>\n"
+        "  </ietf:e3>";
+    EXPECT_EQ(c14n11_subtree(e3, LEPTRIS_C14N_1_1), expected);
+    /* C14N 1.0 adds nothing. */
+    const char expected10[] =
+        "<ietf:e3 xmlns:ietf=\"http://www.ietf.org\" "
+        "xmlns:w3c=\"http://www.w3.org\">\n"
+        "    <ietf:e31 at=\"3\"></ietf:e31>\n"
+        "  </ietf:e3>";
+    EXPECT_EQ(c14n11_subtree(e3, LEPTRIS_C14N_1_0), expected10);
+    leptris_document_free(doc);
+}
+
+TEST(C14n11XmlBase, W3cSpec2RelativeBasesJoin) {
+    /* xml-base-c14n11spec2-input.xml: the document base is relative;
+     * a subtree whose omitted chain includes it joins the relative
+     * values (base without scheme). */
+    const char xml[] =
+        "<doc xmlns=\"http://www.ietf.org\" xmlns:w3c=\"http://www.w3.org\" "
+        "xml:base=\"something/else\">"
+        "<e1><e2 xml:base=\"bar/\"><e3 xml:base=\"foo\"/></e2></e1>"
+        "</doc>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e3 = c14n11_find_elem(leptris_document_root(doc), "e3");
+    ASSERT_NE(e3, nullptr);
+    /* bar/ + foo = bar/foo; something/else + bar/foo = something/bar/foo */
+    EXPECT_EQ(c14n11_subtree(e3, LEPTRIS_C14N_1_1),
+              "<e3 xmlns=\"http://www.ietf.org\" "
+              "xmlns:w3c=\"http://www.w3.org\" "
+              "xml:base=\"something/bar/foo\"></e3>");
+    LeptrisElement e1 = c14n11_find_elem(leptris_document_root(doc), "e1");
+    ASSERT_NE(e1, nullptr);
+    EXPECT_EQ(c14n11_subtree(e1, LEPTRIS_C14N_1_1),
+              "<e1 xmlns=\"http://www.ietf.org\" "
+              "xmlns:w3c=\"http://www.w3.org\" "
+              "xml:base=\"something/else\">"
+              "<e2 xml:base=\"bar/\"><e3 xml:base=\"foo\"></e3></e2></e1>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11XmlBase, W3cSpec3TrailingDotDotSegments) {
+    /* xml-base-c14n11spec3-input.xml: ".." combined with ".." chains
+     * to "../../", matching the spec's own illustration. */
+    const char xml[] =
+        "<a xml:base=\"foo/bar\"><b xml:base=\"..\">"
+        "<c xml:base=\"..\"><d xml:base=\"x\"/></c></b></a>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement d = c14n11_find_elem(leptris_document_root(doc), "d");
+    ASSERT_NE(d, nullptr);
+    /* own x <- ".." => ../x; <- ".." => ../../x; <- "foo/bar" => ../x */
+    EXPECT_EQ(c14n11_subtree(d, LEPTRIS_C14N_1_1),
+              "<d xml:base=\"../x\"></d>");
+    EXPECT_EQ(c14n11_subtree(d, LEPTRIS_C14N_1_0), "<d xml:base=\"x\"></d>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11XmlBase, EmptyJoinResultSuppressesXmlBase) {
+    /* Spec: "The result may also be null or empty (xml:base=\"\") in
+     * which case xml:base MUST NOT be rendered."  abc/ + ../ = "". */
+    const char xml[] =
+        "<root xml:base=\"abc/\"><mid xml:base=\"../\"><leaf/></mid></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement leaf = c14n11_find_elem(leptris_document_root(doc), "leaf");
+    ASSERT_NE(leaf, nullptr);
+    EXPECT_EQ(c14n11_subtree(leaf, LEPTRIS_C14N_1_1), "<leaf></leaf>");
+    leptris_document_free(doc);
+
+    /* Same but the element carries its own (empty) xml:base: the fixed
+     * value still resolves to empty and the attribute is suppressed. */
+    const char xml2[] =
+        "<root xml:base=\"abc/\"><mid xml:base=\"../\">"
+        "<leaf xml:base=\"\"/></mid></root>";
+    doc = leptris_parse_string(xml2, std::strlen(xml2), &st);
+    ASSERT_NE(doc, nullptr);
+    leaf = c14n11_find_elem(leptris_document_root(doc), "leaf");
+    ASSERT_NE(leaf, nullptr);
+    EXPECT_EQ(c14n11_subtree(leaf, LEPTRIS_C14N_1_1), "<leaf></leaf>");
+    EXPECT_EQ(c14n11_subtree(leaf, LEPTRIS_C14N_1_0),
+              "<leaf xml:base=\"\"></leaf>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11SimpleInherit, XmllangInheritedFromOmittedAncestor) {
+    const char xml[] = "<r xml:lang=\"en\"><mid><leaf>x</leaf></mid></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement leaf = c14n11_find_elem(leptris_document_root(doc), "leaf");
+    ASSERT_NE(leaf, nullptr);
+    EXPECT_EQ(c14n11_subtree(leaf, LEPTRIS_C14N_1_1),
+              "<leaf xml:lang=\"en\">x</leaf>");
+    /* C14N 1.0 subtree has no inheritance. */
+    EXPECT_EQ(c14n11_subtree(leaf, LEPTRIS_C14N_1_0), "<leaf>x</leaf>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11SimpleInherit, NearestAncestorWinsAndOwnOverrides) {
+    const char xml[] =
+        "<r xml:lang=\"en\" xml:space=\"preserve\">"
+        "<a xml:lang=\"fr\"><b xml:space=\"default\"><c/></b></a></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement b = c14n11_find_elem(leptris_document_root(doc), "b");
+    LeptrisElement c = c14n11_find_elem(leptris_document_root(doc), "c");
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+    /* b owns xml:space, inherits xml:lang from a (nearest); the root's
+     * xml:space does not override b's own declaration. */
+    EXPECT_EQ(c14n11_subtree(b, LEPTRIS_C14N_1_1),
+              "<b xml:lang=\"fr\" xml:space=\"default\">"
+              "<c></c></b>");
+    /* c: nearest xml:lang is a's fr; nearest xml:space is b's default. */
+    EXPECT_EQ(c14n11_subtree(c, LEPTRIS_C14N_1_1),
+              "<c xml:lang=\"fr\" xml:space=\"default\"></c>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11SimpleInherit, SyntheticAttrsMergeInCanonicalOrder) {
+    /* Own attributes and the 1.1 synthetic ones share one canonical
+     * (namespace URI, local name) order: no-namespace first, then the
+     * xml: namespace sorted by local name. */
+    const char xml[] =
+        "<r xml:lang=\"en\" xml:base=\"http://e/x/\">"
+        "<a at=\"1\" xml:base=\"sub/\"/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement a = c14n11_find_elem(leptris_document_root(doc), "a");
+    ASSERT_NE(a, nullptr);
+    /* at (no namespace) sorts before xml:base / xml:lang; xml:base
+     * sorts before xml:lang. */
+    EXPECT_EQ(c14n11_subtree(a, LEPTRIS_C14N_1_1),
+              "<a at=\"1\" xml:base=\"http://e/x/sub/\" "
+              "xml:lang=\"en\"></a>");
+    leptris_document_free(doc);
+
+    /* Inherited xml:lang merges after a no-namespace own attribute. */
+    const char xml2[] = "<r xml:lang=\"en\"><b zz=\"9\"/></r>";
+    doc = leptris_parse_string(xml2, std::strlen(xml2), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement b = c14n11_find_elem(leptris_document_root(doc), "b");
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(c14n11_subtree(b, LEPTRIS_C14N_1_1),
+              "<b zz=\"9\" xml:lang=\"en\"></b>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11SimpleInherit, XmlIdIsNotInherited) {
+    /* REC-xml-c14n11 §2.4: "The xml:id attribute is not a simple
+     * inheritable attribute and no processing of these attributes is
+     * performed." */
+    const char xml[] = "<r xml:id=\"top\"><mid><leaf/></mid></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement leaf = c14n11_find_elem(leptris_document_root(doc), "leaf");
+    ASSERT_NE(leaf, nullptr);
+    EXPECT_EQ(c14n11_subtree(leaf, LEPTRIS_C14N_1_1), "<leaf></leaf>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11SimpleInherit, W3cXmllangAndXmlspaceVectors) {
+    /* xml-lang-input.xml / xml-space-input.xml from the W3C C14N 1.1
+     * interop suite: xmllang-3 / xmlspace-3 (subtree e11). */
+    const char xml_lang[] =
+        "<ietf:c14n11Xmllang xmlns:ietf=\"http://www.ietf.org\" \n"
+        "xmlns:w3c=\"http://www.w3.org\">\n"
+        "   <ietf:e1 xml:lang=\"EN\">\n"
+        "      <ietf:e11>\n"
+        "         <ietf:e111 />\n"
+        "      </ietf:e11>\n"
+        "      <ietf:e12 at=\"2\">\n"
+        "         <ietf:e121 />\n"
+        "      </ietf:e12>\n"
+        "   </ietf:e1>\n"
+        "   <ietf:e2 >\n"
+        "      <ietf:e21 />\n"
+        "   </ietf:e2>\n"
+        "</ietf:c14n11Xmllang>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml_lang, std::strlen(xml_lang), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e11 = c14n11_find_elem(leptris_document_root(doc), "e11");
+    ASSERT_NE(e11, nullptr);
+    /* golden: xmllang-3.output */
+    EXPECT_EQ(c14n11_subtree(e11, LEPTRIS_C14N_1_1),
+              "<ietf:e11 xmlns:ietf=\"http://www.ietf.org\" "
+              "xmlns:w3c=\"http://www.w3.org\" xml:lang=\"EN\">\n"
+              "         <ietf:e111></ietf:e111>\n"
+              "      </ietf:e11>");
+    LeptrisElement e2 = c14n11_find_elem(leptris_document_root(doc), "e2");
+    ASSERT_NE(e2, nullptr);
+    /* golden: xmllang-2.output — no ancestor carries xml:lang. */
+    EXPECT_EQ(c14n11_subtree(e2, LEPTRIS_C14N_1_1),
+              "<ietf:e2 xmlns:ietf=\"http://www.ietf.org\" "
+              "xmlns:w3c=\"http://www.w3.org\">\n"
+              "      <ietf:e21></ietf:e21>\n"
+              "   </ietf:e2>");
+    leptris_document_free(doc);
+
+    const char xml_space[] =
+        "<ietf:c14n11XmlSpaceDoc1 xmlns:ietf=\"http://www.ietf.org\" \n"
+        "xmlns:w3c=\"http://www.w3.org\">\n"
+        "   <ietf:e1 xml:space=\"true\">\n"
+        "      <ietf:e11>\n"
+        "         <ietf:e111 />\n"
+        "      </ietf:e11>\n"
+        "      <ietf:e12 at=\"2\">\n"
+        "         <ietf:e121 />\n"
+        "      </ietf:e12>\n"
+        "   </ietf:e1>\n"
+        "   <ietf:e2 >\n"
+        "      <ietf:e21 />\n"
+        "   </ietf:e2>\n"
+        "</ietf:c14n11XmlSpaceDoc1>";
+    doc = leptris_parse_string(xml_space, std::strlen(xml_space), &st);
+    ASSERT_NE(doc, nullptr);
+    e11 = c14n11_find_elem(leptris_document_root(doc), "e11");
+    ASSERT_NE(e11, nullptr);
+    /* golden: xmlspace-3.output */
+    EXPECT_EQ(c14n11_subtree(e11, LEPTRIS_C14N_1_1),
+              "<ietf:e11 xmlns:ietf=\"http://www.ietf.org\" "
+              "xmlns:w3c=\"http://www.w3.org\" xml:space=\"true\">\n"
+              "         <ietf:e111></ietf:e111>\n"
+              "      </ietf:e11>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11SimpleInherit, W3cXmlidVectors) {
+    /* xml-id-input.xml from the W3C C14N 1.1 interop suite: xmlid-1
+     * (e1 keeps its own xml:id) and the e11 half of xmlid-2 (no xml:id
+     * inherited from the omitted e1). */
+    const char xml[] =
+        "<ietf:c14n11XmlIdDoc1 xmlns:ietf=\"http://www.ietf.org\" \n"
+        "xmlns:w3c=\"http://www.w3.org\">\n"
+        "   <ietf:e1 xml:id=\"IdInterop\">\n"
+        "      <ietf:e11>\n"
+        "         <ietf:e111 />\n"
+        "      </ietf:e11>\n"
+        "      <ietf:e12 at=\"2\">\n"
+        "         <ietf:e121 />\n"
+        "      </ietf:e12>\n"
+        "   </ietf:e1>\n"
+        "   <ietf:e2 >\n"
+        "      <ietf:e21 />\n"
+        "   </ietf:e2>\n"
+        "</ietf:c14n11XmlIdDoc1>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement e1 = c14n11_find_elem(leptris_document_root(doc), "e1");
+    ASSERT_NE(e1, nullptr);
+    /* golden: xmlid-1.output */
+    EXPECT_EQ(c14n11_subtree(e1, LEPTRIS_C14N_1_1),
+              "<ietf:e1 xmlns:ietf=\"http://www.ietf.org\" "
+              "xmlns:w3c=\"http://www.w3.org\" xml:id=\"IdInterop\">\n"
+              "      <ietf:e11>\n"
+              "         <ietf:e111></ietf:e111>\n"
+              "      </ietf:e11>\n"
+              "      <ietf:e12 at=\"2\">\n"
+              "         <ietf:e121></ietf:e121>\n"
+              "      </ietf:e12>\n"
+              "   </ietf:e1>");
+    LeptrisElement e11 = c14n11_find_elem(leptris_document_root(doc), "e11");
+    ASSERT_NE(e11, nullptr);
+    /* golden: xmlns on e11, no xml:id */
+    EXPECT_EQ(c14n11_subtree(e11, LEPTRIS_C14N_1_1),
+              "<ietf:e11 xmlns:ietf=\"http://www.ietf.org\" "
+              "xmlns:w3c=\"http://www.w3.org\">\n"
+              "         <ietf:e111></ietf:e111>\n"
+              "      </ietf:e11>");
+    leptris_document_free(doc);
+}
+
+TEST(C14n11, WholeDocumentMatchesC14n10) {
+    /* Whole-document canonicalization has no omitted ancestors, so
+     * 1.1 output equals 1.0 output. */
+    const char xml[] =
+        "<r xml:base=\"a/\" xml:lang=\"en\"><c xml:id=\"i\" xml:base=\"b\">t</c></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    char* out10 = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_0, 0);
+    char* out11 = leptris_c14n_canonicalize(doc, LEPTRIS_C14N_1_1, 0);
+    ASSERT_NE(out10, nullptr);
+    ASSERT_NE(out11, nullptr);
+    EXPECT_STREQ(out10, out11);
+    leptris_free_string(out10);
+    leptris_free_string(out11);
+    leptris_document_free(doc);
+}
+
+TEST(C14n11, ExclusiveModeKeepsExcC14nRules) {
+    /* Exclusive C14N has no 1.1 revision: no xml:lang import and no
+     * xml:base fixup for orphan elements. */
+    const char xml[] =
+        "<r xml:lang=\"en\" xml:base=\"a/\"><c xml:base=\"b\">t</c></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement c = c14n11_find_elem(leptris_document_root(doc), "c");
+    ASSERT_NE(c, nullptr);
+    char* ex11 = leptris_c14n_canonicalize_subtree_ex(
+        c, LEPTRIS_C14N_1_1, LEPTRIS_C14N_MODE_EXCLUSIVE, nullptr, 0);
+    ASSERT_NE(ex11, nullptr);
+    EXPECT_STREQ(ex11, "<c xml:base=\"b\">t</c>");
+    leptris_free_string(ex11);
+    leptris_document_free(doc);
+}
+

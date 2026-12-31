@@ -1,6 +1,6 @@
-/* xinclude/xinclude.c — XInclude 1.0 support.
+/* xinclude/xinclude.c — XInclude 1.0 + 1.1 support.
  *
- * Implements XInclude 1.0 processing for both parse="text" and
+ * Implements XInclude processing for both parse="text" and
  * parse="xml" modes.  Walks the document tree, finds xi:include
  * elements, and substitutes them with the included content.
  *
@@ -8,25 +8,49 @@
  *                  in place of the xi:include element.
  *   parse="xml"  — load+parse the file as XML, move the selected
  *                  subtree (the whole root, or the fragment named by
- *                  the xpointer attribute / href shorthand) into the
- *                  parent document by pool adoption, and splice it in
- *                  place of the xi:include element.
+ *                  the xpointer/fragid attributes or href shorthand)
+ *                  into the parent document by pool adoption, and
+ *                  splice it in place of the xi:include element.
+ *
+ * XInclude 1.1 additions (REC-xinclude 2nd edition):
+ *   - fragid: for parse="xml" an XPointer (same engine as xpointer);
+ *     for parse="text" an RFC 5147 fragment identifier — char= / line=
+ *     positions or ranges, with an optional ;length=N[,charset]
+ *     integrity check.  When xpointer and fragid are both present XML
+ *     uses xpointer (the recoverable-error recovery rule), text uses
+ *     fragid.
+ *   - set-xml-id: sets (or, for the empty string, removes) xml:id on
+ *     the top-level included element; fatal/handled as a resource
+ *     error with parse="text".
+ *   - accept / accept-language: validated (characters outside
+ *     #x20..#x7E are fatal/handled as a resource error), otherwise
+ *     ignored — local resolvers have no content negotiation.
+ *   - attribute copying (§4.3): attributes in the
+ *     http://www.w3.org/2001/XInclude/local-attributes namespace copy
+ *     onto the top-level included element WITHOUT their namespace,
+ *     attributes in any other namespace (except xml:) copy WITH their
+ *     namespace; no-namespace and xml: attributes are not copied.
+ *     An existing same-name attribute is overwritten.
+ *   - href is optional in the syntax; this engine has no
+ *     pre-inclusion source snapshot, so href absent/empty is handled
+ *     as a resource error (explicitly permitted by §4.1) and
+ *     xi:fallback answers.
  *
  * Nested includes are processed from an explicit heap work stack, not
  * C recursion (issue #1821): nesting depth is bounded by
  * XINCLUDE_MAX_DEPTH while the C stack stays flat per level.
  *
- * XPointer forms: the xpointer attribute and
- * href fragment identifiers support bare shorthand (an NCName,
- * selecting the element with that ID), the element() scheme
- * (element(name/1/2) child sequences), and the xpointer() scheme
- * (a full XPath 1.0 expression).  Multiple space-separated schemes
- * are tried left to right; the first that selects an element wins.
- * xmlns(prefix=uri) components bind expression prefixes to
- * namespace URIs for subsequent xpointer() bodies (prefix tests
- * match by NAMESPACE, whatever prefix the included document
- * declared).  Non-element selections are treated as
- * no match (the move path needs an element).
+ * XPointer forms: the xpointer attribute, the fragid attribute
+ * (parse="xml") and href fragment identifiers support bare shorthand
+ * (an NCName, selecting the element with that ID), the element()
+ * scheme (element(name/1/2) child sequences), and the xpointer()
+ * scheme (a full XPath 1.0 expression).  Multiple space-separated
+ * schemes are tried left to right; the first that selects an element
+ * wins.  xmlns(prefix=uri) components bind expression prefixes to
+ * namespace URIs for subsequent xpointer() bodies (prefix tests match
+ * by NAMESPACE, whatever prefix the included document declared).
+ * Non-element selections are treated as no match (the move path needs
+ * an element).
  *
  * xi:fallback is honored in both modes.  Element-classification
  * helpers (is_include_element, etc.) are fully implemented and
@@ -49,6 +73,8 @@
 #include <stdio.h>
 
 #define XINCLUDE_NAMESPACE "http://www.w3.org/2001/XInclude"
+#define XINCLUDE_LOCAL_ATTR_NAMESPACE "http://www.w3.org/2001/XInclude/local-attributes"
+#define XINCLUDE_XML_NAMESPACE "http://www.w3.org/XML/1998/namespace"
 
 static int element_is_in_xinclude_namespace(LeptrisElement elem) {
     if (!elem) return 0;
@@ -794,6 +820,312 @@ static int xinc_defer(XincStack* s,
     return 1;
 }
 
+/* ---- XInclude 1.1 helpers ------------------------------------------------ */
+
+/* §3.1: accept / accept-language values containing characters outside
+ * #x20..#7E are disallowed (fatal error; a resource error under this
+ * engine's lenient posture so xi:fallback answers). */
+static int xinc11_header_value_invalid(const char* v) {
+    if (!v) return 0;
+    for (const unsigned char* p = (const unsigned char*)v; *p; p++) {
+        if (*p < 0x20 || *p > 0x7E) return 1;
+    }
+    return 0;
+}
+
+/* Namespace URI of an attribute, resolved through the owner element's
+ * in-scope declarations (the xml prefix is prebound). NULL = none. */
+static const char* xinc_attr_ns_uri(LeptrisElement owner,
+                                    struct leptris_attribute* a) {
+    if (!a) return NULL;
+    const char* uri = leptris_attribute_namespace_uri((LeptrisAttribute)a);
+    if (uri) return uri;
+    const char* name = attr_cname(a);
+    size_t nl = a->name_view.length;
+    const char* colon = (const char*)memchr(name, ':', nl);
+    if (!colon || colon == name) return NULL;
+    size_t pl = (size_t)(colon - name);
+    if (pl == 3 && memcmp(name, "xml", 3) == 0) return XINCLUDE_XML_NAMESPACE;
+    char stack_pfx[64];
+    char* pfx = stack_pfx;
+    if (pl + 1 > sizeof(stack_pfx)) {
+        pfx = (char*)malloc(pl + 1);
+        if (!pfx) return NULL;
+    }
+    memcpy(pfx, name, pl);
+    pfx[pl] = '\0';
+    const char* looked = leptris_element_lookup_namespace(owner, pfx);
+    if (pfx != stack_pfx) free(pfx);
+    return looked;
+}
+
+/* XInclude 1.1 attribute copying (§4.3) and set-xml-id (§3.1) on the
+ * top-level included element produced for one xi:include. */
+static void xinc11_apply_included_attrs(LeptrisElement include_elem,
+                                        LeptrisElement target) {
+    if (!include_elem || !target) return;
+
+    /* set-xml-id: non-empty sets or replaces xml:id; empty removes it. */
+    const char* set_xmlid = get_attr_value(include_elem, "set-xml-id");
+    if (set_xmlid) {
+        if (set_xmlid[0] == '\0') {
+            leptris_element_remove_attribute(target, "xml:id");
+        } else {
+            leptris_element_set_attribute(target, "xml:id", set_xmlid);
+        }
+    }
+
+    /* Attribute copying: no-namespace and xml: attributes are ignored;
+     * xila-namespace attributes copy WITHOUT their namespace (local
+     * name); every other namespaced attribute copies WITH its
+     * namespace. A same-name attribute on the element is overwritten. */
+    for (struct leptris_attribute* a = leptris_element_get_first_attribute(include_elem);
+         a; a = leptris_attr_next(a)) {
+        const char* qname = attr_cname(a);
+        size_t nl = a->name_view.length;
+        if (!qname || nl == 0) continue;
+        const char* colon = (const char*)memchr(qname, ':', nl);
+        if (!colon || colon == qname) continue;   /* no namespace: ignored */
+        const char* uri = xinc_attr_ns_uri(include_elem, a);
+        if (!uri || !uri[0]) continue;
+        if (strcmp(uri, XINCLUDE_XML_NAMESPACE) == 0) continue;  /* xml: not copied */
+        const char* value = leptris_element_attribute(include_elem, qname);
+        if (!value) value = attr_cvalue(a);
+        if (strcmp(uri, XINCLUDE_LOCAL_ATTR_NAMESPACE) == 0) {
+            /* xila:foo -> copied as the no-namespace attribute foo. */
+            const char* local = colon + 1;
+            size_t ll = nl - (size_t)(colon - qname) - 1;
+            if (ll == 0 || ll >= 256) continue;
+            char lname[256];
+            memcpy(lname, local, ll);
+            lname[ll] = '\0';
+            (void)leptris_element_set_attribute(target, lname, value);
+        } else {
+            size_t pl = (size_t)(colon - qname);
+            if (pl == 0 || pl >= 128) continue;
+            char pfx[128];
+            memcpy(pfx, qname, pl);
+            pfx[pl] = '\0';
+            const char* bound = leptris_element_lookup_namespace(target, pfx);
+            if (!bound || strcmp(bound, uri) != 0) {
+                /* Keep the copied prefix well-formed in its new home. */
+                (void)leptris_element_add_namespace_definition(target, pfx, uri);
+            }
+            /* Overwrite an existing attribute with the same expanded
+             * name even when it is spelled under another prefix. */
+            const char* local = colon + 1;
+            size_t ll = nl - pl - 1;
+            for (struct leptris_attribute* t = leptris_element_get_first_attribute(target);
+                 t; ) {
+                struct leptris_attribute* next = leptris_attr_next(t);
+                const char* tname = attr_cname(t);
+                size_t tnl = t->name_view.length;
+                if (strcmp(tname, qname) != 0) {
+                    const char* tcolon = (const char*)memchr(tname, ':', tnl);
+                    if (tcolon) {
+                        const char* tlocal = tcolon + 1;
+                        size_t tll = tnl - (size_t)(tcolon - tname) - 1;
+                        if (tll == ll && memcmp(tlocal, local, ll) == 0) {
+                            const char* turi = xinc_attr_ns_uri(target, t);
+                            if (turi && strcmp(turi, uri) == 0)
+                                leptris_element_remove_attribute(target, tname);
+                        }
+                    }
+                }
+                t = next;
+            }
+            (void)leptris_element_set_attribute(target, qname, value);
+        }
+    }
+}
+
+/* ---- RFC 5147 text fragments (XInclude 1.1 fragid, parse="text") ----
+ *
+ * Supports char= and line= positions or ranges ([start, end), omitted
+ * bounds default to the start / end of the entity) plus the
+ * ;length=N[,charset] integrity check.  Positions are zero-based
+ * characters; each line ending counts as one character.  The optional
+ * XPointer-style text(...) wrapper is accepted too (the W3C XInclude
+ * 1.1 test suite spells a fragid "text(char=100,200;length=758,UTF-8)").
+ * Returns a malloc'd slice, or NULL when the fragment is invalid or an
+ * integrity check fails (a resource error for the include). */
+
+/* Byte length of one character unit at p: a CRLF pair (one line ending
+ * counts as one character) or one UTF-8 code point. */
+static size_t xinc11_char_unit_len(const char* p, size_t rem) {
+    if (rem == 0) return 0;
+    if (p[0] == '\r' && rem >= 2 && p[1] == '\n') return 2;
+    unsigned char c = (unsigned char)p[0];
+    size_t n = 1;
+    if (c >= 0xF0) n = 4;
+    else if (c >= 0xE0) n = 3;
+    else if (c >= 0xC0) n = 2;
+    if (n > rem) n = rem;
+    return n;
+}
+
+static size_t xinc11_char_count(const char* s, size_t len) {
+    size_t off = 0, units = 0;
+    while (off < len) {
+        off += xinc11_char_unit_len(s + off, len - off);
+        units++;
+    }
+    return units;
+}
+
+/* Byte offset of character position pos (clamped to the end). */
+static size_t xinc11_char_pos_to_byte(const char* s, size_t len, size_t pos) {
+    size_t off = 0, units = 0;
+    while (off < len && units < pos) {
+        off += xinc11_char_unit_len(s + off, len - off);
+        units++;
+    }
+    return off;
+}
+
+static int xinc11_is_line_end(const char* p, size_t rem, size_t* skip) {
+    if (rem == 0) return 0;
+    if (p[0] == '\r' && rem >= 2 && p[1] == '\n') { *skip = 2; return 1; }
+    if (p[0] == '\n' || p[0] == '\r') { *skip = 1; return 1; }
+    return 0;
+}
+
+/* Byte offset of line position pos: the offset just past the pos-th
+ * line ending (position 0 = start of the entity); positions beyond the
+ * last line clamp to the end. */
+static size_t xinc11_line_pos_to_byte(const char* s, size_t len, size_t pos) {
+    size_t off = 0, lines = 0;
+    while (off < len && lines < pos) {
+        size_t skip = 0;
+        if (xinc11_is_line_end(s + off, len - off, &skip)) {
+            off += skip;
+            lines++;
+        } else {
+            off += xinc11_char_unit_len(s + off, len - off);
+        }
+    }
+    return off;
+}
+
+static int xinc11_charset_is_utf8(const char* cs) {
+    static const char want[] = "utf-8";
+    for (size_t i = 0; i < 5; i++) {
+        unsigned char c = (unsigned char)cs[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if (!c || c != (unsigned char)want[i]) return 0;
+    }
+    return cs[5] == '\0';
+}
+
+static char* xinc11_text_fragment(const char* content, size_t len,
+                                  const char* fragid, size_t* out_len) {
+    if (!content || !fragid) return NULL;
+    size_t flen = strlen(fragid);
+    /* Optional XPointer-style text(...) wrapper. */
+    if (flen > 6 && strncmp(fragid, "text(", 5) == 0 && fragid[flen - 1] == ')') {
+        fragid += 5;
+        flen -= 6;
+    }
+    if (flen == 0) return NULL;
+
+    char* body = (char*)malloc(flen + 1);
+    if (!body) return NULL;
+    memcpy(body, fragid, flen);
+    body[flen] = '\0';
+
+    char* scheme = body;
+    char* semi = strchr(body, ';');
+    if (semi) *semi = '\0';
+
+    int is_char = 0;
+    const char* range = NULL;
+    if (strncmp(scheme, "char=", 5) == 0) {
+        is_char = 1;
+        range = scheme + 5;
+    } else if (strncmp(scheme, "line=", 5) == 0) {
+        range = scheme + 5;
+    } else {
+        free(body);
+        return NULL;
+    }
+
+    /* range = position | start "," [ end ] | "," end */
+    size_t start = 0, end = (size_t)-1;
+    const char* comma = strchr(range, ',');
+    if (!comma) {
+        if (range[0] == '\0') { free(body); return NULL; }
+        char* endp = NULL;
+        unsigned long long v = strtoull(range, &endp, 10);
+        if (!endp || endp == range || *endp != '\0') { free(body); return NULL; }
+        start = end = (size_t)v;
+    } else {
+        if (comma != range) {
+            char* endp = NULL;
+            unsigned long long v = strtoull(range, &endp, 10);
+            if (!endp || endp == range || endp != comma) { free(body); return NULL; }
+            start = (size_t)v;
+        }
+        if (comma[1] != '\0') {
+            char* endp = NULL;
+            unsigned long long v = strtoull(comma + 1, &endp, 10);
+            if (!endp || endp == comma + 1 || *endp != '\0') { free(body); return NULL; }
+            end = (size_t)v;
+        }
+    }
+    if (end != (size_t)-1 && start > end) { free(body); return NULL; }
+
+    /* Integrity checks: ;length=N[,charset].  Unknown checks (md5=...)
+     * and checks naming a non-UTF-8 charset are skipped — the content
+     * is UTF-8 here and RFC 5147 says the check must not be used when
+     * the charset differs. */
+    char* check = semi;
+    while (check) {
+        check++;
+        char* next = strchr(check, ';');
+        if (next) *next = '\0';
+        if (strncmp(check, "length=", 7) == 0) {
+            char* c = check + 7;
+            char* comma2 = strchr(c, ',');
+            const char* charset = NULL;
+            if (comma2) {
+                *comma2 = '\0';
+                charset = comma2 + 1;
+            }
+            int apply = !charset || xinc11_charset_is_utf8(charset);
+            if (apply) {
+                char* endp = NULL;
+                unsigned long long want = strtoull(c, &endp, 10);
+                if (endp && endp != c && *endp == '\0' &&
+                    xinc11_char_count(content, len) != (size_t)want) {
+                    free(body);
+                    return NULL;   /* integrity check failed */
+                }
+            }
+        }
+        check = next;
+    }
+    free(body);
+
+    size_t b0, b1;
+    if (is_char) {
+        b0 = xinc11_char_pos_to_byte(content, len, start);
+        b1 = (end == (size_t)-1) ? len
+                                 : xinc11_char_pos_to_byte(content, len, end);
+    } else {
+        b0 = xinc11_line_pos_to_byte(content, len, start);
+        b1 = (end == (size_t)-1) ? len
+                                 : xinc11_line_pos_to_byte(content, len, end);
+    }
+    if (b1 < b0) return NULL;
+    size_t sl = b1 - b0;
+    char* slice = (char*)malloc(sl + 1);
+    if (!slice) return NULL;
+    if (sl) memcpy(slice, content + b0, sl);
+    slice[sl] = '\0';
+    if (out_len) *out_len = sl;
+    return slice;
+}
+
 /* Shared tail of include handling. Without a substitute, xi:fallback
  * answers the resource error: element children splice as-is (same
  * pool, moved, not copied; ruby#478's <offline/> shape) and a
@@ -806,6 +1138,11 @@ static int xinc_defer(XincStack* s,
 static int finish_include(LeptrisElement elem,
                           struct leptris_document* doc,
                           LeptrisNode* substitute) {
+    /* XInclude 1.1: set-xml-id and attribute copying apply to every
+     * top-level included item that is an element — the included
+     * element itself, never xi:fallback content. */
+    if (substitute && substitute->type == LEPTRIS_NODE_TYPE_ELEMENT)
+        xinc11_apply_included_attrs(elem, (LeptrisElement)substitute);
     if (!substitute) {
         LeptrisElement fb = find_fallback(elem);
         if (fb) {
@@ -885,12 +1222,18 @@ static void xinc_frame_splice(XincFrame* f) {
     if (inc_root) {
         LeptrisElement elem = f->include_elem;
         const char* xptr_attr = leptris_xinclude_get_xpointer(elem);
+        const char* fragid_attr = get_attr_value(elem, "fragid");
         const char* href = leptris_xinclude_get_href(elem);
         const char* frag = href ? strchr(href, '#') : NULL;
         if (frag && !frag[1]) frag = NULL;
+        /* XInclude 1.1 §3.1.1: fragid is the generalized pointer; when
+         * both xpointer and fragid are present they should agree, and
+         * XML processing recovers from a mismatch by using xpointer. */
         const char* xp = (xptr_attr && xptr_attr[0])
                              ? xptr_attr
-                             : (frag ? frag + 1 : NULL);
+                             : ((fragid_attr && fragid_attr[0])
+                                    ? fragid_attr
+                                    : (frag ? frag + 1 : NULL));
         if (xp && xp[0]) {
             LeptrisElement first = xptr_select(included_doc, xp);
             if (first) {
@@ -969,34 +1312,62 @@ static int process_element_xinclude(LeptrisElement elem,
 
     const char* parse = leptris_xinclude_get_parse(elem);
     const char* href = leptris_xinclude_get_href(elem);
-    if (!href || !href[0]) return 1;
     const char* xptr_attr = leptris_xinclude_get_xpointer(elem);
-
-    /* XInclude §3.1/§4: split a fragment identifier off the href.
-     * For parse="xml" sub-resources are named by the separate
-     * xpointer attribute; href fragments "must not be used; their
-     * appearance is a fatal error" and the xpointer attribute "must
-     * not be present when parse='text'" (§3.1).  We take the lenient
-     * resource-error reading for all three markup violations so
-     * xi:fallback answers (§4.4) instead of aborting the document:
-     * fragment + explicit xpointer attr together, any fragment on
-     * parse="text", or an xpointer attr on parse="text". */
-    const char* frag = strchr(href, '#');
-    if (frag && !frag[1]) frag = NULL;   /* bare trailing '#' = none */
-    char href_base[4096];
-    size_t base_len = frag ? (size_t)(frag - href) : strlen(href);
-    if (base_len >= sizeof(href_base)) return 1;
-    memcpy(href_base, href, base_len);
-    href_base[base_len] = '\0';
+    const char* fragid_attr = get_attr_value(elem, "fragid");
 
     int is_xml = (!parse || strcmp(parse, "xml") == 0);
     /* Resource errors per §4 fall through to the fallback handling
      * below -- an early return here would skip xi:fallback entirely. */
     int resource_error = 0;
-    if (frag && xptr_attr && xptr_attr[0]) resource_error = 1;
-    if (!is_xml && (frag || (xptr_attr && xptr_attr[0]))) resource_error = 1;
+
+    int has_xptr = xptr_attr && xptr_attr[0];
+    int has_fragid = fragid_attr && fragid_attr[0];
+
+    /* XInclude 1.1 §3.1: accept / accept-language values carrying
+     * characters outside #x20..#7E are disallowed (fatal; leniently a
+     * resource error). The hints themselves are ignored otherwise:
+     * local resolvers do no content negotiation. */
+    if (xinc11_header_value_invalid(get_attr_value(elem, "accept")) ||
+        xinc11_header_value_invalid(get_attr_value(elem, "accept-language")))
+        resource_error = 1;
+
+    /* XInclude 1.1 §3.1: set-xml-id applies only when parsing XML;
+     * specifying it with text processing is a fatal error. */
+    if (!is_xml && get_attr_value(elem, "set-xml-id"))
+        resource_error = 1;
+
+    /* XInclude 1.1 made href optional (absence = the same document).
+     * This engine processes the source tree in place with no
+     * pre-inclusion snapshot to include from, so it takes the §4.1
+     * permitted resource-error treatment for href absent/empty and
+     * xi:fallback answers. */
+    if (!href || !href[0]) resource_error = 1;
+
+    /* XInclude §3.1/§4: split a fragment identifier off the href.
+     * For parse="xml" sub-resources are named by the separate
+     * xpointer/fragid attributes; href fragments "must not be used;
+     * their appearance is a fatal error" and the xpointer attribute
+     * "must not be present when parse='text'" (§3.1).  We take the
+     * lenient resource-error reading for all three markup violations
+     * so xi:fallback answers (§4.4) instead of aborting the document:
+     * fragment + explicit xpointer/fragid attr together, any fragment
+     * on parse="text", or an xpointer attr on parse="text". */
+    const char* frag = href ? strchr(href, '#') : NULL;
+    if (frag && !frag[1]) frag = NULL;   /* bare trailing '#' = none */
+    char href_base[4096];
+    href_base[0] = '\0';
+    if (href) {
+        size_t base_len = frag ? (size_t)(frag - href) : strlen(href);
+        if (base_len >= sizeof(href_base)) return 1;
+        memcpy(href_base, href, base_len);
+        href_base[base_len] = '\0';
+    }
+
+    if (frag && (has_xptr || has_fragid)) resource_error = 1;
+    if (!is_xml && (frag || has_xptr)) resource_error = 1;
 
     char full_path[4096];
+    full_path[0] = '\0';
     if (!resource_error) {
         int rv;
         if (elem_base && elem_base[0])
@@ -1109,6 +1480,18 @@ static int process_element_xinclude(LeptrisElement elem,
                 }
             }
 #endif
+            if (content && has_fragid) {
+                /* XInclude 1.1: fragid on text is an RFC 5147 fragment
+                 * identifier; an invalid fragment or a failed integrity
+                 * check is a resource error (content -> NULL, so
+                 * xi:fallback answers). */
+                size_t frag_len = 0;
+                char* slice = xinc11_text_fragment(content, content_len,
+                                                   fragid_attr, &frag_len);
+                free(content);
+                content = slice;
+                content_len = slice ? frag_len : 0;
+            }
             if (content) {
                 substitute = (LeptrisNode*)leptris_text_create(
                     content, content_len, doc->pool, doc);

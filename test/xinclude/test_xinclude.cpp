@@ -2144,4 +2144,345 @@ TEST(XIncludePolicy, AuthorityOnlyHttpBaseMergesUnderSlash) {
     leptris_document_free(doc);
 }
 
+/* ---- XInclude 1.1 (REC-xinclude 2nd edition; issue #2617) --------------- */
+
+static std::string xi_serialized(LeptrisDocument doc) {
+    char* ser = leptris_document_serialize(doc, nullptr);
+    std::string out = ser ? ser : "";
+    if (ser) leptris_free_string(ser);
+    return out;
+}
+
+/* Write doc_xml to a unique temp file, splice `markup` (with {DOC}
+ * substituted) into a wrapper root, run XInclude, return the
+ * serialized result document. */
+static std::string xi11_run(const char* doc_name, const char* doc_xml,
+                            const std::string& markup) {
+    std::string doc_path = xptr_unique_path(doc_name, "xml");
+    write_file(doc_path.c_str(), doc_xml, std::strlen(doc_xml));
+    std::string m = markup;
+    for (size_t pos; (pos = m.find("{DOC}")) != std::string::npos;)
+        m.replace(pos, 5, doc_path);
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>" +
+                      m + "</root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    std::string out = "(parse-failed)";
+    if (doc) {
+        leptris_xinclude_process(doc, nullptr);
+        out = xi_serialized(doc);
+        leptris_document_free(doc);
+    }
+    remove(doc_path.c_str());
+    return out;
+}
+
+static bool xi11_contains(const std::string& haystack, const char* needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+/* XInclude 1.1 §3.1: fragid is a generalization of xpointer; for XML
+ * processing its value is interpreted as an XPointer. */
+TEST(XInclude11Fragid, XmlFragidSelectsLikeXpointer) {
+    EXPECT_EQ(splice("<xi:include href='{DOC}' fragid='target1'/>"),
+              "section");
+    EXPECT_EQ(splice("<xi:include href='{DOC}' fragid='target1'/>", "id"),
+              "target1");
+    EXPECT_EQ(splice("<xi:include href='{DOC}' fragid='element(target2)'/>",
+                     "id"),
+              "target2");
+    EXPECT_EQ(splice("<xi:include href='{DOC}'"
+                     " fragid='xpointer(//outro)'/>"),
+              "outro");
+}
+
+TEST(XInclude11Fragid, XmlRecoverableMismatchUsesXpointer) {
+    /* §3.1.1: both present and not the same is a recoverable error;
+     * for XML processing the xpointer attribute is used. */
+    EXPECT_EQ(splice("<xi:include href='{DOC}' xpointer='target1'"
+                     " fragid='target2'/>", "id"),
+              "target1");
+    /* Equal values agree either way. */
+    EXPECT_EQ(splice("<xi:include href='{DOC}' xpointer='target2'"
+                     " fragid='target2'/>", "id"),
+              "target2");
+}
+
+TEST(XInclude11Fragid, TextLineRange) {
+    /* RFC 5147 line= range: zero-based line positions, end exclusive,
+     * line endings included in the fragment. */
+    std::string txt = xptr_unique_path("leptris_xi11_lines", "txt");
+    const char content[] = "alpha\nbeta\ngamma\ndelta\n";
+    write_file(txt.c_str(), content, std::strlen(content));
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='" + txt + "' parse='text'"
+        " fragid='line=1,3'/></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisNodeRef child = leptris_node_first_child(leptris_element_as_node(root));
+    ASSERT_NE(child, nullptr);
+    ASSERT_EQ(leptris_node_get_type(child), LEPTRIS_NODE_TYPE_TEXT);
+    EXPECT_STREQ(leptris_text_node_get_content(child), "beta\ngamma\n");
+    leptris_document_free(doc);
+    remove(txt.c_str());
+}
+
+TEST(XInclude11Fragid, TextCharRangeWithLengthIntegrity) {
+    /* RFC 5147 char= range and ;length=N,UTF-8 integrity check.  The
+     * text(...) wrapper form is the spelling the W3C XInclude 1.1
+     * test suite uses (rfc5147-2.xml). */
+    std::string txt = xptr_unique_path("leptris_xi11_chars", "txt");
+    const char content[] = "0123456789";
+    write_file(txt.c_str(), content, std::strlen(content));
+    const struct {
+        const char* fragid;
+        const char* expect_text;
+    } cases[] = {
+        {"char=2,5", "234"},
+        {"char=2,5;length=10,UTF-8", "234"},
+        {"text(char=2,5;length=10,UTF-8)", "234"},
+        /* Integrity check fails (length 9 != 10): resource error ->
+         * xi:fallback answers. */
+        {"text(char=2,5;length=9,UTF-8)", "int-fb"},
+        /* A different charset names an encoding this content was not
+         * measured in; RFC 5147 says the check is not used. */
+        {"char=2,5;length=9,ISO-8859-1", "234"},
+    };
+    for (const auto& c : cases) {
+        std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+            "<xi:include href='" + txt + "' parse='text' fragid='" +
+            c.fragid + "'><xi:fallback>int-fb</xi:fallback>"
+            "</xi:include></root>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+        ASSERT_NE(doc, nullptr) << c.fragid;
+        ASSERT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+        LeptrisElement root = leptris_document_root(doc);
+        LeptrisNodeRef child =
+            leptris_node_first_child(leptris_element_as_node(root));
+        ASSERT_NE(child, nullptr) << c.fragid;
+        ASSERT_EQ(leptris_node_get_type(child), LEPTRIS_NODE_TYPE_TEXT)
+            << c.fragid;
+        EXPECT_STREQ(leptris_text_node_get_content(child), c.expect_text)
+            << c.fragid;
+        leptris_document_free(doc);
+    }
+    remove(txt.c_str());
+}
+
+TEST(XInclude11Fragid, TextIntegrityFailureSplicesFallback) {
+    /* W3C suite more/fallback.xml: fragid "line=2,6;length=0" fails
+     * the integrity constraint -> resource error -> fallback. */
+    std::string txt = xptr_unique_path("leptris_xi11_fallback", "txt");
+    const char content[] = "one\ntwo\nthree\nfour\n";
+    write_file(txt.c_str(), content, std::strlen(content));
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='" + txt + "' parse='text'"
+        " fragid='line=1,3;length=0'>"
+        "<xi:fallback>integrity failed</xi:fallback>"
+        "</xi:include></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisNodeRef child = leptris_node_first_child(leptris_element_as_node(root));
+    ASSERT_NE(child, nullptr);
+    ASSERT_EQ(leptris_node_get_type(child), LEPTRIS_NODE_TYPE_TEXT);
+    EXPECT_STREQ(leptris_text_node_get_content(child), "integrity failed");
+    leptris_document_free(doc);
+    remove(txt.c_str());
+}
+
+TEST(XInclude11SetXmlId, SetsReplacesAndRemovesXmlId) {
+    const char doc_xml[] =
+        "<doc><note xml:id=\"note\">body</note></doc>";
+    /* Non-empty: sets xml:id on the included top-level element,
+     * replacing an existing value. */
+    std::string out = xi11_run(
+        "leptris_xi11_setxmlid", doc_xml,
+        "<xi:include href='{DOC}' set-xml-id='inc1'"
+        " xpointer='element(note)'/>");
+    EXPECT_TRUE(xi11_contains(out, "xml:id=\"inc1\"")) << out;
+    EXPECT_FALSE(xi11_contains(out, "xml:id=\"note\"")) << out;
+    /* Descendants keep their own xml:id (here none). */
+    /* Empty string: removes xml:id if present. */
+    out = xi11_run(
+        "leptris_xi11_setxmlid", doc_xml,
+        "<xi:include href='{DOC}' set-xml-id=''"
+        " xpointer='element(note)'/>");
+    EXPECT_FALSE(xi11_contains(out, "xml:id=")) << out;
+    /* No set-xml-id: the included element's own xml:id survives. */
+    out = xi11_run(
+        "leptris_xi11_setxmlid", doc_xml,
+        "<xi:include href='{DOC}' xpointer='element(note)'/>");
+    EXPECT_TRUE(xi11_contains(out, "xml:id=\"note\"")) << out;
+}
+
+TEST(XInclude11SetXmlId, OnlyTopLevelElementIsTouched) {
+    const char doc_xml[] =
+        "<doc><note xml:id=\"note\"><p><phrase xml:id=\"wombat\">W</phrase>"
+        "</p></note></doc>";
+    std::string out = xi11_run(
+        "leptris_xi11_setxmlid2", doc_xml,
+        "<xi:include href='{DOC}' set-xml-id='inc1'"
+        " xpointer='element(note)'/>");
+    EXPECT_TRUE(xi11_contains(out, "xml:id=\"inc1\"")) << out;
+    EXPECT_TRUE(xi11_contains(out, "xml:id=\"wombat\"")) << out;
+    EXPECT_FALSE(xi11_contains(out, "xml:id=\"note\"")) << out;
+}
+
+TEST(XInclude11SetXmlId, TextProcessingWithSetXmlIdIsResourceError) {
+    /* §3.1: it is a fatal error to specify set-xml-id with text
+     * processing; lenient posture -> resource error -> fallback. */
+    std::string txt = xptr_unique_path("leptris_xi11_setxmlid_txt", "txt");
+    write_file(txt.c_str(), "body", 4);
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='" + txt + "' parse='text' set-xml-id='x'>"
+        "<xi:fallback>text-fb</xi:fallback></xi:include></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisNodeRef child = leptris_node_first_child(leptris_element_as_node(root));
+    ASSERT_NE(child, nullptr);
+    ASSERT_EQ(leptris_node_get_type(child), LEPTRIS_NODE_TYPE_TEXT);
+    EXPECT_STREQ(leptris_text_node_get_content(child), "text-fb");
+    leptris_document_free(doc);
+    remove(txt.c_str());
+}
+
+TEST(XInclude11AttrCopy, NamespacedAttributeCopiesWithNamespace) {
+    /* §4.3: a non-xml namespaced attribute on xi:include copies onto
+     * the top-level included element with its namespace. */
+    const char doc_xml[] =
+        "<doc><para xml:id=\"def\">Some definition.</para></doc>";
+    std::string out = xi11_run(
+        "leptris_xi11_attcopy", doc_xml,
+        "<xi:include xmlns:eg='http://example.org/namespace/example'"
+        " eg:root='one' href='{DOC}' xpointer='element(def)'/>");
+    EXPECT_TRUE(xi11_contains(out, "eg:root=\"one\"")) << out;
+    EXPECT_TRUE(xi11_contains(out,
+        "xmlns:eg=\"http://example.org/namespace/example\"")) << out;
+    EXPECT_TRUE(xi11_contains(out, "xml:id=\"def\"")) << out;
+}
+
+TEST(XInclude11AttrCopy, ExistingSameNameAttributeIsOverwritten) {
+    const char doc_xml[] =
+        "<doc xmlns:eg=\"http://example.org/ns\"><para id=\"p1\""
+        " eg:root=\"old\">body</para></doc>";
+    std::string out = xi11_run(
+        "leptris_xi11_attcopy2", doc_xml,
+        "<xi:include xmlns:eg='http://example.org/ns' eg:root='new'"
+        " href='{DOC}' xpointer='p1'/>");
+    EXPECT_TRUE(xi11_contains(out, "eg:root=\"new\"")) << out;
+    EXPECT_FALSE(xi11_contains(out, "eg:root=\"old\"")) << out;
+}
+
+TEST(XInclude11AttrCopy, XilaAttributeCopiesWithoutNamespace) {
+    /* §4.3: attributes in the .../local-attributes namespace copy
+     * WITHOUT their namespace (local name only). */
+    const char doc_xml[] = "<doc>body</doc>";
+    std::string out = xi11_run(
+        "leptris_xi11_attcopy3", doc_xml,
+        "<xi:include xmlns:xila='http://www.w3.org/2001/XInclude/local-attributes'"
+        " xila:label='L' href='{DOC}'/>");
+    EXPECT_TRUE(xi11_contains(out, "label=\"L\"")) << out;
+    EXPECT_FALSE(xi11_contains(out, "xila:label")) << out;
+}
+
+TEST(XInclude11AttrCopy, XmlNamespaceAttributesAreNotCopied) {
+    /* §4.3: attributes in the xml: namespace are ignored by attribute
+     * copying (set-xml-id is the way to change xml:id). */
+    const char doc_xml[] = "<doc>body</doc>";
+    std::string out = xi11_run(
+        "leptris_xi11_attcopy4", doc_xml,
+        "<xi:include xmlns:xila='http://www.w3.org/2001/XInclude/local-attributes'"
+        " xml:lang='fr' xila:label='L' href='{DOC}'/>");
+    EXPECT_TRUE(xi11_contains(out, "label=\"L\"")) << out;
+    EXPECT_FALSE(xi11_contains(out, "xml:lang")) << out;
+}
+
+TEST(XInclude11Accept, ValidHeaderValuesAreIgnoredHints) {
+    std::string txt = xptr_unique_path("leptris_xi11_accept", "txt");
+    write_file(txt.c_str(), "accepted", 8);
+    std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+        "<xi:include href='" + txt + "' parse='text'"
+        " accept='text/plain'"
+        " accept-language='en-US, en;q=0.5'>"
+        "<xi:fallback>bad-fb</xi:fallback></xi:include></root>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisNodeRef child = leptris_node_first_child(leptris_element_as_node(root));
+    ASSERT_NE(child, nullptr);
+    ASSERT_EQ(leptris_node_get_type(child), LEPTRIS_NODE_TYPE_TEXT);
+    EXPECT_STREQ(leptris_text_node_get_content(child), "accepted");
+    leptris_document_free(doc);
+    remove(txt.c_str());
+}
+
+TEST(XInclude11Accept, InvalidHeaderValuesAreResourceErrors) {
+    /* §3.1: accept / accept-language values containing characters
+     * outside #x20..#x7E are disallowed (fatal; resource error under
+     * the lenient posture -> xi:fallback). */
+    std::string txt = xptr_unique_path("leptris_xi11_accept2", "txt");
+    write_file(txt.c_str(), "ok", 2);
+    const char* bad_attrs[] = {
+        "accept='text/plain&#x9;x'",          /* TAB (0x09) */
+        "accept-language='en&#x0A;US'",        /* LF (0x0A) */
+        "accept='text/pl&#xE4;in'",            /* non-ASCII (0xC3 0xA4) */
+        "accept-language='&#x7F;'",            /* DEL (0x7F) */
+    };
+    for (const char* attrs : bad_attrs) {
+        std::string xml = std::string("<root xmlns:xi='") + kXiNs + "'>"
+            "<xi:include href='" + txt + "' parse='text' " + attrs + ">"
+            "<xi:fallback>hdr-fb</xi:fallback></xi:include></root>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+        ASSERT_NE(doc, nullptr) << attrs;
+        ASSERT_EQ(leptris_xinclude_process(doc, nullptr), LEPTRIS_OK);
+        LeptrisElement root = leptris_document_root(doc);
+        LeptrisNodeRef child =
+            leptris_node_first_child(leptris_element_as_node(root));
+        ASSERT_NE(child, nullptr) << attrs;
+        ASSERT_EQ(leptris_node_get_type(child), LEPTRIS_NODE_TYPE_TEXT)
+            << attrs;
+        EXPECT_STREQ(leptris_text_node_get_content(child), "hdr-fb")
+            << attrs;
+        leptris_document_free(doc);
+    }
+    remove(txt.c_str());
+}
+
+TEST(XInclude11Href, AbsentOrEmptyHrefIsResourceError) {
+    /* XInclude 1.1 makes href optional (same-document reference). This
+     * engine takes the §4.1 permitted resource-error treatment for
+     * href absent/empty, so xi:fallback answers. */
+    const char doc_xml[] = "<doc><para>p</para></doc>";
+    std::string out = xi11_run(
+        "leptris_xi11_href", doc_xml,
+        "<xi:include fragid='element(para)'>"
+        "<xi:fallback><nohref/></xi:fallback></xi:include>");
+    EXPECT_TRUE(xi11_contains(out, "nohref")) << out;
+    EXPECT_FALSE(xi11_contains(out, "<para")) << out;
+    out = xi11_run(
+        "leptris_xi11_href", doc_xml,
+        "<xi:include href='' xpointer='element(para)'>"
+        "<xi:fallback><emptyhref/></xi:fallback></xi:include>");
+    EXPECT_TRUE(xi11_contains(out, "emptyhref")) << out;
+    /* Neither href nor a pointer: fatal per §3.1.1 -> fallback. */
+    out = xi11_run(
+        "leptris_xi11_href", doc_xml,
+        "<xi:include><xi:fallback><bare/></xi:fallback></xi:include>");
+    EXPECT_TRUE(xi11_contains(out, "bare")) << out;
+}
+
+
 }  // namespace\n

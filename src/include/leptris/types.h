@@ -458,7 +458,7 @@ typedef struct {
 
 typedef enum {
     LEPTRIS_C14N_1_0 = 0,      /* Canonical XML 1.0 */
-    LEPTRIS_C14N_1_1 = 1       /* Canonical XML 1.1 */
+    LEPTRIS_C14N_1_1 = 1       /* Canonical XML 1.1 (REC-xml-c14n11) */
 } LeptrisC14NVersion;
 
 /* C14N mode (issue #183).

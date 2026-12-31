@@ -207,8 +207,17 @@ Each spec module is one Google Test binary. Discovery is
 
 - XPath variables — specs backed out pending Linux ASAN investigation
   (TODO 94).
-- C14N 1.1 and Exclusive XML Canonicalization — TODO 85.
+- C14N 1.1 and Exclusive XML Canonicalization — closed (#2617):
+  exclusive mode and the C14N 1.1 subset apex rules (xml:lang /
+  xml:space inheritance, xml:base fixup, xml:id not inherited) ship
+  with the W3C C14N 1.1 interop vectors as specs. XInclude 1.1
+  (fragid, set-xml-id, accept validation, attribute copying) likewise.
 - DTD validation — TODO 91 (validator not implemented).
+- XML 1.1 parsing — the XML declaration version is accepted and
+  round-tripped, but XML 1.1-only lexical rules (NEL / #x2028 line
+  endings, character references to restricted controls) are not
+  applied; XML 1.0 rules govern. C14N 1.1 is defined for XML 1.0
+  documents, so this does not affect it.
 
 ## CI
 
@@ -268,7 +277,8 @@ See `docs/FFI.md` for the FFI contract.
    code is misleading.
 3. Start DTD validator (TODO 91) — biggest user-facing feature gap.
 4. Add C14N 1.1 and Exclusive XML Canonicalization (TODO 85) once
-   the foundation is solid.
+   the foundation is solid. — Done (#2617): both shipped with W3C
+   test vectors; XInclude 1.1 deltas implemented alongside.
 
 ## Architecture decisions to revisit (low priority)
 

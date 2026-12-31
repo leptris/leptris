@@ -3158,7 +3158,12 @@ LEPTRIS_API LeptrisStatus leptris_document_save_file(LeptrisDocument doc,
  * 7. Attribute value quoting with double quotes
  *
  * @param doc Document to canonicalize
- * @param version C14N version (LEPTRIS_C14N_1_0 or LEPTRIS_C14N_1_1)
+ * @param version C14N version (LEPTRIS_C14N_1_0 or LEPTRIS_C14N_1_1).
+ *        C14N 1.1 (REC-xml-c14n11) adds the document-subset apex rules:
+ *        xml:lang/xml:space are inherited from omitted ancestors
+ *        (xml:id is not), and xml:base is fixed up with
+ *        join-URI-References. Whole-document output is identical to
+ *        1.0 (there are no omitted ancestors).
  * @param flags Reserved for future use (pass 0)
  * @return Canonicalized XML string (caller must free with leptris_free_string())
  *
@@ -3173,6 +3178,11 @@ LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc,
  * Same algorithm as leptris_c14n_canonicalize but limited to elem
  * and its descendants. Pairs of PIs and the document's XML
  * declaration are NOT included (subtree C14N is element-scoped).
+ *
+ * The subtree root is the apex of the document subset: its ancestors
+ * are omitted, so in-scope namespace declarations from those ancestors
+ * are rendered on it, and under LEPTRIS_C14N_1_1 the apex rules apply
+ * (xml:lang/xml:space inheritance and xml:base fixup).
  *
  * @param elem Subtree root
  * @param version C14N version (LEPTRIS_C14N_1_0 or LEPTRIS_C14N_1_1)
@@ -3212,6 +3222,12 @@ LEPTRIS_API char* leptris_c14n_canonicalize_ex(
 /**
  * Extended subtree canonicalization (issue #183). Same parameters
  * as leptris_c14n_canonicalize_ex but limited to elem + descendants.
+ *
+ * The version affects inclusive (CANONICAL) mode only: under
+ * LEPTRIS_C14N_1_1 the subtree root receives the C14N 1.1 apex rules
+ * (xml:lang/xml:space inheritance, xml:base fixup). Exclusive mode is
+ * xml-exc-c14n 1.0, which has no 1.1 revision, so its output is the
+ * same for both versions.
   *
  * Memory: Caller must free the returned string (free() or leptris_free_string).
  */
@@ -4317,14 +4333,22 @@ LEPTRIS_API LeptrisStatus leptris_document_set_allocators(
     leptris_deallocation_function dealloc);
 
 /* ============================================================================
- * XInclude 1.0 Support
+ * XInclude 1.0 / 1.1 Support
  * ============================================================================ */
 
 /**
  * Process XInclude elements in document
  *
  * Replaces all <xi:include> elements with their included content.
- * Follows W3C XInclude 1.0 specification (https://www.w3.org/TR/xinclude/).
+ * Follows W3C XInclude 1.0 (https://www.w3.org/TR/xinclude/) and the
+ * XInclude 1.1 additions: fragid (an XPointer for XML processing, an
+ * RFC 5147 fragment identifier for text processing), set-xml-id,
+ * accept / accept-language validation, and attribute copying (§4.3:
+ * xila-namespace attributes copy without their namespace, other
+ * namespaced attributes copy with it; no-namespace and xml: attributes
+ * are not copied). href absent/empty is treated as a resource error
+ * (§4.1 permits this; no same-document source snapshot is kept), so
+ * xi:fallback answers for it.
  *
  * @param doc Document to process
  * @param base_url Base URL for resolving relative hrefs; NULL or ""
