@@ -199,6 +199,18 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
             /* Has prefix - need namespace-aware matching */
             size_t prefix_len = strlen(test_prefix);
 
+            /* XPath 4.0 EQName test `Q{uri}local`: the parser stores
+             * the literal URI behind a "\x01" sentinel in prefix
+             * (no prefix binding is consulted). Q{}local is the
+             * no-namespace test. */
+            if (test_prefix[0] == '\x01') {
+                const char* want = test_prefix + 1;
+                if (strcmp(node_name, test_local) != 0) return 0;
+                const char* node_uri = leptris_element_get_namespace_uri(elem);
+                if (!want[0]) return !node_uri || !node_uri[0];
+                return node_uri && strcmp(node_uri, want) == 0;
+            }
+
             /* URI-aware matching when the external bindings carry
              * the test prefix (XPointer xmlns()): p:e matches any e
              * in the bound namespace, including elements carrying
@@ -227,6 +239,16 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
         }
 
         case XPATH_AST_NODE_TEST_ALL: {
+            /* XPath 4.0 wildcard `*:local` (any namespace, given local
+             * name): the parser stores local_name on a NODE_TEST_ALL
+             * with prefix NULL. Only the local name is matched. */
+            if (test->local_name) {
+                const char* node_name = leptris_element_get_name(elem);
+                if (!node_name) return 0;
+                if (test->local_hash_set &&
+                    elem_name_hash(elem) != test->local_hash) return 0;
+                return strcmp(node_name, test->local_name) == 0;
+            }
             /* prefix:* — namespace-scoped wildcard (the parser stores
              * the prefix in test->prefix with value "*"). This was
              * previously ignored: //t:* matched EVERY element. */
@@ -1513,7 +1535,8 @@ normal_absolute_path:
                         const char* axis = step->value ? step->value : "child";
                         if (strcmp(axis, "child") == 0 && step->child_count > 0) {
                             XPathASTNode* node_test =step->children[0];
-                            if (node_test->type == XPATH_AST_NODE_TEST_ALL) {
+                            if (node_test->type == XPATH_AST_NODE_TEST_ALL &&
+                                !node_test->prefix && !node_test->local_name) {
                                 /* This is / * - just return root element (space so the
                                  * slash-star sequence doesn't look like a nested comment). */
                                 DEBUG_LOG("  Special case: /* returns document root element");

@@ -553,6 +553,28 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
             int name_matches = 0;
             const char* tv = test->value;
             const char* tcolon = tv ? strchr(tv, ':') : NULL;
+            /* XPath 4.0 EQName test `Q{uri}local` (prefix carries the
+             * URI behind a "\x01" sentinel): match the attribute's
+             * local name and namespace URI literally (Q{}local = no
+             * namespace). */
+            if (test->prefix && test->prefix[0] == '\x01' &&
+                test->local_name && !leptris_sv_is_empty(&attr->name_view)) {
+                const char* want = test->prefix + 1;
+                const char* a = attr->name_view.data;
+                size_t al = attr->name_view.length;
+                const char* ac = (const char*)memchr(a, ':', al);
+                const char* alocal = ac ? ac + 1 : a;
+                size_t all = ac ? al - (size_t)(ac - a) - 1 : al;
+                size_t tlen = strlen(test->local_name);
+                if (all == tlen && memcmp(alocal, test->local_name, tlen) == 0) {
+                    const char* ans = leptris_attribute_namespace_uri(
+                        (LeptrisAttribute)attr);
+                    if (!want[0]) name_matches = !ans || !ans[0];
+                    else name_matches = ans && strcmp(ans, want) == 0;
+                }
+                matches = name_matches;
+                goto attr_test_done;
+            }
             if (tcolon && ctx->ns_set) {
                 /* Prefixed test: resolve through the binding set and
                  * match (URI, local) — the attribute's own spelling
@@ -596,9 +618,20 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
              * prefix scopes it (p:* = every attribute in the bound
              * URI, whatever prefix the document spelled; #2537 —
              * the prefix used to be ignored here, so //@p:* matched
-             * every attribute). */
+             * every attribute). `*:local` (local_name set, prefix
+             * NULL) matches the attribute's local name in any
+             * namespace. */
             matches = 1;
-            if (test->prefix) {
+            if (test->local_name) {
+                const char* a = attr->name_view.data;
+                size_t al = attr->name_view.length;
+                const char* ac = a ? (const char*)memchr(a, ':', al) : NULL;
+                const char* alocal = ac ? ac + 1 : a;
+                size_t all = ac ? al - (size_t)(ac - a) - 1 : al;
+                size_t tlen = strlen(test->local_name);
+                matches = a && all == tlen &&
+                          memcmp(alocal, test->local_name, tlen) == 0;
+            } else if (test->prefix) {
                 const char* ans = leptris_attribute_namespace_uri(
                     (LeptrisAttribute)attr);
                 const char* test_uri = xpath_expr_prefix_uri(
@@ -622,6 +655,7 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
             DEBUG_LOG("        [%zu] NO test: matches=%d", i, matches);
         }
 
+    attr_test_done:
         if (matches) {
             /* Create proper attribute node */
             DEBUG_LOG("        [%zu] Creating attribute node...", i);

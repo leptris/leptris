@@ -286,9 +286,42 @@ static struct leptris_document* xpath_context_document(
     return nd ? nd : ctx->document;
 }
 
+/* XPath 4.0 EQName `Q{uri}local`: returns the closing-brace pointer or
+ * NULL. The braced URI is a literal namespace URI (no prefix binding);
+ * Q{}local is the no-namespace test. */
+static inline const char* vm_eqname_brace(const char* name) {
+    if (name && name[0] == 'Q' && name[1] == '{') {
+        const char* b = strchr(name + 2, '}');
+        if (b && b[1]) return b;
+    }
+    return NULL;
+}
+
+/* Local-name part of a name-test string: after the '}' for an EQName,
+ * after the ':' for a prefixed QName, else the whole name. */
+static inline const char* vm_test_local_name(const char* name) {
+    if (!name) return name;
+    const char* b = vm_eqname_brace(name);
+    if (b) return b + 1;
+    const char* colon = strchr(name, ':');
+    return colon ? colon + 1 : name;
+}
+
 static inline int vm_unprefixed_name_matches(XPathContext* ctx,
                                              LeptrisElement e,
                                              const char* name) {
+    /* XPath 4.0 EQName name test `Q{uri}local`: compare the element's
+     * namespace URI with the braced URI literally (Q{} = no namespace). */
+    const char* eqb = vm_eqname_brace(name);
+    if (eqb) {
+        const char* en = leptris_element_get_name(e);
+        if (!en || strcmp(en, eqb + 1) != 0) return 0;
+        size_t ulen = (size_t)(eqb - (name + 2));
+        const char* uri = leptris_element_get_namespace_uri(e);
+        if (ulen == 0) return !uri || !uri[0];
+        return uri && strlen(uri) == ulen &&
+               strncmp(uri, name + 2, ulen) == 0;
+    }
     /* Prefixed QNames (issue #564): resolve through the context's
      * namespace bindings — the same semantics as the interpreter's
      * matches_node_test. A bound prefix matches by namespace URI
@@ -389,10 +422,13 @@ static void vm_add_prefixed_bucket(XPathContext* ctx,
                                    struct leptris_element_index* idx,
                                    const char* qname,
                                    XPathNodeSet* out) {
-    const char* colon = strchr(qname, ':');
-    if (!colon) return;
+    /* Local-name part: after ':' for a prefixed QName, after '}' for
+     * an EQName `Q{uri}local` (whose string contains ':' inside the
+     * URI). */
+    const char* local = vm_test_local_name(qname);
+    if (!local || local == qname) return;
     const LeptrisElementIndexBucket* bucket =
-        leptris_element_index_lookup(idx, colon + 1);
+        leptris_element_index_lookup(idx, local);
     if (!bucket) return;
     for (size_t i = 0; i < bucket->count; i++) {
         LeptrisElement m = (LeptrisElement)bucket->matches[i];
@@ -468,8 +504,9 @@ static struct leptris_xpath_result* vm_apply_absolute(XPathContext* ctx,
                     out->capacity = n;
                 }
             }
-        } else if (strchr(name, ':')) {
-            /* Prefixed test: local-name bucket + ns verification. */
+        } else if (vm_test_local_name(name) != name) {
+            /* Prefixed QName or EQName test: local-name bucket + ns
+             * verification. */
             vm_add_prefixed_bucket(ctx, idx, name, out);
         } else {
             const LeptrisElementIndexBucket* bucket =
@@ -830,8 +867,10 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
 
     /* A prefixed name test resolves through the binding set and
      * matches (URI, local) — the attribute's own spelling may use a
-     * different prefix for the same namespace (libxslt bug-97). */
-    const char* tcolon = name ? strchr(name, ':') : NULL;
+     * different prefix for the same namespace (libxslt bug-97). An
+     * EQName test `Q{uri}local` compares the literal URI instead. */
+    const char* eqb = (name && !wild) ? vm_eqname_brace(name) : NULL;
+    const char* tcolon = (name && !eqb) ? strchr(name, ':') : NULL;
     const char* test_uri = NULL;
     if (tcolon) {
         test_uri = xpath_expr_prefix_uri(ctx, name,
@@ -852,6 +891,23 @@ struct leptris_xpath_result* vm_apply_axis_attribute(XPathContext* ctx, XPathVM*
             int matches = 0;
             if (wild) {
                 matches = 1;
+            } else if (eqb && nv.length > 0 && nv.data) {
+                /* EQName `Q{uri}local`: literal URI + local name. */
+                const char* ac =
+                    (const char*)memchr(nv.data, ':', nv.length);
+                const char* alocal = ac ? ac + 1 : nv.data;
+                size_t all = ac ? nv.length - (size_t)(ac - nv.data) - 1
+                                : nv.length;
+                const char* local = eqb + 1;
+                size_t tl = strlen(local);
+                size_t ulen = (size_t)(eqb - (name + 2));
+                if (all == tl && memcmp(alocal, local, tl) == 0) {
+                    const char* ans = leptris_attribute_namespace_uri(
+                        (LeptrisAttribute)attr);
+                    if (ulen == 0) matches = !ans || !ans[0];
+                    else matches = ans && strlen(ans) == ulen &&
+                                   memcmp(ans, name + 2, ulen) == 0;
+                }
             } else if (test_uri && nv.length > 0 && nv.data) {
                 const char* ac =
                     (const char*)memchr(nv.data, ':', nv.length);
@@ -1169,11 +1225,12 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
     if (!input) return NULL;
 
     /* The element index keys buckets on LOCAL names; a prefixed test
-     * (issue #630: .//ns:x from element context) resolves the local
-     * bucket and filters each match namespace-aware — the raw
-     * qualified lookup missed every bucket and returned empty. */
-    const char* name_colon = (!wild && name) ? strchr(name, ':') : NULL;
-    const char* bucket_key = name_colon ? name_colon + 1 : name;
+     * (issue #630: .//ns:x from element context) or an EQName test
+     * `Q{uri}local` resolves the local bucket and filters each match
+     * namespace-aware — the raw qualified lookup missed every bucket
+     * and returned empty. */
+    const char* bucket_key = (!wild && name) ? vm_test_local_name(name) : name;
+    const int name_filtered = (!wild && name && bucket_key != name);
 
     XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
     if (!out) { xpath_nodeset_free_ctx(ctx,input); return NULL; }
@@ -1224,7 +1281,7 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
             } else {
                 const LeptrisElementIndexBucket* bucket =
                     leptris_element_index_lookup(idx, bucket_key);
-                if (name_colon) {
+                if (name_filtered) {
                     /* Prefixed test: filter the local bucket's matches
                      * namespace-aware (issue #630). */
                     if (bucket) {
@@ -1364,7 +1421,7 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
                                         bucket->match_positions[j] == lo2) {
                                         continue;
                                     }
-                                    if (name_colon &&
+                                    if (name_filtered &&
                                         !vm_unprefixed_name_matches(
                                             ctx,
                                             (LeptrisElement)bucket->matches[j],
