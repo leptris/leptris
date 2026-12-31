@@ -409,12 +409,30 @@ static char* parse_sequence_type(XPathParser* parser) {
     memcpy(buf, t->value, len);
     buf[len] = '\0';
     advance_token(parser);
-    /* KindTest argument list: node() / item(). */
+    /* KindTest / item / map / array type argument lists: node(),
+     * item(), array(*), map(*). */
     if (current_token_is(parser, TOK_LPAREN)) {
         advance_token(parser);
-        if (current_token_is(parser, TOK_RPAREN)) advance_token(parser);
-        else return NULL;
-        if (len + 2 < sizeof(buf) - 4) { buf[len++] = '('; buf[len++] = ')'; buf[len] = '\0'; }
+        if (current_token_is(parser, TOK_STAR)) {
+            advance_token(parser);
+            if (!current_token_is(parser, TOK_RPAREN)) return NULL;
+            advance_token(parser);
+            if (len + 3 < sizeof(buf) - 4) {
+                buf[len++] = '(';
+                buf[len++] = '*';
+                buf[len++] = ')';
+                buf[len] = '\0';
+            }
+        } else if (current_token_is(parser, TOK_RPAREN)) {
+            advance_token(parser);
+            if (len + 2 < sizeof(buf) - 4) {
+                buf[len++] = '(';
+                buf[len++] = ')';
+                buf[len] = '\0';
+            }
+        } else {
+            return NULL;
+        }
     }
     /* Occurrence indicators. `?` is unambiguous (postfix lookup
      * applies to primary exprs, never type names); `*`/`+` need
@@ -1354,6 +1372,7 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"all-different", 2, {"values", "collation", NULL, NULL}, 0},
     {"duplicate-values", 2, {"values", "collation", NULL, NULL}, 0},
     {"op", 1, {"operator", NULL, NULL, NULL}, 0},
+    {"pad-string", 3, {"value", "length", "options", NULL}, 0},
 };
 
 /* `()` as an AST: an empty XPATH_OP_SEQUENCE operator node. */
@@ -1941,6 +1960,35 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
         }
         advance_token(parser);
         return parse_postfix_ops(parser, ac);
+    }
+
+    /* XPath 3.1/4.0 unary lookup: `?key` / `?*` over the context item
+     * (UnaryLookup ::= "?" KeySpecifier, KeySpecifier ::= NCName |
+     * IntegerLiteral | "*"). Desugars to `.<lookup>`: the lookup
+     * operator over a context-item expression. */
+    if (current_token_is(parser, TOK_QUESTION)) {
+        advance_token(parser);
+        XPathToken* kt = current_token(parser);
+        if (!kt || (kt->type != TOK_NCNAME && kt->type != TOK_QNAME &&
+                    kt->type != TOK_NUMBER && kt->type != TOK_STAR))
+            return NULL;
+        char key[96];
+        size_t klen = kt->value_len < sizeof(key) - 1
+                          ? kt->value_len : sizeof(key) - 1;
+        memcpy(key, kt->value, klen);
+        key[klen] = '\0';
+        advance_token(parser);
+        XPathASTNode* lk = ast_node_new(XPATH_AST_OPERATOR);
+        if (!lk) return NULL;
+        lk->number_value = (double)XPATH_OP_LOOKUP;
+        lk->value = leptris_strdup(key);
+        XPathASTNode* ci = make_context_item_ast();
+        if (!ci) {
+            ast_node_free(lk);
+            return NULL;
+        }
+        ast_node_add_child(lk, ci);
+        return parse_postfix_ops(parser, lk);
     }
 
     /* XPath 4.0 map constructor with the `map` keyword omitted:
@@ -2710,7 +2758,7 @@ static XPathASTNode* parse_postfix_ops(XPathParser* parser,
             advance_token(parser);
             XPathToken* kt = current_token(parser);
             if (!kt || (kt->type != TOK_NCNAME && kt->type != TOK_QNAME &&
-                        kt->type != TOK_NUMBER)) {
+                        kt->type != TOK_NUMBER && kt->type != TOK_STAR)) {
                 ast_node_free(expr);
                 return NULL;
             }

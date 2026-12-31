@@ -5497,10 +5497,13 @@ static struct leptris_xpath_result* fold_result_of(char* acc) {
             }
             return out;
         }
-        if (mk == 'M') {
+        if (mk == 'M' || mk == 'S') {
             char** mem = NULL;
             size_t mn = 0;
-            if (xpath_array_members_of(acc, &mem, &mn) && mn) {
+            int okm = (mk == 'M')
+                          ? (xpath_array_members_of(acc, &mem, &mn) && mn)
+                          : (xpath_seq_members_of(acc, &mem, &mn) && mn);
+            if (okm) {
                 out = xpath_result_new(XPATH_RESULT_NODESET);
                 if (out) {
                     out->value.nodeset_value = xpath_nodeset_new();
@@ -5918,6 +5921,15 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr) {
         const char* rc = ((XPathTextNode*)
             subr->value.nodeset_value->nodes[0])->content;
         out = leptris_strdup(rc ? rc : "");
+        /* SEQUENCE carrier marker: the same dense entries under the
+         * "\x03SEQ" tag, so the callback binding expands a sequence
+         * argument into its items while a dense-ARRAY item
+         * ("\x03MAP") binds as the array itself (#2612). */
+        if (out && strncmp(out, "\x03MAP", 4) == 0) {
+            out[1] = 'S';
+            out[2] = 'E';
+            out[3] = 'Q';
+        }
     }
     if (subr) xpath_result_free(subr);
     return out;
@@ -6139,6 +6151,42 @@ int xpath_array_members_of(const char* content, char*** out, size_t* out_n) {
     free(slots);
     *out = flat;
     *out_n = fn_;
+    return 1;
+}
+
+/* Members of a SEQUENCE carrier ("\x03SEQ" + the same "\x02"k"\x01"v
+ * entries as the map encoding, keys 1..n) — the closure-call argument
+ * encoding xpath_seq_carrier_of produces for multi-item sequences
+ * (fold accumulators, apply's multi-item members, XQuery declared
+ * function arguments). Distinct from the dense-array carrier
+ * ("\x03MAP…"), which is an ITEM (an array): the callback binding
+ * expands SEQ carriers into a sequence and binds a MAP carrier as a
+ * single array item. Returns 1 with *out (malloc'd member strings in
+ * positional order) and *out_n; 0 when content is not a SEQ carrier. */
+int xpath_seq_members_of(const char* content, char*** out, size_t* out_n) {
+    *out = NULL;
+    *out_n = 0;
+    if (!content || strncmp(content, "\x03SEQ", 4) != 0) return 0;
+    MapEntries e = {0};
+    map_entries_decode(&e, content + 4);
+    size_t n = e.n;
+    char** slots = (char**)calloc(n ? n : 1, sizeof(char*));
+    if (!slots) { map_entries_free(&e); return 0; }
+    for (size_t j = 0; j < n; j++) {
+        char* kend;
+        long idx = strtol(e.k[j], &kend, 10);
+        if (kend == e.k[j] || *kend != '\0' || idx < 1 ||
+            (size_t)idx > n || slots[idx - 1]) {
+            for (size_t q = 0; q < n; q++) free(slots[q]);
+            free(slots);
+            map_entries_free(&e);
+            return 0;
+        }
+        slots[idx - 1] = leptris_strdup(e.v[j] ? e.v[j] : "");
+    }
+    map_entries_free(&e);
+    *out = slots;
+    *out_n = n;
     return 1;
 }
 
@@ -9593,6 +9641,15 @@ static struct leptris_xpath_result* fn_partition(XPathContext* ctx,
     for (size_t k = 1; k < cnt; k++) {
         char* carrier = fn40_array_carrier(items + part_start,
                                            k - part_start);
+        /* The predicate's $partition/$seq parameter is the SEQUENCE of
+         * the partition's items (not an array item): hand it over on
+         * the sequence-carrier tag so the callback binding expands
+         * its members (#2612). */
+        if (carrier && strncmp(carrier, "\x03MAP", 4) == 0) {
+            carrier[1] = 'S';
+            carrier[2] = 'E';
+            carrier[3] = 'Q';
+        }
         char posbuf[32];
         snprintf(posbuf, sizeof(posbuf), "\x03N%zu", k + 1);
         char* argv[3];
@@ -10233,6 +10290,292 @@ static struct leptris_xpath_result* fn_op(XPathContext* ctx,
     return out;
 }
 
+/* ---- fn:scan (F&O 4.0) ----
+ * scan($input as item()*, $zero as item()*, $action as function(item()*, item(), xs:integer) as item()*) as array(*)*
+ * The sequence of partial fold results: array{ $zero }, then one
+ * array per input item holding the accumulator after applying
+ * $action($acc, $item, $pos) (two- or three-parameter action; the
+ * position is the 1-based position of the item being processed).
+ * Each array is the dense-array carrier whose members are the
+ * accumulator sequence's items. */
+static char* fn40_scan_array_carrier(const char* acc) {
+    if (!acc) return leptris_strdup("\x03MAP");
+    if (acc[0] == '\x03' && acc[1] == 'E' && acc[2] == 0)
+        return leptris_strdup("\x03MAP");
+    if (acc[0] == '\x03' && strncmp(acc, "\x03SEQ", 4) == 0) {
+        char** mem = NULL;
+        size_t mn = 0;
+        if (xpath_seq_members_of(acc, &mem, &mn)) {
+            char* c = fn40_array_carrier(mem, mn);
+            free_items(mem, mn);
+            return c;
+        }
+    }
+    if (acc[0] == '\x03' && acc[1] == 'M') {
+        char** mem = NULL;
+        size_t mn = 0;
+        if (xpath_array_members_of(acc, &mem, &mn)) {
+            char* c = fn40_array_carrier(mem, mn);
+            free_items(mem, mn);
+            return c;
+        }
+    }
+    char* one[1];
+    one[0] = (char*)acc;
+    return fn40_array_carrier(one, 1);
+}
+
+static struct leptris_xpath_result* fn_scan(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    size_t cnt = 0;
+    char** items = collect_items_raw(ctx, args, 0, 0, &cnt);
+    if (!items) return NULL;
+    char* cc = fn_item_content(ctx, args, 2);
+    if (!cc) { free_items(items, cnt); return NULL; }
+    int arity = fn40_item_arity(cc);
+    if (arity < 2 || arity > 3) {
+        free(cc);
+        free_items(items, cnt);
+        return fn40_err(ctx, "XPTY0004",
+                        "scan() action must take two or three arguments");
+    }
+    struct leptris_xpath_result* zr = xpath_evaluate(ctx, args[1]);
+    char* acc = fn_item_arg_string(zr);
+    if (zr) xpath_result_free(zr);
+    if (!acc) acc = leptris_strdup("");
+    struct leptris_xpath_result* out = seq_new();
+    if (!out) { free(acc); free(cc); free_items(items, cnt); return NULL; }
+    {
+        char* c0 = fn40_scan_array_carrier(acc);
+        if (c0) fn40_push_raw(out, c0);
+        free(c0);
+    }
+    for (size_t k = 0; k < cnt; k++) {
+        char posbuf[32];
+        snprintf(posbuf, sizeof(posbuf), "\x03N%zu", k + 1);
+        char* argv[3];
+        argv[0] = acc;
+        argv[1] = items[k];
+        argv[2] = posbuf;
+        struct leptris_xpath_result* r =
+            xpath_call_function_item(ctx, cc, argv, (size_t)arity);
+        if (!r) {
+            xpath_result_free(out);
+            free(acc);
+            free(cc);
+            free_items(items, cnt);
+            return NULL;
+        }
+        char* ns = fn_item_arg_string(r);
+        xpath_result_free(r);
+        free(acc);
+        acc = ns ? ns : leptris_strdup("");
+        char* ck = fn40_scan_array_carrier(acc);
+        if (ck) fn40_push_raw(out, ck);
+        free(ck);
+    }
+    free(acc);
+    free(cc);
+    free_items(items, cnt);
+    return out;
+}
+
+/* ---- fn:pad-string (F&O 4.0) ----
+ * pad-string($value as xs:anyAtomicType?, $length as xs:integer, $options as map(*)?) as xs:string
+ * Pads the string value of $value to $length codepoints using the
+ * options map's padding string (default " ") on the side chosen by
+ * side = "start" | "end" (default) | "both" (left = floor(extra/2),
+ * right = the remainder). $value already at or over the length is
+ * returned unchanged. An empty padding string is FORG0001; an unknown
+ * side raises XPTY0004. */
+static size_t fn40_cp_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+static size_t fn40_cp_count(const char* s) {
+    size_t len = strlen(s), i = 0, k = 0;
+    while (i < len) {
+        i += fn40_cp_len((unsigned char)s[i]);
+        k++;
+    }
+    return k;
+}
+
+/* Emit the first ncp codepoints of the repeating padding pattern. */
+static void fn40_pad_emit(Fn40Buf* b, const char* pad, size_t ncp) {
+    size_t plen = strlen(pad);
+    if (!plen || !ncp) return;
+    size_t pi = 0, done = 0;
+    while (done < ncp) {
+        size_t st = fn40_cp_len((unsigned char)pad[pi]);
+        if (pi + st > plen) { pi = 0; st = fn40_cp_len((unsigned char)pad[0]); }
+        fn40_buf_put(b, pad + pi, st);
+        pi += st;
+        if (pi >= plen) pi = 0;
+        done++;
+    }
+}
+
+static struct leptris_xpath_result* fn_pad_string(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    char* str = NULL;
+    int is_empty = 0;
+    if (!fn40_single_string(ctx, args[0], &str, &is_empty, 0)) return NULL;
+    if (!str) str = leptris_strdup("");
+    size_t lc = 0;
+    char** lv = collect_items_raw(ctx, args, n, 1, &lc);
+    long long want = 0;
+    int lok = lv != NULL && lc == 1 && fn40_item_ll(lv[0], &want);
+    free_items(lv, lc);
+    if (!lok) {
+        free(str);
+        return fn40_err(ctx, "XPTY0004",
+                        "pad-string() length must be an integer");
+    }
+    int side = 1; /* 0 start, 1 end, 2 both */
+    char* pad = leptris_strdup(" ");
+    int bad_side = 0, empty_pad = 0, bad_opt = 0;
+    if (n >= 3) {
+        struct leptris_xpath_result* mr = xpath_evaluate(ctx, args[2]);
+        if (!mr) { free(str); free(pad); return NULL; }
+        if (mr->type == XPATH_RESULT_NODESET && mr->value.nodeset_value) {
+            XPathNodeSet* ms = mr->value.nodeset_value;
+            if (ms->count == 1 &&
+                XPATH_NODE_TYPE(ms->nodes[0]) == LEPTRIS_NODE_TEXT) {
+                const char* mc =
+                    ((XPathTextNode*)ms->nodes[0])->content;
+                if (mc && strncmp(mc, "\x03MAP", 4) == 0) {
+                    MapEntries me = {0};
+                    map_entries_decode(&me, mc + 4);
+                    for (size_t i = 0; i < me.n; i++) {
+                        const char* k = me.k[i];
+                        const char* v = me.v[i] ? me.v[i] : "";
+                        if (strcmp(k, "side") == 0) {
+                            if (strcmp(v, "start") == 0) side = 0;
+                            else if (strcmp(v, "end") == 0) side = 1;
+                            else if (strcmp(v, "both") == 0) side = 2;
+                            else bad_side = 1;
+                        } else if (strcmp(k, "padding") == 0) {
+                            free(pad);
+                            pad = leptris_strdup(v);
+                            if (!*v) empty_pad = 1;
+                        }
+                    }
+                    map_entries_free(&me);
+                } else if (!(mc && mc[0] == '\x03' && mc[1] == 'E' &&
+                             mc[2] == 0)) {
+                    bad_opt = 1;
+                }
+            } else if (ms->count != 0) {
+                bad_opt = 1;
+            }
+        } else {
+            bad_opt = 1;
+        }
+        xpath_result_free(mr);
+        if (bad_opt) {
+            free(str);
+            free(pad);
+            return fn40_err(ctx, "XPTY0004", "pad-string() invalid options");
+        }
+        if (bad_side) {
+            free(str);
+            free(pad);
+            return fn40_err(ctx, "XPTY0004",
+                            "pad-string() invalid side");
+        }
+        if (empty_pad) {
+            free(str);
+            free(pad);
+            return fn40_err(ctx, "FORG0001",
+                            "pad-string() padding must not be empty");
+        }
+    }
+    struct leptris_xpath_result* out = NULL;
+    size_t vc = fn40_cp_count(str);
+    if (want <= (long long)vc) {
+        out = xpath_result_new(XPATH_RESULT_STRING);
+        if (out) {
+            out->value.string_value = str;
+            str = NULL;
+        }
+    } else {
+        size_t need = (size_t)want - vc;
+        size_t left = side == 0 ? need : side == 2 ? need / 2 : 0;
+        size_t right = need - left;
+        Fn40Buf b = {0};
+        fn40_pad_emit(&b, pad, left);
+        fn40_buf_put(&b, str, strlen(str));
+        fn40_pad_emit(&b, pad, right);
+        if (!b.oom) {
+            out = xpath_result_new(XPATH_RESULT_STRING);
+            if (out) {
+                out->value.string_value =
+                    b.p ? b.p : leptris_strdup("");
+                b.p = NULL;
+            }
+        }
+        free(b.p);
+    }
+    free(str);
+    free(pad);
+    return out;
+}
+
+/* ---- fn:index-of-substring (F&O 4.0) ----
+ * index-of-substring($input as xs:string?, $substring as xs:string?) as xs:integer*
+ * 1-based codepoint positions at which $substring occurs in $input
+ * (overlapping occurrences count). The empty substring matches at
+ * every position from 1 to codepoint-length(input) + 1. */
+static struct leptris_xpath_result* fn_index_of_substring(
+        XPathContext* ctx, XPathASTNode** args, size_t n) {
+    (void)n;
+    char* str = NULL;
+    int is_empty = 0;
+    if (!fn40_single_string(ctx, args[0], &str, &is_empty, 1)) return NULL;
+    if (!str) str = leptris_strdup("");
+    char* sub = NULL;
+    int sub_empty = 0;
+    if (!fn40_single_string(ctx, args[1], &sub, &sub_empty, 1)) {
+        free(str);
+        return NULL;
+    }
+    if (!sub) sub = leptris_strdup("");
+    (void)is_empty;
+    (void)sub_empty;
+    struct leptris_xpath_result* out = seq_new();
+    if (!out) { free(str); free(sub); return NULL; }
+    size_t len = strlen(str), slen = strlen(sub);
+    if (slen == 0) {
+        size_t i = 0, pos = 1;
+        seq_push_num(out, (double)pos);
+        while (i < len) {
+            size_t st = fn40_cp_len((unsigned char)str[i]);
+            i += st;
+            if (i > len) i = len;
+            pos++;
+            seq_push_num(out, (double)pos);
+        }
+    } else {
+        size_t i = 0, pos = 1;
+        while (i + slen <= len) {
+            if (memcmp(str + i, sub, slen) == 0)
+                seq_push_num(out, (double)pos);
+            size_t st = fn40_cp_len((unsigned char)str[i]);
+            i += st;
+            pos++;
+        }
+    }
+    free(str);
+    free(sub);
+    return out;
+}
+
 void xpath_register_fn31(XPathFunctionRegistry* registry) {
     if (!registry) return;
     xpath_function_registry_register(registry, "exists", fn_exists, 1, 1);
@@ -10491,4 +10834,9 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "highest", fn_highest, 1, 3);
     xpath_function_registry_register(registry, "lowest", fn_lowest, 1, 3);
     xpath_function_registry_register(registry, "op", fn_op, 1, 1);
+    xpath_function_registry_register(registry, "scan", fn_scan, 3, 3);
+    xpath_function_registry_register(registry, "pad-string", fn_pad_string,
+                                     2, 3);
+    xpath_function_registry_register(registry, "index-of-substring",
+                                     fn_index_of_substring, 2, 2);
 }
