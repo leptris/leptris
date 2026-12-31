@@ -142,13 +142,13 @@ widening the adopted set.
 | `highest` | 36 | 33 | 3 | — |
 | `lowest` | 36 | 33 | 3 | — |
 | `siblings` | 19 | 12 | 7 | — |
-| `transitive-closure` | 13 | 8 | 5 | — |
+| `transitive-closure` | 13 | 12 | 1 | — |
 | `scan` | 11 | 10 | 1 | — |
 | `pad-string` | 22 | 22 | 0 | — |
 | `index-of-substring` | 22 | 22 | 0 | — |
-| **total** | **1280** | **1143** | **134** | **3** |
+| **total** | **1280** | **1147** | **130** | **3** |
 
-The 1203 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 1280 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`) and
@@ -208,12 +208,10 @@ forms (`replicate-019/020`, `partition-100`); the 4M-member nodeset
 capacity guard (`replicate-009`); focus-function closure call through a
 higher-order callback (`index-where-110`); the engine's predicate
 evaluation over synthetic atomic sequence items (`slice-127..156`,
-`slice-183`); `transitive-closure` `root($variable)` in its step
-function body (the FLWOR return-body path answers `()` for `root($x)`
-on a bare variable reference — `trans-closure-003/004`) and XQuery
-`declare function` (`trans-closure-003a/004a`; the `*:local` wildcard
-steps and EQName `Q{uri}local` step name tests now parse and match,
-adopting `trans-closure-002`); and a handful of assertion-harness/
+`slice-183`); `transitive-closure` JNode forms (`trans-closure-025`;
+the `root($variable)` FLWOR body, the `*:local` wildcard / EQName
+step name tests and the XQuery `declare function` clause-chain bodies
+now work — see slices 10–12); and a handful of assertion-harness/
 value-model limits (`is-NaN-011`, `parse-integer-916`, `items-at-043`,
 `take-while-903`, `trim-space-035/037`).
 
@@ -236,7 +234,29 @@ any-namespace wildcard **`*:local`** — parse and match on element and
 attribute axes (interpreter, VM buckets and the `//` fast paths; the
 `//*` fusion no longer swallows a following `:local`), and the runner's
 context item is the **document node** (`leptris_document_node`), so `.`
-is the document node. `trans-closure-002` adopts (8/13).
+is the document node. `trans-closure-002` adopts.
+
+Slice 11 additions: XQuery `declare %annotation` prolog prefixes skip
+(and `declare function` bodies parse); FLWOR-bound node parameters no
+longer trip `fn:root`'s synthetic-text guard and `data()` atomizes any
+node kind (trans-closure-003/004 adopt); parenthesized and
+dynamic-call path steps (`//(A|B)[pred]`, `$fn(.)`) desugar per item
+with node identity; `fn:function-lookup` accepts the Clark
+`{uri}local` QName form (MappingArrow-114).
+
+Slice 12 additions: declared-function bodies that are an XQuery FLWOR
+clause chain (`let … let … return`, comma bindings, `for` clauses) are
+rewritten into nested single-clause expressions the XPath body parser
+accepts, and runaway declared-function recursion stops at an
+implementation limit with err:XPDY0130 instead of overflowing the C
+stack; `trans-closure-003a`/`004a` adopt (transitive-closure 12/13,
+only the JNode case `trans-closure-025` excluded). QName atoms keep
+the lexical QName as their string value (F&O casting xs:QName to
+xs:string) while the resolved `{uri}local` expanded name rides the
+canonical comparison lexical (decimal_lex), so `string(resolve-QName('p:x',
+//e))` is `p:x` again (XPath20Ledger.ScalarTail green) and cross-prefix
+QName `eq` still holds (XSD 1.1 CTA `resolve-QName(@kind,.) =
+xs:QName('xs:decimal')`); `fn:function-lookup` reads the expanded name.
 
 ## Widening
 
