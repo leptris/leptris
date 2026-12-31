@@ -20,7 +20,24 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `prod/MappingArrow.xml` | 71 | mapping arrow `=!>` (4.15) |
 | `prod/InlineFunctionExpr.focus.xml` | 41 | focus functions `fn { … }` (4.6.6.1) |
 | `prod/BracedActions.xml` | 34 | braced `if (C) { T }` (4.11) |
-| `docs/staff.xml`, `docs/works.xml` | — | the catalog `staff` / `works` environments |
+| `fn/foot.xml` | 8 | `fn:foot` (F&O 4.0) |
+| `fn/trunk.xml` | 8 | `fn:trunk` (F&O 4.0) |
+| `fn/characters.xml` | 12 | `fn:characters` (F&O 4.0) |
+| `fn/is-NaN.xml` | 16 | `fn:is-NaN` (F&O 4.0) |
+| `fn/decode-from-uri.xml` | 29 | `fn:decode-from-uri` (F&O 4.0) |
+| `fn/parse-integer.xml` | 51 | `fn:parse-integer` (F&O 4.0) |
+| `fn/insert-separator.xml` | 13 | `fn:insert-separator` (F&O 4.0) |
+| `fn/replicate.xml` | 21 | `fn:replicate` (F&O 4.0) |
+| `fn/items-at.xml` | 30 | `fn:items-at` (F&O 4.0) |
+| `fn/take-while.xml` | 18 | `fn:take-while` (F&O 4.0, HOF) |
+| `fn/index-where.xml` | 22 | `fn:index-where` (F&O 4.0, HOF) |
+| `fn/all-equal.xml` | 35 | `fn:all-equal` (F&O 4.0) |
+| `fn/all-different.xml` | 35 | `fn:all-different` (F&O 4.0) |
+| `fn/partition.xml` | 25 | `fn:partition` (F&O 4.0, HOF, arrays) |
+| `fn/slice.xml` | 104 | `fn:slice` (F&O 4.0) |
+| `fn/trim-space.xml` | 49 | `fn:trim-space` (F&O 4.0, options map) |
+| `fn/distinct-ordered-nodes.xml` | 10 | `fn:distinct-ordered-nodes` (F&O 4.0) |
+| `docs/staff.xml`, `docs/works.xml`, `docs/works-mod.xml` | — | catalog `staff` / `works` / `works-mod` environments |
 | `docs/fsx.xml`, `docs/nw_Customers.xml`, `docs/acme_corp.xml`, `docs/xq311A.xml` | — | `BracedActions.xml` environments (`fsx`, `nw_Customers`, `acme_corp`, `xq311A`) |
 
 The 78 MB upstream suite (~40,000 cases, ~1,100 files) is NOT vendored:
@@ -43,11 +60,11 @@ or `true()`/`false()`), `assert-type` (`xs:string`), `all-of`
 error alternative — code-exact matching is the later channel, as in
 `test_qt3.cpp`).
 
-Environments: `staff` / `works` ride their source document as context;
-`works-and-staff` binds `$works` / `$staff` as `parse-xml(...)` external
-params; `fsx`, `nw_Customers`, `acme_corp`, `xq311A` ride their vendored
-source documents (`docs/`); no environment = the scratch `<e/>`
-document.
+Environments: `staff` / `works` / `works-mod` ride their source document
+as context; `works-and-staff` binds `$works` / `$staff` as
+`parse-xml(...)` external params; `fsx`, `nw_Customers`, `acme_corp`,
+`xq311A` ride their vendored source documents (`docs/`); no environment
+= the scratch `<e/>` document.
 
 `QT4_REPORT=1` prints one `QT4PIN` line per skipped or red case and a
 `QT4SETSUM` line per set — the re-pin inventory channel used when
@@ -66,7 +83,24 @@ widening the adopted set.
 | `MappingArrow` | 71 | 47 | 19 | 5 (1 `assert-deep-eq` array literal + 4 dep/missing) |
 | `InlineFunctionExpr.focus` | 41 | 24 | 16 | 1 (`assert-type function(*)`) |
 | `BracedActions` | 34 | 34 | 0 | — |
-| **total** | **371** | **308** | **46** | **17** |
+| `foot` | 8 | 8 | 0 | — |
+| `trunk` | 8 | 7 | 0 | 1 (XQuery user-declared function) |
+| `characters` | 12 | 8 | 4 | — |
+| `is-NaN` | 16 | 15 | 1 | — |
+| `decode-from-uri` | 29 | 28 | 0 | 1 (`assert:string-to-codepoints`) |
+| `parse-integer` | 51 | 49 | 2 | — |
+| `insert-separator` | 13 | 10 | 3 | — |
+| `replicate` | 21 | 18 | 3 | — |
+| `items-at` | 30 | 24 | 1 | 5 (`assert-deep-eq` xs:float items) |
+| `take-while` | 18 | 8 | 1 | 9 (`assert-deep-eq` range shorthand + empty-predicate) |
+| `index-where` | 22 | 16 | 2 | 4 (`assert-deep-eq` range shorthand) |
+| `all-equal` | 35 | 32 | 1 | 2 (`assert-deep-eq` arrays) |
+| `all-different` | 35 | 33 | 2 | — |
+| `partition` | 25 | 10 | 3 | 12 (`assert-deep-eq` array literals) |
+| `slice` | 104 | 66 | 37 | 1 (unsupported assertion) |
+| `trim-space` | 49 | 39 | 10 | — |
+| `distinct-ordered-nodes` | 10 | 7 | 3 | — |
+| **total** | **857** | **686** | **119** | **52** |
 
 Deferred cases are listed with rationale next to each `TEST(Qt4Subset,
 …)` in `test_qt4.cpp`. They are XPath/XQuery 4.0 features not yet
@@ -90,6 +124,22 @@ closure capture (`focus-function-014`), XQuery 4.0 function annotations
 focus function (`focus-function-037`), `fn:head()`/`fn:foot()`
 (`focus-function-042`), and unbound external parameters
 (`focus-function-034`).
+
+The F&O 4.0 function sets (P2) additionally defer: keyword arguments
+(`all-equal-030`, `all-different-030/031`, `slice-01/171-185`,
+`trim-space-033/041/042/045/050`) and partial application
+(`trim-space-045/047/050`); F&O 4.0 `fn:char()` (`parse-integer-024`,
+`trim-space-014/027`); XQuery direct element / PI constructors
+(`characters-006..009`, `insert-separator-010/012/013`,
+`partition-021/901`, `index-where-50`); random-number-generator
+`?permute()` and `jtree()` (`d-o-n-007/008/009`); `?*` / dynamic call
+forms (`replicate-019/020`, `partition-100`); the 4M-member nodeset
+capacity guard (`replicate-009`); focus-function closure call through a
+higher-order callback (`index-where-110`); the engine's predicate
+evaluation over synthetic atomic sequence items (`slice-127..156`); and
+a handful of assertion-harness/value-model limits (`is-NaN-011`,
+`parse-integer-916`, `items-at-043`, `take-while-903`,
+`trim-space-035/037`).
 
 ## Widening
 

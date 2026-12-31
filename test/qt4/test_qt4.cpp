@@ -586,6 +586,7 @@ namespace {
 const std::vector<std::pair<const char*, const char*>> kCtxEnvs = {
     {"staff", "docs/staff.xml"},
     {"works", "docs/works.xml"},
+    {"works-mod", "docs/works-mod.xml"},
     {"fsx", "docs/fsx.xml"},
     {"nw_Customers", "docs/nw_Customers.xml"},
     {"acme_corp", "docs/acme_corp.xml"},
@@ -733,4 +734,175 @@ TEST(Qt4Subset, InlineFunctionFocus) {
  * braced action is a syntax error (XPST0003). All 34 adopt. */
 TEST(Qt4Subset, BracedActions) {
     run_test_set("prod/BracedActions.xml", kCtxEnvs, kParamEnvs, 34, {}, {});
+}
+
+/* ---- F&O 4.0 function family (QT4 P2, #2612) ----
+ * The fn/* sets below are vendored from the pinned qt4tests commit
+ * (test/qt4/PIN). Cases outside the engine's reach are named-excluded
+ * with the construct they need; the adopted counts are the exact gate. */
+
+/* fn:foot — 8 cases, all adopt (works-mod environment vendored under
+ * docs/). */
+TEST(Qt4Subset, FnFoot) {
+    run_test_set("fn/foot.xml", kCtxEnvs, kParamEnvs, 8, {}, {});
+}
+
+/* fn:trunk — 8 cases: 7 run (trunk-006 needs XQuery user-declared
+ * functions, P4); all 7 adopt. */
+TEST(Qt4Subset, FnTrunk) {
+    run_test_set("fn/trunk.xml", kCtxEnvs, kParamEnvs, 7, {}, {});
+}
+
+/* fn:characters — 12 cases: 8 adopt.
+ * Deferred (named excludes): characters-006..009 — XQuery processing-
+ * instruction direct constructor `<?_ ...?>` (P4). */
+TEST(Qt4Subset, FnCharacters) {
+    run_test_set("fn/characters.xml", kCtxEnvs, kParamEnvs, 8, {},
+                 {"characters-006", "characters-007", "characters-008",
+                  "characters-009"});
+}
+
+/* fn:is-NaN — 16 cases: 15 adopt.
+ * Deferred: is-NaN-011 — the simple-map `!` operator stringifies
+ * boolean callback results; index-of over booleans is unsupported. */
+TEST(Qt4Subset, FnIsNaN) {
+    run_test_set("fn/is-NaN.xml", kCtxEnvs, kParamEnvs, 15, {},
+                 {"is-NaN-011"});
+}
+
+/* fn:decode-from-uri — 29 cases: 28 run (case 19 uses the
+ * assert:string-to-codepoints assertion the harness does not
+ * support); all 28 adopt. */
+TEST(Qt4Subset, FnDecodeFromUri) {
+    run_test_set("fn/decode-from-uri.xml", kCtxEnvs, kParamEnvs, 28, {}, {});
+}
+
+/* fn:parse-integer — 51 cases: 49 adopt.
+ * Deferred: parse-integer-024 — uses F&O 4.0 fn:char() (P2 next);
+ * parse-integer-916 — assert-eq operand is the expression
+ * `(-9223372036854775807 - 1)` (harness compares literals only). */
+TEST(Qt4Subset, FnParseInteger) {
+    run_test_set("fn/parse-integer.xml", kCtxEnvs, kParamEnvs, 49, {},
+                 {"parse-integer-024", "parse-integer-916"});
+}
+
+/* fn:insert-separator — 13 cases: 10 adopt.
+ * Deferred: insert-separator-010/012/013 — XQuery direct element
+ * constructors (`<_>1</_>`) in predicates and function items in the
+ * input sequence (P4). */
+TEST(Qt4Subset, FnInsertSeparator) {
+    run_test_set("fn/insert-separator.xml", kCtxEnvs, kParamEnvs, 10, {},
+                 {"insert-separator-010", "insert-separator-012",
+                  "insert-separator-013"});
+}
+
+/* fn:replicate — 21 cases: 18 adopt.
+ * Deferred: replicate-009 — needs 3,936,256 sequence members; the
+ * engine nodeset capacity guard tops out at 4,000,000 (next power of
+ * two 4,194,304 is refused); replicate-019 — `?*` lookup over a
+ * sequence of arrays; replicate-020 — dynamic call of a function item
+ * in a predicate. */
+TEST(Qt4Subset, FnReplicate) {
+    run_test_set("fn/replicate.xml", kCtxEnvs, kParamEnvs, 18, {},
+                 {"replicate-009", "replicate-019", "replicate-020"});
+}
+
+/* fn:items-at — 30 cases: 24 run/adopt (5 assert-deep-eq cases spell
+ * xs:float(...) items the harness literal parser rejects).
+ * Deferred: fn-items-at-043 — 2^53+ integer arithmetic (`9007199254740995
+ * - 9007199254740993` loses precision in the double carrier). */
+TEST(Qt4Subset, FnItemsAt) {
+    run_test_set("fn/items-at.xml", kCtxEnvs, kParamEnvs, 24, {},
+                 {"fn-items-at-043"});
+}
+
+/* fn:take-while — 18 cases: 8 run/adopt (9 assert-deep-eq cases use
+ * the `1 to 9` range shorthand the harness literal parser rejects, and
+ * take-while-904 is the empty-predicate case).
+ * Deferred: take-while-903 — the predicate's mixed-type comparison
+ * `$x gt $y` returns false in this engine rather than raising. */
+TEST(Qt4Subset, FnTakeWhile) {
+    run_test_set("fn/take-while.xml", kCtxEnvs, kParamEnvs, 8, {},
+                 {"take-while-903"});
+}
+
+/* fn:index-where — 22 cases: 16 run/adopt.
+ * Deferred: index-where-50 — XQuery direct constructors inside inline
+ * functions (P4); index-where-110 — focus-function closure `fn{…}`
+ * invoked through a higher-order callback without a bound focus. */
+TEST(Qt4Subset, FnIndexWhere) {
+    run_test_set("fn/index-where.xml", kCtxEnvs, kParamEnvs, 16, {},
+                 {"index-where-50", "index-where-110"});
+}
+
+/* fn:all-equal — 35 cases: 32 run/adopt (1 case uses a keyword
+ * argument, 2 arrays as items).
+ * Deferred: all-equal-030 — keyword argument `collation:=()` (P1
+ * remainder: keyword arguments). */
+TEST(Qt4Subset, FnAllEqual) {
+    run_test_set("fn/all-equal.xml", kCtxEnvs, kParamEnvs, 32, {},
+                 {"all-equal-030"});
+}
+
+/* fn:all-different — 35 cases: 33 adopt.
+ * Deferred: all-different-030/031 — keyword argument `collation:=()`. */
+TEST(Qt4Subset, FnAllDifferent) {
+    run_test_set("fn/all-different.xml", kCtxEnvs, kParamEnvs, 33, {},
+                 {"all-different-030", "all-different-031"});
+}
+
+/* fn:partition — 25 cases: 10 run/adopt.
+ * Deferred: partition-021/901 — XQuery direct element constructors
+ * around the partition loop (P4); partition-100 — deep-equal over
+ * arrays built with `?*` lookup / dynamic function calls. */
+TEST(Qt4Subset, FnPartition) {
+    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 10, {},
+                 {"partition-021", "partition-100", "partition-901"});
+}
+
+/* fn:slice — 104 cases: 66 run/adopt (1 skipped: unsupported
+ * assertion). Deferred (named excludes):
+ *   keyword arguments (`start :=`, `end :=`, `step :=`): slice-01,
+ *     171-173, 176-181, 183-185 (P1 remainder: keyword arguments).
+ *   predicate-filtered atomic sequences `('a','b',…)[. < 'c']`:
+ *     slice-127..156 minus the six whose empty input already satisfies
+ *     an empty expectation (135, 140, 150, 151, 154, 155) — the
+ *     engine's predicate evaluation over synthetic sequence items
+ *     yields an empty sequence. */
+TEST(Qt4Subset, FnSlice) {
+    run_test_set("fn/slice.xml", kCtxEnvs, kParamEnvs, 66, {},
+                 {"slice-01", "slice-171", "slice-172", "slice-173",
+                  "slice-176", "slice-177", "slice-178", "slice-179",
+                  "slice-180", "slice-181", "slice-183", "slice-184",
+                  "slice-185", "slice-127", "slice-128", "slice-129",
+                  "slice-130", "slice-131", "slice-132", "slice-133",
+                  "slice-134", "slice-136", "slice-137", "slice-138",
+                  "slice-139", "slice-141", "slice-142", "slice-143",
+                  "slice-144", "slice-145", "slice-146", "slice-147",
+                  "slice-148", "slice-149", "slice-152", "slice-153",
+                  "slice-156"});
+}
+
+/* fn:trim-space — 49 cases: 39 adopt.
+ * Deferred: trim-space-014/027 — F&O 4.0 fn:char() (P2 next);
+ * trim-space-033/041/042/045/050 — keyword arguments / partial
+ * application; trim-space-047 — fn:partial-apply(); trim-space-035 —
+ * error required for the dynamic 0-arity call `$f()` (the engine keeps
+ * the active context value for named 0-arity references);
+ * trim-space-037 — the harness always supplies a context item, so the
+ * no-context error cannot be observed. */
+TEST(Qt4Subset, FnTrimSpace) {
+    run_test_set("fn/trim-space.xml", kCtxEnvs, kParamEnvs, 39, {},
+                 {"trim-space-014", "trim-space-027", "trim-space-033",
+                  "trim-space-035", "trim-space-037", "trim-space-041",
+                  "trim-space-042", "trim-space-045", "trim-space-047",
+                  "trim-space-050"});
+}
+
+/* fn:distinct-ordered-nodes — 10 cases: 7 adopt.
+ * Deferred: d-o-n-007/008 — random-number-generator()?permute()
+ * lookup; d-o-n-009 — jtree()/jvalue() (P3/P4). */
+TEST(Qt4Subset, FnDistinctOrderedNodes) {
+    run_test_set("fn/distinct-ordered-nodes.xml", kCtxEnvs, kParamEnvs, 7,
+                 {}, {"d-o-n-007", "d-o-n-008", "d-o-n-009"});
 }
