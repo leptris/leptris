@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+## [1.10.32] - 2026-12-31
+
+### Fixed
+
+- reserve room for the NUL terminator in the fast walkers (#2601) (#2602) (serialize)
+- honor xml:space under DROP_WS_TEXT in the SAX feed (#2593) (#2599) (sax)
+
+
+
 ## [1.10.31] - 2026-12-30
 
 ### Fixed
