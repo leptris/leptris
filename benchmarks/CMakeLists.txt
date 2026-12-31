@@ -359,6 +359,11 @@ if(PUGIXML_AVAILABLE OR LIBXML2_AVAILABLE)
 endif()
 
 # ----------------------------------------------------------------------------
+# simdxml-lane driver (perf: beat simdxml) — shapes, parse/query timings.
+# ----------------------------------------------------------------------------
+add_subdirectory(simdxml)
+
+# ----------------------------------------------------------------------------
 # Print which targets will be built so CI logs are debuggable.
 # ----------------------------------------------------------------------------
 if(PUGIXML_AVAILABLE)
