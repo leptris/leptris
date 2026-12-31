@@ -5267,7 +5267,21 @@ struct leptris_xpath_result* xpath_call_function_item(
                 else if (argv[i] && argv[i][0] == '\x03' &&
                          argv[i][1] == 'E')
                     argn[i].value = "";
-                else {
+                else if (argv[i] && argv[i][0] == '\x03' &&
+                         (argv[i][1] == 'N' || argv[i][1] == 'D' ||
+                          argv[i][1] == 'O' ||
+                          (argv[i][1] == 'F' &&
+                           !(argv[i][2] == 'R' ||
+                             (argv[i][2] == 'N' && argv[i][3] == '\x02'))))) {
+                    /* Marked numeric items (F&O 4.0 higher-order
+                     * callbacks: boolean#1 over 0, not#1 over 0):
+                     * hand the callee a numeric literal, not the
+                     * \x03N carrier text. */
+                    const char* lex = argv[i] + 2;
+                    if (lex[0] == '\x02') lex++;
+                    argn[i].type = XPATH_AST_NUMBER;
+                    argn[i].number_value = strtod(lex, NULL);
+                } else {
                     void* cn = xpath_carrier_node_of(argv[i]);
                     if (cn) {
                         const char* sv = leptris_element_text(
