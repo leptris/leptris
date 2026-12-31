@@ -949,4 +949,43 @@ TEST(XPath40Functions, Char) {
     leptris_document_free(doc);
 }
 
+/* F&O 4.0 fn:highest / fn:lowest (#2612): items whose key equals the
+ * max/min key in input order; optional $collation and $key function
+ * item; exact numeric key order; FOTY0013/XPTY0004/FOCH0002 errors;
+ * node keys atomized as untypedAtomic cast to double. */
+TEST(XPath40Functions, HighestLowest) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "highest((1e0, 2e0))"), "2");
+    EXPECT_EQ(eval_items(doc, "highest(8 to 11)"), "11");
+    EXPECT_EQ(eval_items(doc, "lowest(8 to 11)"), "8");
+    EXPECT_EQ(eval_items(doc, "highest(reverse(8 to 11))"), "11");
+    EXPECT_EQ(eval_items(doc, "lowest(reverse(8 to 11))"), "8");
+    EXPECT_EQ(eval_items(doc, "highest((8 to 11), (), string#1)"), "9");
+    EXPECT_EQ(eval_items(doc, "lowest((8 to 11), (), string#1)"), "10");
+    EXPECT_EQ(eval_items(doc,
+        "highest((3, 2, 1), (), function($k) { true() })"), "3 2 1");
+    EXPECT_EQ(eval_items(doc,
+        "highest((8 to 11), (), function($k) { string-length(string($k)) })"),
+        "10 11");
+    EXPECT_EQ(eval_items(doc,
+        "lowest(reverse(8 to 11), (), "
+        "function($k) { string-length(string($k)) })"), "9 8");
+    EXPECT_EQ(eval_items(doc, "highest(replicate(5, 2))"), "5 5");
+    EXPECT_EQ(eval_items(doc, "lowest(replicate('a', 2))"), "a a");
+    EXPECT_EQ(eval_items(doc, "highest(())"), "");
+    EXPECT_EQ(eval_items(doc, "lowest(())"), "");
+    EXPECT_EQ(eval_items(doc,
+        "highest(('a', 'B', 'b'), "
+        "'http://www.w3.org/2005/xpath-functions/collation/"
+        "html-ascii-case-insensitive')"), "B b");
+    EXPECT_TRUE(eval_fails(doc, "highest((1, 'x'))"));
+    EXPECT_TRUE(eval_fails(doc, "highest((true#0, false#0))"));
+    EXPECT_TRUE(eval_fails(doc,
+        "highest(('a', 'b'), 'http://example.com/unknown-collation')"));
+    EXPECT_TRUE(eval_fails(doc,
+        "highest((8 to 11), (), function($a, $b) { $a eq $b })"));
+    leptris_document_free(doc);
+}
+
 }  // namespace

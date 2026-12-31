@@ -42,6 +42,8 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/starts-with-subsequence.xml` | 33 | `fn:starts-with-subsequence` (F&O 4.0) |
 | `fn/ends-with-subsequence.xml` | 33 | `fn:ends-with-subsequence` (F&O 4.0) |
 | `fn/char.xml` | 48 | `fn:char` (F&O 4.0; WHATWG HTML5 named entities) |
+| `fn/highest.xml` | 36 | `fn:highest` (F&O 4.0) |
+| `fn/lowest.xml` | 36 | `fn:lowest` (F&O 4.0) |
 | `docs/staff.xml`, `docs/works.xml`, `docs/works-mod.xml` | — | catalog `staff` / `works` / `works-mod` environments |
 | `docs/fsx.xml`, `docs/nw_Customers.xml`, `docs/acme_corp.xml`, `docs/xq311A.xml` | — | `BracedActions.xml` environments (`fsx`, `nw_Customers`, `acme_corp`, `xq311A`) |
 
@@ -120,9 +122,11 @@ widening the adopted set.
 | `starts-with-subsequence` | 33 | 27 | 6 | — |
 | `ends-with-subsequence` | 33 | 27 | 6 | — |
 | `char` | 48 | 38 | 10 | — |
-| **total** | **1131** | **980** | **138** | **13** |
+| `highest` | 36 | 26 | 10 | — |
+| `lowest` | 36 | 26 | 10 | — |
+| **total** | **1203** | **1032** | **158** | **13** |
 
-The 1131 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 1203 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`) and
@@ -162,7 +166,11 @@ all-entities sweep `char-001` (`json-doc`); the subsequence family's
 `declare default collation` prolog case (`*-021`), `op("is")`
 comparators (`*-102/103`), FOAR0001 inside closures (`*-901`), and the
 `1 to 1000000000` range cases (`starts/ends-with-subsequence-012/013`,
-range expression capped at 1,000,000 members); XQuery direct element / PI
+range expression capped at 1,000,000 members); and, for
+`fn:highest()`/`fn:lowest()`, the `doc('highest/…')` relative loads
+(no static base URI in the runner: `*-001..005`, `*-901/902`) and the
+`xs:untypedAtomic` `FORG0001` cases (`*-122/123/124`, the constructor
+carries no `U` family mark — value model, P3); XQuery direct element / PI
 constructors
 (`characters-006..009`, `insert-separator-010/012/013`,
 `partition-021/901`, `index-where-50`); random-number-generator

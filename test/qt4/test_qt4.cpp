@@ -815,6 +815,29 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
     if (a.text.size() >= 2 && (a.text[0] == '"' || a.text[0] == '\'') &&
         a.text.back() == a.text[0])
         return got == a.text.substr(1, a.text.size() - 2);
+    /* Typed constructor literal, e.g. xs:gYear('9999') or
+     * xs:integer('42'): compare against its lexical content. */
+    {
+        std::string ate = trim_copy(a.text);
+        if (ate.compare(0, 3, "xs:") == 0) {
+            size_t lp = ate.find('(');
+            size_t rp = ate.rfind(')');
+            if (lp != std::string::npos && rp != std::string::npos &&
+                rp > lp) {
+                std::string inner =
+                    trim_copy(ate.substr(lp + 1, rp - lp - 1));
+                if (inner.size() >= 2 &&
+                    (inner[0] == '\'' || inner[0] == '"') &&
+                    inner.back() == inner[0]) {
+                    std::string lit = inner.substr(1, inner.size() - 2);
+                    if (got == lit) return true;
+                    if (is_number(lit) && is_number(got))
+                        return strtod(lit.c_str(), NULL) ==
+                               strtod(got.c_str(), NULL);
+                }
+            }
+        }
+    }
     if (is_number(a.text) && is_number(got))
         return strtod(a.text.c_str(), NULL) == strtod(got.c_str(), NULL);
     return got == a.text;
@@ -1476,9 +1499,46 @@ TEST(Qt4Subset, FnEndsWithSubsequence) {
                   "ends-with-subsequence-012", "ends-with-subsequence-013"});
 }
 
-/* fn:char — 48 cases (provisional count). */
+/* fn:char — 48 cases: 38 adopt (numeric code points; WHATWG HTML5
+ * named character references from the generated table).
+ * Deferred (named excludes): char-001 — the all-entities sweep needs
+ * `json-doc('char/entities.json')` (a relative file load the runner's
+ * scratch context cannot serve); char-200..206, char-310/311 — these
+ * pass backslash escapes (`'\n'`, `'\b'`, `'\\'`) in string literals,
+ * which the XPath 3.1 lexer keeps literal until XQuery 4.0 string
+ * escapes land (P4). */
 TEST(Qt4Subset, FnChar) {
     run_test_set("fn/char.xml", kCtxEnvs, kParamEnvs, 38, {},
                  {"char-001", "char-200", "char-201", "char-202", "char-203",
                   "char-204", "char-205", "char-206", "char-310", "char-311"});
+}
+
+/* fn:highest — 36 cases: 26 run/adopt (collation arg, $key function
+ * item, exact numeric key ordering via the marked-numeric carriers,
+ * node keys atomized as xs:untypedAtomic cast to double, FOTY0013 on
+ * function items, XPTY0004 on mixed numeric/string keys, FOCH0002 on
+ * unknown collation).
+ * Deferred (named excludes):
+ *   highest-001..005 — doc('highest/…') relative loads: the runner
+ *     supplies no static base URI (fn:doc() falls back to the process
+ *     cwd, which is the build dir under ctest).
+ *   highest-901/902 — same doc() dependency.
+ *   highest-122/123/124 — xs:untypedAtomic constructor results do not
+ *     carry the 'U' family mark (value model, P3), so the
+ *     untypedAtomic→double FORG0001 cast error is not observable. */
+TEST(Qt4Subset, FnHighest) {
+    run_test_set("fn/highest.xml", kCtxEnvs, kParamEnvs, 26, {},
+                 {"highest-001", "highest-002", "highest-003", "highest-004",
+                  "highest-005", "highest-122", "highest-123", "highest-124",
+                  "highest-901", "highest-902"});
+}
+
+/* fn:lowest — 36 cases: 26 run/adopt (same machinery as fn:highest).
+ * Deferred (named excludes): lowest-001..005 / 901/902 (doc() relative
+ * loads), lowest-122/123/124 (xs:untypedAtomic type mark, P3). */
+TEST(Qt4Subset, FnLowest) {
+    run_test_set("fn/lowest.xml", kCtxEnvs, kParamEnvs, 26, {},
+                 {"lowest-001", "lowest-002", "lowest-003", "lowest-004",
+                  "lowest-005", "lowest-122", "lowest-123", "lowest-124",
+                  "lowest-901", "lowest-902"});
 }

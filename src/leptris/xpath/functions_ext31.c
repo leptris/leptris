@@ -9224,6 +9224,275 @@ static struct leptris_xpath_result* fn_ends_with_subsequence(
     return fn40_subseq(ctx, args, n, 2);
 }
 
+/* ---- fn:highest / fn:lowest (F&O 4.0) ----
+ * Return every item whose key equals the maximum (highest) or minimum
+ * (lowest) key, in input order. The optional $key function item (one
+ * argument) computes each key; the optional $collation selects the
+ * string comparison (codepoint / html-ascii-case-insensitive).
+ * Numeric keys compare by exact value, untypedAtomic keys are cast to
+ * double (invalid -> FORG0001), mixed numeric/string keys raise
+ * XPTY0004; function items raise FOTY0013. */
+
+static int fn40_str_order(const char* a, const char* b, int coll) {
+    if (coll == 1) {
+        for (;; a++, b++) {
+            unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+            if (ca != cb) return ca < cb ? -1 : 1;
+            if (!ca) return 0;
+        }
+    }
+    int c = strcmp(a ? a : "", b ? b : "");
+    return c < 0 ? -1 : (c > 0 ? 1 : 0);
+}
+
+static int fn40_num_order(const Fn40Num* a, const Fn40Num* b) {
+    if (a->special != -1 || b->special != -1) {
+        if (a->special == 1 || b->special == 1) {
+            if (a->special == 1 && b->special == 1) return 0;
+            return a->special == 1 ? -1 : 1; /* NaN orders lowest */
+        }
+        if (a->special == b->special) return 0;
+        if (a->special == -1) return b->special > 0 ? -1 : 1;
+        if (b->special == -1) return a->special > 0 ? 1 : -1;
+        return a->special < b->special ? -1 : 1;
+    }
+    if (a->sign == 0 || b->sign == 0) {
+        if (a->sign == 0 && b->sign == 0) return 0;
+        return a->sign == 0 ? (b->sign > 0 ? -1 : 1)
+                            : (a->sign > 0 ? 1 : -1);
+    }
+    int c = 0;
+    long oa = a->exp10 + (long)a->nd;
+    long ob = b->exp10 + (long)b->nd;
+    if (oa != ob) {
+        c = oa < ob ? -1 : 1;
+    } else {
+        size_t m = a->nd < b->nd ? a->nd : b->nd;
+        int r = m ? memcmp(a->digits, b->digits, m) : 0;
+        if (r) c = r < 0 ? -1 : 1;
+        else if (a->nd != b->nd) c = a->nd < b->nd ? -1 : 1;
+    }
+    return a->sign < 0 ? -c : c;
+}
+
+/* Compare two key items; *errcode names the error code on failure. */
+static int fn40_key_order(const char* ka, const char* kb, int coll,
+                          const char** errcode) {
+    *errcode = NULL;
+    char ma = (ka && ka[0] == '\x03') ? ka[1] : 0;
+    char mb = (kb && kb[0] == '\x03') ? kb[1] : 0;
+    if (ma == 'U' || mb == 'U') {
+        char* sa = fn40_atom_string(ka);
+        char* sb = fn40_atom_string(kb);
+        char* ea = NULL;
+        char* eb = NULL;
+        double da = (sa && sa[0]) ? strtod(sa, &ea) : 0.0;
+        double db = (sb && sb[0]) ? strtod(sb, &eb) : 0.0;
+        int va = sa && sa[0] && ea && *ea == 0;
+        int vb = sb && sb[0] && eb && *eb == 0;
+        int res = 0;
+        if (!va || !vb) {
+            *errcode = "FORG0001";
+        } else if (isnan(da) || isnan(db)) {
+            res = (isnan(da) && isnan(db)) ? 0 : (isnan(da) ? -1 : 1);
+        } else {
+            res = da < db ? -1 : (da > db ? 1 : 0);
+        }
+        free(sa);
+        free(sb);
+        return res;
+    }
+    Fn40Num na, nb;
+    int qa = fn40_num_of_marked(ka, &na);
+    int qb = fn40_num_of_marked(kb, &nb);
+    int res = 0;
+    if (qa && qb) {
+        res = fn40_num_order(&na, &nb);
+    } else if (qa || qb) {
+        *errcode = "XPTY0004";
+    } else {
+        char* sa = fn40_atom_string(ka);
+        char* sb = fn40_atom_string(kb);
+        res = fn40_str_order(sa ? sa : "", sb ? sb : "", coll);
+        free(sa);
+        free(sb);
+    }
+    fn40_num_clear(&na);
+    fn40_num_clear(&nb);
+    return res;
+}
+
+/* Key item produced by a $key function result (typed marks kept). */
+static char* fn40_result_key(struct leptris_xpath_result* r) {
+    if (!r) return NULL;
+    if (r->type == XPATH_RESULT_NUMBER) {
+        char* s = r->is_int ? xpath_int_to_string(r->int_value)
+                            : xpath_number_to_string_xq(r->value.number_value);
+        if (!s) s = leptris_strdup("0");
+        size_t sl = strlen(s);
+        char* m = (char*)malloc(sl + 3);
+        if (!m) { free(s); return NULL; }
+        m[0] = '\x03';
+        m[1] = (r->atomic_type && strcmp(r->atomic_type, "xs:float") == 0)
+                   ? 'F'
+               : (r->atomic_type && strcmp(r->atomic_type, "xs:decimal") == 0)
+                   ? 'D'
+               : (r->atomic_type && strcmp(r->atomic_type, "xs:double") == 0)
+                   ? 'O' : 'N';
+        memcpy(m + 2, s, sl + 1);
+        free(s);
+        return m;
+    }
+    if (r->type == XPATH_RESULT_BOOLEAN) {
+        char* m = (char*)malloc(8);
+        if (!m) return NULL;
+        m[0] = '\x03';
+        m[1] = 'B';
+        strcpy(m + 2, r->value.boolean_value ? "true" : "false");
+        return m;
+    }
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+        r->value.nodeset_value->count > 0) {
+        void* nd = r->value.nodeset_value->nodes[0];
+        char* atom = NULL;
+        if ((int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && c[0] == '\x03') {
+                /* already a marked carrier: keep its type */
+                return leptris_strdup(c);
+            }
+            atom = leptris_strdup(c ? c : "");
+        } else {
+            atom = get_node_text(nd);
+        }
+        if (!atom) return NULL;
+        /* node atomization yields xs:untypedAtomic: highest/lowest
+         * compare untypedAtomic keys as xs:double (F&O 4.0). */
+        size_t al = strlen(atom);
+        char* m = (char*)malloc(al + 3);
+        if (!m) { free(atom); return NULL; }
+        m[0] = '\x03';
+        m[1] = 'U';
+        memcpy(m + 2, atom, al + 1);
+        free(atom);
+        return m;
+    }
+    return xpath_to_string(r);
+}
+
+static struct leptris_xpath_result* fn40_highest_lowest(XPathContext* ctx,
+        XPathASTNode** args, size_t n, int lowest) {
+    size_t cnt = 0;
+    char** raw = collect_items_raw(ctx, args, n, 0, &cnt);
+    if (!raw) return NULL;
+    int coll = 0;
+    if (n > 1 && !fn40_collation_arg(ctx, args, 1, &coll)) {
+        free_items(raw, cnt);
+        return NULL;
+    }
+    for (size_t i = 0; i < cnt; i++) {
+        if (fn40_is_fn_carrier(raw[i])) {
+            free_items(raw, cnt);
+            return fn40_err(ctx, "FOTY0013",
+                            "function item cannot be atomized");
+        }
+    }
+    char* cc = NULL;
+    int failed = 0;
+    if (n > 2) {
+        struct leptris_xpath_result* cr = xpath_evaluate(ctx, args[2]);
+        if (!cr) {
+            failed = 1;
+        } else {
+            if (cr->type == XPATH_RESULT_NODESET && cr->value.nodeset_value &&
+                cr->value.nodeset_value->count == 0) {
+                /* empty key function: default key */
+            } else if (cr->type == XPATH_RESULT_NODESET &&
+                       cr->value.nodeset_value &&
+                       cr->value.nodeset_value->count == 1) {
+                cc = get_node_text(cr->value.nodeset_value->nodes[0]);
+                if (fn40_item_arity(cc) != 1) {
+                    fn40_err(ctx, "XPTY0004",
+                             "highest()/lowest() key function must take one "
+                             "argument");
+                    failed = 1;
+                }
+            } else {
+                fn40_err(ctx, "XPTY0004",
+                         "highest()/lowest() key function must be a single "
+                         "function item");
+                failed = 1;
+            }
+            xpath_result_free(cr);
+        }
+    }
+    char** keys = (char**)calloc(cnt ? cnt : 1, sizeof(char*));
+    int* owned = (int*)calloc(cnt ? cnt : 1, sizeof(int));
+    size_t* best = (size_t*)calloc(cnt ? cnt : 1, sizeof(size_t));
+    size_t nb = 0;
+    if (!keys || !owned || !best) failed = 1;
+    for (size_t i = 0; !failed && i < cnt; i++) {
+        if (cc) {
+            char* argv[1] = { raw[i] };
+            struct leptris_xpath_result* r =
+                xpath_call_function_item(ctx, cc, argv, 1);
+            if (!r) { failed = 1; break; }
+            keys[i] = fn40_result_key(r);
+            xpath_result_free(r);
+            if (!keys[i]) { failed = 1; break; }
+            owned[i] = 1;
+        } else {
+            keys[i] = raw[i];
+        }
+    }
+    if (!failed) {
+        for (size_t i = 0; i < cnt; i++) {
+            if (nb == 0) { best[nb++] = i; continue; }
+            const char* errcode = NULL;
+            int c = fn40_key_order(keys[i], keys[best[0]], coll, &errcode);
+            if (errcode) {
+                fn40_err(ctx, errcode,
+                         "incomparable keys for highest()/lowest()");
+                failed = 1;
+                break;
+            }
+            if (c == 0) {
+                best[nb++] = i;
+            } else if (lowest ? (c < 0) : (c > 0)) {
+                nb = 0;
+                best[nb++] = i;
+            }
+        }
+    }
+    struct leptris_xpath_result* out = NULL;
+    if (!failed) {
+        out = seq_new();
+        if (out)
+            for (size_t k = 0; k < nb; k++)
+                fn40_push_raw(out, raw[best[k]]);
+    }
+    for (size_t i = 0; i < cnt; i++)
+        if (owned[i]) free(keys[i]);
+    free(keys);
+    free(owned);
+    free(best);
+    free(cc);
+    free_items(raw, cnt);
+    return out;
+}
+
+static struct leptris_xpath_result* fn_highest(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    return fn40_highest_lowest(ctx, args, n, 0);
+}
+
+static struct leptris_xpath_result* fn_lowest(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    return fn40_highest_lowest(ctx, args, n, 1);
+}
+
 /* ---- fn:partition (F&O 4.0) ---- */
 
 /* Dense-array carrier content ("\x03MAP" + "\x02"key"\x01"value). */
@@ -9833,4 +10102,6 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "ends-with-subsequence",
                                      fn_ends_with_subsequence, 2, 3);
     xpath_function_registry_register(registry, "char", fn_char, 1, 1);
+    xpath_function_registry_register(registry, "highest", fn_highest, 1, 3);
+    xpath_function_registry_register(registry, "lowest", fn_lowest, 1, 3);
 }
