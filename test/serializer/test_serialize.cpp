@@ -1724,3 +1724,65 @@ TEST(SerializeCompactFastPath, LargeCleanTextSpanStaysMemcpyFast) {
     leptris_free_string(out);
     leptris_document_free(doc);
 }
+
+/* leptris-ruby#840: the pretty serializer's fast walker terminates the
+ * buffer at buf->data[buf->size] before handing it to
+ * serialize_node_internal, without first reserving room for that NUL.
+ * When a preceding write filled the buffer exactly
+ * (out == buf->data + buf->capacity) and the next node was a
+ * non-element kind (here a kept entity reference), the terminator
+ * landed one byte past the allocation — a heap-buffer-overflow (the
+ * ASAN lane aborts on it). Room for the terminator is now reserved
+ * before every such write. */
+TEST(SerializePrettyFastPath, TerminatorRoomAtElementCapacityBoundary) {
+    /* Element serialization seeds the buffer at 1024. This shape's
+     * pretty output is exactly 1024 bytes before the kept entity
+     * reference, so `out` sits at buf->data + 1024 when the node is
+     * reached. */
+    std::string xml = "<!DOCTYPE r [<!ENTITY e \"x\">]><r><p>AB</p>";
+    for (int i = 0; i < 144; i++) xml += "<b/>";
+    xml += "&e;</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml.data(), xml.size(), LEPTRIS_PARSE_KEEP_ENTITY_REFS, &st);
+    ASSERT_NE(doc, nullptr);
+
+    LeptrisSerializeOptions opts = {0};
+    opts.indent = 2;
+    char* out =
+        leptris_element_serialize(leptris_document_root(doc), &opts);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::strlen(out), 1031u);
+    const char* tail = std::strstr(out, "&e;</r>");
+    ASSERT_NE(tail, nullptr);
+    EXPECT_EQ(tail + 7, out + std::strlen(out));
+
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
+TEST(SerializePrettyFastPath, TerminatorRoomAtDocumentSeedBoundary) {
+    /* The document entry seeds the buffer at 1024 + 50% for indent
+     * mode (1536). This shape's pretty output is exactly 1536 bytes
+     * before the kept entity reference. */
+    std::string xml = "<!DOCTYPE r [<!ENTITY e \"x\">]><r><p>ABCDE</p>";
+    for (int i = 0; i < 212; i++) xml += "<b/>";
+    xml += "&e;</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_flags(
+        xml.data(), xml.size(), LEPTRIS_PARSE_KEEP_ENTITY_REFS, &st);
+    ASSERT_NE(doc, nullptr);
+
+    LeptrisSerializeOptions opts = {0};
+    opts.indent = 2;
+    char* out = leptris_document_serialize(doc, &opts);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(std::strlen(out), 1543u);
+    const char* tail = std::strstr(out, "&e;</r>");
+    ASSERT_NE(tail, nullptr);
+    EXPECT_EQ(tail + 7, out + std::strlen(out));
+
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
