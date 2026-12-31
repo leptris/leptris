@@ -4,6 +4,7 @@ extern "C" {
 #include "leptris.h"
 #include "leptris/sax/sax.h"
 }
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -222,6 +223,104 @@ TEST(Pull, FileSourceMatchesMemorySource) {
               nullptr);
     remove(path);
     free(path);
+}
+
+/* #2604: the pull queue is a block list (1024 events per block) and
+ * text/attrs ride a per-feed arena. A document with > 4000 events
+ * crosses several blocks and the 64 KB arena chunk boundary; the
+ * memory source and the file source (256-byte feeds — the arena is
+ * rewound at every feed) must yield the same element stream and text
+ * bytes, and the batch entry must see the same events. */
+TEST(Pull, ManyEventsAcrossQueueBlocksAndArena) {
+    const int n = 1500;
+    std::string xml = "<r>";
+    for (int i = 0; i < n; i++) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "<item id=\"%d\">value %d %s</item>", i, i,
+                      "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz");
+        xml += buf;
+    }
+    xml += "</r>";
+    const size_t expect_events = 3u * (size_t)n + 3u;  /* root START/END +
+        (START, TEXT, END) x n + END_DOCUMENT */
+
+    struct Drawn {
+        std::string starts;   /* "name[id=value];" per START */
+        std::string text;     /* concatenated TEXT bytes */
+        size_t events = 0;
+    };
+    auto drain = [](LeptrisPullParser p, Drawn* d) {
+        const LeptrisPullEvent* ev;
+        while ((ev = leptris_pull_next(p)) != nullptr) {
+            d->events++;
+            switch (ev->type) {
+                case LEPTRIS_PULL_START_ELEMENT: {
+                    d->starts += ev->name;
+                    if (leptris_pull_attr_count(p)) {
+                        d->starts += "[";
+                        d->starts += leptris_pull_attr_name(p, 0);
+                        d->starts += "=";
+                        d->starts += leptris_pull_attr_value(p, 0);
+                        d->starts += "]";
+                    }
+                    d->starts += ";";
+                    break;
+                }
+                case LEPTRIS_PULL_TEXT: {
+                    if (ev->text && ev->text_len) {
+                        ASSERT_EQ(strlen(ev->text), ev->text_len);
+                        d->text.append(ev->text, ev->text_len);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    };
+
+    Drawn mem, file;
+    LeptrisPullParser pm = leptris_pull_new(xml.c_str(), xml.size());
+    ASSERT_NE(pm, nullptr);
+    drain(pm, &mem);
+    leptris_pull_free(pm);
+
+    char* path = write_temp("leptris_pull_many_events.xml", xml.c_str());
+    ASSERT_NE(path, nullptr);
+    LeptrisPullParser pf = leptris_pull_new_file(path);
+    ASSERT_NE(pf, nullptr);
+    drain(pf, &file);
+    leptris_pull_free(pf);
+    remove(path);
+    free(path);
+
+    EXPECT_EQ(mem.events, expect_events);
+    EXPECT_GE(file.events, expect_events); /* 256-byte feeds split TEXT */
+    EXPECT_EQ(mem.starts.size(), file.starts.size());
+    EXPECT_EQ(mem.starts, file.starts);
+    EXPECT_EQ(mem.text, file.text);
+    EXPECT_FALSE(mem.text.empty());
+
+    /* Batch drain across several blocks sees every event and the
+     * combined text bytes are unchanged. */
+    LeptrisPullParser pb = leptris_pull_new(xml.c_str(), xml.size());
+    ASSERT_NE(pb, nullptr);
+    size_t batch_events = 0;
+    std::string batch_text;
+    LeptrisPullEvent evs[64];
+    for (;;) {
+        size_t got = leptris_pull_next_batch(pb, evs, 64);
+        if (got == 0) break;
+        for (size_t i = 0; i < got; i++) {
+            batch_events++;
+            if (evs[i].type == LEPTRIS_PULL_TEXT && evs[i].text)
+                batch_text.append(evs[i].text, evs[i].text_len);
+        }
+    }
+    leptris_pull_free(pb);
+    EXPECT_EQ(batch_events, expect_events);
+    EXPECT_EQ(batch_text, mem.text);
 }
 
 TEST(Iterparse, FileSourceYieldsSubtrees) {
