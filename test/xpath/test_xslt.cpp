@@ -4794,15 +4794,18 @@ TEST(Xslt30, RejectsXQueryOnlySyntaxInExpressions) {
         "</xsl:template>",
         "<r/>")),
         "(compile-failed)");
-    /* 3.1 string constructors are XPath 4.0: Saxon-HE 12.7 rejects
-     * (XPST0003 "not configured to allow use of XPath 4.0 syntax")
-     * — parity until the Saxon-13 probe. */
+    /* Back-tick string templates were XQuery-only 3.1 syntax that
+     * Saxon-HE 12.7 rejected in XSLT stylesheets (XPST0003 "not
+     * configured to allow use of XPath 4.0 syntax"). XPath 4.0 moved
+     * them into the core grammar, and the engine's shared parser now
+     * evaluates them natively — the pin is superseded (same course as
+     * try/catch and map constructors above). */
     EXPECT_EQ(body(run30(
         "<xsl:template match='/'>"
         "[<xsl:value-of select=\"`v={count(//i)}`\"/>]"
         "</xsl:template>",
         "<r/>")),
-        "(compile-failed)");
+        "[v=0]");
 }
 
 
