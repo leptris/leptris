@@ -4565,16 +4565,56 @@ static XPathASTNode* parse_relative_location_path(XPathParser* parser) {
     XPathASTNode* node = ast_node_new(XPATH_AST_RELATIVE_PATH);
     if (!node) return NULL;
 
-    /* Parse first step */
-    XPathASTNode* step = parse_step(parser);
-    if (!step) {
-        ast_node_free(node);
-        return NULL;
-    }
-    ast_node_add_child(node, step);
-
     XPathASTNode* left = node;
     int mapped = 0;
+
+    if (current_token_is(parser, TOK_LPAREN) ||
+        (current_token_is(parser, TOK_DOLLAR) && peek_token(parser, 1) &&
+         (peek_token(parser, 1)->type == TOK_NCNAME ||
+          peek_token(parser, 1)->type == TOK_QNAME) &&
+         peek_token(parser, 2) &&
+         peek_token(parser, 2)->type == TOK_LPAREN)) {
+        /* XPath 2.0+ StepExpr ::= PostfixExpr at the FIRST step:
+         * `//(*:production|*:token)[@name = …]` (trans-closure-004),
+         * `(expr)/b`, or a dynamic call step `$step(.)`. The head is
+         * a self::node() seed (so the absolute-path postfix rehang
+         * (#692) still sees a RELATIVE_PATH at the map's leftmost
+         * child) mapped over the parenthesized filter expression. */
+        XPathASTNode* fe = parse_filter_expr(parser);
+        if (!fe) {
+            ast_node_free(node);
+            return NULL;
+        }
+        XPathASTNode* self = ast_node_new(XPATH_AST_STEP);
+        XPathASTNode* nt = ast_node_new(XPATH_AST_NODE_TEST_TYPE);
+        XPathASTNode* map = ast_node_new(XPATH_AST_OPERATOR);
+        if (!self || !nt || !map) {
+            ast_node_free(self);
+            ast_node_free(nt);
+            ast_node_free(map);
+            ast_node_free(fe);
+            ast_node_free(node);
+            return NULL;
+        }
+        self->value = leptris_strdup("self");
+        self->axis_id = XPATH_AXIS_SELF;
+        nt->value = leptris_strdup("node");
+        ast_node_add_child(self, nt);
+        ast_node_add_child(node, self);
+        map->number_value = (double)XPATH_OP_MAP;
+        ast_node_add_child(map, node);
+        ast_node_add_child(map, fe);
+        left = map;
+        mapped = 1;
+    } else {
+        /* Parse first step */
+        XPathASTNode* step = parse_step(parser);
+        if (!step) {
+            ast_node_free(node);
+            return NULL;
+        }
+        ast_node_add_child(node, step);
+    }
 
     /* Parse additional steps */
     while (current_token_is(parser, TOK_SLASH) || current_token_is(parser, TOK_DOUBLE_SLASH)) {
@@ -4632,14 +4672,76 @@ static XPathASTNode* parse_relative_location_path(XPathParser* parser) {
             ast_node_add_child(step_host, desc_step);
         }
 
-        step = parse_step(parser);
+        /* XPath 2.0+ StepExpr ::= PostfixExpr: a parenthesized
+         * expression (optionally filtered/predicated) or a dynamic
+         * call `$fn(…)` as a path step —
+         * `root($prod)//(*:production|*:token)[@name = …]`
+         * (trans-closure-004), `A/(B)`, `$nodes/$step(.)`
+         * (trans-closure-003a). Desugars to the same per-item map as
+         * the function-step branch: the step's expression evaluates
+         * per item of the left result with `.` bound to that item. */
+        if (current_token_is(parser, TOK_LPAREN) ||
+            (current_token_is(parser, TOK_DOLLAR) && peek_token(parser, 1) &&
+             (peek_token(parser, 1)->type == TOK_NCNAME ||
+              peek_token(parser, 1)->type == TOK_QNAME) &&
+             peek_token(parser, 2) &&
+             peek_token(parser, 2)->type == TOK_LPAREN)) {
+            XPathASTNode* fe = parse_filter_expr(parser);
+            if (!fe) {
+                if (mapped) ast_node_free(step_host);
+                ast_node_free(left);
+                return NULL;
+            }
+            XPathASTNode* map = ast_node_new(XPATH_AST_OPERATOR);
+            if (!map) {
+                ast_node_free(fe);
+                if (mapped) ast_node_free(step_host);
+                ast_node_free(left);
+                return NULL;
+            }
+            map->number_value = (double)XPATH_OP_MAP;
+            if (mapped) {
+                if (step_host && step_host->child_count > 0) {
+                    /* `//( … )` after a mapped step: the
+                     * descendant-or-self step is the per-item
+                     * domain — MAP(MAP(step_host, fe)) via an inner
+                     * map over the descendant step. */
+                    XPathASTNode* inner = ast_node_new(XPATH_AST_OPERATOR);
+                    if (!inner) {
+                        ast_node_free(map);
+                        ast_node_free(fe);
+                        ast_node_free(step_host);
+                        ast_node_free(left);
+                        return NULL;
+                    }
+                    inner->number_value = (double)XPATH_OP_MAP;
+                    ast_node_add_child(inner, step_host);
+                    ast_node_add_child(inner, fe);
+                    ast_node_add_child(map, left);
+                    ast_node_add_child(map, inner);
+                } else {
+                    ast_node_free(step_host);
+                    ast_node_add_child(map, left);
+                    ast_node_add_child(map, fe);
+                }
+            } else {
+                /* step_host IS left (the steps so far, including the
+                 * descendant-or-self step for `//`). */
+                ast_node_add_child(map, left);
+                ast_node_add_child(map, fe);
+                mapped = 1;
+            }
+            left = map;
+            continue;
+        }
+
+        XPathASTNode* step = parse_step(parser);
         if (!step) {
             if (mapped) ast_node_free(step_host);
             ast_node_free(left);
             return NULL;
         }
         ast_node_add_child(step_host, step);
-
         if (mapped) {
             XPathASTNode* map = ast_node_new(XPATH_AST_OPERATOR);
             if (!map) {

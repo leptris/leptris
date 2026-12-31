@@ -1608,34 +1608,24 @@ TEST(Qt4Subset, FnSiblings) {
                   "fn-siblings-106"});
 }
 
-/* fn:transitive-closure — 13 cases: 8 run/adopt (empty start, the spec
+/* fn:transitive-closure — 13 cases: 10 run/adopt (empty start, the spec
  * example over parse-xml with an inline-function step, non-node start
  * XPTY0004 via root#1, non-node step result XPTY0004 via fn{1}, the
  * arity-2 $step XPTY0004 raised before any call — trans-closure-911 —
- * and trans-closure-002, which now adopts: the runner's context item is
- * the document node (leptris_document_node) and the assertion's
- * `$result/Q{uri}grammar` step is an EQName name test resolving the
- * braced URI literally).
+ * trans-closure-002 (runner context item is the document node and
+ * `$result/Q{uri}grammar` is an EQName name test), trans-closure-003 /
+ * 004 (the closure's `root($prod)` over a FLWOR-bound parameter now
+ * works — the tuple rebind no longer flags a real-node binding as
+ * synthetic-text-owned, and `//(A|B)[pred]` is a parenthesized path
+ * step mapped per item with node identity preserved).
  * Deferred (named excludes):
- *   trans-closure-003 / 004 — the closure's step function body calls
- *     `root($prod)` on its variable parameter; fn:root with a bare
- *     variable-reference argument inside a FLWOR return body yields the
- *     empty sequence (`let $x := /a/b return count(root($x))` = (), while
- *     `count(root($x/self::node()))` and `declare variable $x := …;
- *     count(root($x))` both answer 1) — a pre-existing fn:root/FLWOR
- *     evaluation gap, not the name tests (the `*:local` wildcard steps
- *     in these queries now parse and match).
- *   trans-closure-003a / 004a — XQuery declared functions (`declare
- *     function`).
- *   trans-closure-008 / 009 — focus-function steps (`function{child::*}`)
- *     invoked through xpath_call_function_item (the FN path now binds
- *     the focus marker "\x04" as the context value, same contract as
- *     DYN_CALL — adopted).
+ *   trans-closure-003a / 004a — XQuery declared functions with multiple
+ *     `let` clauses in the body (`declare %private function …` parses;
+ *     the body grammar needs the multi-clause FLWOR form) — excluded.
  *   trans-closure-025 — JNode / jtree / jnode forms (XDM 4.0 JNodes). */
 TEST(Qt4Subset, FnTransitiveClosure) {
-    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 8, {},
-                 {"trans-closure-003", "trans-closure-003a",
-                  "trans-closure-004", "trans-closure-004a",
+    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 10, {},
+                 {"trans-closure-003a", "trans-closure-004a",
                   "trans-closure-025"});
 }
 

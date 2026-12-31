@@ -1298,7 +1298,10 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                        child->child_count >= 2) {
                 /* fn-step continuation (`E/…/fn()`): the MAP's
                  * left-relative steps apply to `current`, then the
-                 * fn maps per member. */
+                 * fn maps per member. A general parenthesized step
+                 * (`//(A|B)[pred]`, `A/(expr)`: rhs is not a
+                 * function call) keeps NODE identity — xpath_map_items_over
+                 * instead of the stringifying fn-step mapper. */
                 XPathASTNode* rel = child->children[0];
                 if (rel->type == XPATH_AST_RELATIVE_PATH) {
                     for (size_t j = 0; j < rel->child_count; j++) {
@@ -1315,8 +1318,12 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
                         xpath_result_free_ctx(ctx, step_result);
                     }
                 }
-                XPathNodeSet* mapped = xpath_map_fn_over(
-                    ctx, current, child->children[1]);
+                XPathASTNode* rhs_node = child->children[1];
+                XPathNodeSet* mapped =
+                    (rhs_node &&
+                     rhs_node->type == XPATH_AST_FUNCTION_CALL)
+                        ? xpath_map_fn_over(ctx, current, rhs_node)
+                        : xpath_map_items_over(ctx, current, rhs_node);
                 if (!mapped) {
                     xpath_nodeset_free_ctx(ctx, current);
                     return NULL;
