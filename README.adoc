@@ -1675,6 +1675,20 @@ TODO.fix perf-ledger planning docs in git history, v1.1.2-era main):
   pugixml on attr-heavy shapes, with no remaining lever of any
   known class.
 
+== Security, support and compliance
+
+* link:SECURITY.md[Security policy] — private vulnerability reporting,
+  response targets aligned with the EU Cyber Resilience Act reporting
+  timelines (24 h / 72 h / 1 month), hardening lanes.
+* link:SUPPORT.md[Support policy] — support window (at least 5 years per
+  release line), patch-only cadence and end-of-life policy.
+* link:docs/MEMORY-SAFETY.md[Memory safety] — the bounded C99 core, the
+  ASan/TSan/fuzz lanes and the record of memory-safety fixes.
+* link:docs/REPRODUCIBLE-BUILDS.md[Reproducible builds and SBOM] — each
+  release attaches `build-manifest.json`, `SHA256SUMS-*`, PGO tarballs
+  and `sbom.cdx.json` (CycloneDX 1.5); `scripts/reproduce.sh` rebuilds a
+  tag and verifies the artifacts against the manifest.
+
 == Contributing
 
 Issues and pull requests at
