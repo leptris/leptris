@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+## [1.10.32] - 2026-12-31
+
+### Fixed
+
+- **Serializer fast-walker NUL terminator written past the buffer
+  (#2601).** The compact and pretty fast walkers set `buf->size` from
+  the local cursor and then wrote `buf->data[buf->size] = '\0'` without
+  first reserving room for that byte. When a preceding write filled the
+  buffer exactly (`out == buf->data + buf->capacity`) — at a text or
+  non-element node (kept entity references, CDATA, mixed-parent
+  comments/PIs) or at the `done:` terminator — the zero landed one byte
+  past the allocation: an ASAN heap-buffer-overflow, and on glibc a
+  corrupted chunk header when the document serializer's seeded capacity
+  (`xml_buffer_len + 4096`, plus 50% in indent mode) is 8 (mod 16).
+  This is the intermittent Linux x86_64 heap corruption reported from
+  the `lutaml` full suite (leptris-ruby#840; glibc `corrupted size vs.
+  prev_size` / `corrupted double-linked list`). One byte is now
+  reserved before every terminator write in both walkers, including the
+  final `done:` terminators; regression tests pin the exact-boundary
+  element and document shapes under ASAN. No header or API change.
+- **SAX `xml:space` under `LEPTRIS_PARSE_DROP_WS_TEXT` (#2593).** The
+  SAX feed's space state now honours `xml:space="preserve"` and
+  `xml:space="default"`: preserve keeps blank runs, descendants inherit
+  until an explicit override, and the element-content heuristic still
+  applies at the default state — matching the DOM parse lanes.
+
+
+
 ## [1.10.31] - 2026-12-30
 
 ### Fixed
