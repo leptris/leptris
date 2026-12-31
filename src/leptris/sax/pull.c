@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 #define PULL_SLICE 256
 
@@ -25,10 +26,35 @@ typedef struct pull_event {
     size_t attr_count;
     /* One-shot buffer pulls (TODO.max-perf/2-3 slice 1): strings
      * borrow the sax parser's stable storage (input buffer + scratch,
-     * alive until parser free) — queue_reset_event frees only the
-     * attrs array itself. */
+     * alive until parser free) and the attrs array / text copies live
+     * in the parser's per-feed arena (#2604) — queue_reset_event frees
+     * nothing for those events. */
     int borrowed;
 } pull_event;
+
+/* Event queue blocks (#2604): the old ring doubled on growth and
+ * realloc-copied every queued event (a 4 MB one-shot feed queues
+ * ~560k events: 58 MB ring + copies). A block list never moves an
+ * event and appends in O(1) per event. */
+#define PULL_BLOCK_EVENTS 1024
+
+typedef struct pull_block {
+    struct pull_block* next;
+    size_t used;
+    pull_event events[PULL_BLOCK_EVENTS];
+} pull_block;
+
+/* Per-feed bump arena (#2604): text spans and one-shot attrs arrays
+ * are copied/allocated here instead of malloc/free per event (280k
+ * text events on the large fixture). Rewound at each feed (the queue
+ * is empty then and the previous `current` is already past its
+ * "valid until the next leptris_pull_next call" window); the chunks
+ * stay allocated until pull_free. */
+typedef struct pull_arena_chunk {
+    struct pull_arena_chunk* next;
+    size_t cap, used;
+    char bytes[];
+} pull_arena_chunk;
 
 struct leptris_pull_parser {
     LeptrisSAXParser* sax;
@@ -42,8 +68,11 @@ struct leptris_pull_parser {
     char file_buf[PULL_SLICE];
     int finished;    /* input fully fed */
     int failed;
-    pull_event* queue;
-    size_t head, tail, cap;   /* ring buffer; head==tail = empty */
+    pull_block* q_head;
+    pull_block* q_tail;
+    size_t q_head_idx;        /* next unconsumed event in q_head */
+    pull_arena_chunk* arena;
+    pull_arena_chunk* arena_cur;
     pull_event current;       /* the event handed out by _next */
     /* Staged batch (#589): drained events live here — strings in a
      * BLOCK CHAIN, valid until the next batch/_next/free call.
@@ -66,12 +95,11 @@ static void queue_reset_event(pull_event* e) {
     if (!e->borrowed) {
         free(e->name);
         free(e->text);
-    }
-    if (e->attrs) {
-        if (!e->borrowed)
+        if (e->attrs) {
             for (size_t i = 0; i < e->attr_count * 2; i++)
                 free(e->attrs[i]);
-        free(e->attrs);
+            free(e->attrs);
+        }
     }
     memset(e, 0, sizeof(*e));
 }
@@ -82,6 +110,52 @@ static char* pull_strdup_n(const char* s, size_t n) {
     memcpy(c, s, n);
     c[n] = '\0';
     return c;
+}
+
+/* Bump-allocate `size` bytes (8-byte aligned) from the per-feed
+ * arena. `arena_cur` is the chunk being filled: the walk resumes
+ * there, so a feed is O(1) per allocation. Returns NULL when the
+ * allocator fails. */
+static void* pull_arena_alloc(struct leptris_pull_parser* p, size_t size) {
+    size_t want = (size + 7u) & ~(size_t)7u;
+    if (want == 0) want = 8;
+    pull_arena_chunk* c = p->arena_cur;
+    while (c && c->cap - c->used < want) c = c->next;
+    if (!c) {
+        pull_arena_chunk* tail = p->arena;
+        size_t cap = 65536;
+        while (tail && tail->next) tail = tail->next;
+        if (tail && tail->cap <= (SIZE_MAX / 2)) cap = tail->cap * 2;
+        while (cap < want) cap *= 2;
+        pull_arena_chunk* nb =
+            (pull_arena_chunk*)malloc(sizeof(pull_arena_chunk) + cap);
+        if (!nb) return NULL;
+        nb->next = NULL;
+        nb->cap = cap;
+        nb->used = 0;
+        if (tail) tail->next = nb;
+        else p->arena = nb;
+        c = nb;
+    }
+    p->arena_cur = c;
+    void* out = c->bytes + c->used;
+    c->used += want;
+    return out;
+}
+
+static void pull_arena_reset(struct leptris_pull_parser* p) {
+    for (pull_arena_chunk* c = p->arena; c; c = c->next) c->used = 0;
+    p->arena_cur = p->arena;
+}
+
+/* Copy a text span into the per-feed arena with a NUL terminator. */
+static char* arena_strndup(struct leptris_pull_parser* p, const char* s,
+                           size_t n) {
+    char* out = (char*)pull_arena_alloc(p, n + 1);
+    if (!out) return NULL;
+    if (n) memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
 }
 
 /* Event strings: borrow in one-shot mode (stable until parser free),
@@ -97,27 +171,21 @@ static char* ev_string(pull_event* e, const struct leptris_pull_parser* p,
 }
 
 static pull_event* queue_push(struct leptris_pull_parser* p) {
-    size_t used = (p->tail + p->cap - p->head) % p->cap;
-    if (used + 1 == p->cap) {   /* full: grow */
-        size_t newcap = p->cap * 2;
-        pull_event* q = (pull_event*)calloc(newcap, sizeof(pull_event));
-        if (!q) return NULL;
-        for (size_t i = 0; i < used; i++)
-            q[i] = p->queue[(p->head + i) % p->cap];
-        free(p->queue);
-        p->queue = q;
-        p->head = 0;
-        p->tail = used;
-        p->cap = newcap;
+    pull_block* b = p->q_tail;
+    if (!b || b->used == PULL_BLOCK_EVENTS) {
+        b = (pull_block*)calloc(1, sizeof(*b));
+        if (!b) return NULL;
+        if (p->q_tail) p->q_tail->next = b;
+        else p->q_head = b;
+        p->q_tail = b;
     }
-    pull_event* e = &p->queue[p->tail];
-    memset(e, 0, sizeof(*e));
-    p->tail = (p->tail + 1) % p->cap;
-    return e;
+    /* Fresh calloc'd block: the slot is already zeroed and each slot
+     * is used once before its block is freed on drain. */
+    return &b->events[b->used++];
 }
 
 static int queue_empty(struct leptris_pull_parser* p) {
-    return p->head == p->tail;
+    return p->q_head == NULL;
 }
 
 /* ---- SAX callbacks: copy everything into the queue ---- */
@@ -136,15 +204,21 @@ static void cb_start_element(void* ud, const char* name, const char** attrs) {
          * no 1-slot calloc + free per element just to hold a NULL
          * terminator (leptris_pull_attr_count still answers 0). */
         if (n > 0) {
-            e->attrs = (char**)calloc(n + 1, sizeof(char*));
-            if (e->attrs) {
-                if (p->sax->one_shot) {
-                    /* Names/values are frame/scratch-owned (parser
-                     * lifetime); the array itself stays queue-owned. */
+            if (p->sax->one_shot) {
+                /* Names/values are frame/scratch-owned (parser
+                 * lifetime); the array rides the per-feed arena
+                 * (#2604: no calloc/free per attributed element). */
+                e->attrs =
+                    (char**)pull_arena_alloc(p, (n + 1) * sizeof(char*));
+                if (e->attrs) {
                     e->borrowed = 1;
                     for (size_t i = 0; i < n; i++)
                         e->attrs[i] = (char*)(attrs[i] ? attrs[i] : "");
-                } else {
+                    e->attrs[n] = NULL;
+                }
+            } else {
+                e->attrs = (char**)calloc(n + 1, sizeof(char*));
+                if (e->attrs) {
                     for (size_t i = 0; i < n; i++)
                         e->attrs[i] = pull_strdup_n(
                             attrs[i] ? attrs[i] : "",
@@ -169,9 +243,11 @@ static void cb_characters(void* ud, const char* text, size_t len) {
     if (!e) return;
     e->type = LEPTRIS_PULL_TEXT;
     /* Text spans are raw input-buffer slices — no NUL terminator in
-     * stable storage, so they always copy even in one-shot mode
-     * (the public event contract is NUL-terminated strings). */
-    e->text = pull_strdup_n(text ? text : "", len);
+     * stable storage, so they always copy even in one-shot mode (the
+     * public event contract is NUL-terminated strings). The copy
+     * rides the per-feed arena (#2604: no malloc/free per text run). */
+    e->text = arena_strndup(p, text ? text : "", len);
+    e->borrowed = 1;   /* arena-owned: queue_reset_event frees nothing */
     e->text_len = len;
 }
 
@@ -249,9 +325,7 @@ static struct leptris_pull_parser* pull_alloc(void) {
     struct leptris_pull_parser* p =
         (struct leptris_pull_parser*)calloc(1, sizeof(*p));
     if (!p) return NULL;
-    p->cap = 32;
-    p->queue = (pull_event*)calloc(p->cap, sizeof(pull_event));
-    if (!p->queue) { free(p); return NULL; }
+    /* Event blocks allocate lazily on first push (#2604). */
 
     p->handler.start_element = cb_start_element;
     p->handler.end_element = cb_end_element;
@@ -265,7 +339,7 @@ static struct leptris_pull_parser* pull_alloc(void) {
     p->handler.error = cb_error;
 
     p->sax = leptris_sax_parser_create(&p->handler, p);
-    if (!p->sax) { free(p->queue); free(p); return NULL; }
+    if (!p->sax) { free(p); return NULL; }
     /* Events must fire per feed() call, not buffered to is_final. */
     leptris_sax_parser_set_streaming(p->sax, 1);
     return p;
@@ -345,6 +419,10 @@ LEPTRIS_API const LeptrisPullEvent* leptris_pull_next(LeptrisPullParser pull) {
             pull->pos += chunk;
             is_final = pull->pos == pull->len;
         }
+        /* Rewind the per-feed arena: the queue is empty here, so every
+         * event from the previous feed was handed out (and the previous
+         * `current` is past its validity window once this call runs). */
+        pull_arena_reset(pull);
         int rc = leptris_sax_parser_feed(pull->sax, chunk_ptr,
                                          chunk, is_final);
         if (is_final) pull->finished = 1;
@@ -354,10 +432,17 @@ LEPTRIS_API const LeptrisPullEvent* leptris_pull_next(LeptrisPullParser pull) {
 
     if (queue_empty(pull)) return NULL;   /* exhausted */
 
+    pull_block* hb = pull->q_head;
+    pull_event* slot = &hb->events[pull->q_head_idx];
     queue_reset_event(&pull->current);
-    pull->current = pull->queue[pull->head];
-    memset(&pull->queue[pull->head], 0, sizeof(pull_event));
-    pull->head = (pull->head + 1) % pull->cap;
+    pull->current = *slot;
+    pull->q_head_idx++;
+    if (pull->q_head_idx == hb->used) {
+        pull->q_head = hb->next;
+        pull->q_head_idx = 0;
+        if (!pull->q_head) pull->q_tail = NULL;
+        free(hb);
+    }
     return (const LeptrisPullEvent*)&pull->current;
 }
 
@@ -542,8 +627,21 @@ LEPTRIS_API void leptris_pull_free(LeptrisPullParser pull) {
         pull->stage_head = nb;
     }
     free(pull->mirror_attrs);
-    for (size_t i = pull->head; i != pull->tail; i = (i + 1) % pull->cap)
-        queue_reset_event(&pull->queue[i]);
-    free(pull->queue);
+    pull_block* b = pull->q_head;
+    size_t first = pull->q_head_idx;
+    while (b) {
+        pull_block* nb = b->next;
+        for (size_t i = first; i < b->used; i++)
+            queue_reset_event(&b->events[i]);
+        free(b);
+        b = nb;
+        first = 0;
+    }
+    pull_arena_chunk* ac = pull->arena;
+    while (ac) {
+        pull_arena_chunk* nc = ac->next;
+        free(ac);
+        ac = nc;
+    }
     free(pull);
 }
