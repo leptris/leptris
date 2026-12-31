@@ -155,31 +155,29 @@ static inline void sxs_drop_ws_note_child(LeptrisSAXParser* p) {
 }
 
 /* Record emitted character data on the open element (libxml2 areBlanks
- * bookkeeping): the first/last-child text flags feed the heuristic,
- * and character data emitted in UNSET state flips the element to
- * MIXED. Explicit xml:space="default" (DEFAULT) and PRESERVE keep
- * their state. */
+ * bookkeeping): the first/last-child text flags feed the heuristic.
+ * The space state is not touched (#2605: no sticky mixed-content
+ * state). */
 static inline void sxs_drop_ws_note_text(LeptrisSAXParser* p) {
     if (p->elem_depth > 0) {
         SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
         if (!f->has_children) f->first_child_text = 1;
         f->has_children = 1;
         f->last_child_text = 1;
-        if (f->space == SXS_SPACE_UNSET) f->space = SXS_SPACE_MIXED;
     }
 }
 
-/* libxml2 areBlanks: blank runs are content in PRESERVE and MIXED. */
+/* libxml2 areBlanks: blank runs are content in PRESERVE. */
 static inline int sxs_space_keeps_blanks(const SaxElementFrame* f) {
-    return f->space == SXS_SPACE_PRESERVE || f->space == SXS_SPACE_MIXED;
+    return f->space == SXS_SPACE_PRESERVE;
 }
 
-/* #2591: blank-run decision once the element state is known, given
- * whether the terminating markup starts with "</". Mirrors the DOM
- * parse's areBlanks heuristic: keep in PRESERVE/MIXED; otherwise keep
+/* #2591/#2605: blank-run decision once the element state is known,
+ * given whether the terminating markup starts with "</". Mirrors the
+ * DOM parse's areBlanks heuristic: keep in PRESERVE; otherwise keep
  * for a childless element that closes immediately, or after a text
- * child (last or first — the explicit xml:space="default" state never
- * flips to MIXED, so the first-child-text rule is load-bearing). */
+ * child (last or first). CDATA and comments are not text; dropped
+ * blanks are not children. */
 static inline int sxs_blank_keep(const SaxElementFrame* f, int is_closing) {
     if (sxs_space_keeps_blanks(f)) return 1;
     if (!f->has_children) return is_closing;
@@ -197,13 +195,12 @@ static inline int sxs_blank_decision(const SaxElementFrame* f) {
     return -1;
 }
 
-/* Space state inherited by a new child element (libxml2 spacePush): a
- * MIXED parent restarts the child at UNSET; the child's own xml:space
+/* Space state inherited by a new child element (libxml2 spacePush): the
+ * child inherits the parent's state; the child's own xml:space
  * attribute then overrides it when its start tag completes. */
 static inline signed char sxs_space_inherit(LeptrisSAXParser* p) {
     if (p->elem_depth == 0) return SXS_SPACE_UNSET;
-    signed char sp = p->elem_stack[p->elem_depth - 1].space;
-    return sp == SXS_SPACE_MIXED ? SXS_SPACE_UNSET : sp;
+    return p->elem_stack[p->elem_depth - 1].space;
 }
 
 /* ============================================================================
@@ -1861,7 +1858,7 @@ static int sxs_step_attr_value(LeptrisSAXParser* p, int is_final) {
  * ============================================================================ */
 
 static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
-    /* #2593: DROP_WS_TEXT needs the blank-run buffering / mixed-state
+    /* #2593: DROP_WS_TEXT needs the blank-run buffering / areBlanks
      * path below, so the inline one-shot scan (which emits text
      * directly) is skipped while the flag is on. */
     if (p->one_shot && is_final && !sxs_drop_ws(p)) {
@@ -2109,17 +2106,17 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
  * Scan text content, emit characters() in chunks (no carry for large text).
  * ============================================================================ */
 
-/* #2593/#2591: DROP_WS_TEXT-aware text step (see sxs_resolve_pending_ws).
- * Mirrors the DOM lanes' areBlanks classification:
+/* #2593/#2591/#2605: DROP_WS_TEXT-aware text step (see
+ * sxs_resolve_pending_ws). Mirrors the DOM lanes' areBlanks
+ * classification:
  *   - a raw run is blank only when every byte is literal XML
  *     whitespace (" \t\n\r"); '&' (character/entity reference) or any
- *     other byte makes it character data, delivered as usual (and
- *     flipping an UNSET element into mixed content);
- *   - a blank run is content in PRESERVE/MIXED state; otherwise it is
+ *     other byte makes it character data, delivered as usual;
+ *   - a blank run is content in PRESERVE state; otherwise it is
  *     emitted only when the element has no children yet and its
  *     terminating markup is the closing tag, or after a text child
- *     (last or first; the first-child rule is what keeps blanks in the
- *     explicit xml:space="default" state);
+ *     (last or first kept child is a text node; there is no sticky
+ *     mixed-content state);
  *   - while undecided (childless element in UNSET/DEFAULT), a blank
  *     run is held in ws_pending so a chunk boundary can split neither
  *     the run nor the "<" from its kind byte. Raw bytes are held (not
@@ -2164,7 +2161,7 @@ static int sxs_step_text_drop_ws(LeptrisSAXParser* p, int is_final) {
                     return SAX_STEP_ERR;
                 }
             } else if (decision > 0) {
-                /* Guaranteed keep (PRESERVE/MIXED or a text child). */
+                /* Guaranteed keep (PRESERVE or a text child). */
                 if (p->ws_pending_len > 0) {
                     size_t n = p->ws_pending_len;
                     p->ws_pending_len = 0;
