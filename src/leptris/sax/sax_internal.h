@@ -36,18 +36,16 @@ typedef struct SaxScratchBlock {
 #define SAX_NAME_INLINE 48u   /* names <= 47 bytes: no allocation */
 #define SAX_ATTRS_INLINE 36u  /* up to 17 attributes + NULL inline */
 
-/* #2591/#2593: DROP_WS_TEXT blank classification space state — the
- * libxml2 areBlanks `space` stack (spacePush / spacePop), mirroring
+/* #2591/#2593/#2605: DROP_WS_TEXT blank classification space state —
+ * the libxml2 areBlanks `space` stack (spacePush / spacePop), mirroring
  * the DOM lanes' DP_SPACE_* constants:
- *   MIXED    character data was emitted in UNSET state: blank runs are
- *            content; a child element restarts at UNSET.
- *   UNSET    inherited default: element-content heuristic; the first
- *            emitted character data flips the state to MIXED.
- *   DEFAULT  explicit xml:space="default": heuristic, never flips to
- *            MIXED.
+ *   UNSET    inherited default: element-content heuristic.
+ *   DEFAULT  explicit xml:space="default": heuristic.
  *   PRESERVE xml:space="preserve": blank runs are always content;
- *            descendants inherit it until overridden. */
-#define SXS_SPACE_MIXED    (-2)
+ *            descendants inherit it until overridden.
+ * There is no sticky mixed-content state (#2605): the heuristic keeps
+ * a blank run only as a childless element's closing content, after a
+ * text child, or when the first kept child is text. */
 #define SXS_SPACE_UNSET    (-1)
 #define SXS_SPACE_DEFAULT  0
 #define SXS_SPACE_PRESERVE 1
@@ -71,14 +69,14 @@ typedef struct SaxElementFrame {
     size_t attr_count;
     size_t attr_cap;
     int    self_closing;   /* Already emitted start+end (empty element). */
-    /* #2593/#2591: DROP_WS_TEXT classification state (DOM areBlanks
-     * parity). `space` is the libxml2 space state (SXS_SPACE_*):
-     * inherited at element push (MIXED restarts the child at UNSET),
-     * then overridden by the element's own xml:space attribute when
-     * its start tag completes. has_children / first_child_text /
-     * last_child_text carry the areBlanks heuristic: a blank run is
-     * kept only in PRESERVE/MIXED, in a childless element that closes
-     * immediately, or after a text child (last or first). */
+    /* #2593/#2591/#2605: DROP_WS_TEXT classification state (DOM
+     * areBlanks parity). `space` is the libxml2 space state
+     * (SXS_SPACE_*): inherited at element push, then overridden by
+     * the element's own xml:space attribute when its start tag
+     * completes. has_children / first_child_text / last_child_text
+     * carry the areBlanks heuristic: a blank run is kept only in
+     * PRESERVE, in a childless element that closes immediately, or
+     * after a text child (last or first). */
     signed char space;
     unsigned char has_children;
     unsigned char first_child_text;
@@ -230,7 +228,7 @@ struct LeptrisSAXParser {
     /* #2593: DROP_WS_TEXT pending blank run. While the flag is set, a
      * raw whitespace-only text span is held here until the terminating
      * markup is known (the per-element areBlanks decision needs both
-     * the element's mixed/children state and whether the next markup
+     * the element's space/children state and whether the next markup
      * is the closing tag; a chunk boundary can split the run or the
      * '<' from its kind byte). Raw bytes are kept (not collapsed) so a
      * CRLF split across feeds collapses at emission. Freed by

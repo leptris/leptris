@@ -1,4 +1,4 @@
-// test/sax/test_sax_drop_ws.cpp — leptris#2593.
+// test/sax/test_sax_drop_ws.cpp — leptris#2593/#2605.
 //
 // SAX feed parity with the DOM LEPTRIS_PARSE_DROP_WS_TEXT
 // classification (the same areBlanks per-element rule the DOM lanes
@@ -6,20 +6,22 @@
 //
 //   - Character-reference whitespace is character data. The raw run
 //     `&#32;` is not a literal blank run, so the DOM attaches a text
-//     node and flips the element into mixed-content state; a following
-//     blank run in that element survives. The SAX feed honours the same
-//     two signals: the raw run contains '&' (entity/character
-//     reference) and the element's mixed state is set.
+//     node; the SAX feed honours the same signal (the raw run contains
+//     '&').
 //   - An empty CDATA section is a child. The DOM keeps an empty CDATA
 //     node (so the blanks around it are dropped); the SAX feed emits
 //     cdata("") for it under DROP_WS_TEXT, and classifies the
 //     surrounding blank runs exactly as the DOM parse does.
 //   - xml:space="preserve" / "default" (#2591): the element stack
 //     carries the same libxml2 space state as the DOM parse (inherited,
-//     child override, MIXED parent restart, exact decoded values);
-//     preserve keeps blank runs even in a childless element, default
-//     keeps the element-content heuristic and its first-text-child
-//     rule.
+//     child override, exact decoded values); preserve keeps blank runs
+//     even in a childless element, default keeps the element-content
+//     heuristic.
+//   - #2605: no sticky mixed-content state. A blank run survives only
+//     under preserve, as a childless element's closing content, after
+//     a text node last kept child, or when the first kept child is a
+//     text node (CDATA/comments are not text; dropped blanks are not
+//     children). `<a><b/>x<c/>\n</a>` drops the trailing "\n".
 //
 // The classification is opt-in through the existing flags slot:
 // LEPTRIS_PARSE_DROP_WS_TEXT passed to
@@ -384,7 +386,7 @@ static void expect_parity(const std::string& xml,
 
 TEST(DropWsSax, CharacterRefWhitespaceSurvives) {
     /* The character reference is not a literal blank run: it attaches a
-     * text node and flips <a> into mixed content, so the blank survives. */
+     * text node, so the reference run is character data and survives. */
     expect_parity("<a><b/>&#32;<c/></a>",
                   {{'S', "a", ""},
                    {'S', "b", ""},
@@ -421,6 +423,105 @@ TEST(DropWsSax, EmptyCdataEventAndDroppedSurroundingBlanks) {
     expect_parity("<a>\n<![CDATA[]]>\n</a>",
                   {{'S', "a", ""},
                    {'D', "", ""},
+                   {'E', "a", ""}});
+}
+
+// ---------------------------------------------------------------------------
+// #2605: libxml2 areBlanks heuristic rows — no sticky mixed-content state.
+// ---------------------------------------------------------------------------
+
+TEST(DropWsSax, AreBlanksHeuristicIssueRows) {
+    /* `<a><b/>x<c/>\n</a>`: the trailing run is dropped (the last kept
+     * child is <c>, the first kept child is <b>, both elements). */
+    expect_parity("<a><b/>x<c/>\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "x"},
+                   {'S', "c", ""},
+                   {'E', "c", ""},
+                   {'E', "a", ""}});
+    expect_parity("<a><b/>x<c>y</c>\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "x"},
+                   {'S', "c", ""},
+                   {'T', "", "y"},
+                   {'E', "c", ""},
+                   {'E', "a", ""}});
+    expect_parity("<a><b/>x<!--c-->\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "x"},
+                   {'C', "", "c"},
+                   {'E', "a", ""}});
+    expect_parity("<a><b/>x<c/>\n<d/>\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "x"},
+                   {'S', "c", ""},
+                   {'E', "c", ""},
+                   {'S', "d", ""},
+                   {'E', "d", ""},
+                   {'E', "a", ""}});
+    /* Kept rows: first kept child text, last kept child text, only
+     * content before the end tag. */
+    expect_parity("<a>x<b/>\n<c/>\n</a>",
+                  {{'S', "a", ""},
+                   {'T', "", "x"},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "\n"},
+                   {'S', "c", ""},
+                   {'E', "c", ""},
+                   {'T', "", "\n"},
+                   {'E', "a", ""}});
+    expect_parity("<a><b/>x\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "x\n"},
+                   {'E', "a", ""}});
+    expect_parity("<a>\n</a>",
+                  {{'S', "a", ""},
+                   {'T', "", "\n"},
+                   {'E', "a", ""}});
+    /* CDATA and comments never count as text; dropped blanks are not
+     * children. */
+    const char* shapes[] = {
+        "<a><b/><![CDATA[x]]>\n</a>",
+        "<a><![CDATA[x]]><b/>\n</a>",
+        "<a><![CDATA[x]]>\n</a>",
+        "<a><!--c--><b/>\n</a>",
+        "<a><b/><!--c-->\n</a>",
+        "<a>  <b/>\n</a>",
+        "<a><?pi?><b/>\n</a>",
+    };
+    for (const char* xml : shapes) {
+        SCOPED_TRACE(xml);
+        expect_parity(xml);
+    }
+    /* xml:space="preserve" keeps the run; "default" restores the
+     * heuristic. */
+    expect_parity("<a xml:space=\"preserve\"><b/>x<c/>\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "x"},
+                   {'S', "c", ""},
+                   {'E', "c", ""},
+                   {'T', "", "\n"},
+                   {'E', "a", ""}});
+    expect_parity("<a xml:space=\"default\"><b/>x<c/>\n</a>",
+                  {{'S', "a", ""},
+                   {'S', "b", ""},
+                   {'E', "b", ""},
+                   {'T', "", "x"},
+                   {'S', "c", ""},
+                   {'E', "c", ""},
                    {'E', "a", ""}});
 }
 
@@ -575,7 +676,7 @@ TEST(DropWsSax, XmlSpacePreserveWithSelfClosingAndChildren) {
 
 TEST(DropWsSax, XmlSpaceNestedOverrideAndInheritance) {
     /* A child inherits the parent's state; its own xml:space overrides.
-     * A MIXED parent restarts a child at UNSET (heuristic). */
+     * A child of a text-bearing parent starts on the heuristic. */
     expect_parity(
         "<a xml:space=\"preserve\"><b xml:space=\"default\"><c/>  </b>  </a>",
         {{'S', "a", ""},
@@ -693,7 +794,10 @@ TEST(DropWsSax, XmlSpaceTokenCombinationParity) {
     }
 }
 
-TEST(DropWsSax, XmlSpaceMixedParentRestartsChildAtUnset) {
+TEST(DropWsSax, XmlSpaceParentStateInheritedByChild) {
+    /* A child inherits the parent's space state; a parent that has
+     * carried text leaves the child on the element-content heuristic
+     * (there is no sticky mixed-content state to reset, #2605). */
     const char* shapes[] = {
         "<a>t<b>  <c/></b>  </a>",
         "<a>t<b><c/>  </b>  </a>",

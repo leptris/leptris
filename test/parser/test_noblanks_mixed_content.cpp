@@ -1,24 +1,33 @@
-/* test/parser/test_noblanks_mixed_content.cpp — leptris#2511/#2591.
+/* test/parser/test_noblanks_mixed_content.cpp — leptris#2511/#2591/#2605.
  *
- * LEPTRIS_PARSE_DROP_WS_TEXT (ParseOptions.noblanks) dropped every
- * whitespace-only text node, including those in MIXED content. The
- * libxml2 XML_PARSE_NOBLANKS policy (Nokogiri noblanks) classifies a
- * blank run against its parent element: an element-only model drops
- * blank runs, but once the element carries character data the blanks
- * are content and survive (libxml2 areBlanks: the parser's per-element
- * `space` state turns to -2 on the first emitted character data; an
- * empty element whose content is only blanks and closes immediately
- * also keeps them).
+ * LEPTRIS_PARSE_DROP_WS_TEXT (ParseOptions.noblanks) classifies each
+ * whitespace-only run against its parent element following libxml2's
+ * XML_PARSE_NOBLANKS policy (Nokogiri noblanks, libxml2 2.13.9
+ * areBlanks): an element-only model drops blank runs, while a blank
+ * run inside a whitespace-only element that closes immediately is
+ * kept.
  *
  * The issue repro: `<r>t\n<b/>\n</r>` with noblanks must keep the
- * trailing "\n" (r is mixed content); `<r>\n<a/>\n</r>` (element-only)
- * still drops both runs.
+ * trailing "\n" (the element's first kept child is the text node
+ * `t\n`); `<r>\n<a/>\n</r>` (element-only) still drops both runs.
+ *
+ * #2605: there is NO sticky mixed-content state. libxml2 areBlanks
+ * keeps a whitespace-only run iff
+ *   - the element is under xml:space="preserve", or
+ *   - the run is the element's only content before its end tag, or
+ *   - the last kept child is XML_TEXT_NODE, or
+ *   - the first kept child is XML_TEXT_NODE.
+ * CDATA and comments are never text nodes for the first/last checks,
+ * and dropped blank runs are not children. Text between elements that
+ * is neither the first child nor adjacent to the run does not keep a
+ * later blank run: `<a><b/>x<c/>\n</a>` drops the trailing "\n".
  *
  * #2591: areBlanks also returns 0 (not ignorable) when the space state
  * is preserve — xml:space="preserve" on an element and its descendants
  * keeps every blank run, while xml:space="default" restores the
  * element-content heuristic. Both parse lanes (classic and the
- * interleaved record scan) implement the same state stack. */
+ * interleaved record scan) implement the same space stack and
+ * heuristic. */
 
 #include <gtest/gtest.h>
 
@@ -27,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -77,24 +87,57 @@ LeptrisDocument parse_noblanks_lane(const char* xml, bool il) {
     return doc;
 }
 
-/* "<tag>" for elements, T"content" for text nodes, joined by spaces. */
+/* "<tag>" for elements, T"content" for text nodes, D"..." for CDATA,
+ * C"..." for comments, P"target|data" for PIs, joined by spaces. */
 std::string children_of(LeptrisElement parent) {
     std::string out;
     for (LeptrisNodeRef n = leptris_node_first_child(
              leptris_element_as_node(parent));
          n; n = leptris_node_next_sibling(n)) {
         if (!out.empty()) out += " ";
-        if (leptris_node_get_type(n) == LEPTRIS_NODE_TYPE_TEXT) {
-            out += "T\"";
-            out += leptris_text_node_get_content(n);
-            out += "\"";
-        } else if (leptris_node_get_type(n) ==
-                   LEPTRIS_NODE_TYPE_ELEMENT) {
-            out += "<";
-            out += leptris_element_name((LeptrisElement)n);
-            out += ">";
-        } else {
-            out += "?";
+        switch (leptris_node_get_type(n)) {
+            case LEPTRIS_NODE_TYPE_TEXT: {
+                const char* t = leptris_text_node_get_content(n);
+                out += "T\"";
+                out += t ? t : "";
+                out += "\"";
+                break;
+            }
+            case LEPTRIS_NODE_TYPE_ELEMENT: {
+                const char* name =
+                    leptris_element_name((LeptrisElement)n);
+                out += "<";
+                out += name ? name : "";
+                out += ">";
+                break;
+            }
+            case LEPTRIS_NODE_TYPE_CDATA: {
+                const char* t = leptris_cdata_node_get_content(n);
+                out += "D\"";
+                out += t ? t : "";
+                out += "\"";
+                break;
+            }
+            case LEPTRIS_NODE_TYPE_COMMENT: {
+                const char* t = leptris_comment_node_get_content(n);
+                out += "C\"";
+                out += t ? t : "";
+                out += "\"";
+                break;
+            }
+            case LEPTRIS_NODE_TYPE_PI: {
+                const char* target = leptris_pi_node_get_target(n);
+                const char* data = leptris_pi_node_get_data(n);
+                out += "P\"";
+                out += target ? target : "";
+                out += "|";
+                out += data ? data : "";
+                out += "\"";
+                break;
+            }
+            default:
+                out += "?";
+                break;
         }
     }
     return out;
@@ -137,11 +180,11 @@ TEST(ParseNoblanks, ElementOnlyContentStillDropsBlanks) {
     EXPECT_EQ(root_children("<r>\n  <a/>\n  <b/>\n</r>"), "<a> <b>");
 }
 
-/* Mixed content where the non-blank text precedes a later element:
- * the blank after the element is content too (the parent has seen
- * character data). */
-TEST(ParseNoblanks, MixedContentKeepsBlankAfterLaterElement) {
-    EXPECT_EQ(root_children("<r><b/>t<c/>\n</r>"), "<b> T\"t\" <c> T\"\n\"");
+/* #2605: text between elements that is neither the first kept child
+ * nor adjacent to the trailing blank run does NOT keep that run
+ * (libxml2 areBlanks has no sticky mixed-content state). */
+TEST(ParseNoblanks, MixedContentDropsBlankAfterLaterElement) {
+    EXPECT_EQ(root_children("<r><b/>t<c/>\n</r>"), "<b> T\"t\" <c>");
 }
 
 /* The mixed rule is per element: a mixed child keeps its blanks
@@ -167,11 +210,216 @@ TEST(ParseNoblanks, BlankOnlyElementKeepsContent) {
 }
 
 /* Boundary whitespace of non-blank text stays data (the #677 rule
- * folded into the same classifier). */
+ * folded into the same classifier); a trailing whitespace-only run
+ * after the last element still drops (#2605). */
 TEST(ParseNoblanks, NonBlankBoundariesStayData) {
     EXPECT_EQ(root_children("<p> leading</p>"), "T\" leading\"");
     EXPECT_EQ(root_children("<r><a/>text  <b/>  </r>"),
-              "<a> T\"text  \" <b> T\"  \"");
+              "<a> T\"text  \" <b>");
+}
+
+/* ---- #2605: areBlanks heuristic rows (both DOM lanes) ---- */
+
+/* The exact libxml2 2.13.9 / Nokogiri NOBLANKS table from #2605, plus
+ * the element-only neighbour runs. */
+TEST(ParseNoblanks, AreBlanksHeuristicIssueRows) {
+    struct Row { const char* xml; const char* expect; };
+    const Row rows[] = {
+        {"<a><b/>x<c/>\n</a>", "<b> T\"x\" <c>"},
+        {"<a><b/>x<c>y</c>\n</a>", "<b> T\"x\" <c>"},
+        {"<a><b/>x<!--c-->\n</a>", "<b> T\"x\" C\"c\""},
+        {"<a><b/>x<c/>\n<d/>\n</a>", "<b> T\"x\" <c> <d>"},
+        {"<a>x<b/>\n<c/>\n</a>", "T\"x\" <b> T\"\n\" <c> T\"\n\""},
+        {"<a><b/>x\n</a>", "<b> T\"x\n\""},
+        {"<a>\n</a>", "T\"\n\""},
+        {"<a><b/>\n</a>", "<b>"},
+        {"<a><b/>\n<d/>\n</a>", "<b> <d>"},
+        {"<r><a/>text  <b/>  </r>", "<a> T\"text  \" <b>"},
+    };
+    for (const Row& r : rows) {
+        for (int lane = 0; lane < 2; lane++) {
+            SCOPED_TRACE(std::string(lane ? "interleaved: " : "classic: ") +
+                         r.xml);
+            EXPECT_EQ(root_children_lane(r.xml, lane != 0), r.expect);
+        }
+    }
+}
+
+/* CDATA and comments are not XML_TEXT_NODE for either the first-child
+ * or the last-child check; dropped blank runs are not children. */
+TEST(ParseNoblanks, AreBlanksTextChecksExcludeCdataAndComments) {
+    struct Row { const char* xml; const char* expect; };
+    const Row rows[] = {
+        {"<a><b/><![CDATA[x]]>\n</a>", "<b> D\"x\""},
+        {"<a><![CDATA[x]]><b/>\n</a>", "D\"x\" <b>"},
+        {"<a><![CDATA[x]]>\n</a>", "D\"x\""},
+        {"<a><b/><!--c-->\n</a>", "<b> C\"c\""},
+        {"<a><!--c--><b/>\n</a>", "C\"c\" <b>"},
+        {"<a><?pi?><b/>\n</a>", "P\"pi|\" <b>"},
+        /* the first-child check sees the first KEPT child: the
+         * dropped blank run before <b/> is not a child */
+        {"<a>  <b/>\n</a>", "<b>"},
+        {"<a>  <b/>  </a>", "<b>"},
+        /* CDATA does not satisfy the first-child text rule */
+        {"<a><![CDATA[]]><b/>\n</a>", "D\"\" <b>"},
+    };
+    for (const Row& r : rows) {
+        for (int lane = 0; lane < 2; lane++) {
+            SCOPED_TRACE(std::string(lane ? "interleaved: " : "classic: ") +
+                         r.xml);
+            EXPECT_EQ(root_children_lane(r.xml, lane != 0), r.expect);
+        }
+    }
+}
+
+/* #2605 x #2591: xml:space="preserve" keeps the blank run regardless of
+ * the sibling heuristic; "default" restores the heuristic; the state is
+ * inherited by descendants until overridden. */
+TEST(ParseNoblanks, AreBlanksXmlSpaceInteraction) {
+    for (int lane = 0; lane < 2; lane++) {
+        SCOPED_TRACE(lane ? "interleaved" : "classic");
+        EXPECT_EQ(root_children_lane(
+                      "<a xml:space=\"preserve\"><b/>x<c/>\n</a>",
+                      lane != 0),
+                  "<b> T\"x\" <c> T\"\n\"");
+        EXPECT_EQ(root_children_lane(
+                      "<a xml:space=\"default\"><b/>x<c/>\n</a>",
+                      lane != 0),
+                  "<b> T\"x\" <c>");
+
+        const char* inherited =
+            "<a xml:space=\"preserve\"><b><c/>x<d/>\n</b>\n</a>";
+        LeptrisDocument doc = parse_noblanks_lane(inherited, lane != 0);
+        ASSERT_NE(doc, nullptr);
+        LeptrisElement a = leptris_document_root(doc);
+        ASSERT_NE(a, nullptr);
+        EXPECT_EQ(children_of(a), "<b> T\"\n\"");
+        LeptrisNodeRef b = nth_child(a, 0);
+        ASSERT_NE(b, nullptr);
+        ASSERT_EQ(leptris_node_get_type(b), LEPTRIS_NODE_TYPE_ELEMENT);
+        EXPECT_EQ(children_of((LeptrisElement)b), "<c> T\"x\" <d> T\"\n\"");
+        leptris_document_free(doc);
+
+        const char* overridden =
+            "<a xml:space=\"preserve\"><b xml:space=\"default\">"
+            "<c/>x<d/>\n</b>\n</a>";
+        doc = parse_noblanks_lane(overridden, lane != 0);
+        ASSERT_NE(doc, nullptr);
+        a = leptris_document_root(doc);
+        ASSERT_NE(a, nullptr);
+        EXPECT_EQ(children_of(a), "<b> T\"\n\"");
+        b = nth_child(a, 0);
+        ASSERT_NE(b, nullptr);
+        ASSERT_EQ(leptris_node_get_type(b), LEPTRIS_NODE_TYPE_ELEMENT);
+        EXPECT_EQ(children_of((LeptrisElement)b), "<c> T\"x\" <d>");
+        leptris_document_free(doc);
+    }
+}
+
+/* Differential/fuzzer shape: every ordered pair and triple of
+ * mixed-content tokens (blank runs, text, elements, CDATA, comments)
+ * inside three space-state wrappers, checked against an independent
+ * model of the areBlanks heuristic across both DOM lanes. */
+namespace {
+
+struct AreBlanksTok {
+    int kind;            /* 0 = text piece, 1 = markup child */
+    const char* raw;     /* XML fragment */
+    const char* rendered; /* kind 1: rendered child string */
+};
+
+/* Model of areBlanks' heuristic over a token sequence. Adjacent text
+ * pieces form one raw run; a whitespace-only run survives iff preserve,
+ * the run is the element's only content before its end tag, the last
+ * kept child is text, or the first kept child is text. */
+std::string are_blanks_model(const std::vector<const AreBlanksTok*>& seq,
+                             bool preserve) {
+    std::vector<std::string> kids;
+    bool has_children = false, first_text = false, last_text = false;
+    std::string run;
+    auto flush = [&](bool at_end) {
+        if (run.empty()) return;
+        bool blank = true;
+        for (char c : run) {
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+                blank = false;
+                break;
+            }
+        }
+        bool keep = true;
+        if (blank && !preserve) {
+            if (!has_children)
+                keep = at_end;
+            else
+                keep = last_text || first_text;
+        }
+        if (keep) {
+            if (!has_children) first_text = true;
+            has_children = true;
+            last_text = true;
+            kids.push_back("T\"" + run + "\"");
+        }
+        run.clear();
+    };
+    for (const AreBlanksTok* t : seq) {
+        if (t->kind == 0) {
+            run += t->raw;
+            continue;
+        }
+        flush(false);
+        if (!has_children) first_text = false;
+        has_children = true;
+        last_text = false;
+        kids.push_back(t->rendered);
+    }
+    flush(true);
+    std::string out;
+    for (size_t i = 0; i < kids.size(); i++) {
+        if (i) out += " ";
+        out += kids[i];
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(ParseNoblanks, AreBlanksHeuristicTokenModelDifferential) {
+    const AreBlanksTok toks[] = {
+        {0, " ", " "},
+        {0, "\n", "\n"},
+        {0, "x", "x"},
+        {1, "<b/>", "<b>"},
+        {1, "<b>y</b>", "<b>"},
+        {1, "<![CDATA[]]>", "D\"\""},
+        {1, "<![CDATA[x]]>", "D\"x\""},
+        {1, "<!--c-->", "C\"c\""},
+    };
+    const char* wrappers[] = {
+        "<a>",
+        "<a xml:space=\"default\">",
+        "<a xml:space=\"preserve\">",
+    };
+    const size_t nt = sizeof(toks) / sizeof(toks[0]);
+    for (size_t w = 0; w < 3; w++) {
+        const bool preserve = (w == 2);
+        auto check = [&](std::vector<const AreBlanksTok*> seq) {
+            std::string xml = wrappers[w];
+            for (const AreBlanksTok* t : seq) xml += t->raw;
+            xml += "</a>";
+            std::string want = are_blanks_model(seq, preserve);
+            for (int lane = 0; lane < 2; lane++) {
+                SCOPED_TRACE(std::string(lane ? "IL " : "classic ") + xml);
+                EXPECT_EQ(root_children_lane(xml.c_str(), lane != 0), want);
+            }
+        };
+        for (size_t i = 0; i < nt; i++)
+            for (size_t j = 0; j < nt; j++)
+                check({&toks[i], &toks[j]});
+        for (size_t i = 0; i < nt; i++)
+            for (size_t j = 0; j < nt; j++)
+                for (size_t k = 0; k < nt; k++)
+                    check({&toks[i], &toks[j], &toks[k]});
+    }
 }
 
 /* ---- #2591: xml:space="preserve" / "default" (areBlanks parity) ---- */
@@ -188,9 +436,9 @@ TEST(ParseNoblanks, PreserveKeepsBlankRuns) {
     }
 }
 
-/* Preserve is inherited by descendants (libxml2 spacePush copies a
- * non-mixed parent state); a whitespace-only element under preserve
- * keeps its blanks too. */
+/* Preserve is inherited by descendants (libxml2 spacePush copies the
+ * parent's state); a whitespace-only element under preserve keeps its
+ * blanks too. */
 TEST(ParseNoblanks, PreserveInheritedByDescendants) {
     const char* xml =
         "<a xml:space=\"preserve\">\n"
@@ -279,10 +527,10 @@ TEST(ParseNoblanks, DefaultLeafBlankKept) {
     }
 }
 
-/* In the explicit xml:space="default" state character data does NOT
- * flip the state to mixed (libxml2 space 0 vs -1): a trailing blank
- * run after an element is kept only when a text node is the element's
- * first child (areBlanks' children[0] text rule). */
+/* In the explicit xml:space="default" state a trailing blank run after
+ * an element is kept only when a text node is the element's first
+ * child (areBlanks' children[0] text rule); the default state takes
+ * the same heuristic as unset. */
 TEST(ParseNoblanks, DefaultHeuristicFirstChildText) {
     for (int lane = 0; lane < 2; lane++) {
         SCOPED_TRACE(lane ? "interleaved" : "classic");
