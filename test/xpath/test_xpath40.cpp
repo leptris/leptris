@@ -13,6 +13,10 @@
  *   - focus functions `fn { body }` / `function { body }` (implicit
  *     item()* argument bound to the context value, fixed focus 1/1)
  *   - pipeline operator `->` (E1's sequence becomes the context value)
+ *   - keyword arguments `name := ExprSingle` in static calls
+ *   - EQName function names `Q{uri}local`
+ *   - partial application `?`: positional, keyword-argument, and
+ *     arrow-target placeholders
  *   - F&O 4.0 helpers exercised here: fn:identity, math:e
  *
  * Ground truth: QT4CG XPath 4.0 WG Review Draft grammar and the
@@ -753,6 +757,85 @@ TEST(XPath40Functions, DistinctOrderedNodes) {
         "a b c");
     EXPECT_EQ(eval_items(doc, "distinct-ordered-nodes(())"), "");
     EXPECT_TRUE(eval_fails(doc, "distinct-ordered-nodes(42)"));
+    leptris_document_free(doc);
+}
+
+/* XPath 4.0 keyword arguments (§4.1): `name := ExprSingle` arguments
+ * are canonicalised onto the callee's parameter positions; omitted
+ * parameters take their default (empty sequence, or the context item
+ * for fn:trim-space's $value). */
+TEST(XPath40KeywordArgs, StaticCallReordering) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_items(doc, "slice(('a','b','c','d','e'), start := 3)"),
+              "c d e");
+    EXPECT_EQ(eval_items(doc,
+        "slice(('a','b','c','d','e'), end := 2)"), "a b");
+    EXPECT_EQ(eval_items(doc,
+        "slice(('a','b','c','d','e'), start := 2, end := 4)"), "b c d");
+    EXPECT_EQ(eval_items(doc,
+        "('a','b','c','d','e') => slice(step := -1)"), "e d c b a");
+    EXPECT_EQ(eval_items(doc, "() => slice(step := -1)"), "");
+    EXPECT_EQ(eval_items(doc, "slice((), start := 1)"), "");
+    EXPECT_EQ(eval_string(doc,
+        "trim-space(' abc ', options := {'side':'start'})"), "abc ");
+    EXPECT_EQ(eval_string(doc, "' abc ' ! trim-space(options := {'side':'end'})"),
+              " abc");
+    EXPECT_EQ(eval_string(doc, "all-equal(('A', 'B'), collation := ())"),
+              "false");
+    EXPECT_EQ(eval_string(doc, "all-different(('A', 'B'), collation := ())"),
+              "true");
+    EXPECT_EQ(eval_string(doc,
+        "all-equal(('A', 'a'), collation := 'http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive')"),
+        "true");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40KeywordArgs, Errors) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_TRUE(eval_fails(doc, "slice(('a','b'), bogus := 1)"));
+    EXPECT_TRUE(eval_fails(doc, "slice(('a','b'), 1, start := 2)"));
+    EXPECT_TRUE(eval_fails(doc, "slice(('a','b'), start := 1, start := 2)"));
+    EXPECT_TRUE(eval_fails(doc, "all-equal(collation := ())"));
+    leptris_document_free(doc);
+}
+
+/* Partial application `?` placeholders: positional holes, keyword-
+ * argument holes, and holes inside arrow targets desugar to an inline
+ * function over the hole parameters. */
+TEST(XPath40PartialApplication, HolesWithKeywordArgs) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc,
+        "let $trim := fn:trim-space(?, options := {'side':'both'}) "
+        "return $trim('  abc  ')"), "abc");
+    EXPECT_EQ(eval_items(doc,
+        "let $s := fn:slice(?, 2, 2) return $s(('a','b','c'))"), "b");
+    EXPECT_EQ(eval_items(doc,
+        "let $f := fn:slice#2 return $f(('a','b','c'), 2)"), "b c");
+    leptris_document_free(doc);
+}
+
+/* XPath 4.0 EQName `Q{uri}local` (#2612): lexed whole as a QName
+ * (braced URI literal) and resolved to the registry function name. */
+TEST(XPath40EQName, FunctionCalls) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc,
+        "Q{http://www.w3.org/2005/xpath-functions}contains('abc', 'b')"),
+        "true");
+    EXPECT_EQ(eval_string(doc,
+        "round(Q{http://www.w3.org/2005/xpath-functions/math}pi(), 4)"),
+        "3.1416");
+    EXPECT_EQ(eval_items(doc,
+        "(1, 4, 9) =!> Q{http://www.w3.org/2005/xpath-functions/math}sqrt()"),
+        "1 2 3");
+    EXPECT_EQ(eval_string(doc,
+        "Q{http://www.w3.org/2005/xpath-functions}string-length('abc')"),
+        "3");
+    EXPECT_TRUE(eval_fails(doc,
+        "Q{http://example.com/ns}unknown()"));
     leptris_document_free(doc);
 }
 

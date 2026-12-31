@@ -232,6 +232,16 @@ const char* xpath_template_expr_end(const char* p, const char* end) {
             p = e;
             continue;
         }
+        /* XPath 4.0 EQName `Q{uri}local`: the braced URI literal's
+         * braces are not expression braces. */
+        if (c == 'Q' && p + 1 < end && p[1] == '{') {
+            const char* q = p + 2;
+            while (q < end && *q != '}') q++;
+            if (q < end) {
+                p = q + 1;
+                continue;
+            }
+        }
         if (c == '(' && p + 1 < end && p[1] == ':') {
             int cd = 1;
             p += 2;
@@ -820,9 +830,37 @@ parse_number:
 
         size_t len = lexer->pos - start;
 
-        /* Check for QName (prefix:localname) */
+        /* XPath 4.0 EQName `Q{uri}local` (BracedURILiteral): a `Q`
+         * immediately followed by `{` is the URI-qualified name form,
+         * never the NCName Q followed by a brace map. Lexed whole as a
+         * QName token; the parser canonicalises it to the registry
+         * function name. */
+        if (len == 1 && start[0] == 'Q' && lexer->pos < lexer->end &&
+            *lexer->pos == '{') {
+            const char* p = lexer->pos + 1;
+            while (p < lexer->end && *p != '}') p++;
+            if (p < lexer->end && p + 1 < lexer->end &&
+                is_ncname_start(p[1])) {
+                const char* q = p + 2;
+                while (q < lexer->end && is_ncname_char(*q)) q++;
+                lexer->column += (size_t)(q - lexer->pos);
+                lexer->pos = q;
+                token.type = TOK_QNAME;
+                token.value = start;
+                token.value_len = lexer->pos - start;
+                return token;
+            }
+        }
+
+        /* Check for QName (prefix:localname). `:=` is the keyword-
+         * argument / let-binding assignment, never a QName prefix —
+         * leave the colon for the TOK_ASSIGN branch above. A `:` that
+         * is followed by a non-NameStartChar (`p:*`, `p:`) keeps its
+         * long-standing consumption here: the parser reads `prefix:*`
+         * as NCNAME + STAR and inspects the source text adjacency. */
         if (lexer->pos < lexer->end && *lexer->pos == ':' &&
-            lexer->pos + 1 < lexer->end && lexer->pos[1] != ':') {  /* Not :: */
+            lexer->pos + 1 < lexer->end && lexer->pos[1] != ':' &&
+            lexer->pos[1] != '=') {
 
             lexer->pos++;  /* Skip : */
             lexer->column++;

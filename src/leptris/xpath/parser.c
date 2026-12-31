@@ -70,6 +70,7 @@ static XPathASTNode* parse_step(XPathParser* parser);
 static XPathASTNode* parse_node_test(XPathParser* parser);
 static XPathASTNode* parse_predicate(XPathParser* parser);
 static XPathASTNode* parse_function_call(XPathParser* parser, const char* name, size_t name_len);
+static char* xpath_eqname_canonical(const char* name, size_t len);
 
 /* Token management */
 static void advance_token(XPathParser* parser);
@@ -1327,6 +1328,303 @@ static XPathASTNode* make_context_item_ast(void) {
     return node;
 }
 
+/* ---- XPath 4.0 keyword arguments + partial-application holes (#2612) ----
+ *
+ * Static function calls accept KeywordArgument `name := ExprSingle`
+ * (XPath 4.0 §4.1) next to positional arguments. The parser desugars
+ * them onto the function's declared parameter positions using the
+ * small signature table below, synthesising the parameter default for
+ * omitted positions: the empty sequence, or the context item (`.`)
+ * for trim-space's value parameter (F&O 4.0: `$value` defaults to the
+ * context value). The reordered call is an ordinary positional call —
+ * the evaluator, compiler and partial-application desugar see only
+ * positional children. */
+
+typedef struct {
+    const char* name;         /* local function name */
+    int nparams;
+    const char* params[4];
+    int ctx_default0;         /* param 0 defaults to the context item */
+} XPathKeywordSig;
+
+static const XPathKeywordSig k_xpath_keyword_sigs[] = {
+    {"slice", 4, {"input", "start", "end", "step"}, 0},
+    {"trim-space", 2, {"value", "options", NULL, NULL}, 1},
+    {"all-equal", 2, {"values", "collation", NULL, NULL}, 0},
+    {"all-different", 2, {"values", "collation", NULL, NULL}, 0},
+};
+
+/* `()` as an AST: an empty XPATH_OP_SEQUENCE operator node. */
+static XPathASTNode* make_empty_sequence_ast(void) {
+    XPathASTNode* node = ast_node_new(XPATH_AST_OPERATOR);
+    if (!node) return NULL;
+    node->number_value = (double)XPATH_OP_SEQUENCE;
+    return node;
+}
+
+/* A partial-application hole variable (`%1`, `%2`, ...) — the
+ * placeholder name space excludes NCNames and the '\x01' inline-fn
+ * parameter separator. */
+static XPathASTNode* make_hole_variable(size_t index) {
+    char pname[16];
+    snprintf(pname, sizeof(pname), "%%%zu", index);
+    XPathASTNode* v = ast_node_new(XPATH_AST_VARIABLE_REFERENCE);
+    if (v) v->value = leptris_strdup(pname);
+    if (!v || !v->value) {
+        ast_node_free(v);
+        return NULL;
+    }
+    return v;
+}
+
+/* Parse one argument of a static function call:
+ *   KeywordArgument ::= NCName ":=" ("?" | ExprSingle)
+ *   "?" (positional placeholder) | ExprSingle
+ * Keyword arguments are wrapped as XPATH_AST_ARGUMENT (value = the
+ * parameter name, child 0 = the value expression) for the caller's
+ * canonicalisation pass; holes become `%N` variable references counted
+ * in *holes. Returns 1 on success. */
+static int parse_call_argument(XPathParser* parser, XPathASTNode* call,
+                               size_t* holes) {
+    XPathToken* t = current_token(parser);
+    XPathToken* n1 = peek_token(parser, 1);
+    if (t && (t->type == TOK_NCNAME || t->type == TOK_QNAME) && n1 &&
+        n1->type == TOK_ASSIGN) {
+        XPathToken kw = *t;
+        advance_token(parser);   /* name */
+        advance_token(parser);   /* := */
+        XPathASTNode* val = NULL;
+        XPathToken* v0 = current_token(parser);
+        XPathToken* v1 = peek_token(parser, 1);
+        if (v0 && v0->type == TOK_QUESTION && v1 &&
+            (v1->type == TOK_COMMA || v1->type == TOK_RPAREN)) {
+            advance_token(parser);
+            val = make_hole_variable(++(*holes));
+        } else {
+            val = parse_expr(parser);
+        }
+        if (!val) return 0;
+        XPathASTNode* arg = ast_node_new(XPATH_AST_ARGUMENT);
+        if (!arg) {
+            ast_node_free(val);
+            return 0;
+        }
+        arg->value = LEPTRIS_ALLOC_N(char, kw.value_len + 1);
+        if (!arg->value) {
+            ast_node_free(arg);
+            ast_node_free(val);
+            return 0;
+        }
+        memcpy(arg->value, kw.value, kw.value_len);
+        arg->value[kw.value_len] = '\0';
+        ast_node_add_child(arg, val);
+        ast_node_add_child(call, arg);
+        return 1;
+    }
+    if (t && t->type == TOK_QUESTION) {
+        advance_token(parser);
+        XPathASTNode* v = make_hole_variable(++(*holes));
+        if (!v) return 0;
+        ast_node_add_child(call, v);
+        return 1;
+    }
+    XPathASTNode* arg = parse_expr(parser);
+    if (!arg) return 0;
+    ast_node_add_child(call, arg);
+    return 1;
+}
+
+static const XPathKeywordSig* xpath_keyword_sig(const char* fname) {
+    if (!fname) return NULL;
+    if (strncmp(fname, "fn:", 3) == 0) fname += 3;
+    for (size_t i = 0;
+         i < sizeof(k_xpath_keyword_sigs) / sizeof(k_xpath_keyword_sigs[0]);
+         i++)
+        if (strcmp(fname, k_xpath_keyword_sigs[i].name) == 0)
+            return &k_xpath_keyword_sigs[i];
+    return NULL;
+}
+
+static int call_has_keyword_arg(const XPathASTNode* call) {
+    for (size_t i = 0; i < call->child_count; i++)
+        if (call->children[i] &&
+            call->children[i]->type == XPATH_AST_ARGUMENT)
+            return 1;
+    return 0;
+}
+
+/* Reorder a static call's arguments onto the callee's parameter
+ * positions when any KeywordArgument is present; returns the same
+ * node (or NULL after setting parser->error_msg with the call freed). */
+static XPathASTNode* canonicalize_keyword_args(XPathParser* parser,
+                                               XPathASTNode* call) {
+    if (!call || !call_has_keyword_arg(call)) return call;
+    const XPathKeywordSig* sig = xpath_keyword_sig(call->value);
+    if (!sig) {
+        snprintf(parser->error_msg, sizeof(parser->error_msg),
+                 "Unknown keyword arguments for function %s",
+                 call->value ? call->value : "?");
+        ast_node_free(call);
+        return NULL;
+    }
+    size_t n = call->child_count;
+    if (n > 16) {
+        snprintf(parser->error_msg, sizeof(parser->error_msg),
+                 "Too many arguments in call to %s", call->value);
+        ast_node_free(call);
+        return NULL;
+    }
+    int slot_of[16];
+    size_t pos = 0;
+    for (size_t i = 0; i < n; i++) {
+        XPathASTNode* ch = call->children[i];
+        if (!ch) {
+            slot_of[i] = -1;
+            continue;
+        }
+        if (ch->type != XPATH_AST_ARGUMENT) {
+            if (pos >= (size_t)sig->nparams) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Too many arguments in call to %s", call->value);
+                ast_node_free(call);
+                return NULL;
+            }
+            slot_of[i] = (int)pos++;
+            continue;
+        }
+        int idx = -1;
+        if (ch->value)
+            for (int p = 0; p < sig->nparams; p++)
+                if (sig->params[p] && strcmp(sig->params[p], ch->value) == 0)
+                    idx = p;
+        if (idx < 0) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Unknown keyword argument '%s' for %s",
+                     ch->value ? ch->value : "?", call->value);
+            ast_node_free(call);
+            return NULL;
+        }
+        if (ch->child_count < 1 || !ch->children[0]) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Missing value for keyword argument '%s'", ch->value);
+            ast_node_free(call);
+            return NULL;
+        }
+        slot_of[i] = idx;
+    }
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < i; j++)
+            if (slot_of[i] >= 0 && slot_of[i] == slot_of[j]) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Duplicate argument in call to %s", call->value);
+                ast_node_free(call);
+                return NULL;
+            }
+    int max_idx = -1;
+    int has0 = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (slot_of[i] < 0) continue;
+        if (slot_of[i] > max_idx) max_idx = slot_of[i];
+        if (slot_of[i] == 0) has0 = 1;
+    }
+    if (max_idx < 0) max_idx = 0;
+    if (!sig->ctx_default0 && !has0) {
+        snprintf(parser->error_msg, sizeof(parser->error_msg),
+                 "Missing required argument in call to %s", call->value);
+        ast_node_free(call);
+        return NULL;
+    }
+    XPathASTNode* slots[4] = {NULL, NULL, NULL, NULL};
+    for (size_t i = 0; i < n; i++) {
+        if (slot_of[i] < 0) continue;
+        XPathASTNode* ch = call->children[i];
+        if (ch->type == XPATH_AST_ARGUMENT) {
+            slots[slot_of[i]] = ch->children[0];
+            ch->children[0] = NULL;   /* ownership moves into slots */
+        } else {
+            slots[slot_of[i]] = ch;
+        }
+    }
+    int failed = 0;
+    for (int p = 0; p <= max_idx; p++) {
+        if (slots[p]) continue;
+        slots[p] = (p == 0 && sig->ctx_default0)
+                       ? make_context_item_ast()
+                       : make_empty_sequence_ast();
+        if (!slots[p]) {
+            failed = 1;
+            break;
+        }
+    }
+    size_t new_n = (size_t)max_idx + 1;
+    XPathASTNode** new_children = failed
+        ? NULL : LEPTRIS_ALLOC_N(XPathASTNode*, new_n);
+    if (!new_children) {
+        /* free every node the call owned: moved values in slots plus
+         * the wrapper nodes and the children container */
+        for (size_t i = 0; i < n; i++) {
+            XPathASTNode* ch = call->children[i];
+            if (ch && ch->type == XPATH_AST_ARGUMENT) {
+                ch->children[0] = NULL;
+                ast_node_free(ch);
+            }
+            call->children[i] = NULL;
+        }
+        call->child_count = 0;
+        for (int p = 0; p <= max_idx; p++)
+            if (slots[p]) ast_node_free(slots[p]);
+        ast_node_free(call);
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        XPathASTNode* ch = call->children[i];
+        if (ch && ch->type == XPATH_AST_ARGUMENT) {
+            ch->children[0] = NULL;
+            ast_node_free(ch);
+        }
+        call->children[i] = NULL;
+    }
+    LEPTRIS_FREE(call->children);
+    for (int p = 0; p <= max_idx; p++) new_children[p] = slots[p];
+    call->children = new_children;
+    call->child_count = new_n;
+    call->child_capacity = new_n;
+    return call;
+}
+
+/* Re-wrap a call containing `?` placeholders as an inline function
+ * over the hole params (joined with '\x01', matching the INLINE_FN
+ * format); zero holes returns call unchanged. */
+static XPathASTNode* wrap_partial_application(XPathASTNode* call,
+                                              size_t holes) {
+    if (!holes) return call;
+    char params[128];
+    size_t plen = 0;
+    for (size_t i = 1; i <= holes; i++) {
+        int w = snprintf(params + plen, sizeof(params) - plen,
+                         i > 1 ? "\x01%%%zu" : "%%%zu", i);
+        if (w < 0 || (size_t)w >= sizeof(params) - plen) {
+            ast_node_free(call);
+            return NULL;
+        }
+        plen += (size_t)w;
+    }
+    XPathASTNode* fn = ast_node_new(XPATH_AST_OPERATOR);
+    if (!fn) {
+        ast_node_free(call);
+        return NULL;
+    }
+    fn->number_value = (double)XPATH_OP_INLINE_FN;
+    fn->value = leptris_strdup(params);
+    if (!fn->value) {
+        ast_node_free(fn);
+        ast_node_free(call);
+        return NULL;
+    }
+    ast_node_add_child(fn, call);
+    return fn;
+}
+
 /* RestrictedDynamicCall target base (4.0 ArrowTarget): VarRef |
  * ParenthesizedExpr | FunctionItemExpr. Parses the callee
  * expression only. Returns NULL when the next token starts none of
@@ -1444,6 +1742,8 @@ static XPathASTNode* parse_arrow_operand(XPathParser* parser) {
             if (!inline_kw && after && after->type == TOK_LPAREN) {
                 char* fname = token_to_string(nt);
                 if (!fname) { ast_node_free(left); return NULL; }
+                char* eqn = xpath_eqname_canonical(fname, strlen(fname));
+                if (eqn) { free(fname); fname = eqn; }
                 advance_token(parser);
                 call = ast_node_new(XPATH_AST_FUNCTION_CALL);
                 if (!call) { free(fname); ast_node_free(left); return NULL; }
@@ -1467,22 +1767,33 @@ static XPathASTNode* parse_arrow_operand(XPathParser* parser) {
                     ast_node_free(left);
                     return NULL;
                 }
-                if (!current_token_is(parser, TOK_RPAREN)) {
-                    do {
-                        XPathASTNode* arg = parse_expr(parser);
-                        if (!arg) {
-                            ast_node_free(call);
-                            ast_node_free(left);
-                            return NULL;
-                        }
-                        ast_node_add_child(call, arg);
-                    } while (match_token(parser, TOK_COMMA));
-                }
-                if (!consume_token(parser, TOK_RPAREN,
-                                   "Expected ')' after arrow arguments")) {
-                    ast_node_free(call);
-                    ast_node_free(left);
-                    return NULL;
+                {
+                    size_t holes = 0;
+                    if (!current_token_is(parser, TOK_RPAREN)) {
+                        do {
+                            if (!parse_call_argument(parser, call, &holes)) {
+                                ast_node_free(call);
+                                ast_node_free(left);
+                                return NULL;
+                            }
+                        } while (match_token(parser, TOK_COMMA));
+                    }
+                    if (!consume_token(parser, TOK_RPAREN,
+                                       "Expected ')' after arrow arguments")) {
+                        ast_node_free(call);
+                        ast_node_free(left);
+                        return NULL;
+                    }
+                    call = canonicalize_keyword_args(parser, call);
+                    if (!call) {
+                        ast_node_free(left);
+                        return NULL;
+                    }
+                    call = wrap_partial_application(call, holes);
+                    if (!call) {
+                        ast_node_free(left);
+                        return NULL;
+                    }
                 }
             }
         }
@@ -3911,16 +4222,64 @@ static XPathASTNode* parse_primary_expr(XPathParser* parser) {
     return NULL;
 }
 
+/* XPath 4.0 EQName `Q{uri}local` -> the registry-canonical function
+ * name: the core xpath-functions namespace is the bare local name,
+ * the other function namespaces map to their registry prefix
+ * (math:/map:/array:/xs:). Returns a malloc'd name, or NULL when the
+ * token is not an EQName or names an unknown namespace (the raw name
+ * is then kept and fails lookup as an unknown function). */
+static char* xpath_eqname_canonical(const char* name, size_t len) {
+    if (!name || len < 4 || name[0] != 'Q' || name[1] != '{') return NULL;
+    const char* close = (const char*)memchr(name + 2, '}', len - 2);
+    if (!close) return NULL;
+    size_t ulen = (size_t)(close - (name + 2));
+    const char* local = close + 1;
+    size_t llen = len - (size_t)(local - name);
+    if (llen == 0) return NULL;
+    const char* prefix = NULL;
+    static const struct {
+        const char* uri;
+        const char* prefix;
+    } nsmap[] = {
+        {"http://www.w3.org/2005/xpath-functions", ""},
+        {"http://www.w3.org/2005/xpath-functions/math", "math:"},
+        {"http://www.w3.org/2005/xpath-functions/map", "map:"},
+        {"http://www.w3.org/2005/xpath-functions/array", "array:"},
+        {"http://www.w3.org/2001/XMLSchema", "xs:"},
+    };
+    for (size_t i = 0; i < sizeof(nsmap) / sizeof(nsmap[0]); i++) {
+        if (strlen(nsmap[i].uri) == ulen &&
+            memcmp(nsmap[i].uri, name + 2, ulen) == 0) {
+            prefix = nsmap[i].prefix;
+            break;
+        }
+    }
+    if (!prefix) return NULL;
+    size_t plen = strlen(prefix);
+    char* out = LEPTRIS_ALLOC_N(char, plen + llen + 1);
+    if (!out) return NULL;
+    memcpy(out, prefix, plen);
+    memcpy(out + plen, local, llen);
+    out[plen + llen] = '\0';
+    return out;
+}
+
 /* Parse function call */
 static XPathASTNode* parse_function_call(XPathParser* parser, const char* name, size_t name_len) {
     XPathASTNode* node = ast_node_new(XPATH_AST_FUNCTION_CALL);
     if (!node) return NULL;
 
+    char* eq = xpath_eqname_canonical(name, name_len);
+    if (eq) {
+        name = eq;
+        name_len = strlen(eq);
+    }
     node->value = LEPTRIS_ALLOC_N(char, name_len + 1);
     if (node->value) {
         memcpy(node->value, name, name_len);
         node->value[name_len] = '\0';
     }
+    if (eq) free(eq);
 
     if (!consume_token(parser, TOK_LPAREN, "Expected '(' after function name")) {
         ast_node_free(node);
@@ -3930,35 +4289,16 @@ static XPathASTNode* parse_function_call(XPathParser* parser, const char* name, 
     /* Parse arguments. A leading `?` is a partial-application
      * placeholder: concat('x', ?, 'z') desugars to the inline fn
      * function($_1){ concat('x', $_1, 'z') } — the placeholder
-     * becomes a variable reference bound at dynamic-call time. */
+     * becomes a variable reference bound at dynamic-call time.
+     * `name := value` keyword arguments are canonicalised onto the
+     * callee's parameter positions below. */
     size_t holes = 0;
     if (!current_token_is(parser, TOK_RPAREN)) {
         do {
-            if (current_token_is(parser, TOK_QUESTION)) {
-                advance_token(parser);
-                /* Hole names cannot collide with user variables
-                 * (NCNames exclude '%') and must not embed '\x01' —
-                 * that byte separates the INLINE_FN params string. */
-                char pname[16];
-                snprintf(pname, sizeof(pname), "%%%zu", holes + 1);
-                XPathASTNode* v =
-                    ast_node_new(XPATH_AST_VARIABLE_REFERENCE);
-                if (v) v->value = leptris_strdup(pname);
-                if (!v || !v->value) {
-                    ast_node_free(v);
-                    ast_node_free(node);
-                    return NULL;
-                }
-                ast_node_add_child(node, v);
-                holes++;
-                continue;
-            }
-            XPathASTNode* arg = parse_expr(parser);
-            if (!arg) {
+            if (!parse_call_argument(parser, node, &holes)) {
                 ast_node_free(node);
                 return NULL;
             }
-            ast_node_add_child(node, arg);
         } while (match_token(parser, TOK_COMMA));
     }
 
@@ -3967,28 +4307,14 @@ static XPathASTNode* parse_function_call(XPathParser* parser, const char* name, 
         return NULL;
     }
 
+    node = canonicalize_keyword_args(parser, node);
+    if (!node) return NULL;
+
     if (!holes) return node;
 
-    /* Re-wrap the call as an inline function over the hole params
-     * (joined with '\x01', matching the INLINE_FN format). */
-    char params[128];
-    size_t plen = 0;
-    for (size_t i = 1; i <= holes; i++) {
-        int w = snprintf(params + plen, sizeof(params) - plen,
-                         i > 1 ? "\x01%%%zu" : "%%%zu", i);
-        if (w < 0 || (size_t)w >= sizeof(params) - plen) {
-            ast_node_free(node);
-            return NULL;
-        }
-        plen += (size_t)w;
-    }
-    XPathASTNode* fn = ast_node_new(XPATH_AST_OPERATOR);
-    if (!fn) { ast_node_free(node); return NULL; }
-    fn->number_value = (double)XPATH_OP_INLINE_FN;
-    fn->value = leptris_strdup(params);
-    if (!fn->value) { ast_node_free(fn); ast_node_free(node); return NULL; }
-    ast_node_add_child(fn, node);
-    return parse_postfix_ops(parser, fn);
+    node = wrap_partial_application(node, holes);
+    if (!node) return NULL;
+    return parse_postfix_ops(parser, node);
 }
 
 /* ============================================================================
