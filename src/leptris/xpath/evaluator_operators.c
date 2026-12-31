@@ -1316,15 +1316,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         return r;
     }
     /* Legal zero-child forms: SEQUENCE (the `()` literal and the
-     * where-desugar's else-arm) and EMPTY computed constructors
+     * where-desugar's else-arm), EMPTY computed constructors
      * (`element n { }`, `attribute n { }`, `text { }`,
-     * `document { }` — #684). */
+     * `document { }` — #684; `array { }` — XQuery 3.0 computed array
+     * constructor with no content expressions is the empty array). */
     if (ast->child_count < 1 && op0 != XPATH_OP_SEQUENCE &&
         op0 != XPATH_OP_ELEMENT_CTOR &&
         op0 != XPATH_OP_ATTRIBUTE_CTOR &&
         op0 != XPATH_OP_TEXT_CTOR &&
         op0 != XPATH_OP_DOCUMENT_CTOR &&
         op0 != XPATH_OP_ARRAY_CONSTRUCTOR &&
+        op0 != XPATH_OP_ARRAY_OF &&
         op0 != XPATH_OP_MAP_CONSTRUCTOR &&
         op0 != XPATH_OP_STRING_TEMPLATE)
         return NULL;

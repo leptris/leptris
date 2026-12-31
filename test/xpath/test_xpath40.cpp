@@ -1318,4 +1318,51 @@ TEST(XPath40NameTests, EqNameAndStarLocalAttributes) {
     leptris_document_free(doc);
 }
 
+/* ---------- empty computed array constructor `array { }` ---------- */
+
+TEST(XPath40Functions, EmptyComputedArray) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* `array { }` with no content expressions is the empty array, not
+     * an evaluation error. */
+    EXPECT_EQ(eval_string(doc, "array:size(array{})"), "0");
+    EXPECT_EQ(eval_string(doc, "array:size(array { })"), "0");
+    EXPECT_EQ(eval_string(doc, "count(array{}?*)"), "0");
+    EXPECT_EQ(eval_string(doc, "exists(array{})"), "true");
+    EXPECT_EQ(eval_string(doc, "string-join(array{}?* ! string(), ',')"), "");
+    EXPECT_EQ(xq_string(doc, "array:size(array{})"), "0");
+    EXPECT_EQ(xq_string(doc, "let $a := array{} return array:size($a)"), "0");
+    EXPECT_EQ(xq_string(doc,
+        "let $a := array{} return count(($a?*, 1))"), "1");
+    leptris_document_free(doc);
+}
+
+/* ---------- fn:sort and the default collation prolog ---------- */
+
+TEST(XPath40DefaultCollation, SortHonoursDefaultCollation) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    const std::string ic =
+        "http://www.w3.org/2005/xpath-functions/collation/"
+        "html-ascii-case-insensitive";
+    const std::string decl = "declare default collation '" + ic + "'; ";
+    /* codepoint order: B < a < b */
+    EXPECT_EQ(xq_string(doc,
+        "string-join(sort(('a','B','b')) ! string(), ',')"), "B,a,b");
+    /* case-insensitive default: a < B? no — ascii-ci folds case, so
+     * 'a' vs 'B' compares a<b (a stays before B) and B == b (stable) */
+    EXPECT_EQ(xq_string(doc, decl +
+        "string-join(sort(('a','B','b')) ! string(), ',')"), "a,B,b");
+    /* explicit collation argument still overrides the default */
+    EXPECT_EQ(xq_string(doc, decl +
+        "string-join(sort(('a','B','b'), (), "
+        "'http://www.w3.org/2005/xpath-functions/collation/codepoint')"
+        " ! string(), ',')"), "B,a,b");
+    /* key function: keys compare under the default collation too */
+    EXPECT_EQ(xq_string(doc, decl +
+        "string-join(sort(('a','B','b'), string#1) ! string(), ',')"),
+        "a,B,b");
+    leptris_document_free(doc);
+}
+
 }  // namespace

@@ -5727,8 +5727,9 @@ static int fn_sort_cmp(const char* ra, const char* rb,
 
 /* fn:sort(seq, key?, collation?) — lane 07 tail: codepoint order,
  * stable; an optional key function item computes the sort key
- * per item; the collation argument is accepted and ignored
- * (codepoint collation). */
+ * per item; the collation argument (when DUCET is compiled in) routes
+ * the string comparison through the collation, and with no explicit
+ * argument the XQuery `declare default collation` prolog applies. */
 static struct leptris_xpath_result* fn_sort_seq(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     size_t c = 0;
@@ -5774,6 +5775,15 @@ static struct leptris_xpath_result* fn_sort_seq(XPathContext* ctx,
         if (raw) free_items(raw, raw_n);
         free_items(xs, c);
         return NULL;
+    }
+    /* XQuery `declare default collation`: with no explicit collation
+     * argument the static default drives the string-key ordering (the
+     * explicit URI above still wins). Same routing as an explicit URI. */
+    if (n <= 2 && ctx->xquery_default_collation &&
+        ctx->xquery_default_collation[0] &&
+        leptris_collation_from_uri(ctx->xquery_default_collation, &sc) == 0) {
+        sc_routed = (sc.kind == LEPTRIS_COLL_UCA ||
+                     sc.kind == LEPTRIS_COLL_ASCII_CI);
     }
 #if LEPTRIS_HAS_DUCET
     if (sc_routed < 0) {
