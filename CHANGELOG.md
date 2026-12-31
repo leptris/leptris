@@ -1,5 +1,44 @@
 ## [Unreleased]
 
+## [1.10.33] - 2026-12-31
+
+### Added
+
+- EQName and *:local name tests, document-node context item, array{}, fn:sort default collation (#2612) (#2657) (xpath)
+- fn:scan, fn:pad-string, fn:index-of-substring, wildcard lookup, focus-fn callbacks (#2612) (#2653) (xpath)
+- fn:op operator items, XQuery default-collation prolog, document-node identity carriers (#2612) (#2652) (xpath)
+- fn:siblings, fn:transitive-closure, fn:char escapes, numeric sign order (#2612) (#2650) (xpath)
+- strict WF slice 3 — XML 1.1 prefix undeclaration and NEL/LS line ends (#2607) (#2649) (parse)
+- fn:char, fn:highest/lowest, subsequence functions + qt4tests sets (#2612) (#2648) (xpath)
+- F&O 4.0 duplicate-values + numeric sort ordering + qt4tests harness widening (#2612) (#2646) (xpath)
+- strict WF slice 2 — XML 1.1 char rules, namespace value normalization, recover bypass (#2607) (#2644) (parse)
+- keyword arguments, EQName function names, partial-application arrows (#2612) (#2642) (xpath)
+- F&O 4.0 function family slice — 17 functions + 17 qt4tests sets (#2612) (#2637) (xpath)
+- batch subtree/tree construction — flat row table + packed blob (#2609) (#2636) (dom)
+- XPath 4.0 literals, braced if, fn{}, =!> and -> + qt4tests sets (#2612) (#2632) (xpath)
+- C-side strict XML 1.0 + Namespaces well-formedness (LEPTRIS_PARSE_STRICT_WF) (#2607) (#2627) (parse)
+- structural index mode — flat 16 B/tag parse + query facade (#2611) (#2621) (index)
+- XPath 4.0 syntax slice (otherwise, string templates, GNode comparisons) + QT4CG qt4tests harness (#2612) (#2618) (xpath)
+
+### Fixed
+
+- clear a stale release/vX.Y.Z branch without an open PR before bumping (#2658) (release)
+- match libxml2 areBlanks heuristic for DROP_WS_TEXT (#2605) (#2628) (parse)
+- budget HTML URI-attribute output for 6-byte entity escapes (#2610) (#2623) (serialize)
+
+### Performance
+
+- phase 7 — single-load attribute scanner (16/32-byte windows) (#2611) (#2660) (index)
+- cut validate() ~18x on the serialbench large fixture (#2604) (#2659) (xsd)
+- phase 6 — SWAR short-value quoted scan + attribute-loop fast paths (#2611) (#2655) (index)
+- phase 5 — inline quoted scan/intern, NEON quote kernels (#2611) (#2651) (index)
+- pull-event queue blocks + per-feed arena for text/attrs (#2604) (#2647) (sax)
+- phase 4 scanner — SIMD name/< scans, fused end-tag compare, adaptive capacity (#2611) (#2645) (index)
+- cut the small-document fixed cost of the direct lane (#2604) (#2643) (parse)
+- phase 3 — SIMD scanner, borrowed input, parallel parse, streaming scalar pushdown (#2611) (#2639) (index)
+
+
+
 ### Added
 
 - **Strict well-formedness slice 2 — XML 1.1 character rules and
