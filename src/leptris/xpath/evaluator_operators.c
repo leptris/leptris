@@ -4923,8 +4923,14 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     }
                     result->value.boolean_value = matches;
                 } else if (is_equality_op) {
-                    /* nodeset vs scalar: any-node string compare. */
-                    char* scalar = xpath_to_string(other);
+                    /* nodeset vs scalar: any-node string compare.
+                     * QName scalars compare by their canonical
+                     * expanded name (decimal_lex). */
+                    char* scalar =
+                        (other->type == XPATH_RESULT_STRING &&
+                         other->decimal_lex)
+                            ? leptris_strdup(other->decimal_lex)
+                            : xpath_to_string(other);
                     for (size_t i = 0; !matches && ns && scalar &&
                              i < ns->count; i++) {
                         /* #2463: strcmp only reads — borrow when the
@@ -5008,8 +5014,18 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             else if ((is_equality_op || ctx->xquery_spelling) &&
                      left->type == XPATH_RESULT_STRING &&
                      right->type == XPATH_RESULT_STRING) {
-                char* lstr = xpath_to_string(left);
-                char* rstr = xpath_to_string(right);
+                /* Canonical comparison lexical: QName atoms keep the
+                 * lexical in string_value (the F&O string value) and
+                 * the resolved "{uri}local" expanded name in
+                 * decimal_lex — eq compares the expanded form so
+                 * prefixes bound to one URI match (XSD 1.1 CTA
+                 * `resolve-QName(@kind,.) = xs:QName('xs:int')`). */
+                char* lstr = left->decimal_lex
+                                 ? leptris_strdup(left->decimal_lex)
+                                 : xpath_to_string(left);
+                char* rstr = right->decimal_lex
+                                 ? leptris_strdup(right->decimal_lex)
+                                 : xpath_to_string(right);
                 const char* ls = lstr ? lstr : "";
                 const char* rs = rstr ? rstr : "";
                 int cmp = strcmp(ls, rs);

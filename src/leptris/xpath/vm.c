@@ -1874,7 +1874,13 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
                         free(a);
                     }
                 } else {
-                    char* scalar = xpath_to_string(l_is_ns ? right : left);
+                    struct leptris_xpath_result* sc =
+                        l_is_ns ? right : left;
+                    char* scalar =
+                        (sc->type == XPATH_RESULT_STRING &&
+                         sc->decimal_lex)
+                            ? leptris_strdup(sc->decimal_lex)
+                            : xpath_to_string(sc);
                     for (size_t i = 0; !matches && ns && scalar &&
                              i < ns->count; i++) {
                         char* a = get_node_text(ns->nodes[i]);
@@ -1898,10 +1904,17 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
         if (both_str &&
             (op == XPATH_OP_EQUAL || op == XPATH_OP_NOT_EQUAL ||
              ctx->xquery_spelling)) {
-            const char* ls = left->value.string_value
-                                 ? left->value.string_value : "";
-            const char* rs = right->value.string_value
-                                 ? right->value.string_value : "";
+            /* Canonical comparison lexical: QName atoms keep the
+             * lexical in string_value and the resolved expanded name
+             * in decimal_lex — compare the expanded form. */
+            const char* ls = left->decimal_lex
+                                 ? left->decimal_lex
+                                 : (left->value.string_value
+                                        ? left->value.string_value : "");
+            const char* rs = right->decimal_lex
+                                 ? right->decimal_lex
+                                 : (right->value.string_value
+                                        ? right->value.string_value : "");
             int cmp = strcmp(ls, rs);
             switch (op) {
                 case XPATH_OP_EQUAL:         matches = (cmp == 0); break;

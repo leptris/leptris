@@ -1608,7 +1608,7 @@ TEST(Qt4Subset, FnSiblings) {
                   "fn-siblings-106"});
 }
 
-/* fn:transitive-closure — 13 cases: 10 run/adopt (empty start, the spec
+/* fn:transitive-closure — 13 cases: 12 run/adopt (empty start, the spec
  * example over parse-xml with an inline-function step, non-node start
  * XPTY0004 via root#1, non-node step result XPTY0004 via fn{1}, the
  * arity-2 $step XPTY0004 raised before any call — trans-closure-911 —
@@ -1617,16 +1617,15 @@ TEST(Qt4Subset, FnSiblings) {
  * 004 (the closure's `root($prod)` over a FLWOR-bound parameter now
  * works — the tuple rebind no longer flags a real-node binding as
  * synthetic-text-owned, and `//(A|B)[pred]` is a parenthesized path
- * step mapped per item with node identity preserved).
+ * step mapped per item with node identity preserved), and
+ * trans-closure-003a / 004a (XQuery declared functions whose body is a
+ * repeated-`let` clause chain — rewritten into nested single-clause
+ * expressions the XPath body parser accepts)).
  * Deferred (named excludes):
- *   trans-closure-003a / 004a — XQuery declared functions with multiple
- *     `let` clauses in the body (`declare %private function …` parses;
- *     the body grammar needs the multi-clause FLWOR form) — excluded.
  *   trans-closure-025 — JNode / jtree / jnode forms (XDM 4.0 JNodes). */
 TEST(Qt4Subset, FnTransitiveClosure) {
-    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 10, {},
-                 {"trans-closure-003a", "trans-closure-004a",
-                  "trans-closure-025"});
+    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 12, {},
+                 {"trans-closure-025"});
 }
 
 /* fn:scan — 11 cases: 10 run/adopt (partial-fold arrays: array{ $zero }

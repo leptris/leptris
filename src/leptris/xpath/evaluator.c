@@ -204,6 +204,8 @@ void xpath_context_init(XPathContext* context,
     /* 4.0 sequence context value (pipeline `->` / focus functions):
      * per-eval — stale stack bytes must not pose as a context value */
     context->context_value = NULL;
+    /* declared-function recursion depth: per-eval */
+    context->xquery_fn_depth = 0;
 }
 
 void xpath_context_free(XPathContext* context) {

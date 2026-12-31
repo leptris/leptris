@@ -3074,36 +3074,40 @@ static char* xq_qname_canonical(const char* lexical, const char* uri) {
 
 static struct leptris_xpath_result* fn_qname_ctor(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
-    /* fn:QName(uri, lexical) / xs:QName(lexical): the XSD CTA
-     * comparisons need the resolved expanded name; carry the
-     * canonical "{uri}local" form (QName-family functions and the
-     * eq operator compare it directly). */
+    /* fn:QName(uri, lexical) / xs:QName(lexical): the string value is
+     * the LEXICAL QName (F&O 4.0 §23.1 casting xs:QName to xs:string:
+     * prefix ':' local when prefixed, else local). The resolved
+     * "{uri}local" expanded name rides decimal_lex — the canonical
+     * comparison lexical that sequence carriers and the eq operators
+     * read (XSD 1.1 CTA `resolve-QName(@kind,.) = xs:QName('xs:int')`
+     * compares expanded names across prefixes). The URI also rides the
+     * thread-local channel for namespace-uri-from-QName. */
     char* in = re_str_arg(ctx, args, n > 1 ? 1 : 0);
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(in); return NULL; }
     const char* uri = NULL;
+    char* uri_owned = NULL;
     if (n > 1) {
-        char* u = re_str_arg(ctx, args, 0);
-        uri = u;
-        out->value.string_value = xq_qname_canonical(in ? in : "", uri);
-        free(u);
-        free(in);
+        uri_owned = re_str_arg(ctx, args, 0);
+        uri = uri_owned;
     } else if (in) {
         const char* colon = strchr(in, ':');
-        if (colon) {
-            const char* pfx_uri = xq_qname_prefix_uri(
-                ctx, in, (size_t)(colon - in));
-            if (pfx_uri)
-                out->value.string_value = xq_qname_canonical(in, pfx_uri);
-        }
-        if (!out->value.string_value)
-            out->value.string_value = in;
-        else
-            free(in);
-    } else {
-        out->value.string_value = leptris_strdup("");
+        if (colon)
+            uri = xq_qname_prefix_uri(ctx, in, (size_t)(colon - in));
     }
+    snprintf(last_qname_uri, sizeof(last_qname_uri), "%s",
+             uri && uri[0] ? uri : "");
+    /* n>1 always names a namespace (possibly ""); the 1-arg form
+     * resolves a prefix, and an unprefixed lexical is in no
+     * namespace — both canonicalise. A prefixed lexical whose prefix
+     * does not resolve stays lexical (no canon). */
+    if (n > 1 || !(in && strchr(in, ':')) || (uri && uri[0])) {
+        out->decimal_lex = xq_qname_canonical(in ? in : "",
+                                              uri ? uri : "");
+    }
+    out->value.string_value = in ? in : leptris_strdup("");
     out->atomic_type = "xs:QName";
+    free(uri_owned);
     return out;
 }
 
@@ -5364,7 +5368,12 @@ static struct leptris_xpath_result* fn_function_lookup(
     (void)n;
     struct leptris_xpath_result* nr = xpath_evaluate(ctx, args[0]);
     if (!nr) return NULL;
-    char* name = scalar_str(nr);
+    /* A QName atom carries the resolved expanded name in decimal_lex:
+     * prefer it so a prefix bound to the xpath-functions namespace
+     * (xs:QName('p:abs') with p -> fn-ns) still names the standard
+     * registry; unresolvable QNames fall back to the lexical. */
+    char* name = nr->decimal_lex ? leptris_strdup(nr->decimal_lex)
+                                 : scalar_str(nr);
     xpath_result_free(nr);
     if (!name) return NULL;
 
@@ -7207,10 +7216,13 @@ static struct leptris_xpath_result* fn_resolve_qname(XPathContext* ctx,
         }
         snprintf(last_qname_uri, sizeof(last_qname_uri), "%s",
                  uri ? uri : "");
-        if (uri && uri[0]) {
-            free(out->value.string_value);
-            out->value.string_value = xq_qname_canonical(qn, uri);
-        }
+        /* string_value stays the lexical QName (the F&O string value);
+         * the resolved expanded name rides decimal_lex for eq. An
+         * unprefixed name resolves in the default namespace (empty
+         * when none) and also canonicalises; a prefixed name with no
+         * in-scope binding does not. */
+        if (!colon || (uri && uri[0]))
+            out->decimal_lex = xq_qname_canonical(qn, uri ? uri : "");
         out->atomic_type = "xs:QName";
     }
     free(qn);
