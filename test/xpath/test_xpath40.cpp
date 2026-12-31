@@ -5,12 +5,18 @@
  *     variable part joined with single spaces)
  *   - GNode comparisons: is-not, precedes / follows (synonyms of << >>),
  *     precedes-or-is, follows-or-is (empty operand -> empty sequence)
+ *   - numeric literals: 0x hex, 0b binary, `_` digit separators
+ *   - braced `if (C) { T }` (== if (C) then T else (); no `else`)
+ *   - brace map constructor `{ k: v }` (`map` keyword omitted)
+ *   - mapping arrow `=!>` (E ! f(., a)) and restricted dynamic arrow
+ *     targets (`$f()`, inline function items, `fn { … }()`)
+ *   - focus functions `fn { body }` / `function { body }` (implicit
+ *     item()* argument bound to the context value, fixed focus 1/1)
+ *   - pipeline operator `->` (E1's sequence becomes the context value)
+ *   - F&O 4.0 helpers exercised here: fn:identity, math:e
  *
- * Ground truth: QT4CG XPath 4.0 WG Review Draft grammar
- * (OtherwiseExpr ::= StringConcatExpr ("otherwise" StringConcatExpr)*;
- *  StringTemplate;  NodeComp ::= is | is-not | precedes | follows |
- *  precedes-or-is | follows-or-is) and the qt4tests cases vendored under
- * test/qt4/. */
+ * Ground truth: QT4CG XPath 4.0 WG Review Draft grammar and the
+ * qt4tests cases vendored under test/qt4/. */
 
 #include <gtest/gtest.h>
 
@@ -51,6 +57,53 @@ bool eval_fails(LeptrisDocument doc, const char* expr) {
     if (!r) return true;
     leptris_xpath_result_free(r);
     return false;
+}
+
+/* Join a result's items with single spaces (nodeset members via their
+ * string values; scalar results via result_string). */
+std::string eval_items(LeptrisDocument doc, const char* expr) {
+    LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, expr);
+    if (!r) return "(null)";
+    std::string out;
+    if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
+        size_t n = leptris_xpath_result_count(r);
+        for (size_t i = 0; i < n; i++) {
+            if (i) out += ' ';
+            const char* v = leptris_xpath_result_node_value(r, i);
+            if (v) { out += v; continue; }
+            LeptrisElement el = leptris_xpath_result_get(r, i);
+            const char* t = el ? leptris_element_text(el) : NULL;
+            out += t ? t : "";
+        }
+    } else {
+        char* s = leptris_xpath_result_string(r);
+        out = s ? s : "";
+        leptris_free_string(s);
+    }
+    leptris_xpath_result_free(r);
+    return out;
+}
+
+/* Join an xquery-evaluated result's items the same way. */
+std::string join_result(LeptrisXPathResult r) {
+    if (!r) return "(null)";
+    std::string out;
+    if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
+        size_t n = leptris_xpath_result_count(r);
+        for (size_t i = 0; i < n; i++) {
+            if (i) out += ' ';
+            const char* v = leptris_xpath_result_node_value(r, i);
+            if (v) { out += v; continue; }
+            LeptrisElement el = leptris_xpath_result_get(r, i);
+            const char* t = el ? leptris_element_text(el) : NULL;
+            out += t ? t : "";
+        }
+    } else {
+        char* s = leptris_xpath_result_string(r);
+        out = s ? s : "";
+        leptris_free_string(s);
+    }
+    return out;
 }
 
 /* ---------- otherwise ---------- */
@@ -291,6 +344,249 @@ TEST(XPath40Versioned, Strict10RejectsTemplate) {
     EXPECT_EQ(std::string(s ? s : ""), "tpl");
     leptris_free_string(s);
     leptris_xpath_result_free(r);
+    leptris_document_free(doc);
+}
+
+/* ---------- numeric literals (4.0 §4.3.1.1) ---------- */
+
+TEST(XPath40Literal, HexBinaryAndUnderscores) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "0xff"), "255");
+    EXPECT_EQ(eval_string(doc, "0x00"), "0");
+    EXPECT_EQ(eval_string(doc, "0xFFFFFFFF = 4294967295"), "true");
+    EXPECT_EQ(eval_string(doc, "0xFFFF_ffff = 4294967295"), "true");
+    EXPECT_EQ(eval_string(doc, "0xcafe_babe = 3405691582"), "true");
+    EXPECT_EQ(eval_string(doc, "0xCafe_Babe = 0xcafebabe"), "true");
+    EXPECT_EQ(eval_string(doc, "0xff"), "255");
+    EXPECT_EQ(eval_string(doc, "0xffff - 0xfffe"), "1");
+    EXPECT_EQ(eval_string(doc, "0b101"), "5");
+    EXPECT_EQ(eval_string(doc, "0b1111_1111"), "255");
+    EXPECT_EQ(eval_string(doc, "1_000_000"), "1000000");
+    EXPECT_EQ(eval_string(doc, "1_0__0__0_0__0__0"), "1000000");
+    EXPECT_EQ(eval_string(doc, "1_000.000_001"), "1000.000001");
+    EXPECT_EQ(eval_string(doc, "1.000_001e0_2"), "100.0001");
+    EXPECT_EQ(eval_string(doc, "(0x10 + 0b10) * 2"), "36");
+    /* hex/binary literals are integers (not xs:double) */
+    EXPECT_EQ(eval_string(doc, "string(0x10)"), "16");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Literal, InvalidSeparatorAndDigitErrors) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_TRUE(eval_fails(doc, "0x"));
+    EXPECT_TRUE(eval_fails(doc, "0x_ff"));
+    EXPECT_TRUE(eval_fails(doc, "0xff_"));
+    EXPECT_TRUE(eval_fails(doc, "0b_010_101"));
+    EXPECT_TRUE(eval_fails(doc, "0b010_101_"));
+    EXPECT_TRUE(eval_fails(doc, "0b1212121"));
+    EXPECT_TRUE(eval_fails(doc, "0x123456789abcdefg"));
+    EXPECT_TRUE(eval_fails(doc, "123._256"));
+    EXPECT_TRUE(eval_fails(doc, "123.256e_04"));
+    EXPECT_TRUE(eval_fails(doc, "0.001_e-3"));
+    EXPECT_TRUE(eval_fails(doc, "123_ + 234_"));
+    EXPECT_TRUE(eval_fails(doc, "0xaa.0xaa"));
+    EXPECT_TRUE(eval_fails(doc, ".0xaa"));
+    EXPECT_TRUE(eval_fails(doc, "0.0xaa"));
+    EXPECT_TRUE(eval_fails(doc, "1xffff"));
+    /* named function reference arity: hex/binary tokens are not
+     * IntegerLiteral (fn:true#0x0 is a syntax error) */
+    EXPECT_TRUE(eval_fails(doc, "fn:true#0x0()"));
+    leptris_document_free(doc);
+}
+
+/* ---------- braced `if` (4.0 §4.11: BracedAction) ---------- */
+
+TEST(XPath40BracedIf, Basic) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "string(if (true()) { 'yes' })"), "yes");
+    /* false condition: the implicit else arm is the empty sequence */
+    EXPECT_EQ(eval_string(doc, "string(if (false()) { 'yes' })"), "");
+    EXPECT_EQ(eval_string(doc, "count(if (false()) { 'yes' })"), "0");
+    EXPECT_EQ(eval_string(doc, "string(if (count(//a) = 2) { //b })"), "beta");
+    /* nested braced ifs, and braced if in then/else branches */
+    EXPECT_EQ(eval_string(doc,
+        "string(if (2 gt 1) then if (3 gt 2) { 'a' } else 'b')"), "a");
+    EXPECT_EQ(eval_string(doc,
+        "string(if (2 gt 1) then 'a' else if (3 gt 2) { 'b' })"), "a");
+    EXPECT_EQ(eval_string(doc,
+        "string(if (1 gt 2) then 'a' else if (3 gt 2) { 'b' })"), "b");
+    /* EnclosedExpr with no content expression is () */
+    EXPECT_EQ(eval_string(doc, "string(if (true()) { })"), "");
+    /* the 4.0 brace map constructor {} may sit in an else arm */
+    EXPECT_EQ(eval_string(doc, "string(if (2 gt 1) then if (3 gt 2) { 23 } else {})"),
+              "23");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40BracedIf, ElseAfterBracedActionIsSyntaxError) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_TRUE(eval_fails(doc, "if (true()) { 12 } else { 42 }"));
+    EXPECT_TRUE(eval_fails(doc, "if (true()) { 12 } else 42"));
+    EXPECT_TRUE(eval_fails(doc, "if (true()) { 12 } else if (true()) { 42 }"));
+    EXPECT_TRUE(eval_fails(doc, "if (true()) then { 12 } else 42"));
+    /* unbraced form unchanged */
+    EXPECT_EQ(eval_string(doc, "string(if (1 = 1) then 't' else 'f')"), "t");
+    EXPECT_EQ(eval_string(doc, "string(if (1 = 2) then 't' else 'f')"), "f");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40BracedIf, MathEWithBracedAction) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    const char* q =
+        "declare namespace math='http://www.w3.org/2005/xpath-functions/math';"
+        " if (math:pi() lt 4) then if (math:e() gt 2) { 23 } else {}";
+    LeptrisXQuery xq = leptris_xquery_parse(q, std::strlen(q));
+    ASSERT_NE(xq, nullptr);
+    LeptrisXPathResult r = leptris_xquery_eval(xq, doc, nullptr);
+    ASSERT_NE(r, nullptr);
+    char* s = leptris_xpath_result_string(r);
+    EXPECT_EQ(std::string(s ? s : ""), "23");
+    leptris_free_string(s);
+    leptris_xpath_result_free(r);
+    leptris_xquery_free(xq);
+    leptris_document_free(doc);
+}
+
+/* ---------- brace map constructor (`map` keyword omitted) ---------- */
+
+TEST(XPath40MapCtor, KeywordOmitted) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "{ 'a': 1 }?a"), "1");
+    EXPECT_EQ(eval_string(doc, "{ 'a': 1, 'b': 2 }?b"), "2");
+    leptris_document_free(doc);
+}
+
+/* ---------- mapping arrow `=!>` ---------- */
+
+TEST(XPath40MappingArrow, PerItemApplication) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "string-join((1, 2, 3) =!> string(), ' ')"),
+              "1 2 3");
+    /* avg applied per item: each item averages to itself */
+    EXPECT_EQ(eval_string(doc, "string-join((1, 2, 3) =!> avg(), ' ')"),
+              "1 2 3");
+    EXPECT_EQ(eval_string(doc, "string-join((0 to 5) =!> fn { . + 1 }(), ' ')"),
+              "1 2 3 4 5 6");
+    EXPECT_EQ(eval_string(doc, "'abc' =!> upper-case()"), "ABC");
+    EXPECT_EQ(eval_string(doc, "string-join(('no', 'yes') =!> identity(), ' ')"),
+              "no yes");
+    EXPECT_EQ(eval_string(doc, "string(('no', 'yes') =!> identity() => count())"),
+              "2");
+    /* map/reduce chain from the spec examples */
+    EXPECT_EQ(eval_string(doc,
+        "string-join('The cat sat' => tokenize() =!> concat('.')"
+        " =!> upper-case(), ' ')"), "THE. CAT. SAT.");
+    EXPECT_EQ(eval_string(doc,
+        "(1 to 9) =!> count() => count()"), "9");
+    EXPECT_EQ(eval_string(doc,
+        "(1 to 9) => count() =!> count()"), "1");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40MappingArrow, PrecedenceAndUnary) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* arrow binds tighter than comparison: 2 > (3 =!> f()) */
+    EXPECT_EQ(eval_string(doc, "2 > 3 =!> function { 1 }()"), "true");
+    EXPECT_EQ(eval_string(doc, "-1=!>function{.*.}()"), "1");
+    EXPECT_EQ(eval_string(doc, "-5 =!> abs()"), "5");
+    /* focus function call as arrow target (RestrictedDynamicCall) */
+    EXPECT_EQ(eval_string(doc, "4.54 =!> fn($x){$x+1}() =!> ceiling()"), "6");
+    leptris_document_free(doc);
+}
+
+/* ---------- focus functions `fn { … }` / `function { … }` ---------- */
+
+TEST(XPath40FocusFunction, Basic) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    const char* q1 = "let $f := fn { . + 1 } return $f(4)";
+    LeptrisXQuery xq = leptris_xquery_parse(q1, std::strlen(q1));
+    ASSERT_NE(xq, nullptr);
+    LeptrisXPathResult r = leptris_xquery_eval(xq, doc, nullptr);
+    ASSERT_NE(r, nullptr);
+    char* s = leptris_xpath_result_string(r);
+    EXPECT_EQ(std::string(s ? s : ""), "5");
+    leptris_free_string(s);
+    leptris_xpath_result_free(r);
+    leptris_xquery_free(xq);
+
+    EXPECT_EQ(eval_string(doc, "fn { . }(5)"), "5");
+    EXPECT_EQ(eval_string(doc, "function { . * 2 }(21)"), "42");
+    const char* q2 = "let $f := fn{ distinct-values(.) }"
+                     " return $f(('x', 'r', 'x', 'j'))";
+    xq = leptris_xquery_parse(q2, std::strlen(q2));
+    ASSERT_NE(xq, nullptr);
+    r = leptris_xquery_eval(xq, doc, nullptr);
+    ASSERT_NE(r, nullptr);
+    EXPECT_EQ(join_result(r), "x r j");
+    leptris_xpath_result_free(r);
+    leptris_xquery_free(xq);
+    leptris_document_free(doc);
+}
+
+TEST(XPath40FocusFunction, ArityAndEmptyBody) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* a focus function takes exactly one argument; two is a type error */
+    EXPECT_TRUE(eval_fails(doc, "fn { . }(1, 2)"));
+    EXPECT_TRUE(eval_fails(doc, "fn { . }()"));
+    /* empty body: () */
+    EXPECT_EQ(eval_string(doc, "count(fn { }(3))"), "0");
+    /* position()/last() see the fixed focus 1/1 inside the body */
+    EXPECT_EQ(eval_items(doc, "fn { position(), last() }(('a','b','c'))"),
+              "1 1");
+    EXPECT_EQ(eval_string(doc, "fn { count(.) }((1, 2, 3))"), "3");
+    EXPECT_EQ(eval_string(doc, "fn { count(.) }(())"), "0");
+    EXPECT_EQ(eval_string(doc, "fn { fn { . * 2 }(. + 1) }(1)"), "4");
+    leptris_document_free(doc);
+}
+
+/* ---------- pipeline operator `->` ---------- */
+
+TEST(XPath40Pipeline, ContextValueBinding) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "23 -> ."), "23");
+    EXPECT_EQ(eval_string(doc, "string-join((23, 24) -> ., ' ')"), "23 24");
+    EXPECT_EQ(eval_string(doc, "count(() -> .)"), "0");
+    EXPECT_EQ(eval_string(doc, "count(() -> name())"), "1");
+    /* fixed focus: position/last are 1/1 */
+    EXPECT_EQ(eval_string(doc, "(1, 2, 3) -> position()"), "1");
+    EXPECT_EQ(eval_string(doc, "(1, 2, 3) -> last()"), "1");
+    /* precedence: pipeline tighter than cast, looser than => */
+    EXPECT_EQ(eval_string(doc, "-3 -> abs(.) cast as xs:string"), "3");
+    EXPECT_EQ(eval_string(doc,
+        "-1 => abs() -> string() => string-length()"), "1");
+    EXPECT_EQ(eval_string(doc,
+        "(1, 2, 3) -> data() -> string-join(.) -> string-length(.)"), "3");
+    EXPECT_EQ(eval_string(doc, "5 -> (1, 2, .) -> sum(.)"), "8");
+    EXPECT_EQ(eval_string(doc,
+        "string-join((1, 2) ! (((10, 20) -> sum(.)) + .), ' ')"), "31 32");
+    EXPECT_EQ(eval_string(doc,
+        "string-join((1 to 5)[. -> . mod 2 = 0], ' ')"), "2 4");
+    EXPECT_EQ(eval_string(doc,
+        "string-join((1, 2) -> . ! (. * 2), ' ')"), "2 4");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Pipeline, PathsAndFunctionsOverContextValue) {
+    LeptrisDocument doc = parse(
+        "<a><b id='1'/><b id='2'/><b id='3'/></a>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "string-join(//b -> @id -> data(), ' ')"),
+              "1 2 3");
+    /* multi-item context value: name() has no context item (XPTY0004) */
+    EXPECT_TRUE(eval_fails(doc, "//b -> name()"));
+    /* empty context value: name() is the zero-length string */
+    EXPECT_EQ(eval_string(doc, "string-join(//c -> name(), ' ')"), "");
     leptris_document_free(doc);
 }
 
