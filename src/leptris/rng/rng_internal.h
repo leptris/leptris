@@ -79,6 +79,16 @@ struct RngGrammar {
     RngPattern* start;   /* resolved <start> body (combined) */
     char* default_ns;
     char* default_lib;
+    /* Nested grammar scoping: `prefix` qualifies local define/ref names
+     * when the nested grammar is flattened into its parent; parentPrefix
+     * qualifies parentRef targets. baseDir/depth drive include and
+     * externalRef resolution while parsing. */
+    const char* prefix;
+    const char* parent_prefix;
+    const char* base_dir;
+    unsigned depth;
+    unsigned* counter;
+    unsigned nested_counter;
 };
 
 /* The public opaque handle. */

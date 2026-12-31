@@ -78,6 +78,36 @@ static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
 static char* slurp_file(const char* path, size_t* out_len);
 static struct leptris_relaxng* rng_parse_doc(LeptrisDocument doc,
                                              const char* base_dir);
+static int parse_grammar_body(RngGrammar* g, LeptrisElement grammar,
+                              const char* base_dir, unsigned depth,
+                              char* err, size_t errsz);
+static int handle_include(RngGrammar* g, LeptrisElement inc,
+                          const char* base_dir, unsigned depth,
+                          char* err, size_t errsz);
+static int parse_grammar_content(RngGrammar* g, LeptrisElement container,
+                                 const char* base_dir, unsigned depth,
+                                 char* err, size_t errsz);
+static int resolve_external_refs(RngGrammar* g, RngPattern** slot,
+                                 const char* base_dir, unsigned depth,
+                                 char* err, size_t errsz);
+
+static char* rng_qualify(const char* prefix, const char* name) {
+    if (!name) name = "";
+    if (!prefix || !*prefix) return leptris_strdup(name);
+    size_t pl = strlen(prefix), nl = strlen(name);
+    char* out = (char*)malloc(pl + nl + 1);
+    if (!out) return NULL;
+    memcpy(out, prefix, pl);
+    memcpy(out + pl, name, nl + 1);
+    return out;
+}
+
+static char* rng_new_prefix(RngGrammar* g) {
+    unsigned id = g->counter ? (*g->counter)++ : g->nested_counter++;
+    char buf[48];
+    snprintf(buf, sizeof(buf), "__rng%u_", id);
+    return leptris_strdup(buf);
+}
 
 /* RELAX NG 4.8-4.10. An explicit name class inherits the closest
  * ns, including on a choice or except. The grammar supplies the
@@ -249,6 +279,102 @@ static void parse_children_into(RngGrammar* g, LeptrisElement e,
     }
 }
 
+/* --- compile-time schema validity checks (RNG restrictions) --- */
+
+static int rng_nc_match(const RngPattern* nc, const char* name,
+                        const char* ns);
+static int rng_nc_match(const RngPattern* nc, const char* name,
+                        const char* ns) {
+    if (!nc) return 0;
+    if (nc->kind == RNG_CHOICE) {
+        for (const RngPattern* c = nc->first_child; c; c = c->next)
+            if (rng_nc_match(c, name, ns)) return 1;
+        return 0;
+    }
+    if (nc->kind == RNG_NAME)
+        return nc->name && strcmp(nc->name, name) == 0 &&
+               strcmp(nc->ns ? nc->ns : "", ns) == 0;
+    if (nc->kind == RNG_NS_NAME)
+        return strcmp(nc->ns ? nc->ns : "", ns) == 0;
+    if (nc->kind == RNG_ANY_NAME) {
+        for (const RngPattern* ex = nc->first_child; ex; ex = ex->next)
+            if (rng_nc_match(ex, name, ns)) return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int rng_nc_excludes_whole_ns(const RngPattern* wild, const char* ns) {
+    if (!wild || !wild->first_child) return 0;
+    for (const RngPattern* ex = wild->first_child; ex; ex = ex->next) {
+        if (ex->kind == RNG_NS_NAME && !ex->first_child &&
+            strcmp(ex->ns ? ex->ns : "", ns) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int rng_nc_overlap(const RngPattern* a, const RngPattern* b) {
+    if (!a || !b) return 0;
+    if (a->kind == RNG_CHOICE) {
+        for (const RngPattern* c = a->first_child; c; c = c->next)
+            if (rng_nc_overlap(c, b)) return 1;
+        return 0;
+    }
+    if (b->kind == RNG_CHOICE) {
+        for (const RngPattern* c = b->first_child; c; c = c->next)
+            if (rng_nc_overlap(a, c)) return 1;
+        return 0;
+    }
+    if (a->kind == RNG_NAME)
+        return rng_nc_match(b, a->name ? a->name : "",
+                            a->ns ? a->ns : "");
+    if (b->kind == RNG_NAME)
+        return rng_nc_match(a, b->name ? b->name : "",
+                            b->ns ? b->ns : "");
+    if (a->kind == RNG_NS_NAME && b->kind == RNG_NS_NAME)
+        return strcmp(a->ns ? a->ns : "", b->ns ? b->ns : "") == 0;
+    int a_any = a->kind == RNG_ANY_NAME;
+    int b_any = b->kind == RNG_ANY_NAME;
+    if (a_any && !a->first_child) return 1;
+    if (b_any && !b->first_child) return 1;
+    if (b_any && a->kind == RNG_NS_NAME &&
+        rng_nc_excludes_whole_ns(b, a->ns ? a->ns : ""))
+        return 0;
+    if (a_any && b->kind == RNG_NS_NAME &&
+        rng_nc_excludes_whole_ns(a, b->ns ? b->ns : ""))
+        return 0;
+    return 1;
+}
+
+static int rng_attr_conflict_pair(const RngPattern* a, const RngPattern* b) {
+    const char* ans = a->ns ? a->ns : "";
+    const char* bns = b->ns ? b->ns : "";
+    if (a->name && b->name)
+        return strcmp(a->name, b->name) == 0 && strcmp(ans, bns) == 0;
+    if (a->name && b->name_class)
+        return rng_nc_match(b->name_class, a->name, ans);
+    if (b->name && a->name_class)
+        return rng_nc_match(a->name_class, b->name, bns);
+    if (a->name_class && b->name_class)
+        return rng_nc_overlap(a->name_class, b->name_class);
+    return 0;
+}
+
+static void rng_collect_attrs(const RngPattern* p, const RngPattern** out,
+                              int* n, int cap, int depth) {
+    if (depth > 64) return;
+    for (; p; p = p->next) {
+        if (p->kind == RNG_ATTRIBUTE) {
+            if (*n < cap) out[(*n)++] = p;
+        } else if (p->kind == RNG_OPTIONAL || p->kind == RNG_ZERO_OR_MORE ||
+                   p->kind == RNG_ONE_OR_MORE || p->kind == RNG_GROUP ||
+                   p->kind == RNG_INTERLEAVE) {
+            rng_collect_attrs(p->first_child, out, n, cap, depth + 1);
+        }
+    }
+}
+
 static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
                                  char* err, size_t errsz) {
     RngPattern* p = NULL;
@@ -330,13 +456,87 @@ static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
         return pat_new(RNG_TEXT);
     } else if (is_rng(e, "ref")) {
         p = pat_new(RNG_REF);
-        p->name = dup_attr(e, "name");
-        if (!p->name) {
+        char* raw = dup_attr(e, "name");
+        if (!raw) {
             snprintf(err, errsz, "ref: missing @name");
             free(p);
             return NULL;
         }
+        p->name = rng_qualify(g->prefix, raw);
+        free(raw);
+        if (!p->name) {
+            snprintf(err, errsz, "out of memory");
+            free(p);
+            return NULL;
+        }
         return p;   /* children invalid per spec; no walk */
+    } else if (is_rng(e, "parentRef")) {
+        char* raw = dup_attr(e, "name");
+        if (!raw) {
+            snprintf(err, errsz, "parentRef: missing @name");
+            return NULL;
+        }
+        p = pat_new(RNG_REF);
+        p->name = rng_qualify(g->parent_prefix, raw);
+        free(raw);
+        if (!p->name) {
+            snprintf(err, errsz, "out of memory");
+            free(p);
+            return NULL;
+        }
+        return p;
+    } else if (is_rng(e, "grammar")) {
+        RngGrammar* ng = (RngGrammar*)calloc(1, sizeof(RngGrammar));
+        if (!ng) {
+            snprintf(err, errsz, "out of memory");
+            return NULL;
+        }
+        ng->prefix = rng_new_prefix(g);
+        ng->parent_prefix = g->prefix ? g->prefix : "";
+        ng->base_dir = g->base_dir;
+        ng->depth = g->depth + 1;
+        ng->counter = g->counter;
+        char ngerr[256];
+        ngerr[0] = 0;
+        if (!ng->prefix ||
+            !parse_grammar_body(ng, e, g->base_dir, g->depth + 1,
+                                ngerr, sizeof(ngerr))) {
+            snprintf(err, errsz, "%s",
+                     ngerr[0] ? ngerr : "nested grammar parse failed");
+            free((char*)ng->prefix);
+            rng_grammar_free(ng);
+            return NULL;
+        }
+        if (!ng->start) {
+            snprintf(err, errsz, "grammar: no <start>");
+            free((char*)ng->prefix);
+            rng_grammar_free(ng);
+            return NULL;
+        }
+        if (ng->defines) {
+            RngDefine* tail = g->defines;
+            if (!tail) {
+                g->defines = ng->defines;
+            } else {
+                while (tail->next) tail = tail->next;
+                tail->next = ng->defines;
+            }
+            ng->defines = NULL;
+        }
+        RngPattern* start = ng->start;
+        ng->start = NULL;
+        free((char*)ng->prefix);
+        rng_grammar_free(ng);
+        return start;
+    } else if (is_rng(e, "div")) {
+        LeptrisElement c = next_rng(leptris_node_first_child((LeptrisNodeRef)e));
+        if (!c) return pat_new(RNG_EMPTY);
+        if (!next_rng(leptris_node_next_sibling((LeptrisNodeRef)c)))
+            return parse_pattern(g, c, err, errsz);
+        p = pat_new(RNG_GROUP);
+        parse_children_into(g, e, p, err, errsz);
+        if (err[0]) { rng_pattern_free(p); return NULL; }
+        return p;
     } else if (is_rng(e, "externalRef")) {
         /* Lowered to a placeholder; the resolution pass (with the
          * base dir) splices in the referenced grammar's start. */
@@ -359,6 +559,39 @@ static RngPattern* parse_pattern(RngGrammar* g, LeptrisElement e,
 
     parse_children_into(g, e, p, err, errsz);
     if (err[0]) { rng_pattern_free(p); return NULL; }
+    if (p->kind == RNG_ELEMENT) {
+        if (!p->first_child) {
+            snprintf(err, errsz, "element has no content");
+            rng_pattern_free(p);
+            return NULL;
+        }
+        int has_elem = 0, has_text = 0;
+        for (RngPattern* c = p->first_child; c; c = c->next) {
+            if (c->kind == RNG_ELEMENT) has_elem = 1;
+            if (c->kind == RNG_DATA || c->kind == RNG_VALUE ||
+                c->kind == RNG_TEXT || c->kind == RNG_LIST)
+                has_text = 1;
+        }
+        if (has_elem && has_text) {
+            snprintf(err, errsz,
+                     "Element %s has a content type error",
+                     p->name ? p->name : "(unnamed)");
+            rng_pattern_free(p);
+            return NULL;
+        }
+        const RngPattern* attrs[64];
+        int na = 0;
+        rng_collect_attrs(p->first_child, attrs, &na, 64, 0);
+        for (int i = 0; i < na; i++) {
+            for (int j = i + 1; j < na; j++) {
+                if (rng_attr_conflict_pair(attrs[i], attrs[j])) {
+                    snprintf(err, errsz, "Attributes conflicts in group");
+                    rng_pattern_free(p);
+                    return NULL;
+                }
+            }
+        }
+    }
     return p;
 }
 
@@ -443,8 +676,8 @@ static void rng_flatten_combinator(RngPattern* wrap) {
 /* Add/merge a <define>. Takes ownership of name, combine and the
  * GROUP wrapper body. Returns 0 with err set on an uncombined
  * redefinition. */
-static int add_define(RngGrammar* g, char* name, char* combine,
-                      RngPattern* body, char* err, size_t errsz) {
+static int add_define_named(RngGrammar* g, char* name, char* combine,
+                            RngPattern* body, char* err, size_t errsz) {
     RngDefine* d = g->defines;
     while (d && strcmp(d->name, name) != 0) d = d->next;
     if (!d) {
@@ -507,6 +740,20 @@ static int add_define(RngGrammar* g, char* name, char* combine,
     return 1;
 }
 
+static int add_define(RngGrammar* g, char* name, char* combine,
+                      RngPattern* body, char* err, size_t errsz) {
+    char* q = rng_qualify(g->prefix, name);
+    if (!q) {
+        free(name);
+        free(combine);
+        rng_pattern_free(body);
+        snprintf(err, errsz, "out of memory");
+        return 0;
+    }
+    free(name);
+    return add_define_named(g, q, combine, body, err, errsz);
+}
+
 static int parse_grammar_body(RngGrammar* g, LeptrisElement grammar,
                               const char* base_dir, unsigned depth,
                               char* err, size_t errsz);
@@ -527,6 +774,109 @@ static void pin_external_refs(RngPattern* p, const char* base_dir) {
         }
         pin_external_refs(p->first_child, base_dir);
     }
+}
+
+/* Apply the include element's lexical overrides, unwrapping <div>. */
+static int apply_include_overrides(RngGrammar* g, RngGrammar* ig,
+                                   LeptrisElement container, const char* href,
+                                   char* err, size_t errsz) {
+    for (LeptrisNodeRef c =
+             leptris_node_first_child((LeptrisNodeRef)container);
+         c; c = leptris_node_next_sibling(c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
+        LeptrisElement ce = (LeptrisElement)c;
+        if (is_rng(ce, "div")) {
+            if (!apply_include_overrides(g, ig, ce, href, err, errsz))
+                return 0;
+            continue;
+        }
+        if (is_rng(ce, "start")) {
+            if (!ig->start) {
+                snprintf(err, errsz,
+                         "include %s: \"start\" does not override anything",
+                         href);
+                return 0;
+            }
+            RngPattern* body = pat_new(RNG_GROUP);
+            parse_children_into(g, ce, body, err, errsz);
+            if (err[0]) { rng_pattern_free(body); return 0; }
+            char* combine = dup_attr(ce, "combine");
+            if (combine &&
+                (strcmp(combine, "choice") == 0 ||
+                 strcmp(combine, "interleave") == 0)) {
+                RngPattern* wrap =
+                    pat_new(strcmp(combine, "interleave") == 0
+                                ? RNG_INTERLEAVE : RNG_CHOICE);
+                RngPattern* left = pat_new(RNG_GROUP);
+                pat_append(left, ig->start);
+                RngPattern* right = pat_new(RNG_GROUP);
+                right->first_child = body->first_child;
+                body->first_child = NULL;
+                rng_pattern_free(body);
+                pat_append(wrap, left);
+                pat_append(wrap, right);
+                rng_flatten_combinator(wrap);
+                ig->start = wrap;
+            } else {
+                rng_pattern_free(ig->start);
+                ig->start = body;
+            }
+            free(combine);
+        } else if (is_rng(ce, "define")) {
+            char* name = dup_attr(ce, "name");
+            if (!name) {
+                snprintf(err, errsz, "include %s: define missing @name",
+                         href);
+                return 0;
+            }
+            char* lookup = rng_qualify(ig->prefix, name);
+            RngDefine* d = ig->defines;
+            while (d && strcmp(d->name, lookup) != 0) d = d->next;
+            free(lookup);
+            if (!d) {
+                snprintf(err, errsz,
+                         "include %s: define \"%s\" does not override "
+                         "anything", href, name);
+                free(name);
+                return 0;
+            }
+            free(name);
+            RngPattern* body = pat_new(RNG_GROUP);
+            parse_children_into(g, ce, body, err, errsz);
+            if (err[0]) { rng_pattern_free(body); return 0; }
+            char* ncombine = dup_attr(ce, "combine");
+            if (ncombine && ncombine[0]) {
+                RngPattern* wrap =
+                    pat_new(strcmp(ncombine, "interleave") == 0
+                                ? RNG_INTERLEAVE : RNG_CHOICE);
+                RngPattern* left = pat_new(RNG_GROUP);
+                pat_append(left, d->body);
+                RngPattern* right = pat_new(RNG_GROUP);
+                pat_append(right, body->first_child);
+                body->first_child = NULL;
+                rng_pattern_free(body);
+                pat_append(wrap, left);
+                pat_append(wrap, right);
+                rng_flatten_combinator(wrap);
+                free(d->combine);
+                d->combine = ncombine;
+                d->body = wrap;
+            } else {
+                free(ncombine);
+                free(d->combine);
+                d->combine = NULL;
+                rng_pattern_free(d->body);
+                d->body = body->first_child;
+                body->first_child = NULL;
+                rng_pattern_free(body);
+            }
+        } else {
+            snprintf(err, errsz, "include %s: unexpected <%s>", href,
+                     leptris_element_name(ce));
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* <include href="...">: parse the included grammar, apply the
@@ -581,6 +931,11 @@ static int handle_include(RngGrammar* g, LeptrisElement inc,
         snprintf(err, errsz, "out of memory");
         return 0;
     }
+    ig->prefix = g->prefix;
+    ig->parent_prefix = g->parent_prefix;
+    ig->base_dir = base_dir;
+    ig->depth = depth;
+    ig->counter = g->counter;
     /* RNG 6.1: <include> is a lexical splice — the referenced
      * grammar's CONTENT moves into the including grammar, so the
      * included name classes' closest-ancestor grammar is the
@@ -618,104 +973,11 @@ static int handle_include(RngGrammar* g, LeptrisElement inc,
     for (RngDefine* pd = ig->defines; pd; pd = pd->next)
         pin_external_refs(pd->body, nbase);
 
-    /* Nested <start>/<define> replace the included grammar's
-     * matching declaration, which must exist. */
-    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)inc);
-         c; c = leptris_node_next_sibling(c)) {
-        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
-        LeptrisElement ce = (LeptrisElement)c;
-        if (is_rng(ce, "start")) {
-            if (!ig->start) {
-                snprintf(err, errsz,
-                         "include %s: \"start\" does not override anything",
-                         href);
-                rng_grammar_free(ig);
-                return 0;
-            }
-            RngPattern* body = pat_new(RNG_GROUP);
-            parse_children_into(g, ce, body, err, errsz);
-            if (err[0]) {
-                rng_pattern_free(body);
-                rng_grammar_free(ig);
-                return 0;
-            }
-            rng_pattern_free(ig->start);
-            ig->start = body;
-        } else if (is_rng(ce, "define")) {
-            char* name = dup_attr(ce, "name");
-            if (!name) {
-                snprintf(err, errsz, "include %s: define missing @name",
-                         href);
-                rng_grammar_free(ig);
-                return 0;
-            }
-            RngDefine* d = ig->defines;
-            while (d && strcmp(d->name, name) != 0) d = d->next;
-            if (!d) {
-                snprintf(err, errsz,
-                         "include %s: define \"%s\" does not override "
-                         "anything",
-                         href, name);
-                free(name);
-                rng_grammar_free(ig);
-                return 0;
-            }
-            free(name);
-            RngPattern* body = pat_new(RNG_GROUP);
-            parse_children_into(g, ce, body, err, errsz);
-            if (err[0]) {
-                rng_pattern_free(body);
-                rng_grammar_free(ig);
-                return 0;
-            }
-            /* leptris#1703: @combine on the nested define merges with
-             * the included definition (spec §4.2) — replace only when
-             * NEITHER side carries a combine. The first cut replaced
-             * unconditionally, so every multi-hop include chain lost
-             * the accumulated body at each hop: interleaved
-             * cardinalities collapsed to the outermost branch and
-             * choice unions collapsed to one alternative. The merged
-             * define KEEPS the combine value so further hops keep
-             * merging. */
-            char* ncombine = dup_attr(ce, "combine");
-            if (ncombine && ncombine[0]) {
-                /* The WRAPPER stays as the define's body — same shape
-                 * add_define produces — the combinator node is what
-                 * the validator walks; unwrapping leaves bare
-                 * siblings with no interleave/choice between them.
-                 * Each branch wraps in GROUP (#2088, Jing §4.10): the
-                 * branch is the body's whole sibling chain. */
-                RngPattern* wrap =
-                    pat_new(strcmp(ncombine, "interleave") == 0
-                                ? RNG_INTERLEAVE
-                                : RNG_CHOICE);
-                RngPattern* left = pat_new(RNG_GROUP);
-                pat_append(left, d->body);
-                RngPattern* right = pat_new(RNG_GROUP);
-                pat_append(right, body->first_child);
-                body->first_child = NULL;
-                rng_pattern_free(body);
-                pat_append(wrap, left);
-                pat_append(wrap, right);
-                rng_flatten_combinator(wrap);
-                free(d->combine);
-                d->combine = ncombine;
-                d->body = wrap;
-            } else {
-                free(ncombine);
-                free(d->combine);
-                d->combine = NULL;
-                rng_pattern_free(d->body);
-                d->body = body->first_child;
-                body->first_child = NULL;
-                rng_pattern_free(body);
-            }
-        } else {
-            snprintf(err, errsz, "include %s: unexpected <%s>", href,
-                     leptris_element_name(ce));
-            rng_grammar_free(ig);
-            return 0;
-        }
+    /* Nested <start>/<define> (optionally inside <div>) replace or
+     * merge with the included grammar's declarations. */
+    if (!apply_include_overrides(g, ig, inc, href, err, errsz)) {
+        rng_grammar_free(ig);
+        return 0;
     }
 
     /* Merge the included grammar into ours. */
@@ -737,7 +999,7 @@ static int handle_include(RngGrammar* g, LeptrisElement inc,
         wrap->first_child = rng_pattern_deep_copy(d->body);
         rng_pattern_free(d->body);
         d->body = NULL;
-        if (!add_define(g, leptris_strdup(d->name),
+        if (!add_define_named(g, leptris_strdup(d->name),
                         d->combine ? leptris_strdup(d->combine) : NULL,
                         wrap, err, errsz)) {
             free(d->name);
@@ -775,31 +1037,20 @@ static int handle_include(RngGrammar* g, LeptrisElement inc,
     return 1;
 }
 
-/* <grammar><start/>...<define/>...</grammar> */
-static int parse_grammar_body(RngGrammar* g, LeptrisElement grammar,
-                              const char* base_dir, unsigned depth,
-                              char* err, size_t errsz) {
-    /* The grammar's own ns attr governs its name classes; a
-     * pre-seeded default (the INCLUDING grammar's, via the #2133
-     * include splice) survives when the attr is absent. */
-    {
-        char* own_ns = dup_attr(grammar, "ns");
-        if (own_ns) {
-            free(g->default_ns);
-            g->default_ns = own_ns;
-        } else if (!g->default_ns) {
-            g->default_ns = leptris_strdup("");
-        }
-    }
-    g->default_lib = dup_attr(grammar, "datatypeLibrary");
-
+/* Grammar content (start/define/include/div) shared by grammar and div. */
+static int parse_grammar_content(RngGrammar* g, LeptrisElement container,
+                                 const char* base_dir, unsigned depth,
+                                 char* err, size_t errsz) {
     for (LeptrisNodeRef c =
-             leptris_node_first_child((LeptrisNodeRef)grammar);
+             leptris_node_first_child((LeptrisNodeRef)container);
          c; c = leptris_node_next_sibling(c)) {
         if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT) continue;
         LeptrisElement ce = (LeptrisElement)c;
 
-        if (is_rng(ce, "start")) {
+        if (is_rng(ce, "div")) {
+            if (!parse_grammar_content(g, ce, base_dir, depth, err, errsz))
+                return 0;
+        } else if (is_rng(ce, "start")) {
             RngPattern* body = pat_new(RNG_GROUP);
             parse_children_into(g, ce, body, err, errsz);
             if (err[0]) { rng_pattern_free(body); return 0; }
@@ -830,9 +1081,29 @@ static int parse_grammar_body(RngGrammar* g, LeptrisElement grammar,
                 return 0;
         }
     }
-    /* Only the final assembled grammar needs a start — an included
-     * grammar may contribute defines alone. */
     return 1;
+}
+
+/* <grammar><start/>...<define/>...</grammar> */
+static int parse_grammar_body(RngGrammar* g, LeptrisElement grammar,
+                              const char* base_dir, unsigned depth,
+                              char* err, size_t errsz) {
+    g->base_dir = base_dir;
+    g->depth = depth;
+    /* The grammar's own ns attr governs its name classes; a
+     * pre-seeded default (the INCLUDING grammar's, via the #2133
+     * include splice) survives when the attr is absent. */
+    {
+        char* own_ns = dup_attr(grammar, "ns");
+        if (own_ns) {
+            free(g->default_ns);
+            g->default_ns = own_ns;
+        } else if (!g->default_ns) {
+            g->default_ns = leptris_strdup("");
+        }
+    }
+    g->default_lib = dup_attr(grammar, "datatypeLibrary");
+    return parse_grammar_content(g, grammar, base_dir, depth, err, errsz);
 }
 
 /* externalRef resolution: the referenced grammar's START splices
@@ -950,6 +1221,57 @@ static void link_refs(RngGrammar* g, RngPattern* p) {
     }
 }
 
+static int rng_unguarded_refs(RngPattern* p, RngDefine** out, int* n,
+                              int cap, int depth) {
+    if (depth > 64) return 0;
+    for (; p; p = p->next) {
+        if (p->kind == RNG_ELEMENT || p->kind == RNG_ATTRIBUTE)
+            continue;   /* recursive refs guarded by an element/attr */
+        if (p->kind == RNG_REF) {
+            if (p->define && *n < cap) out[(*n)++] = p->define;
+            continue;
+        }
+        rng_unguarded_refs(p->first_child, out, n, cap, depth + 1);
+    }
+    return *n;
+}
+
+static int rng_cycle_dfs(int idx, RngDefine** defs, int n, int* state) {
+    state[idx] = 1;
+    RngDefine* targets[128];
+    int nt = 0;
+    rng_unguarded_refs(defs[idx]->body, targets, &nt, 128, 0);
+    for (int i = 0; i < nt; i++) {
+        int j = -1;
+        for (int k = 0; k < n; k++)
+            if (defs[k] == targets[i]) { j = k; break; }
+        if (j < 0) continue;
+        if (state[j] == 1) return 1;
+        if (state[j] == 0 && rng_cycle_dfs(j, defs, n, state)) return 1;
+    }
+    state[idx] = 2;
+    return 0;
+}
+
+/* A define that reaches itself through unguarded references has no
+ * finite expansion (libxml2: "Detected a cycle in inline references"). */
+static int rng_has_inline_ref_cycle(RngGrammar* g) {
+    int n = 0;
+    for (RngDefine* d = g->defines; d; d = d->next) n++;
+    if (n <= 0) return 0;
+    RngDefine** defs = (RngDefine**)calloc((size_t)n, sizeof(*defs));
+    int* state = (int*)calloc((size_t)n, sizeof(*state));
+    if (!defs || !state) { free(defs); free(state); return 0; }
+    int i = 0;
+    for (RngDefine* d = g->defines; d; d = d->next) defs[i++] = d;
+    int cycle = 0;
+    for (i = 0; i < n && !cycle; i++)
+        if (state[i] == 0 && rng_cycle_dfs(i, defs, n, state)) cycle = 1;
+    free(defs);
+    free(state);
+    return cycle;
+}
+
 static struct leptris_relaxng* parse_and_link(LeptrisDocument doc,
                                                const char* base_dir) {
     struct leptris_relaxng* rng = rng_parse_doc(doc, base_dir);
@@ -958,6 +1280,9 @@ static struct leptris_relaxng* parse_and_link(LeptrisDocument doc,
         link_refs(g, g->start);
         for (RngDefine* d = g->defines; d; d = d->next)
             link_refs(g, d->body);
+        if (rng_has_inline_ref_cycle(g))
+            rng->error = leptris_strdup(
+                "Detected a cycle in inline references");
     }
     return rng;
 }
@@ -976,8 +1301,10 @@ static struct leptris_relaxng* rng_parse_doc(LeptrisDocument doc,
     if (!rng) return NULL;
     rng->grammar = (RngGrammar*)calloc(1, sizeof(RngGrammar));
     if (!rng->grammar) { free(rng); return NULL; }
+    rng->grammar->counter = &rng->grammar->nested_counter;
 
-    if (!is_rng(root, "grammar") && !is_rng(root, "element")) {
+    const char* root_ns = leptris_element_get_namespace_uri(root);
+    if (!root_ns || strcmp(root_ns, RNG_NS) != 0) {
         rng->error = leptris_strdup(
             "root element is not in the RELAX NG namespace");
         return rng;   /* caller checks error */
@@ -1020,12 +1347,11 @@ static struct leptris_relaxng* rng_parse_doc(LeptrisDocument doc,
         return rng;
     }
 
-    /* Bare <element> as root: implicit grammar with one start.
-     * externalRef placeholders here need the same resolution pass
-     * the <grammar> branch runs — a bare root can nest them (e.g.
-     * <oneOrMore><externalRef .../></oneOrMore>); without this the
-     * placeholder survives into validation and rejects everything
-     * (Jing accepts the schema). */
+    /* Any non-grammar pattern may be the root (RELAX NG permits a
+     * bare pattern document, including externalRef targets such as
+     * <group>/<choice>): implicit grammar with one start.
+     * externalRef placeholders need the same resolution pass the
+     * <grammar> branch runs. */
     RngPattern* p = parse_pattern(rng->grammar, root, err, sizeof(err));
     if (!p) {
         rng->error = leptris_strdup(err);

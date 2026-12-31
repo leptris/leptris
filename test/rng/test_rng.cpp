@@ -268,8 +268,8 @@ TEST(RngErrors, AccumulatesAndExposesPerError) {
     /* schema declares RELAX NG namespace via xmlns. */
     const char* sch =
         "<element xmlns='http://relaxng.org/ns/structure/1.0' name='r'>"
-        "<choice><element name='a'/>"
-        "<element name='b'/></choice></element>";
+        "<choice><element name='a'><empty/></element>"
+        "<element name='b'><empty/></element></choice></element>";
     LeptrisStatus st = LEPTRIS_OK; LeptrisRelaxNG schema = leptris_rng_parse(
         sch, std::strlen(sch), &st);
     ASSERT_NE(schema, nullptr);
@@ -311,8 +311,8 @@ TEST(RngErrors, ErrorReportReturnsTheWholeStructuredList) {
      * line, and column. No per-index accessor stitching. */
     const char* sch =
         "<element xmlns='http://relaxng.org/ns/structure/1.0' name='r'>"
-        "<choice><element name='a'/>"
-        "<element name='b'/></choice></element>";
+        "<choice><element name='a'><empty/></element>"
+        "<element name='b'><empty/></element></choice></element>";
     LeptrisStatus st = LEPTRIS_OK;
     LeptrisRelaxNG schema = leptris_rng_parse(sch, std::strlen(sch), &st);
     ASSERT_NE(schema, nullptr);
@@ -1089,7 +1089,8 @@ TEST(RngDiagKinds, CorpusCasesCarryTheirKinds) {
     {
         const char* sch =
             "<element xmlns='" RNGNS "' name='r'>"
-            "<choice><element name='a'/><element name='b'/></choice>"
+            "<choice><element name='a'><empty/></element>"
+            "<element name='b'><empty/></element></choice>"
             "</element>";
         LeptrisStatus st = LEPTRIS_OK;
         LeptrisRelaxNG rng = leptris_rng_parse(sch, strlen(sch), &st);
@@ -1109,7 +1110,8 @@ TEST(RngDiagKinds, CorpusCasesCarryTheirKinds) {
     {
         const char* sch =
             "<element xmlns='" RNGNS "' name='r'>"
-            "<group><element name='a'/><element name='b'/></group>"
+            "<group><element name='a'><empty/></element>"
+            "<element name='b'><empty/></element></group>"
             "</element>";
         LeptrisStatus st = LEPTRIS_OK;
         LeptrisRelaxNG rng = leptris_rng_parse(sch, strlen(sch), &st);
@@ -3885,4 +3887,188 @@ TEST(RngIncludeNs, CombineAcrossIncludesInheritsNs) {
     remove(a_path);
     remove(b_path);
     remove(main_path);
+}
+
+/* ---- SOTA 2027 RELAX NG conformance gaps (leptris#2634) --------- */
+
+TEST(RngSota2027, WhitespaceCollapseForDataTokenAndValue) {
+    EXPECT_EQ(validates(
+        "<start><element name='test'><data type='token'>"
+        "<param name='pattern'>[a-z]+</param></data></element></start>",
+        "<test> ooo </test>"), 1);
+    EXPECT_EQ(validates(
+        "<start><element name='card'><attribute name='preferredFormat'>"
+        "<choice><value>html</value><value>text</value></choice>"
+        "</attribute><empty/></element></start>",
+        "<card preferredFormat='  html  '/>"), 1);
+    EXPECT_EQ(validates(
+        "<start><element name='card'><element name='preferredFormat'>"
+        "<choice><value>html</value><value>text</value></choice>"
+        "</element></element></start>",
+        "<card><preferredFormat>  html  </preferredFormat></card>"), 1);
+}
+
+TEST(RngSota2027, ListAttributeAndRepeatedGroupValidation) {
+    const char* attr_list =
+        "<start><element name='number'><attribute name='val'><list>"
+        "<oneOrMore><choice><value>1</value><value>2</value>"
+        "<value>3</value></choice></oneOrMore></list></attribute>"
+        "<text/></element></start>";
+    EXPECT_EQ(validates(attr_list, "<number val='a 1 b 2 c 3'/>"), 0);
+    EXPECT_EQ(validates(attr_list, "<number val='1 a 2 b 3 c'/>"), 0);
+    EXPECT_EQ(validates(attr_list, "<number val='1 2 3'/>"), 1);
+    const char* pair_list =
+        "<start><element name='path'><list><oneOrMore>"
+        "<data type='double'/><data type='double'/>"
+        "</oneOrMore></list></element></start>";
+    EXPECT_EQ(validates(pair_list, "<path>1.2 3.4 5.6</path>"), 0);
+    EXPECT_EQ(validates(pair_list, "<path>1.2 3.4 5 6 7 8</path>"), 1);
+}
+
+TEST(RngSota2027, ExternalRefBarePatternRoot) {
+    const char* pat = "leptris_rng_ext_pattern.rng";
+    const char* main = "leptris_rng_ext_main.rng";
+    const char pat_xml[] =
+        "<group xmlns='http://relaxng.org/ns/structure/1.0'>"
+        "<element name='a'><text/></element>"
+        "<element name='b'><text/></element></group>";
+    const char main_xml[] =
+        "<element name='data' xmlns='http://relaxng.org/ns/structure/1.0'>"
+        "<choice><externalRef href='leptris_rng_ext_pattern.rng'/>"
+        "</choice></element>";
+    FILE* f = fopen(pat, "wb"); ASSERT_NE(f, nullptr);
+    fwrite(pat_xml, 1, sizeof(pat_xml) - 1, f); fclose(f);
+    f = fopen(main, "wb"); ASSERT_NE(f, nullptr);
+    fwrite(main_xml, 1, sizeof(main_xml) - 1, f); fclose(f);
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisRelaxNG rng = leptris_rng_parse_file(main, &st);
+    ASSERT_NE(rng, nullptr) << leptris_last_error();
+    const char good[] = "<data><a>x</a><b>y</b></data>";
+    const char bad[] = "<data><a>x</a></data>";
+    LeptrisDocument d = leptris_parse_string(good, strlen(good), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, d), 1);
+    leptris_document_free(d);
+    d = leptris_parse_string(bad, strlen(bad), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, d), 0);
+    leptris_document_free(d);
+    leptris_rng_free(rng);
+    remove(pat); remove(main);
+}
+
+TEST(RngSota2027, NestedGrammarWithParentRefAndInclude) {
+    const char* table = "leptris_rng_nested_table.rng";
+    const char* main = "leptris_rng_nested_main.rng";
+    const char table_xml[] =
+        "<grammar xmlns='http://relaxng.org/ns/structure/1.0'>"
+        "<define name='cell.content'><notAllowed/></define>"
+        "<start><element name='table'><oneOrMore><element name='tr'>"
+        "<oneOrMore><element name='td'><ref name='cell.content'/></element>"
+        "</oneOrMore></element></oneOrMore></element></start></grammar>";
+    const char main_xml[] =
+        "<grammar xmlns='http://relaxng.org/ns/structure/1.0'>"
+        "<start><element name='doc'><zeroOrMore><choice>"
+        "<element name='p'><ref name='inline'/></element>"
+        "<grammar><include href='leptris_rng_nested_table.rng'>"
+        "<define name='cell.content'><parentRef name='inline'/></define>"
+        "</include></grammar>"
+        "</choice></zeroOrMore></element></start>"
+        "<define name='inline'><zeroOrMore><choice><text/>"
+        "<element name='em'><ref name='inline'/></element></choice>"
+        "</zeroOrMore></define></grammar>";
+    FILE* f = fopen(table, "wb"); ASSERT_NE(f, nullptr);
+    fwrite(table_xml, 1, sizeof(table_xml) - 1, f); fclose(f);
+    f = fopen(main, "wb"); ASSERT_NE(f, nullptr);
+    fwrite(main_xml, 1, sizeof(main_xml) - 1, f); fclose(f);
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisRelaxNG rng = leptris_rng_parse_file(main, &st);
+    ASSERT_NE(rng, nullptr) << leptris_last_error();
+    const char good[] =
+        "<doc><p>hi</p><table><tr><td><em>x</em></td></tr></table></doc>";
+    const char bad[] = "<doc><table><tr/></table></doc>";
+    LeptrisDocument d = leptris_parse_string(good, strlen(good), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, d), 1);
+    leptris_document_free(d);
+    d = leptris_parse_string(bad, strlen(bad), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, d), 0);
+    leptris_document_free(d);
+    leptris_rng_free(rng);
+    remove(table); remove(main);
+}
+
+TEST(RngSota2027, IncludeOverrideDivAndStartCombine) {
+    const char* inc = "leptris_rng_div_inc.rng";
+    const char* main = "leptris_rng_div_main.rng";
+    const char inc_xml[] =
+        "<grammar xmlns='http://relaxng.org/ns/structure/1.0'>"
+        "<start><notAllowed/></start></grammar>";
+    const char main_xml[] =
+        "<grammar xmlns='http://relaxng.org/ns/structure/1.0'>"
+        "<include href='leptris_rng_div_inc.rng'><div>"
+        "<start><element name='root'><empty/></element></start>"
+        "</div></include></grammar>";
+    FILE* f = fopen(inc, "wb"); ASSERT_NE(f, nullptr);
+    fwrite(inc_xml, 1, sizeof(inc_xml) - 1, f); fclose(f);
+    f = fopen(main, "wb"); ASSERT_NE(f, nullptr);
+    fwrite(main_xml, 1, sizeof(main_xml) - 1, f); fclose(f);
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisRelaxNG rng = leptris_rng_parse_file(main, &st);
+    ASSERT_NE(rng, nullptr) << leptris_last_error();
+    const char doc[] = "<root/>";
+    LeptrisDocument d = leptris_parse_string(doc, strlen(doc), &st);
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(leptris_rng_validate(rng, d), 1);
+    leptris_document_free(d);
+    leptris_rng_free(rng);
+    remove(inc); remove(main);
+}
+
+TEST(RngSota2027, SchemaValidityErrorsRejected) {
+    EXPECT_EQ(validates(
+        "<start><element name='x'/></start>", "<x/>"), -1);
+    EXPECT_EQ(validates(
+        "<start><element name='bad'><data type='string'/>"
+        "<element name='note'><text/></element></element></start>",
+        "<bad><note/></bad>"), -1);
+    EXPECT_EQ(validates(
+        "<start><element name='example'><zeroOrMore><attribute>"
+        "<anyName/></attribute></zeroOrMore>"
+        "<optional><attribute name='xml:space'><choice>"
+        "<value>default</value><value>preserve</value></choice>"
+        "</attribute></optional></element></start>",
+        "<example/>"), -1);
+    EXPECT_EQ(validates(
+        "<start><ref name='inline'/></start>"
+        "<define name='inline'><choice><text/>"
+        "<element name='b'><ref name='inline'/></element></choice>"
+        "<optional><ref name='inline'/></optional></define>",
+        "<b/>"), -1);
+}
+
+TEST(RngSota2027, InterleaveRefSequenceBranchPauses) {
+    EXPECT_EQ(validates(
+        "<start><element name='disk'>"
+        "<attribute name='type'><value>file</value></attribute>"
+        "<interleave>"
+        "<optional><element name='source'><attribute name='file'/>"
+        "<empty/></element></optional>"
+        "<ref name='spec'/></interleave></element></start>"
+        "<define name='spec'>"
+        "<optional><element name='driver'><empty/></element></optional>"
+        "<element name='target'><empty/></element></define>",
+        "<disk type='file'><driver/><source file='x'/><target/></disk>"), 1);
+    EXPECT_EQ(validates(
+        "<start><element name='disk'>"
+        "<attribute name='type'><value>file</value></attribute>"
+        "<interleave>"
+        "<optional><element name='source'><attribute name='file'/>"
+        "<empty/></element></optional>"
+        "<ref name='spec'/></interleave></element></start>"
+        "<define name='spec'>"
+        "<optional><element name='driver'><empty/></element></optional>"
+        "<element name='target'><empty/></element></define>",
+        "<disk type='file'><driver/><target/></disk>"), 1);
 }
