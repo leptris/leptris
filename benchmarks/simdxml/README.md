@@ -38,7 +38,19 @@ PUBMED_XML=/path/pubmed26n0001.xml ./benchmarks/simdxml/run.sh --query
 SXQ=/path/sxq PUGIXML_XPATH=/path/pugixml-xpath \
 SIMDXML_INPROC=/path/simdxml-parsebench \
   ./benchmarks/simdxml/run.sh --cli
+
+# structural index (docs/STRUCTURAL-INDEX.md): the `leptris_index` parse
+# and query rows ride the same run.sh invocations above; footprint stats:
+./build/benchmarks/simdxml/bench_simdxml index <file> [--label L]
+./build/benchmarks/simdxml/bench_simdxml sizes    # LeptrisIndexTag = 16
 ```
+
+The `leptris_index` rows use the structural index parse
+(`leptris_index_parse` — flat arrays, no DOM) and the index query facade
+(`leptris_index_eval`: `//name`, `count(//name)`, `string(//name[1])`,
+`contains(string(//name[1]), 'lit')`). The `index <file>` mode prints
+`tags attrs texts miscs names` plus the measured bytes per tag
+(core / side tables+buffer / total / input bytes).
 
 `run.sh` knobs: `ROUNDS` (default 5), `TIMEBOUND` (wall-clock seconds per
 `bench_simdxml` run, default 180 — passed as `--timebox`), `CLI_TIMEOUT`
