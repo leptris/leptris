@@ -1365,6 +1365,15 @@ int leptris_set_parse_error_nul(const char* buf, size_t len);
 void leptris_set_parse_error_convert(const char* buf, size_t len,
                                      const char* encoding);
 
+/* leptris#2607: strict XML 1.0 well-formedness + Namespaces in XML 1.0
+ * pre-validation (LEPTRIS_PARSE_STRICT_WF). utf8_input is 0 when the
+ * document declares a non-UTF-8 encoding: the byte-level character and
+ * Name checks are relaxed for it while the structural / namespace rules
+ * still apply. Returns 1 when the document passes (or the pass defers
+ * to the parser for malformed structure), 0 after writing the error
+ * channel via leptris_set_parse_error_at. */
+int leptris_strict_wf_validate(const char* xml, size_t len, int utf8_input);
+
 /* Set error with full context (message, input, position, snippet) */
 void leptris_set_error_with_context(
     leptris_error_code code,

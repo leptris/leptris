@@ -8662,6 +8662,16 @@ struct leptris_document* direct_parse(const char* xml, size_t len) {
 struct leptris_document* direct_parse_flags(const char* xml, size_t len,
                                            unsigned parse_flags) {
     if (!xml || len == 0) return dp_fail_empty();
+    /* leptris#2607: strict well-formedness + Namespaces in XML 1.0
+     * pre-validation (LEPTRIS_PARSE_STRICT_WF). Runs ahead of every
+     * lane — bounded, interleaved, recover — so the verdict does not
+     * depend on which lane would have taken the input, and RECOVER
+     * cannot soften it. Errors land on the normal channel
+     * (leptris_last_error / leptris_last_error_position). */
+    if ((parse_flags & LEPTRIS_PARSE_STRICT_WF) &&
+        !leptris_strict_wf_validate(xml, len,
+                                    !dp_declares_non_utf8(xml, len)))
+        return NULL;
     /* #2132 bounded-census lane (see direct_parse): keep_ent/dtdattr
      * docs bail dp_il_try, so they are fast-lane eligible; RECOVER is
      * too (the lane's internal gate honors it). */

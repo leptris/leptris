@@ -139,6 +139,9 @@ set(LEPTRIS_SOURCES
     # The FlatDoc + lazy-promote architecture (TODO 139) and the
     # legacy parser (TODO 90 Phase 1) have been removed.
     leptris/flat/direct_parse.c
+    # leptris#2607: strict well-formedness + Namespaces pre-validation
+    # (LEPTRIS_PARSE_STRICT_WF) — runs ahead of every parse lane.
+    leptris/flat/strict_wf.c
 
     # Structural index: flat, DOM-free parse into 16-byte tag records +
     # side tables (leptris/leptris#2611 phase 2). See docs/STRUCTURAL-INDEX.md.
