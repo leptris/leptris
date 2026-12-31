@@ -953,4 +953,188 @@ TEST(StructuralIndex, StreamEvalMatchesIndexEval) {
               LEPTRIS_ERROR_NULL_ARG);
 }
 
+/* leptris/leptris#2611 phase 4: the end-tag check compares the bytes
+ * against the open name directly (no separate name scan); the close
+ * name must equal the open name byte-for-byte, a longer or shorter name
+ * is a mismatch, and optional S before '>' stays well-formed. */
+TEST(StructuralIndex, CloseTagMustMatchOpenNameExactly) {
+    expect_parse_error("<r><a></aX></r>");
+    expect_parse_error("<r><a></ab></r>");
+    expect_parse_error("<r><ab></a></r>");
+    expect_parse_error("<r><a></></r>");
+    expect_parse_error("<r></rX>");
+    expect_parse_error("<r></r x>");
+    expect_parse_error("<r><a></a b></r>");
+    /* S? before '>' is allowed by the XML grammar. */
+    const std::string xml = "<r><longname >x</longname ></r >";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_EQ(leptris_index_tag_count(ix), 2u);
+    EXPECT_EQ(tag_name(ix, 1), "longname");
+    const LeptrisIndexTag* t = leptris_index_tags(ix);
+    EXPECT_EQ(t[0].end_off, (uint32_t)xml.size());
+    LeptrisIndexValue v;
+    std::memset(&v, 0, sizeof v);
+    const std::string bad = "<r><longname>x</longnameX></r>";
+    EXPECT_EQ(leptris_index_stream_eval(bad.data(), bad.size(),
+                                        "count(//longname)", &v),
+              LEPTRIS_ERROR_PARSE);
+    EXPECT_EQ(leptris_index_stream_eval(xml.data(), xml.size(),
+                                        "count(//longname)", &v),
+              LEPTRIS_OK);
+    EXPECT_DOUBLE_EQ(v.number, 1.0);
+    leptris_index_free(ix);
+}
+
+/* Name classifier prefix (8 bytes) and SIMD block (16/32) boundaries:
+ * names of every length 1..40 over the full NameChar ASCII set must
+ * scan to the same end as the scalar table; UTF-8 name bytes stay name
+ * characters past the block boundaries. */
+TEST(StructuralIndex, LongNameBoundaries) {
+    const std::string alphabet = "abcXYZ019_:-.";
+    std::string xml = "<root>";
+    std::vector<std::string> names;
+    for (int len = 1; len <= 40; len++) {
+        std::string nm;
+        for (int i = 0; i < len; i++)
+            nm += alphabet[(size_t)((i * 7 + len) % (int)alphabet.size())];
+        if (!((nm[0] >= 'a' && nm[0] <= 'z') || (nm[0] >= 'A' && nm[0] <= 'Z') ||
+              nm[0] == '_' || nm[0] == ':'))
+            nm[0] = 'n';   /* NameStartChar */
+        names.push_back(nm);
+        xml += "<" + nm + " at" + nm + "=\"" + std::string((size_t)len, 'v') +
+               "\"/>";
+    }
+    xml += "</root>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_EQ(leptris_index_tag_count(ix), names.size() + 1);
+    for (size_t i = 0; i < names.size(); i++) {
+        EXPECT_EQ(tag_name(ix, (uint32_t)(i + 1)), names[i])
+            << "len=" << names[i].size();
+        size_t na = 0;
+        const LeptrisIndexAttr* a =
+            leptris_index_element_attrs(ix, (uint32_t)(i + 1), &na);
+        ASSERT_EQ(na, 1u) << names[i];
+        EXPECT_EQ(view(ix, a[0].name_off, a[0].name_len), "at" + names[i]);
+        EXPECT_EQ(a[0].value_len, (uint32_t)names[i].size());
+        EXPECT_EQ(a[0].flags, 0u);
+    }
+    leptris_index_free(ix);
+
+    const std::string u = "\xC3\xA9";   /* é: 2 UTF-8 bytes, >= 0x80 */
+    const std::string nm = u + std::string(20, 'x') + u;
+    const std::string x2 = "<r><" + nm + ">t</" + nm + "></r>";
+    LeptrisIndex* ix2 = parse_ok(x2);
+    ASSERT_NE(ix2, nullptr);
+    EXPECT_EQ(tag_name(ix2, 1), nm);
+    leptris_index_free(ix2);
+}
+
+/* The '<' scan has an 8-byte scalar prefix, 64-byte unrolled SIMD
+ * blocks and a 16-byte tail; every run length 1..80 lands in each
+ * (a zero-length run records no text entry). */
+TEST(StructuralIndex, TextRunBoundaries) {
+    std::string xml = "<r>";
+    for (int len = 1; len <= 80; len++)
+        xml += "<t>" + std::string((size_t)len, 'a') + "</t>";
+    xml += "</r>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_EQ(leptris_index_tag_count(ix), 81u);
+    size_t nt = 0;
+    const LeptrisIndexText* tx = leptris_index_texts(ix, &nt);
+    ASSERT_EQ(nt, 80u);
+    for (size_t i = 0; i < nt; i++) {
+        ASSERT_EQ(tx[i].len, (uint32_t)(i + 1)) << "len=" << (i + 1);
+        EXPECT_EQ(view(ix, tx[i].off, tx[i].len), std::string(i + 1, 'a'));
+        EXPECT_EQ(tx[i].owner, (uint32_t)(i + 1));
+        EXPECT_EQ(tx[i].kind, (uint32_t)LEPTRIS_INDEX_TEXT_CHARACTER);
+    }
+    leptris_index_free(ix);
+    LeptrisIndexValue v;
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_stream_eval(xml.data(), xml.size(), "count(//t)",
+                                        &v),
+              LEPTRIS_OK);
+    EXPECT_DOUBLE_EQ(v.number, 80.0);
+}
+
+/* Values of length 0..70 put the closing quote on every SIMD block
+ * boundary; an '&' or tab at each position before the quote sets its
+ * flag (and ONLY the bytes before the quote count). */
+TEST(StructuralIndex, AttributeValueScanBoundaries) {
+    std::string xml = "<r>";
+    std::vector<std::string> vals;
+    for (int len = 0; len <= 70; len++) {
+        std::string v((size_t)len, 'a');
+        vals.push_back(v);
+        xml += "<e a=\"" + v + "\"/>";
+    }
+    const int positions[] = {7, 8, 9, 15, 16, 17, 31, 32, 33};
+    for (int pos : positions) {
+        std::string v((size_t)(pos + 6), 'b');
+        v[(size_t)pos] = '&';
+        vals.push_back(v);
+        xml += "<e a='" + v + "'/>";
+        std::string w((size_t)(pos + 6), 'c');
+        w[(size_t)pos] = '\t';
+        vals.push_back(w);
+        xml += "<e a=\"" + w + "\"/>";
+    }
+    xml += "</r>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(ix), vals.size() + 1);
+    for (size_t i = 0; i < vals.size(); i++) {
+        size_t na = 0;
+        const LeptrisIndexAttr* a =
+            leptris_index_element_attrs(ix, (uint32_t)(i + 1), &na);
+        ASSERT_EQ(na, 1u) << i;
+        EXPECT_EQ(a[0].value_len, (uint32_t)vals[i].size()) << i;
+        EXPECT_EQ(view(ix, a[0].value_off, a[0].value_len), vals[i]) << i;
+        uint32_t want = 0;
+        if (vals[i].find('&') != std::string::npos)
+            want |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+        if (vals[i].find('\t') != std::string::npos)
+            want |= LEPTRIS_INDEX_ATTR_HAS_WS;
+        EXPECT_EQ(a[0].flags, want) << i;
+    }
+    leptris_index_free(ix);
+}
+
+/* >32 distinct names (the direct-mapped intern cache size) repeated
+ * across chunks; parallel stays byte-identical to single-thread. */
+TEST(StructuralIndex, ManyDistinctNamesParallelDeterminism) {
+    std::string body;
+    for (int rep = 0; rep < 400; rep++) {
+        for (int k = 0; k < 40; k++) {
+            std::string nm = "n" + std::to_string(k) + "_" +
+                             std::string((size_t)(k % 12), 'x');
+            body += "<" + nm + " a=\"" + std::string((size_t)(rep % 7), 'v') +
+                    "\">t</" + nm + ">";
+        }
+    }
+    const std::string xml = "<root>" + body + "</root>";
+    ASSERT_GT(xml.size(), 64u * 1024u);
+    LeptrisIndex* base = parse_ok(xml);
+    ASSERT_NE(base, nullptr);
+    size_t nn = 0;
+    leptris_index_names(base, &nn);
+    EXPECT_EQ(nn, 41u);
+    const unsigned threads[] = {2, 4, 8};
+    for (unsigned nt : threads) {
+        LeptrisIndex* par = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(xml.data(), xml.size(), 0, nt,
+                                               &par),
+                  LEPTRIS_OK)
+            << "threads=" << nt;
+        ASSERT_NE(par, nullptr);
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(base, par))
+            << "threads=" << nt;
+        leptris_index_free(par);
+    }
+    leptris_index_free(base);
+}
+
 }  // namespace
