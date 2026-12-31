@@ -1,0 +1,627 @@
+// bench_simdxml.cpp — the "beat simdxml" benchmark driver (C++11).
+//
+// Measures the shapes simdxml publishes (see gen_shapes.py / README.md):
+//   parse <file>   parse-only in-process cost: leptris DOM (leptris_parse_string),
+//                  leptris in-place (memcpy + parse_string_inplace), SAX push
+//                  (no-op handler), pull drain, bulk SAX records, pugixml,
+//                  libxml2.
+//   query <file> <expr>
+//                  end-to-end query cost: parse fresh + evaluate a pre-compiled
+//                  expression (leptris, pugixml, libxml2), plus an eval-only
+//                  mode (parse once, evaluate N times) for diagnosis.
+//   sizes          struct sizes for the footprint comparison (bytes/tag).
+//
+// Timing: interleaved-median discipline with BOTH wall and CPU time per
+// iteration (getrusage RUSAGE_SELF). The CPU column (median and min) is the
+// primary figure on shared/loaded machines; wall is reported alongside.
+// One timed calibration iteration picks K so a round costs ~30 ms CPU; then
+// --rounds rounds of K iterations each.
+//
+// Output: TSV rows, one per tool:
+//   parse <tool> <label> <file> <bytes> <wall_med_ms> <cpu_med_ms> <cpu_min_ms> <mb_per_s_cpu> <iters> <rounds> <status>
+//   query <tool> <label> <expr> <file> <kind> <val> <wall_med_ms> <cpu_med_ms> <cpu_min_ms> <mb_per_s_cpu> <mode> <iters> <rounds> <status>
+//
+// Build: benchmarks/CMakeLists.txt target bench_simdxml (leptris + optional
+// pugixml / libxml2).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <sys/resource.h>
+
+#include "leptris.h"
+#include "leptris/sax/sax.h"
+#include "leptris/flat/il_scan.h"
+
+#ifdef HAVE_PUGIXML
+#include "pugixml.hpp"
+#endif
+#ifdef HAVE_LIBXML2
+#include <libxml/parser.h>
+#include <libxml/xpath.h>
+#endif
+
+using Clock = std::chrono::steady_clock;
+
+static double wall_ms() {
+    static Clock::time_point start = Clock::now();
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+static double cpu_ms() {
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return (double)ru.ru_utime.tv_sec * 1000.0 + (double)ru.ru_utime.tv_usec / 1000.0 +
+           (double)ru.ru_stime.tv_sec * 1000.0 + (double)ru.ru_stime.tv_usec / 1000.0;
+}
+
+static volatile uint64_t g_sink = 0;
+
+static std::vector<char> read_file(const char* path, std::string& err) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) { err = std::string("cannot open ") + path; return {}; }
+    std::fseek(f, 0, SEEK_END);
+    long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<char> buf((size_t)sz + 2, '\0');
+    size_t got = std::fread(buf.data(), 1, (size_t)sz, f);
+    std::fclose(f);
+    if ((long)got != sz) { err = "short read"; return {}; }
+    buf[(size_t)sz] = '\0';
+    return buf;
+}
+
+// ---------------------------------------------------------------- parse tools
+// returns 0 = ok (*out = record/element count), 1 = error, 2 = unsupported
+typedef int (*parse_fn)(const char* data, size_t len, uint64_t* out);
+
+static int parse_leptris(const char* data, size_t len, uint64_t* out) {
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(data, len, &st);
+    if (!doc) return 1;
+    *out = 1;
+    leptris_document_free(doc);
+    return 0;
+}
+
+static int parse_leptris_inplace(const char* data, size_t len, uint64_t* out) {
+    // Caller-owned writable buffer: the copy is part of the cost (the
+    // block-document parser copies its input too), then in-place parse.
+    static std::vector<char> scratch;
+    if (scratch.size() < len + 1) scratch.resize(len + 1);
+    std::memcpy(scratch.data(), data, len);
+    scratch[len] = '\0';
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string_inplace(scratch.data(), len, &st);
+    if (!doc) return 1;
+    *out = 1;
+    leptris_document_free(doc);
+    return 0;
+}
+
+static int parse_leptris_sax(const char* data, size_t len, uint64_t* out) {
+    LeptrisSAXHandler h;
+    std::memset(&h, 0, sizeof h);
+    int rc = leptris_sax_parse(data, len, &h, NULL);
+    *out = 1;
+    return rc == 0 ? 0 : 1;
+}
+
+static int parse_leptris_pull(const char* data, size_t len, uint64_t* out) {
+    LeptrisPullParser p = leptris_pull_new(data, len);
+    if (!p) return 1;
+    uint64_t n = 0;
+    const LeptrisPullEvent* ev;
+    while ((ev = leptris_pull_next(p)) != NULL) {
+        n++;
+        if (ev->type == LEPTRIS_PULL_END_DOCUMENT) break;
+        if (ev->type == LEPTRIS_PULL_ERROR) { leptris_pull_free(p); return 1; }
+    }
+    leptris_pull_free(p);
+    *out = n;
+    return 0;
+}
+
+static int parse_leptris_records(const char* data, size_t len, uint64_t* out) {
+    LeptrisSaxRecords* recs = NULL;
+    LeptrisStatus st = leptris_sax_records_parse(data, len, 0, &recs);
+    if (st == LEPTRIS_ERROR_NOT_SUPPORTED) return 2;
+    if (st != LEPTRIS_OK || !recs) return 1;
+    *out = (uint64_t)leptris_sax_records_count(recs);
+    leptris_sax_records_free(recs);
+    return 0;
+}
+
+#ifdef HAVE_PUGIXML
+static int parse_pugixml(const char* data, size_t len, uint64_t* out) {
+    pugi::xml_document doc;
+    pugi::xml_parse_result r = doc.load_buffer(data, len);
+    if (!r) return 1;
+    *out = 1;
+    return 0;
+}
+#endif
+
+#ifdef HAVE_LIBXML2
+static int parse_libxml2(const char* data, size_t len, uint64_t* out) {
+    xmlDocPtr doc = xmlReadMemory(data, (int)len, NULL, NULL, 0);
+    if (!doc) return 1;
+    *out = 1;
+    xmlFreeDoc(doc);
+    return 0;
+}
+#endif
+
+// ---------------------------------------------------------------- query tools
+struct QueryOutcome {
+    bool ok;
+    std::string kind;   // nodeset / number / boolean / string / error
+    std::string val;
+};
+
+struct QueryTool {
+    virtual ~QueryTool() {}
+    virtual bool prepare(const char* expr, std::string& err) = 0;
+    virtual bool run_e2e(const char* data, size_t len, QueryOutcome& out) = 0;
+    virtual bool run_eval_only(QueryOutcome& out) { out.ok = false; return false; }
+    virtual bool setup_parsed(const char* data, size_t len) { (void)data; (void)len; return false; }
+    virtual void teardown_parsed() {}
+};
+
+struct LeptrisQuery : QueryTool {
+    LeptrisXPathCompiled compiled = NULL;
+    LeptrisDocument parsed = NULL;
+    bool prepare(const char* expr, std::string& err) override {
+        compiled = leptris_xpath_compile(expr);
+        if (!compiled) { err = "leptris xpath compile failed"; return false; }
+        return true;
+    }
+    static QueryOutcome summarize(LeptrisXPathResult res) {
+        QueryOutcome o{false, "error", ""};
+        if (!res) return o;
+        o.ok = true;
+        char buf[64];
+        switch (leptris_xpath_result_type(res)) {
+            case LEPTRIS_XPATH_NODESET:
+                o.kind = "nodeset";
+                std::snprintf(buf, sizeof buf, "%zu", leptris_xpath_result_count(res));
+                o.val = buf;
+                break;
+            case LEPTRIS_XPATH_NUMBER:
+                o.kind = "number";
+                std::snprintf(buf, sizeof buf, "%.6g", leptris_xpath_result_number(res));
+                o.val = buf;
+                break;
+            case LEPTRIS_XPATH_BOOLEAN:
+                o.kind = "boolean";
+                o.val = leptris_xpath_result_boolean(res) ? "true" : "false";
+                break;
+            case LEPTRIS_XPATH_STRING: {
+                o.kind = "string";
+                char* s = leptris_xpath_result_string(res);
+                if (s) {
+                    std::snprintf(buf, sizeof buf, "len=%zu", std::strlen(s));
+                    o.val = buf;
+                    leptris_free_string(s);
+                }
+                break;
+            }
+            default:
+                o.kind = "other";
+                break;
+        }
+        return o;
+    }
+    bool run_e2e(const char* data, size_t len, QueryOutcome& out) override {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(data, len, &st);
+        if (!doc) { out = {false, "error", "parse"}; return false; }
+        LeptrisXPathResult res = leptris_xpath_compiled_eval(compiled, doc, NULL);
+        out = summarize(res);
+        leptris_xpath_result_free(res);
+        leptris_document_free(doc);
+        return out.ok;
+    }
+    bool setup_parsed(const char* data, size_t len) override {
+        LeptrisStatus st = LEPTRIS_OK;
+        parsed = leptris_parse_string(data, len, &st);
+        return parsed != NULL;
+    }
+    void teardown_parsed() override {
+        if (parsed) leptris_document_free(parsed);
+        parsed = NULL;
+    }
+    bool run_eval_only(QueryOutcome& out) override {
+        LeptrisXPathResult res = leptris_xpath_compiled_eval(compiled, parsed, NULL);
+        out = summarize(res);
+        leptris_xpath_result_free(res);
+        return out.ok;
+    }
+};
+
+#ifdef HAVE_PUGIXML
+struct PugiQuery : QueryTool {
+    pugi::xpath_query* q = NULL;
+    pugi::xml_document* parsed = NULL;
+    bool prepare(const char* expr, std::string& err) override {
+        try { q = new pugi::xpath_query(expr); }
+        catch (const pugi::xpath_exception& e) { err = e.what(); return false; }
+        return true;
+    }
+    static QueryOutcome summarize(pugi::xml_document& doc, pugi::xpath_query* q) {
+        QueryOutcome o{true, "", ""};
+        char buf[64];
+        pugi::xpath_node xn(doc);
+        try {
+            switch (q->return_type()) {
+                case pugi::xpath_type_node_set: {
+                    pugi::xpath_node_set ns = q->evaluate_node_set(xn);
+                    o.kind = "nodeset";
+                    std::snprintf(buf, sizeof buf, "%zu", ns.size());
+                    o.val = buf;
+                    break;
+                }
+                case pugi::xpath_type_number: {
+                    o.kind = "number";
+                    std::snprintf(buf, sizeof buf, "%.6g", q->evaluate_number(xn));
+                    o.val = buf;
+                    break;
+                }
+                case pugi::xpath_type_boolean:
+                    o.kind = "boolean";
+                    o.val = q->evaluate_boolean(xn) ? "true" : "false";
+                    break;
+                case pugi::xpath_type_string: {
+                    o.kind = "string";
+                    pugi::string_t s = q->evaluate_string(xn);
+                    std::snprintf(buf, sizeof buf, "len=%zu", (size_t)s.size());
+                    o.val = buf;
+                    break;
+                }
+                default:
+                    o.kind = "other";
+                    break;
+            }
+        } catch (const pugi::xpath_exception&) {
+            return {false, "error", ""};
+        }
+        return o;
+    }
+    bool run_e2e(const char* data, size_t len, QueryOutcome& out) override {
+        pugi::xml_document doc;
+        pugi::xml_parse_result r = doc.load_buffer(data, len);
+        if (!r) { out = {false, "error", "parse"}; return false; }
+        out = summarize(doc, q);
+        return out.ok;
+    }
+    bool setup_parsed(const char* data, size_t len) override {
+        parsed = new pugi::xml_document();
+        pugi::xml_parse_result r = parsed->load_buffer(data, len);
+        if (!r) { delete parsed; parsed = NULL; return false; }
+        return true;
+    }
+    void teardown_parsed() override { delete parsed; parsed = NULL; }
+    bool run_eval_only(QueryOutcome& out) override {
+        out = summarize(*parsed, q);
+        return out.ok;
+    }
+};
+#endif
+
+#ifdef HAVE_LIBXML2
+struct Libxml2Query : QueryTool {
+    xmlXPathCompExprPtr comp = NULL;
+    xmlDocPtr parsed = NULL;
+    bool prepare(const char* expr, std::string& err) override {
+        comp = xmlXPathCompile((const xmlChar*)expr);
+        if (!comp) { err = "libxml2 xpath compile failed"; return false; }
+        return true;
+    }
+    static QueryOutcome summarize(xmlXPathObjectPtr obj) {
+        QueryOutcome o{false, "error", ""};
+        if (!obj) return o;
+        o.ok = true;
+        char buf[64];
+        switch (obj->type) {
+            case XPATH_NODESET:
+                o.kind = "nodeset";
+                std::snprintf(buf, sizeof buf, "%d",
+                              obj->nodesetval ? obj->nodesetval->nodeNr : 0);
+                o.val = buf;
+                break;
+            case XPATH_NUMBER:
+                o.kind = "number";
+                std::snprintf(buf, sizeof buf, "%.6g", obj->floatval);
+                o.val = buf;
+                break;
+            case XPATH_BOOLEAN:
+                o.kind = "boolean";
+                o.val = obj->boolval ? "true" : "false";
+                break;
+            case XPATH_STRING:
+                o.kind = "string";
+                std::snprintf(buf, sizeof buf, "len=%zu",
+                              obj->stringval ? std::strlen((const char*)obj->stringval) : 0u);
+                o.val = buf;
+                break;
+            default:
+                o.kind = "other";
+                break;
+        }
+        return o;
+    }
+    bool run_e2e(const char* data, size_t len, QueryOutcome& out) override {
+        xmlDocPtr doc = xmlReadMemory(data, (int)len, NULL, NULL, 0);
+        if (!doc) { out = {false, "error", "parse"}; return false; }
+        xmlXPathContextPtr ctx = xmlXPathNewContext(doc);
+        xmlXPathObjectPtr obj = xmlXPathCompiledEval(comp, ctx);
+        out = summarize(obj);
+        xmlXPathFreeObject(obj);
+        xmlXPathFreeContext(ctx);
+        xmlFreeDoc(doc);
+        return out.ok;
+    }
+    bool setup_parsed(const char* data, size_t len) override {
+        parsed = xmlReadMemory(data, (int)len, NULL, NULL, 0);
+        return parsed != NULL;
+    }
+    void teardown_parsed() override {
+        if (parsed) xmlFreeDoc(parsed);
+        parsed = NULL;
+    }
+    bool run_eval_only(QueryOutcome& out) override {
+        xmlXPathContextPtr ctx = xmlXPathNewContext(parsed);
+        xmlXPathObjectPtr obj = xmlXPathCompiledEval(comp, ctx);
+        out = summarize(obj);
+        xmlXPathFreeObject(obj);
+        xmlXPathFreeContext(ctx);
+        return out.ok;
+    }
+};
+#endif
+
+// ---------------------------------------------------------------- timing core
+static double median_of(std::vector<double>& v) {
+    std::sort(v.begin(), v.end());
+    size_t n = v.size();
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+static double min_of(const std::vector<double>& v) {
+    return v.empty() ? 0.0 : *std::min_element(v.begin(), v.end());
+}
+
+// K per round: ~30 ms of measured CPU, hard-capped at 200 so a fast-but-
+// slow-to-start tool (or a CPU-time/wall mismatch under heavy contention)
+// can never spin for long. The caller additionally honours --timebox.
+static long pick_k(double cpu_one_ms) {
+    long K = 1;
+    if (cpu_one_ms > 0.0) {
+        double want = 30.0 / cpu_one_ms;
+        if (want > 200) want = 200;
+        if (want < 1) want = 1;
+        K = (long)std::ceil(want);
+    }
+    return K;
+}
+
+// Wall-clock timebox (seconds since process start), 0 = none.
+static double g_timebox_s = 120.0;
+static bool timebox_hit() {
+    return g_timebox_s > 0.0 && wall_ms() > g_timebox_s * 1000.0;
+}
+
+struct ParseRow {
+    const char* name;
+    parse_fn fn;
+};
+
+static void run_parse_tool(const char* tool, parse_fn fn, const char* file,
+                           const char* label, const std::vector<char>& buf,
+                           size_t len, int rounds) {
+    uint64_t cnt = 0;
+    double c0 = cpu_ms(), w0 = wall_ms();
+    int rc = fn(buf.data(), len, &cnt);
+    double c1 = cpu_ms() - c0, w1 = wall_ms() - w0;
+    (void)w1;
+    if (rc != 0) {
+        std::printf("parse\t%s\t%s\t%s\t%zu\t-\t-\t-\t-\t-\t-\t%s\n", tool, label, file,
+                    len, rc == 2 ? "unsupported" : "error");
+        return;
+    }
+    long K = pick_k(c1);
+    std::vector<double> wall_per, cpu_per;
+    for (int rd = 0; rd < rounds; rd++) {
+        if (rd > 0 && timebox_hit()) break;
+        double cw0 = wall_ms(), cc0 = cpu_ms();
+        uint64_t acc = 0;
+        bool bad = false;
+        bool tb = false;
+        for (long i = 0; i < K; i++) {
+            if ((i & 15) == 15 && timebox_hit()) { tb = true; break; }
+            uint64_t x = 0;
+            if (fn(buf.data(), len, &x) != 0) { bad = true; break; }
+            acc += x;
+        }
+        double cw1 = wall_ms() - cw0, cc1 = cpu_ms() - cc0;
+        if (tb) break;
+        if (bad) {
+            std::printf("parse\t%s\t%s\t%s\t%zu\t-\t-\t-\t-\t-\t-\tunsupported\n", tool,
+                        label, file, len);
+            return;
+        }
+        g_sink += acc;
+        wall_per.push_back(cw1 / (double)K);
+        cpu_per.push_back(cc1 / (double)K);
+    }
+    if (wall_per.empty()) {
+        std::printf("parse\t%s\t%s\t%s\t%zu\t-\t-\t-\t-\t%ld\t%d\ttimebox\n",
+                    tool, label, file, len, K, (int)wall_per.size());
+        return;
+    }
+    double wmed = median_of(wall_per), cmed = median_of(cpu_per);
+    double cmin = min_of(cpu_per);
+    double mbps = cmed > 0 ? ((double)len / (1024.0 * 1024.0)) / (cmed / 1000.0) : 0.0;
+    std::printf("parse\t%s\t%s\t%s\t%zu\t%.6f\t%.6f\t%.6f\t%.2f\t%ld\t%d\tok\n",
+                tool, label, file, len, wmed, cmed, cmin, mbps, K, (int)wall_per.size());
+}
+
+static void run_query_tool(QueryTool* qt, const char* tool, const char* file,
+                           const char* label, const char* expr,
+                           const std::vector<char>& buf, size_t len,
+                           int rounds, bool eval_only) {
+    QueryOutcome io{false, "error", ""};
+    bool ok;
+    double c0 = cpu_ms();
+    if (eval_only) {
+        if (!qt->setup_parsed(buf.data(), len)) {
+            std::printf("query\t%s\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\tunsupported\n",
+                        tool, label, expr, file, eval_only ? "evalonly" : "e2e");
+            return;
+        }
+        ok = qt->run_eval_only(io);
+    } else {
+        ok = qt->run_e2e(buf.data(), len, io);
+    }
+    double c1 = cpu_ms() - c0;
+    if (!ok) {
+        std::printf("query\t%s\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\tunsupported\n",
+                    tool, label, expr, file, eval_only ? "evalonly" : "e2e");
+        if (eval_only) qt->teardown_parsed();
+        return;
+    }
+    long K = pick_k(c1);
+    std::vector<double> wall_per, cpu_per;
+    for (int rd = 0; rd < rounds; rd++) {
+        if (rd > 0 && timebox_hit()) break;
+        double cw0 = wall_ms(), cc0 = cpu_ms();
+        bool bad = false;
+        bool tb = false;
+        for (long i = 0; i < K; i++) {
+            if ((i & 15) == 15 && timebox_hit()) { tb = true; break; }
+            QueryOutcome o;
+            bool good = eval_only ? qt->run_eval_only(o) : qt->run_e2e(buf.data(), len, o);
+            if (!good) { bad = true; break; }
+            g_sink += (uint64_t)o.val.size();
+        }
+        double cw1 = wall_ms() - cw0, cc1 = cpu_ms() - cc0;
+        if (tb) break;
+        if (bad) { K = 0; break; }
+        wall_per.push_back(cw1 / (double)K);
+        cpu_per.push_back(cc1 / (double)K);
+    }
+    if (eval_only) qt->teardown_parsed();
+    if (K == 0 || cpu_per.empty()) {
+        std::printf("query\t%s\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\t%s\n",
+                    tool, label, expr, file, eval_only ? "evalonly" : "e2e",
+                    K == 0 ? "unsupported" : "timebox");
+        return;
+    }
+    double wmed = median_of(wall_per), cmed = median_of(cpu_per);
+    double cmin = min_of(cpu_per);
+    double mbps = cmed > 0 ? ((double)len / (1024.0 * 1024.0)) / (cmed / 1000.0) : 0.0;
+    std::printf("query\t%s\t%s\t%s\t%s\t%s\t%s\t%.6f\t%.6f\t%.6f\t%.2f\t%s\t%ld\t%d\tok\n",
+                tool, label, expr, file, io.kind.c_str(), io.val.c_str(),
+                wmed, cmed, cmin, mbps, eval_only ? "evalonly" : "e2e", K, (int)wall_per.size());
+}
+
+static void usage() {
+    std::fprintf(stderr,
+        "usage: bench_simdxml parse <file> [--label L] [--rounds R] [--tools a,b,c]\n"
+        "       bench_simdxml query <file> <expr> [--label L] [--rounds R] [--tools a,b,c] [--eval-only] [--timebox SECS]\n"
+        "       bench_simdxml sizes\n");
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { usage(); return 2; }
+    std::string cmd = argv[1];
+    if (cmd == "sizes") {
+        std::printf("sizes\tLeptrisSaxRecord\t%zu\n", sizeof(LeptrisSaxRecord));
+        std::printf("sizes\tLeptrisSaxAttr\t%zu\n", sizeof(LeptrisSaxAttr));
+        std::printf("sizes\tIlRec\t%zu\n", sizeof(IlRec));
+        std::printf("sizes\tIlAttr\t%zu\n", sizeof(IlAttr));
+        return 0;
+    }
+    bool is_query = cmd == "query";
+    int need = is_query ? 4 : 3;
+    if (argc < need) { usage(); return 2; }
+    const char* file = argv[2];
+    const char* expr = is_query ? argv[3] : NULL;
+    const char* label = file;
+    int rounds = 7;
+    bool eval_only = false;
+    std::string tools = "leptris,leptris_inplace,leptris_sax,leptris_pull,leptris_records,pugixml,libxml2";
+    for (int i = need; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--rounds" && i + 1 < argc) rounds = std::atoi(argv[++i]);
+        else if (a == "--label" && i + 1 < argc) label = argv[++i];
+        else if (a == "--tools" && i + 1 < argc) tools = argv[++i];
+        else if (a == "--eval-only") eval_only = true;
+        else if (a == "--timebox" && i + 1 < argc) g_timebox_s = std::atof(argv[++i]);
+    }
+    std::string err;
+    std::vector<char> buf = read_file(file, err);
+    if (buf.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+    size_t len = buf.size() - 2;
+    // exact token match against the comma-separated list (so "leptris" does
+    // not match "leptris_sax" etc.)
+    auto has = [&](const char* t) {
+        if (tools == "all") return true;
+        std::string tok(t);
+        size_t pos = 0;
+        while (pos <= tools.size()) {
+            size_t comma = tools.find(',', pos);
+            std::string item = tools.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            if (item == tok) return true;
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return false;
+    };
+    if (!is_query) {
+        ParseRow rows[] = {
+            {"leptris", parse_leptris},
+            {"leptris_inplace", parse_leptris_inplace},
+            {"leptris_sax", parse_leptris_sax},
+            {"leptris_pull", parse_leptris_pull},
+            {"leptris_records", parse_leptris_records},
+#ifdef HAVE_PUGIXML
+            {"pugixml", parse_pugixml},
+#endif
+#ifdef HAVE_LIBXML2
+            {"libxml2", parse_libxml2},
+#endif
+        };
+        for (const ParseRow& row : rows) {
+            if (has(row.name))
+                run_parse_tool(row.name, row.fn, file, label, buf, len, rounds);
+        }
+        return 0;
+    }
+    // query mode
+#ifdef HAVE_PUGIXML
+    if (has("pugixml")) {
+        PugiQuery q; std::string e;
+        if (q.prepare(expr, e)) run_query_tool(&q, "pugixml", file, label, expr, buf, len, rounds, eval_only);
+        else std::printf("query\tpugixml\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\tcompile-error:%s\n", label, expr, file, eval_only ? "evalonly" : "e2e", e.c_str());
+    }
+#endif
+#ifdef HAVE_LIBXML2
+    if (has("libxml2")) {
+        Libxml2Query q; std::string e;
+        if (q.prepare(expr, e)) run_query_tool(&q, "libxml2", file, label, expr, buf, len, rounds, eval_only);
+        else std::printf("query\tlibxml2\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\tcompile-error:%s\n", label, expr, file, eval_only ? "evalonly" : "e2e", e.c_str());
+    }
+#endif
+    if (has("leptris")) {
+        LeptrisQuery q; std::string e;
+        if (q.prepare(expr, e)) run_query_tool(&q, "leptris", file, label, expr, buf, len, rounds, eval_only);
+        else std::printf("query\tleptris\t%s\t%s\t%s\t-\t-\t-\t-\t-\t-\t%s\t-\t-\tcompile-error:%s\n", label, expr, file, eval_only ? "evalonly" : "e2e", e.c_str());
+    }
+    return 0;
+}
