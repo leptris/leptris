@@ -361,9 +361,13 @@ static inline uint32_t idx_attr_flags_span(const char* p, size_t n) {
  * len. Phase 4: one block pass extracts two masks (the closing quote and
  * a combined "& or whitespace" mask); the per-flag classification runs
  * scalar only over the span the combined mask flagged, so the common
- * clean value pays two mask extractions instead of three per block. */
-static int idx_scan_quoted(const char* buf, size_t len, size_t pos,
-                           unsigned char q, size_t* ve, uint32_t* flags) {
+ * clean value pays two mask extractions instead of three per block.
+ * Phase 5: always_inline — the per-attribute call + the two out-pointer
+ * stack slots were ~15% of an attr-heavy parse (1.48 -> 1.27 ms on the
+ * 1 MB record shape); inlined, the offsets stay in registers. */
+static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
+                           size_t len, size_t pos, unsigned char q,
+                           size_t* ve, uint32_t* flags) {
     size_t i = pos;
     uint32_t fl = 0;
 #if defined(IDX_SIMD_AVX2)
@@ -419,24 +423,34 @@ static int idx_scan_quoted(const char* buf, size_t len, size_t pos,
 #elif defined(IDX_SIMD_NEON)
     const uint8x16_t vq = vdupq_n_u8(q);
     const uint8x16_t vamp = vdupq_n_u8('&');
-    const uint8x16_t vtab = vdupq_n_u8('\t');
-    const uint8x16_t vnl = vdupq_n_u8('\n');
-    const uint8x16_t vcr = vdupq_n_u8('\r');
+    const uint8x16_t v32 = vdupq_n_u8(0x20);
+    /* Phase 5: the first quote in a block is
+     * vminvq(vbslq(quote_mask, lane, 255)) — one bsl + one min across
+     * lanes instead of the two vaddv-based mask conversions the generic
+     * idx_mask16 needs. Short record-shaped attribute values close in
+     * the first block, so this is the per-attribute hot path. The
+     * flag/suspect mask folds '&' and every control byte (c < 0x20
+     * covers tab/LF/CR and only over-approximates: a flagged span still
+     * runs the scalar classifier, so the flags recorded are exact). */
+    static const uint8_t idx_lane_b[16] = {0, 1, 2, 3, 4, 5, 6, 7,
+                                           8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8x16_t ilane = vld1q_u8(idx_lane_b);
+    const uint8x16_t v255 = vdupq_n_u8(0xFF);
     while (i + 16 <= len) {
         uint8x16_t c = vld1q_u8((const uint8_t*)(buf + i));
-        uint32_t mq = idx_mask16(vceqq_u8(c, vq));
-        uint32_t mf = idx_mask16(vorrq_u8(
-            vorrq_u8(vceqq_u8(c, vamp), vceqq_u8(c, vtab)),
-            vorrq_u8(vceqq_u8(c, vnl), vceqq_u8(c, vcr))));
-        if (mq) {
-            uint32_t tz = (uint32_t)LEPTRIS_CTZ(mq);
-            uint32_t valid = tz ? ((1u << tz) - 1u) : 0u;
-            if (mf & valid) fl |= idx_attr_flags_span(buf + i, tz);
+        uint8x16_t uq = vceqq_u8(c, vq);
+        uint8_t first = vminvq_u8(vbslq_u8(uq, ilane, v255));
+        uint8x16_t fq = vorrq_u8(vceqq_u8(c, vamp), vcltq_u8(c, v32));
+        if (first != 0xFF) {
+            uint32_t tz = (uint32_t)first;
+            if (tz && vmaxvq_u8(vandq_u8(
+                          fq, vcltq_u8(ilane, vdupq_n_u8((uint8_t)tz)))) != 0)
+                fl |= idx_attr_flags_span(buf + i, tz);
             *ve = i + tz;
             *flags = fl;
             return 1;
         }
-        if (mf) fl |= idx_attr_flags_span(buf + i, 16);
+        if (vmaxvq_u8(fq) != 0) fl |= idx_attr_flags_span(buf + i, 16);
         i += 16;
     }
 #endif
@@ -574,8 +588,12 @@ static inline void idx_ring_put(LeptrisIndex* ix, uint32_t off, uint32_t len,
     ix->ring_id[s] = id + 1u;
 }
 
-static int idx_intern(LeptrisIndex* ix, uint32_t off, uint32_t len,
-                      uint32_t* out_id) {
+/* Phase 5: always_inline — the ring-hit fast path (the common case for
+ * sibling runs) stays in registers at the element-name call site; the
+ * call + spill traffic around it was ~10% of the 1 MB attr-heavy shape
+ * (1.26 -> 1.13 ms). The rare hash-probe/insert arms are cold. */
+static LEPTRIS_ALWAYS_INLINE int idx_intern(LeptrisIndex* ix, uint32_t off,
+                      uint32_t len, uint32_t* out_id) {
     /* Recent-name cache: element names repeat in runs (siblings, DBLP
      * article/author patterns), so the last few names hit by comparison
      * before paying the hash + probe. */

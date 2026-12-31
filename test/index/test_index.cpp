@@ -1103,6 +1103,51 @@ TEST(StructuralIndex, AttributeValueScanBoundaries) {
     leptris_index_free(ix);
 }
 
+/* Phase 5: the NEON quoted scan's suspect mask flags every control byte
+ * (c < 0x20) plus '&' and then runs the scalar classifier over the
+ * flagged span; the recorded flags must stay exact — only '&' sets
+ * HAS_ENTITY and only tab/LF/CR set HAS_WS. Exercise block positions
+ * for each byte class: non-whitespace control bytes record no flag,
+ * real whitespace does, and bytes >= 0x80 are never suspect. */
+TEST(StructuralIndex, AttributeValueSuspectMaskExactness) {
+    struct Case {
+        unsigned char ch;
+        uint32_t want;
+    };
+    const Case cases[] = {
+        {0x01, 0}, {0x0b, 0}, {0x1f, 0}, {0x7f, 0},
+        {'\t', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {'\n', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {'\r', LEPTRIS_INDEX_ATTR_HAS_WS},
+        {'&', LEPTRIS_INDEX_ATTR_HAS_ENTITY},
+    };
+    const int positions[] = {0, 1, 7, 8, 15, 16, 17, 31, 32};
+    for (const Case& cs : cases) {
+        for (int pos : positions) {
+            std::string v((size_t)(pos + 4), 'x');
+            v[(size_t)pos] = (char)cs.ch;
+            std::string xml = "<r><e a=\"" + v + "\"/></r>";
+            LeptrisIndex* ix = parse_ok(xml);
+            ASSERT_NE(ix, nullptr) << (int)cs.ch << " at " << pos;
+            size_t na = 0;
+            const LeptrisIndexAttr* a =
+                leptris_index_element_attrs(ix, 1, &na);
+            ASSERT_EQ(na, 1u);
+            EXPECT_EQ(a[0].flags, cs.want) << (int)cs.ch << " at " << pos;
+            EXPECT_EQ(a[0].value_len, (uint32_t)v.size());
+            leptris_index_free(ix);
+        }
+    }
+    /* UTF-8 lead/continuation bytes are >= 0x80: neither suspect nor ws. */
+    LeptrisIndex* ix = parse_ok("<r><e a=\"caf\xc3\xa9 &amp;\"/></r>");
+    ASSERT_NE(ix, nullptr);
+    size_t na = 0;
+    const LeptrisIndexAttr* a = leptris_index_element_attrs(ix, 1, &na);
+    ASSERT_EQ(na, 1u);
+    EXPECT_EQ(a[0].flags, LEPTRIS_INDEX_ATTR_HAS_ENTITY);
+    leptris_index_free(ix);
+}
+
 /* >32 distinct names (the direct-mapped intern cache size) repeated
  * across chunks; parallel stays byte-identical to single-thread. */
 TEST(StructuralIndex, ManyDistinctNamesParallelDeterminism) {

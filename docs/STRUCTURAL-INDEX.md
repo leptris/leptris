@@ -409,4 +409,86 @@ every block boundary, both quote characters), `ManyDistinctNamesParallelDetermin
 single-thread). Full run: `test_index` 24/24, `test_parser` 127/127,
 `test_abi` 18/18, `test_descriptor` 61/61, `test_capabilities` 4/4.
 
+---
+
+## Phase 5 — attr-heavy scan (inlined value scan + intern; NEON quote kernels)
+
+Phase 4 left attr-heavy documents as the worst shape (attrheavy_1mb 1.476 ms,
+attrheavy_10mb 13.37 ms; the per-attribute loop was ~85 % of the parse). The
+phase-5 slice cuts that loop with three register-level changes in
+`src/leptris/index/index.c`:
+
+- **`idx_scan_quoted` always_inline** — the per-attribute call and its two
+  out-pointer stack slots (`&ve`, `&afl`) dominated the loop. Inlined, the
+  closing-quote offset and flags stay in registers at the call site.
+- **`idx_intern` always_inline** — the ring-hit fast path (the common case for
+  sibling runs) stays in registers; the rare hash-probe/insert arms are cold.
+- **NEON quoted scan: first quote via `vminvq(vbslq(quote_mask, lane, 255))`**
+  (one bsl + one min across lanes instead of the two `vaddv`-based mask
+  conversions), and the flag mask folded to `'&' | (c < 0x20)` — a suspect
+  over-approximation whose flagged span still runs the exact scalar
+  classifier (`idx_attr_flags_span`), so recorded `HAS_ENTITY`/`HAS_WS` stay
+  exact. SSE2/AVX2 paths keep the mask extraction (cheap `movemask`).
+
+### Measured (Apple M1 Max, Release + thin LTO, host load 130–160; CPU-time
+### medians ms via `benchmarks/simdxml` and an interleaved process-pair probe)
+
+`bench_simdxml parse` (phase-5 build):
+
+| shape | tool | median ms | min ms | MB/s (median) |
+|---|---|---|---|---|
+| attrheavy_1mb.xml | `leptris_index` | **1.179** | 1.089 | 848 |
+| attrheavy_1mb.xml | `leptris_index_borrow` | **1.137** | 1.095 | 879 |
+| attrheavy_10mb.xml | `leptris_index` | **10.422** | 10.131 | 960 |
+| attrheavy_10mb.xml | `leptris_index_borrow` | **10.222** | 10.071 | 978 |
+| tiger_69kb.svg | `leptris_index` | **0.0437** | 0.0422 | 1,561 |
+| patent_1mb.xml | `leptris_index` | **0.3222** | 0.3184 | 3,108 |
+| pubmed_like_195mb.xml | `leptris_index` | **194.4** | 194.0 | 1,003 |
+| pubmed_like_195mb.xml | `leptris_index_borrow` | **171.2** | 163.3 | 1,139 |
+| dblp_like_256mb.xml | `leptris_index` | **332.1** | 324.6 | 771 |
+| dblp_like_256mb.xml | `leptris_index_borrow` | **309.1** | 298.6 | 828 |
+
+Interleaved process-pair A/B against the phase-4 build (same Release flags,
+CPU-time min of runs; ratios are same-session):
+
+| shape | phase 4 | phase 5 | change |
+|---|---|---|---|
+| attrheavy_1mb.xml | 1.43–1.47 ms | **1.11–1.12 ms** | −23 % |
+| attrheavy_10mb.xml | 13.95 ms | **10.77 ms** | −23 % |
+| tiger_69kb.svg | 0.054 ms | **0.039 ms** | −28 % |
+| patent_1mb.xml | 0.368 ms | **0.322 ms** | −12 % |
+| textheavy_1mb.xml | 0.076 ms | 0.071 ms | noise |
+| pubmed_like_195mb.xml | 206.0 ms | **193.5 ms** | −6 % |
+| dblp_like_256mb.xml | 359.4 ms | **334.4 ms** | −7 % |
+
+Core layout unchanged (**16.00 B/tag**); `test_index` 25/25 (new
+`AttributeValueSuspectMaskExactness` pins the folded flag mask at every block
+position for control bytes, tab/LF/CR, `&` and UTF-8 bytes).
+
+### Measured and rejected (do not repeat)
+
+- **16-byte NEON name classifier for short names** (replacing the 8-byte
+  scalar prefix in `idx_scan_name_end`): 1.42 → 2.12 ms on attrheavy_1mb
+  (10+ vector ops per 2-byte name lose to three scalar table steps).
+- **Standalone SWAR attribute-run fast path** (`= ` position from an 8-byte
+  word, name validation loop, quote check) both inlined and `noinline`: at
+  best neutral, 4–10 % slower under `-O3` than the generic loop (the scalar
+  loop's checks are predicted; the SWAR constant materialisation + ctz +
+  validation chain costs more than it saves).
+- **`idx_scan_quoted` isolated in its own frame** for the attribute loop: no
+  change (±2 % noise), so the frame spills were not the limiter once the
+  quoted scan and intern are inlined.
+
+### Remaining toward #2611
+
+- attr-heavy still trails DOM parse (~0.90 ms) and pugixml (~0.80 ms) on
+  `attrheavy_1mb` (1.11 ms); the gap is the per-attribute control chain
+  (whitespace/`=`/quote checks). A block-mask attribute classifier (compute
+  structural masks once per 16/32-byte block, drive names/values from bit
+  positions) is the next lever — a strictly larger rewrite than this slice.
+- ≥1.5 GB/s full-index parse (current: 1.04–1.14 GB/s borrow on pubmed_like,
+  1.72 GB/s on tiger), AVX2 hardware timing (cross-compiles warning-clean),
+  parallel wall-clock numbers on an idle host, direct-write merge, CLI
+  `leptris xpath` over index/mmap.
+
 
