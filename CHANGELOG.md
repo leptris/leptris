@@ -4,73 +4,146 @@
 
 ### Added
 
-- EQName and *:local name tests, document-node context item, array{}, fn:sort default collation (#2612) (#2657) (xpath)
-- fn:scan, fn:pad-string, fn:index-of-substring, wildcard lookup, focus-fn callbacks (#2612) (#2653) (xpath)
-- fn:op operator items, XQuery default-collation prolog, document-node identity carriers (#2612) (#2652) (xpath)
-- fn:siblings, fn:transitive-closure, fn:char escapes, numeric sign order (#2612) (#2650) (xpath)
-- strict WF slice 3 — XML 1.1 prefix undeclaration and NEL/LS line ends (#2607) (#2649) (parse)
-- fn:char, fn:highest/lowest, subsequence functions + qt4tests sets (#2612) (#2648) (xpath)
-- F&O 4.0 duplicate-values + numeric sort ordering + qt4tests harness widening (#2612) (#2646) (xpath)
-- strict WF slice 2 — XML 1.1 char rules, namespace value normalization, recover bypass (#2607) (#2644) (parse)
-- keyword arguments, EQName function names, partial-application arrows (#2612) (#2642) (xpath)
-- F&O 4.0 function family slice — 17 functions + 17 qt4tests sets (#2612) (#2637) (xpath)
-- batch subtree/tree construction — flat row table + packed blob (#2609) (#2636) (dom)
-- XPath 4.0 literals, braced if, fn{}, =!> and -> + qt4tests sets (#2612) (#2632) (xpath)
-- C-side strict XML 1.0 + Namespaces well-formedness (LEPTRIS_PARSE_STRICT_WF) (#2607) (#2627) (parse)
-- structural index mode — flat 16 B/tag parse + query facade (#2611) (#2621) (index)
-- XPath 4.0 syntax slice (otherwise, string templates, GNode comparisons) + QT4CG qt4tests harness (#2612) (#2618) (xpath)
+- **Structural index mode — flat 16 B/tag parse + query facade (#2611,
+  PRs #2621 #2639 #2645 #2651 #2655 #2660).** New `leptris_index_*` API
+  (`src/include/leptris/index/index.h`): pre-order
+  `LeptrisIndexTag { name_id, parent, open_off, end_off }` (16 bytes,
+  `_Static_assert`ed) with side tables for attributes (24 B), text runs
+  (16 B), misc nodes (16 B) and interned names (8 B + hash), full XML
+  1.0 grammar, accessors and a query facade (`//name`, `//*`, `[N]`,
+  `count(//name)`, `string(//name[N])`, `contains(...)`). Later phases:
+  `LEPTRIS_INDEX_BORROW_INPUT` (no copy), `leptris_index_parse_parallel`
+  (SIMD pre-scan, exact-size byte-identical merge, POSIX threads / Win32
+  CreateThread), `leptris_index_stream_eval` scalar pushdown, SIMD
+  (NEON/SSE2 16-byte, AVX2 32-byte) name/value/`<` scanners, fused
+  end-tag compare, 32-slot direct-mapped name cache, adaptive capacity
+  projection, SWAR short-value scan and a guarded single-load
+  attribute-run scanner. `benchmarks/simdxml/` harness (fixture
+  generator, parse/query CLI, simdxml comparison) and
+  `docs/STRUCTURAL-INDEX.md`; `test_index` 28/28. On M1 Max (loaded
+  host, CPU-time medians): pubmed_like 195 MB ~185 ms (~1.1 GB/s copy /
+  1.18 GB/s borrow), dblp_like 268 MB ~334 ms, attrheavy_1mb
+  0.77–0.81 ms (was 1.58), patent_1mb 0.31 ms, textheavy_1mb 0.077 ms;
+  `count(//MeshHeading)` end-to-end 198 ms, `contains()` stream
+  pushdown 148 ms (1.3 GB/s).
+- **QT4 4.0 lane (QT4CG drafts) (#2612, PRs #2618 #2632 #2637 #2642
+  #2646 #2648 #2650 #2652 #2653 #2657 #2664 #2665 #2666).** `test/qt4`
+  qt4tests harness (pinned corpus) plus XPath 4.0 syntax and F&O 4.0
+  functions: `otherwise`, string templates, GNode comparisons
+  (`is-not`, `precedes`, `follows`, `precedes-or-is`, `follows-or-is`),
+  numeric literals (hex/binary/underscores), braced `if`, brace map
+  constructor, mapping arrow `=!>`, focus functions `fn{}`, pipeline
+  `->`, keyword arguments, `Q{uri}local` EQName function names and
+  steps, `*:local` wildcard steps, partial-application arrows,
+  `fn:partial-apply`, `fn:op`, `fn:char` and escapes, `fn:highest` /
+  `lowest`, subsequence functions, `fn:duplicate-values`, `fn:sort`
+  numeric order and default collation, `fn:scan`, `fn:pad-string`,
+  `fn:index-of-substring`, `fn:siblings`, `fn:transitive-closure`,
+  `fn:parse-uri`, `fn:build-uri`, `fn:identity`, `math:e`, `?*`
+  wildcard lookup, `array(*)`/`map(*)` instance-of, sequence-valued map
+  entries, `array{}`; XQuery `declare default collation` prolog,
+  `declare %annotations`, declared-function clause-chain bodies with a
+  recursion depth limit (`err:XPDY0130`), FLWOR `root()`/`data()` fix,
+  QName lexical string value (expanded name on the comparison
+  lexical), parenthesized/dynamic-call path steps and document-node
+  context item. `test_qt4` 41 sets / 1434 vendored / 1299 adopted /
+  0 red; `test_xpath40` 67/67; `test_xquery` 77/77.
+- **C14N 1.1 and XInclude 1.1 — TODO 85 residual (#2617, PR #2631).**
+  Canonical XML 1.1: `xml:lang`/`xml:space` subset-apex inheritance,
+  `xml:base` join-URI fixup (§2.4), `xml:id` non-inheritance,
+  subset-apex in-scope namespace declarations. XInclude 1.1: `fragid`
+  (XPointer; RFC 5147 `line=`/`char=` + `;length` integrity for
+  `parse="text"`), `set-xml-id`, `accept`/`accept-language` validation,
+  §4.3 `xila:` attribute copying, `href` absent/empty resource error.
+  `test_c14n` 78/78, `test_xinclude` 76/76.
+- **Strict XML 1.0/1.1 + Namespaces validation — `LEPTRIS_PARSE_STRICT_WF`
+  (#2607, PRs #2627 #2644 #2649).** Opt-in flag (512) enforcing XML
+  1.0/1.1 Char rules, Name/QName lexical rules, Namespaces in XML
+  1.0/1.1 (unbound element/attribute prefixes, reserved declarations,
+  duplicate expanded-name attributes, XML 1.1 `xmlns:p=""` prefix
+  undeclaration, NEL/LS line ends), §3.3.3 attribute-value normalization
+  for namespace comparisons and duplicate detection, and undeclared
+  entity references; returns NULL + `LEPTRIS_ERROR_PARSE` + message +
+  line/column. With `version="1.1"`, literal restricted characters
+  (`#x1–#x8`, `#xB`, `#xC`, `#xE–#x1F`, `#x7F–#x84`, `#x86–#x9F`) are
+  rejected while character references to them are accepted (XML 1.0
+  char-ref rules stay for 1.0/absent). `leptris_parse_string_ex` with
+  the `recover` field no longer turns a STRICT_WF failure into the #547
+  empty document. Exposed in all four bindings: leptris-ruby
+  `strict_wf:`/`ParseOptions.strict_wf`, leptris-py `strict_wf=`,
+  leptris-ts `strictWf`/`strict_wf`, leptris-rs `parse_flags::STRICT_WF`.
+  `test_strict_ns` 32/32.
+- **Batch subtree/tree construction API (#2609, PR #2636).**
+  `src/include/leptris/dom/build.h`: `leptris_build_subtree`,
+  `leptris_build_subtree_packed`, `leptris_document_build`,
+  `leptris_document_build_packed` over a flat preorder
+  `LeptrisBuildRow` table with atomic up-front validation and tail-hinted
+  splice; capability bit `LEPTRIS_CAP_BATCH_BUILD` (bit 25);
+  leptris-ruby `Native.build_subtree` / `Native.build_document` face.
+  `test_batch_build` 16/16.
+- **CRA-ready release evidence (#2613, PRs #2624 #2635).**
+  `.github/scripts/sbom.py` (deterministic CycloneDX 1.5 SBOM),
+  `.github/workflows/sbom.yml` and a release `sbom` job, `SECURITY.md`
+  CRA response targets, `SUPPORT.md` (≥5-year support window),
+  `scripts/reproduce.sh`, `docs/REPRODUCIBLE-BUILDS.md`,
+  `docs/MEMORY-SAFETY.md`, SLSA build-provenance + SBOM attestations
+  (`actions/attest-build-provenance@v2` / `attest-sbom@v2` in a release
+  `attest` job) and a gating `reproducible-build` CI job (build-twice
+  sha256 compare). The same policy docs and binding SBOM workflows ride
+  the four binding repos (leptris-ruby#852, leptris-py#478,
+  leptris-ts#171, leptris-rs#200) and the site (leptris.github.io#309).
+- **Packaging submissions prepared (#2615, PR #2625).**
+  `packaging/SUBMISSIONS.md`: ready-to-file Homebrew tap/core, Conan
+  Center, Debian ITP/RFS and vcpkg drafts + tracker (owner-gated).
+- **XSD 1.1 disposition ledger (#2614, PR #2626).**
+  `docs/XSD11-DISPOSITIONS.md` and
+  `test/xsd/xsd11-cases/W3C-FULL-DISPOSITIONS.tsv`: all 23 contested
+  full-suite cases dispositioned with spec citations.
+- **Serialbench levers (#2604, PRs #2643 #2647 #2659 #2663; binding PRs
+  leptris-ruby#851 #853 #854 #855, leptris-py#480).** XSD validation
+  17.7× faster (`leptris_xsd_validate`: identity-constraint recording
+  gated on schema ICS, NFA adjacency index, namespace-lookup reuse,
+  datatype fast paths — ~2× ahead of libxml2-xsd on the large fixture);
+  SAX pull-event queue blocks + per-feed arena (Python `iterparse`
+  large 52→35 ms); small-document parse/XPath fast paths (root attach
+  stamp, tiny-doc descendant walk, lock-free function registry,
+  allocator probe short-circuit, direct-lane parse fixed cost);
+  leptris-ruby element_children fast lane, small-doc parse/`to_xml`
+  lanes, SAX transport fast paths and the batch-construction face;
+  leptris-py accelerator HTML parse/serialize fast lanes.
 
 ### Fixed
 
-- clear a stale release/vX.Y.Z branch without an open PR before bumping (#2658) (release)
-- match libxml2 areBlanks heuristic for DROP_WS_TEXT (#2605) (#2628) (parse)
-- budget HTML URI-attribute output for 6-byte entity escapes (#2610) (#2623) (serialize)
+- **HTML-method URI-attribute output could overflow the buffer
+  (#2610, PR #2623).** `html_uri_attr` (html_method + `href`/`src`/
+  `name`) budgeted `3 * vlen` while the encoder emits entities of up to
+  6 bytes per byte (`&quot;`) — at the buffer boundary the emission plus
+  the NUL terminator ran past the allocation. Now budgets `6 * vlen`,
+  with an ASAN boundary test sweeping the padding count (n = 125 at the
+  1024-byte seed).
+- **`DROP_WS_TEXT` mixed-content state was sticky (#2605, PR #2628).**
+  The DOM lanes and the SAX feed now match libxml2 `areBlanks`: a blank
+  run is kept iff `xml:space="preserve"`, only content before `</`, or
+  the first/last kept child is text; `test_noblanks_mixed_content`
+  18/18, `test_sax_drop_ws` 17/17.
+- **Release workflow could not re-run past a stale `release/vX.Y.Z`
+  branch (#2658).** The bump job clears a release branch left behind
+  without an open PR and fails clearly when an open release PR exists.
+- **XSD 1.1 engine conformance fixes** (conformance lane): set-error
+  double-free, `fractionDigits` enforcement, regex names, CTA kind
+  tests, empty choice, `xs:error`, local shadowing.
 
 ### Performance
 
-- phase 7 — single-load attribute scanner (16/32-byte windows) (#2611) (#2660) (index)
-- cut validate() ~18x on the serialbench large fixture (#2604) (#2659) (xsd)
-- phase 6 — SWAR short-value quoted scan + attribute-loop fast paths (#2611) (#2655) (index)
-- phase 5 — inline quoted scan/intern, NEON quote kernels (#2611) (#2651) (index)
-- pull-event queue blocks + per-feed arena for text/attrs (#2604) (#2647) (sax)
-- phase 4 scanner — SIMD name/< scans, fused end-tag compare, adaptive capacity (#2611) (#2645) (index)
-- cut the small-document fixed cost of the direct lane (#2604) (#2643) (parse)
-- phase 3 — SIMD scanner, borrowed input, parallel parse, streaming scalar pushdown (#2611) (#2639) (index)
+- XSD validation 17.7× faster on the large fixture (#2659); structural
+  index phases 3–7 (#2639 #2645 #2651 #2655 #2660); SAX pull-event
+  arena (#2647); small-document fixed-cost cuts (#2643 #2663).
 
+### Changed
 
-
-### Added
-
-- **Strict well-formedness slice 2 — XML 1.1 character rules and
-  namespace attribute-value normalization (#2607).** With
-  `LEPTRIS_PARSE_STRICT_WF` and an XML declaration of `version="1.1"`,
-  literal restricted characters (`#x1–#x8`, `#xB`, `#xC`, `#xE–#x1F`,
-  `#x7F–#x84`, `#x86–#x9F`) are rejected while character references to
-  them (`&#x1;` …) are accepted; the parser's char-ref check follows the
-  same XML 1.1 Char production for those documents (`#x0`, surrogates,
-  `#xFFFE`/`#xFFFF` and `>#x10FFFF` stay illegal). Namespace declaration
-  values are attribute-value-normalized (line ends / literal whitespace
-  → space; character references, predefined and internal general entity
-  references expanded) before every reserved-URI test and the
-  duplicate-expanded-name comparison, so `xmlns:p="urn:x"` and
-  `xmlns:q="&#117;rn:x"` collide as duplicates. `leptris_parse_string_ex`
-  with the `recover` field no longer turns a STRICT_WF failure into an
-  empty document (the #547 fallback is bypassed for the flag: NULL +
-  status + message). Bindings expose the flag: leptris-ruby
-  `Document.parse(..., strict_wf: true)` / `ParseOptions.strict_wf`,
-  leptris-py `Document.parse(..., strict_wf=True)`.
-
-- **Strict well-formedness slice 3 — XML 1.1 prefix undeclaration and
-  NEL/LS line ends (#2607).** Under an XML declaration of
-  `version="1.1"`, `xmlns:p=""` is accepted as a Namespaces in XML 1.1
-  §3 prefix undeclaration: it shadows any outer binding, so `p` is
-  unbound on the declaring element and its subtree and using it there is
-  an unbound-prefix error (it may be re-bound further down). XML 1.0
-  keeps rejecting `xmlns:p=""`. Literal NEL (U+0085) and LS (U+2028)
-  are XML 1.1 line ends and normalize to a space in namespace /
-  attribute-value comparisons (§2.11 + §3.3.3); their character
-  references are not line ends and stay themselves. `test_strict_ns`
-  32/32.
+- `docs/MISSION-PLAN.md` and `TODO.SOTA.md` record the SOTA-2027 wave
+  (#2616); structural-index API docs; README compliance section;
+  QT4/QT3/XSD suite pins and adoption tables updated.
 
 ## [1.10.32] - 2026-12-31
 
