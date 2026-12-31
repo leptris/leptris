@@ -2685,8 +2685,12 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                  (anl == 4 && memcmp(name_c, "name", 4) == 0)))
                 html_uri_attr = 1;
             if (html_uri_attr) {
+                /* #2610: the encoder below emits XML entities of up to
+                 * 6 bytes per value byte for < > & " (&quot;) — the
+                 * percent-encoded fallback is only 3. Budget the
+                 * entity worst case, like the generic attribute path. */
                 buffer_ensure_capacity(
-                    buf, 1 + apl + anl + 2 + 3 * vlen + 2 + 1);
+                    buf, 1 + apl + anl + 2 + 6 * vlen + 2 + 1);
                 char* out = buf->data + buf->size;
                 *out++ = ' ';
                 if (apl) {
