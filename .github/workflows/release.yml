@@ -304,3 +304,54 @@ jobs:
     uses: ./.github/workflows/sbom.yml
     with:
       tag: ${{ needs.tag-and-release.outputs.tag }}
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Release attestations (#2613): SLSA-style build provenance for every
+  # asset the release train attaches (build-manifest.json, the PGO USE
+  # tarballs + SHA256SUMS-*, sbom.cdx.json), plus an SBOM attestation
+  # binding sbom.cdx.json to the built subjects. The three artifact
+  # workflows only need tag-and-release, so they run in parallel; this job
+  # joins them and attests what is actually on the release page.
+  #
+  # Verify (exit 0 = signature, repo, workflow and subject digest all match):
+  #   gh attestation verify <file> --repo leptris/leptris
+  #   gh attestation verify <file> --repo leptris/leptris --predicate sbom
+  # ─────────────────────────────────────────────────────────────────────────
+  attest:
+    name: Attest release artifacts (#2613)
+    needs: [tag-and-release, manifest, pgo, sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download the release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.tag-and-release.outputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --dir dist --clobber
+          ls -l dist
+
+      - name: Attest build provenance for the release assets
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/build-manifest.json
+            dist/leptris-pgo-*.tar.gz
+            dist/SHA256SUMS-*
+            dist/sbom.cdx.json
+
+      - name: Attest the CycloneDX SBOM against the built subjects
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: |
+            dist/build-manifest.json
+            dist/leptris-pgo-*.tar.gz
+            dist/SHA256SUMS-*
+          sbom-path: dist/sbom.cdx.json

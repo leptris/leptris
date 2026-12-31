@@ -1726,8 +1726,11 @@ TODO.fix perf-ledger planning docs in git history, v1.1.2-era main):
   ASan/TSan/fuzz lanes and the record of memory-safety fixes.
 * link:docs/REPRODUCIBLE-BUILDS.md[Reproducible builds and SBOM] — each
   release attaches `build-manifest.json`, `SHA256SUMS-*`, PGO tarballs
-  and `sbom.cdx.json` (CycloneDX 1.5); `scripts/reproduce.sh` rebuilds a
-  tag and verifies the artifacts against the manifest.
+  and `sbom.cdx.json` (CycloneDX 1.5) plus GitHub artifact attestations
+  (build provenance + SBOM, verify with `gh attestation verify`);
+  `scripts/reproduce.sh` rebuilds a tag and verifies the artifacts
+  against the manifest, and the `reproducible-build` CI job gates every
+  PR on a build-twice byte-identity check.
 
 == Contributing
 
