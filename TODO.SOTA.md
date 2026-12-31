@@ -31,7 +31,11 @@ Everything below is the task board for those four proofs.
 > 2026-12-31 at v1.10.32** (#2492 Gate B re-baseline + the #2567–#2577,
 > #2591–#2602 waves): every measured number is in
 > `docs/MISSION-PLAN.md`'s scoreboard of record; the packaging recipes
-> are bumped to the current tag.
+> are bumped to the current tag. **Updated 2027-01-01 — SOTA-2027 wave**
+> (#2611–#2617, #2607, #2609, #2604): QT4 4.0 slices 1–3, C14N 1.1 +
+> XInclude 1.1, `LEPTRIS_PARSE_STRICT_WF`, structural index mode, CRA
+> artifacts (SBOM/attestations/support policies), batch-create API,
+> parity gate on all four bindings.
 
 ---
 
@@ -44,15 +48,30 @@ Everything below is the task board for those four proofs.
 - [x] **QT3 / XQuery 3.1** — 1723 pins, every pin dispositioned; ctor
       node-yield family shipped (owned_docs transfer).
 - [x] **XSD 1.1** — pinned manifest 2211/2211 (test/xsd/xsd11-cases/
-      MANIFEST.tsv); full W3C suite via lutaml-xsd 26248/26271 = 99.91%
-      (23 contested: 22 disputed regex/gMonth readings + 1 suite
-      metadata bug).
+      MANIFEST.tsv); full W3C suite via lutaml-xsd 26248/26271 = 99.91%;
+      the 23 contested cases are **dispositioned** in
+      `docs/XSD11-DISPOSITIONS.md` + `W3C-FULL-DISPOSITIONS.tsv` (#2614,
+      PR #2626).
 - [x] **DTD phase 8** — ENTITY/ENTITIES attribute resolution, parameter
       entities, choice-model backtracking shipped.
 - [x] **XInclude** — parse="xml" splice + xpointer REC-conformant
-      (closed 2026-10-22).
+      (closed 2026-10-22); **XInclude 1.1** (fragid, set-xml-id, accept*,
+      xila attribute copying) shipped 2027-01-01 (PR #2631).
 - [x] **RelaxNG / C14N / SAX** lanes — green (ctest 2946/2946,
-      2026-12-17, 8ab179a3).
+      2026-12-17, 8ab179a3); **C14N 1.1** (xml:base/xml:lang/xml:space/
+      xml:id, subset-apex in-scope namespaces) shipped 2027-01-01
+      (PR #2631; `test_c14n` 78/78).
+- [ ] **QT4 4.0 (#2612)** — in progress: qt4tests harness + XPath 4.0
+      slices 1–3 merged (otherwise, string templates, GNode comparisons,
+      numeric literals, braced if, brace map, mapping arrow `=!>`,
+      focus functions `fn{}`, pipeline `->`, 17 F&O 4.0 functions;
+      `test_qt4` 26 sets / 857 vendored / 686 adopted / 0 red;
+      `test_xpath40` 42/42). Pending: keyword args, partial apply, EQName,
+      `for member`/`for key-value`, P3 record/enum types, P4 XQuery 4.0,
+      P5 XSLT 4.0.
+- [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slice 1
+      `LEPTRIS_PARSE_STRICT_WF` merged (PR #2627; `test_strict_ns`
+      21/21); pending XML 1.1 char ranges + binding flag exposure.
 
 Recent engine fixes riding the line: XSLT pattern ladder (#719 →
 3ad1e6c0, v1.10.1); XSD list builtins (#713 → 6c164f68); redefined
@@ -119,6 +138,16 @@ x86_64 glibc corruption behind leptris-ruby#840) and the SAX
       walk+read 0.24x vs fast-xml-parser row is recorded as the one
       structural JS loss (plain objects vs DOM wrapper); XPath
       `//book[price > 50]` is 1.09x parity.
+- [ ] **2027-01-01 SOTA wave (#2611–#2617)** — landed on main: structural
+      index mode (16.00 B/tag; pubmed_like parse 274 ms index vs 354 DOM
+      / 224 pugixml; `//MeshHeading` 238 vs 399 DOM; `contains()` 272 vs
+      741 DOM; PRs #2619/#2621) with ≥1.5 GB/s / 4-thread / pushdown
+      targets pending (#2611); element_children fast lane
+      (leptris-ruby#851); small-doc ruby fixed-cost lanes
+      (leptris-ruby#853; parse+to_xml ~1.43× vs ox) and serialbench
+      round-2 streaming/C levers in flight (#2604); batch subtree/tree
+      construction API + binding face (PRs #2636, leptris-ruby#854);
+      DROP_WS_TEXT areBlanks fix (PR #2628, #2605).
 
 ## Gate C — Safety: trust is auditable
 
@@ -140,7 +169,14 @@ x86_64 glibc corruption behind leptris-ruby#840) and the SAX
       with `build-manifests.yml -f tag=v1.10.30`).
 - [x] **C4 SECURITY.md** — advisory channel, CVE-response process,
       hardening inventory (shipped 2026-10-21, PR #1804).
-- [x] **C5 memory model documented** — docs/guide/memory-model.md.
+- [x] **C5 memory model documented** — docs/guide/memory-model.md;
+      docs/MEMORY-SAFETY.md public memory-safety statement (PR #2624).
+- [x] **C6 CRA-ready release evidence (#2613)** — CycloneDX 1.5
+      `sbom.cdx.json` generator + release workflow (`sbom` job), binding
+      SBOM workflows and SECURITY.md/SUPPORT.md in all four binding
+      repos, `scripts/reproduce.sh`, `docs/REPRODUCIBLE-BUILDS.md`,
+      build-provenance + SBOM attestations (`attest` job), gating
+      `reproducible-build` CI job (PRs #2624, #2635; site #309).
 
 ## Gate D — Universality: same semantics everywhere
 
@@ -155,8 +191,12 @@ x86_64 glibc corruption behind leptris-ruby#840) and the SAX
 - [x] **D5 Cargo publish lane** — OIDC-free trusted publishing wired.
 - [ ] **D6 system packaging** — homebrew / conan / debian formulas
       in-repo (packaging/, recipes bumped to v1.10.32, 2026-12-31);
-      channel submission is an owner decision; vcpkg consumable at the
-      repo root.
+      ready-to-file submission drafts + tracker in
+      `packaging/SUBMISSIONS.md` (#2615, PR #2625); channel submission is
+      an owner decision; vcpkg consumable at the repo root.
+- [x] **D7 binding surface-parity gate** — `report_only: false` +
+      committed baselines enforced on leptris-ruby/-py/-rs/-ts
+      (#850/#477/#199/#170; leptris/.github#37).
 
 ## Gate E — the seal
 
@@ -196,3 +236,10 @@ Gate B at zero reds. Gate A is met; Gate B candidates are all closed
 rows (attr-heavy 0.99x, traversal 0.88x) and the structural JS
 walk+read loss are recorded with their tried levers / cause. Gate D's
 D6 channel submission is the one owner-gated item.
+
+**SOTA-2027 wave update (2027-01-01):** the open boxes above are the
+active work items of #2616 — QT4 4.0 continuation (#2612), strict
+validation remainder (#2607), index-mode performance targets (#2611),
+serialbench round-2 levers (#2604), and the next-release verification of
+SBOM + attestations (#2613). Everything merged in the wave is recorded
+in docs/MISSION-PLAN.md's Gate A/B/C/D rows and the scoreboard.
