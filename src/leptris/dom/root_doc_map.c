@@ -221,6 +221,25 @@ static void root_stamp_namebp(LeptrisElement root,
     root->base.eflags |= LEPTRIS_NAMEBP_FLAG;
 }
 
+/* #2604 tiny-doc fixed row: a parse-built root resolves its document
+ * through the namebp backpointer just stamped — every resolver
+ * fast-out (leptris_element_get_document's R3 tier, the mutation
+ * tier-1, the resolver's climb-then-namebp check) consults it before
+ * the process-global map, so registering the parse root there would
+ * only repeat what the stamp already answers: no lock, no entry, no
+ * generation bump, and document_free's rootmap_marked probe returns
+ * in O(1). Temporary/copy roots still take leptris_root_doc_register
+ * (they are not stamped). When the stamp declines (no pool / no name
+ * / pool OOM) the map registration runs as before so resolution
+ * never loses a root. */
+void leptris_root_doc_attach_parse_root(LeptrisElement root,
+                                        struct leptris_document* doc) {
+    if (!root || !doc) return;
+    root_stamp_namebp(root, doc);
+    if (rootmap_marked(root) || leptris_elem_has_namebp(root)) return;
+    leptris_root_doc_register(root, doc);
+}
+
 void leptris_root_doc_register(LeptrisElement root, struct leptris_document* doc) {
     if (!root || !doc) return;
     /* The document's own root gets the stateless doc backpointer

@@ -41,6 +41,33 @@
 LEPTRIS_THREAD_LOCAL leptris_allocation_function  g_leptris_alloc_function   = NULL;
 LEPTRIS_THREAD_LOCAL leptris_deallocation_function g_leptris_dealloc_function = NULL;
 
+/* #2604 tiny-doc fixed row: every distinct __thread symbol costs a
+ * tlv_get_addr thunk per access on macOS, and the custom-allocator
+ * probe is polled on every small-arena take/give and pool destroy.
+ * "Some thread ever installed a hook" is a process-wide atomic flag:
+ * when it is 0 (every normal process and benchmark) the probe answers
+ * from a plain load with no TLS access at all; the hook is installed
+ * only by tests and custom-allocator hosts. */
+static int g_leptris_allocator_ever_override = 0;
+#if defined(_MSC_VER)
+#include <intrin.h>
+static int alloc_override_ever_load(void) {
+    return (int)_InterlockedCompareExchange(
+        (volatile long*)&g_leptris_allocator_ever_override, 0, 0);
+}
+static void alloc_override_ever_store(void) {
+    _InterlockedExchange((volatile long*)&g_leptris_allocator_ever_override, 1);
+}
+#else
+static int alloc_override_ever_load(void) {
+    return __atomic_load_n(&g_leptris_allocator_ever_override,
+                           __ATOMIC_ACQUIRE);
+}
+static void alloc_override_ever_store(void) {
+    __atomic_store_n(&g_leptris_allocator_ever_override, 1, __ATOMIC_RELEASE);
+}
+#endif
+
 /* The alloc/free hooks that the rest of the library calls.  These
  * are the public face of the thread-local overrides.  Defined here
  * so they have access to the globals. */
@@ -57,6 +84,7 @@ void leptris_free_hook(void* ptr) {
  * The pool recycler must stand down so custom-allocator accounting
  * and failure injection keep seeing every malloc/free pair. */
 int leptris_custom_allocator_active(void) {
+    if (!alloc_override_ever_load()) return 0;
     return (g_leptris_alloc_function || g_leptris_dealloc_function) ? 1 : 0;
 }
 
@@ -117,6 +145,7 @@ LEPTRIS_API void leptris_set_memory_management_functions(
     leptris_deallocation_function dealloc_function) {
     g_leptris_alloc_function   = alloc_function;
     g_leptris_dealloc_function = dealloc_function;
+    if (alloc_function || dealloc_function) alloc_override_ever_store();
 }
 
 LEPTRIS_API leptris_allocation_function leptris_get_memory_allocation_function(void) {

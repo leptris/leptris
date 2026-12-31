@@ -422,9 +422,14 @@ void leptris_pool_destroy(LeptrisMemoryPool* pool) {
      * tracked extension blocks — free those, then the arena (when
      * owned) and the pool struct. */
     if (pool->arena) {
-        const int can_recycle_ext = pool_recycle_active() &&
-                                    !pool->alloc_hook && !pool->dealloc_hook;
         LeptrisBigAlloc* big = pool->first_big_alloc;
+        /* #2604: the recycler probe reads the allocator-override TLS;
+         * skipped entirely when there are no extension blocks to free
+         * (every parse-only document). */
+        int can_recycle_ext = 0;
+        if (big)
+            can_recycle_ext = pool_recycle_active() &&
+                              !pool->alloc_hook && !pool->dealloc_hook;
         while (big) {
             LeptrisBigAlloc* next = big->next;
 #ifndef POOL_RECYCLE_ASAN

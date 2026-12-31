@@ -5327,9 +5327,12 @@ static int dp_commit_doc(DParser* p, struct leptris_document* doc,
 
     /* 6. Commit to doc. */
     doc->new_dom_root = p->root;
-    /* TODO 155 Phase A: register root→doc mapping in the thread-local
-     * hash so non-root elements can reach the doc via walk + lookup. */
-    leptris_root_doc_register(p->root, doc);
+    /* TODO 155 Phase A: attach root→doc mapping so non-root elements
+     * can reach the doc via walk + lookup. #2604: the namebp stamp is
+     * the authoritative, lock-free resolution for a parse-built root;
+     * the locked map entry would only repeat it (falls back to the
+     * map itself when the stamp declines). */
+    leptris_root_doc_attach_parse_root(p->root, doc);
     /* Tree is eagerly built — no FlatDoc, no lazy promote. */
     doc->doc_children_head = p->dc_head;
     doc->doc_children_tail = p->dc_tail;
@@ -8206,7 +8209,7 @@ static struct leptris_document* dp_il_build(
         (void)trail_off; (void)trail_len;
     }
 
-    leptris_root_doc_register(doc->root, doc);
+    leptris_root_doc_attach_parse_root(doc->root, doc);
     dp_stacks_release(&pp);
     free(smap); free(rdepth); free(lc);
     return doc;

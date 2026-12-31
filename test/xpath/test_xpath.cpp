@@ -3452,3 +3452,46 @@ TEST(XPathAbbrev, DoubleSlashPositionPredicateDocumentOrder) {
         leptris_document_free(doc);
     }
 }
+
+/* #2604: the descendant walkers skip their 32-slot pre-grow on a small
+ * parsed document (vm_walk_small_doc: elem_pos_count <= the nodeset's
+ * inline capacity, unmutated). Results must stay exact across the
+ * inline boundary — 16 matches fill the inline buffer exactly, 17
+ * trigger xpath_nodeset_add_fast's grow — for the single-name and the
+ * fused `//a | //b` walks, and for a mutated doc (gate off). */
+TEST(XPathTinyDoc, DescendantWalkMatchesAcrossInlineCapacityBoundary) {
+    for (int n : {1, 15, 16, 17, 40}) {
+        std::string xml = "<r>";
+        for (int i = 0; i < n; i++) xml += "<x/>";
+        xml += "<y/></r>";
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+        ASSERT_EQ(st, LEPTRIS_OK) << "n=" << n;
+        ASSERT_NE(doc, nullptr);
+        LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, "//x");
+        ASSERT_NE(r, nullptr) << "n=" << n;
+        EXPECT_EQ(leptris_xpath_result_count(r), (size_t)n) << "n=" << n;
+        leptris_xpath_result_free(r);
+        r = leptris_xpath_eval(doc, nullptr, "//x | //y");
+        ASSERT_NE(r, nullptr) << "n=" << n;
+        EXPECT_EQ(leptris_xpath_result_count(r), (size_t)(n + 1)) << "n=" << n;
+        leptris_xpath_result_free(r);
+        leptris_document_free(doc);
+    }
+    const char base[] = "<r><x/><x/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc =
+        leptris_parse_string(base, std::strlen(base), &st);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    for (int i = 0; i < 20; i++) {
+        LeptrisElement c = leptris_element_create_child(root, "x");
+        ASSERT_NE(c, nullptr);
+    }
+    LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, "//x");
+    ASSERT_NE(r, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(r), 22u);
+    leptris_xpath_result_free(r);
+    leptris_document_free(doc);
+}

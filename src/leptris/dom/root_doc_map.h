@@ -23,6 +23,12 @@ extern "C" {
 #endif
 
 void leptris_root_doc_register(LeptrisElement root, struct leptris_document* doc);
+/* #2604: attach a parse-built root through the namebp stamp alone —
+ * the lock-free stateless resolution every resolver consults before
+ * the map; falls back to leptris_root_doc_register when the stamp
+ * declines. */
+void leptris_root_doc_attach_parse_root(LeptrisElement root,
+                                        struct leptris_document* doc);
 void leptris_root_doc_unregister(LeptrisElement root);
 /* #1038: unregister every element registered for this document
  * (fallback-path registrations). Returns the number removed. */

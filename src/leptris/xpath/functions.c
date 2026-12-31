@@ -88,20 +88,50 @@ const XPathFunctionRegistry* xpath_function_registry_get_standard_impl(void) {
  * (A constructor-time build was tried and reverted: it allocated
  * the registry in every process that links libleptris, even ones
  * that never evaluate XPath, and valgrind flagged it in binaries
- * where LTO made the global unreachable.) All reads go through the
- * same mutex — no unlocked fast path, so it is also race-clean
- * under ThreadSanitizer. */
+ * where LTO made the global unreachable.)
+ *
+ * #2604 tiny-doc fixed row: the getter is called twice per eval
+ * (xpath_context_init / xpath_context_cleanup) and was taking the
+ * mutex on every call. Once published the pointer is immutable, so
+ * readers do an acquire load and only the first-call init takes the
+ * mutex (double-checked; the release store pairs with the acquire
+ * reads — the same lock-free pattern the function-name index below
+ * uses). */
 static leptris_mutex_t g_standard_registry_mutex = LEPTRIS_MUTEX_INIT;
 
+#if defined(_MSC_VER)
+static XPathFunctionRegistry* standard_registry_load(void) {
+    return (XPathFunctionRegistry*)_InterlockedCompareExchangePointer(
+        (void* volatile*)&g_standard_registry, NULL, NULL);
+}
+static void standard_registry_store(XPathFunctionRegistry* r) {
+    _InterlockedExchangePointer((void* volatile*)&g_standard_registry,
+                                (void*)r);
+}
+#else
+static XPathFunctionRegistry* standard_registry_load(void) {
+    return (XPathFunctionRegistry*)__atomic_load_n(&g_standard_registry,
+                                                   __ATOMIC_ACQUIRE);
+}
+static void standard_registry_store(XPathFunctionRegistry* r) {
+    __atomic_store_n(&g_standard_registry, r, __ATOMIC_RELEASE);
+}
+#endif
+
 XPathFunctionRegistry* xpath_function_registry_get_standard(void) {
+    XPathFunctionRegistry* r = standard_registry_load();
+    if (r) return r;
     LEPTRIS_MUTEX_LOCK(&g_standard_registry_mutex);
-    if (!g_standard_registry) {
-        XPathFunctionRegistry* r = xpath_function_registry_new();
-        if (r) xpath_function_registry_init_standard(r);
-        g_standard_registry = r;
+    r = standard_registry_load();
+    if (!r) {
+        r = xpath_function_registry_new();
+        if (r) {
+            xpath_function_registry_init_standard(r);
+            standard_registry_store(r);
+        }
     }
     LEPTRIS_MUTEX_UNLOCK(&g_standard_registry_mutex);
-    return g_standard_registry;
+    return r;
 }
 
 /* ============================================================================

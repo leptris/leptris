@@ -255,6 +255,51 @@ TEST(DomBasics, RootDocMemoDiesOnAnyMapMutationAfterPrime) {
     leptris_document_free(doc);
 }
 
+/* #2604: a parse-built root is attached through the namebp stamp alone
+ * (leptris_root_doc_attach_parse_root) — the locked map entry is
+ * skipped. Resolution must still be exact for the root, its
+ * descendants, after mutation, and on both parse lanes (the 281-byte
+ * bounded-census lane above and the interleaved lane for larger
+ * inputs). */
+TEST(DomBasics, ParsedRootAndDescendantsResolveThroughNamebpStamp) {
+    const char xml[] = "<r><a><b>text</b></a><c/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(leptris_element_get_document(root), doc);
+    LeptrisElement a = leptris_element_first_child_any(root);
+    ASSERT_NE(a, nullptr);
+    EXPECT_EQ(leptris_element_get_document(a), doc);
+    LeptrisElement b = leptris_element_first_child_any(a);
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(leptris_element_get_document(b), doc);
+    /* Mutation on parse-built nodes keeps resolving through the stamp. */
+    EXPECT_EQ(leptris_element_set_attribute(root, "k", "v"), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_set_attribute(b, "k2", "v2"), LEPTRIS_OK);
+    EXPECT_EQ(leptris_element_get_document(root), doc);
+    EXPECT_EQ(leptris_element_get_document(b), doc);
+    leptris_document_free(doc);
+
+    /* Larger input: exercises the interleaved parse lane's root. */
+    std::string big = "<r>";
+    for (int i = 0; i < 400; i++) big += "<item id=\"1\"><v>x</v></item>";
+    big += "</r>";
+    st = LEPTRIS_OK;
+    LeptrisDocument doc2 = leptris_parse_string(big.data(), big.size(), &st);
+    ASSERT_EQ(st, LEPTRIS_OK);
+    ASSERT_NE(doc2, nullptr);
+    LeptrisElement root2 = leptris_document_root(doc2);
+    ASSERT_NE(root2, nullptr);
+    EXPECT_EQ(leptris_element_get_document(root2), doc2);
+    LeptrisElement item = leptris_element_first_child_any(root2);
+    ASSERT_NE(item, nullptr);
+    EXPECT_EQ(leptris_element_get_document(item), doc2);
+    leptris_document_free(doc2);
+}
+
 /* #1242: every status-returning rejection must refresh the
  * thread-local error channel — a stale message from an earlier
  * operation leaking through an EINVAL is the reported signature. */
