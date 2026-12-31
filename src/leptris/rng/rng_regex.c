@@ -57,6 +57,9 @@ typedef struct RreNode {
      * LEPTRIS_HAS_UTF8PROC (without it the escapes fail loudly). */
     unsigned cat_set;
     unsigned cat_mask;
+    /* XML NameStartChar (bit 0, \i) / NameChar (bit 1, \c) exact
+     * codepoint sets, independent of utf8proc categories. */
+    unsigned name_set;
     /* cat_neg (#1936 reV33-43): the class matches when the codepoint
      * is NOT in the masked categories — XSD \w is defined as the
      * complement of punctuation/separators/controls, not the union
@@ -111,6 +114,28 @@ static void node_free(RreNode* n) {
 
 static void cls_add(RreNode* n, unsigned char c) {
     n->cls[c >> 3] |= (unsigned char)(1u << (c & 7));
+}
+
+static int xml_name_start_cp(unsigned cp) {
+    return cp == ':' || cp == '_' ||
+           (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+           (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) ||
+           (cp >= 0xF8 && cp <= 0x2FF) || (cp >= 0x370 && cp <= 0x37D) ||
+           (cp >= 0x37F && cp <= 0x1FFF) ||
+           (cp >= 0x200C && cp <= 0x200D) ||
+           (cp >= 0x2070 && cp <= 0x218F) ||
+           (cp >= 0x2C00 && cp <= 0x2FEF) ||
+           (cp >= 0x3001 && cp <= 0xD7FF) ||
+           (cp >= 0xF900 && cp <= 0xFDCF) ||
+           (cp >= 0xFDF0 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0xEFFFF);
+}
+
+static int xml_name_char_cp(unsigned cp) {
+    return xml_name_start_cp(cp) ||
+           (cp >= '0' && cp <= '9') || cp == '-' || cp == '.' ||
+           cp == 0xB7 || (cp >= 0x300 && cp <= 0x36F) ||
+           (cp >= 0x203F && cp <= 0x2040);
 }
 
 static void cls_add_builtin(RreNode* n, char c) {
@@ -180,86 +205,11 @@ static void cls_add_builtin(RreNode* n, char c) {
             cls_add(n, '\f');
             cls_add(n, '\v');
             break;
-        case 'i':   /* XML NameStartChar */
-            for (int i = 'a'; i <= 'z'; i++) cls_add(n, (unsigned char)i);
-            for (int i = 'A'; i <= 'Z'; i++) cls_add(n, (unsigned char)i);
-            cls_add(n, '_');
-            cls_add(n, ':');
-            /* XML 1.0 lists U+212E ESTIMATE SIGN explicitly in the
-             * Letter production (So in modern tables) — reZ005v */
-            if (n->uni_n < 4) {
-                n->uni_lo[n->uni_n] = 0x212E;
-                n->uni_hi[n->uni_n] = 0x212E;
-                n->uni_n++;
-            }
-#if defined(LEPTRIS_HAS_UTF8PROC)
-            /* letters above the bitmap: the old 0x80-0xFF blanket
-             * also accepted symbols like U+00D7 (moxml#464) */
-            n->cat_set = 1;
-            n->cat_mask = (1u << UTF8PROC_CATEGORY_LU) |
-                          (1u << UTF8PROC_CATEGORY_LL) |
-                          (1u << UTF8PROC_CATEGORY_LT) |
-                          (1u << UTF8PROC_CATEGORY_LM) |
-                          (1u << UTF8PROC_CATEGORY_LO) |
-                          (1u << UTF8PROC_CATEGORY_NL);
-#else
-            for (int i = 0x80; i < 0x100; i++) cls_add(n, (unsigned char)i);
-#endif
+        case 'i':   /* XML NameStartChar (exact 5th-edition ranges) */
+            n->name_set |= 1;
             break;
         case 'c':   /* XML NameChar = \i + digits . - + combining */
-            for (int i = 'a'; i <= 'z'; i++) cls_add(n, (unsigned char)i);
-            for (int i = 'A'; i <= 'Z'; i++) cls_add(n, (unsigned char)i);
-            for (int i = '0'; i <= '9'; i++) cls_add(n, (unsigned char)i);
-            cls_add(n, '_');
-            cls_add(n, ':');
-            cls_add(n, '.');
-            cls_add(n, '-');
-            /* XML 1.0 vintage pins: U+212E (BaseChar, reZ005v),
-             * U+06DD (CombiningChar: Mn in Unicode 3.1, demoted to
-             * Cf in 4.0.1 — reZ006v), and U+00B7/U+0387 (the
-             * Extender production's explicit Po members — reZ006v),
-             * the same vintage-demotion family as the \d legacy-Nd
-             * pin */
-            if (n->uni_n < 4) {
-                n->uni_lo[n->uni_n] = 0x212E;
-                n->uni_hi[n->uni_n] = 0x212E;
-                n->uni_n++;
-            }
-            if (n->uni_n < 4) {
-                n->uni_lo[n->uni_n] = 0x06DD;
-                n->uni_hi[n->uni_n] = 0x06DD;
-                n->uni_n++;
-            }
-            /* U+06DE: Mn in Unicode 3.1 -> So in 4.0.1 (reZ006v) */
-            if (n->uni_n < 4) {
-                n->uni_lo[n->uni_n] = 0x06DE;
-                n->uni_hi[n->uni_n] = 0x06DE;
-                n->uni_n++;
-            }
-            /* 0xB7 sits in the BYTE bitmap (uni ranges are only
-             * consulted above 0x100) */
-            cls_add(n, 0xB7);
-            if (n->uni_n < 4) {
-                n->uni_lo[n->uni_n] = 0x0387;
-                n->uni_hi[n->uni_n] = 0x0387;
-                n->uni_n++;
-            }
-#if defined(LEPTRIS_HAS_UTF8PROC)
-            n->cat_set = 1;
-            n->cat_mask = (1u << UTF8PROC_CATEGORY_LU) |
-                          (1u << UTF8PROC_CATEGORY_LL) |
-                          (1u << UTF8PROC_CATEGORY_LT) |
-                          (1u << UTF8PROC_CATEGORY_LM) |
-                          (1u << UTF8PROC_CATEGORY_LO) |
-                          (1u << UTF8PROC_CATEGORY_NL) |
-                          (1u << UTF8PROC_CATEGORY_ND) |
-                          (1u << UTF8PROC_CATEGORY_MN) |
-                          (1u << UTF8PROC_CATEGORY_MC) |
-                          (1u << UTF8PROC_CATEGORY_ME) |
-                          (1u << UTF8PROC_CATEGORY_NO);
-#else
-            for (int i = 0x80; i < 0x100; i++) cls_add(n, (unsigned char)i);
-#endif
+            n->name_set |= 2;
             break;
         default:
             break;
@@ -343,6 +293,10 @@ static int cls_has_cp(const RreNode* n, unsigned cp) {
 #else
     (void)0;
 #endif
+    if (n->name_set) {
+        if ((n->name_set & 1) && xml_name_start_cp(cp)) hit = 1;
+        if ((n->name_set & 2) && xml_name_char_cp(cp)) hit = 1;
+    }
     if (n->negm)
         hit = hit || !cls_has_cp(n->negm, cp);
     /* charClassSub [16] applies to the GROUP's set: the neg flip
@@ -723,6 +677,7 @@ static RreNode* parse_class(RreParser* ps) {
                 n->cat_set = 1;
                 n->cat_mask |= tmp->cat_mask;
             }
+            n->name_set |= tmp->name_set;
             node_free(tmp);
             continue;
         }
@@ -782,6 +737,7 @@ static RreNode* parse_class(RreParser* ps) {
                      * [\w] accepts Sm/No/letters, rejects P/Z/C) */
                     if (tmp->cat_neg) n->cat_neg = 1;
                 }
+                n->name_set |= tmp->name_set;
 #endif
                 /* the builtin's UNI ranges ride too — [\d] must keep
                  * the legacy-Nd pin U+1369-1371 (reZ004v) */
@@ -1215,7 +1171,7 @@ static const char* rre_match(RreNode* n, const char* s,
         case RRE_CLASS: {
             if (!*s) return NULL;
             if ((unsigned char)*s < 0x80 && !n->cat_set &&
-                !n->subtract && !n->negm) {
+                !n->subtract && !n->negm && !n->name_set) {
                 if (cls_has(n, (unsigned char)*s))
                     return rre_run(k, s + 1);
                 return NULL;

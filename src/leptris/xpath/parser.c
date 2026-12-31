@@ -403,18 +403,45 @@ static char* parse_sequence_type(XPathParser* parser) {
                t->type != TOK_COMMENT &&
                t->type != TOK_PROCESSING_INSTRUCTION))
         return NULL;
-    char buf[96];
+    char buf[192];
     size_t len = t->value_len;
-    if (len >= sizeof(buf) - 4) return NULL;
+    if (len >= sizeof(buf) - 8) return NULL;
     memcpy(buf, t->value, len);
     buf[len] = '\0';
     advance_token(parser);
-    /* KindTest argument list: node() / item(). */
+    /* KindTest argument list: node() / item(), or element(...) /
+     * attribute(...) with a wildcard/name and optional type name
+     * (XSD 1.1 CTA `instance of element(*, xs:untyped)`). The
+     * canonical spelling is rebuilt without whitespace. */
     if (current_token_is(parser, TOK_LPAREN)) {
         advance_token(parser);
-        if (current_token_is(parser, TOK_RPAREN)) advance_token(parser);
-        else return NULL;
-        if (len + 2 < sizeof(buf) - 4) { buf[len++] = '('; buf[len++] = ')'; buf[len] = '\0'; }
+        if (len + 1 < sizeof(buf) - 1) buf[len++] = '(';
+        int args = 0;
+        while (!current_token_is(parser, TOK_RPAREN)) {
+            XPathToken* at = current_token(parser);
+            if (!at || at->type == TOK_EOF) return NULL;
+            if (at->type == TOK_COMMA) {
+                if (len + 1 < sizeof(buf) - 1) buf[len++] = ',';
+                advance_token(parser);
+                args++;
+                continue;
+            }
+            if (at->type == TOK_STAR) {
+                if (len + 1 < sizeof(buf) - 1) buf[len++] = '*';
+                advance_token(parser);
+                continue;
+            }
+            if (!at->value || at->value_len == 0 ||
+                len + at->value_len >= sizeof(buf) - 3)
+                return NULL;
+            memcpy(buf + len, at->value, at->value_len);
+            len += at->value_len;
+            advance_token(parser);
+        }
+        advance_token(parser); /* ')' */
+        if (len + 1 < sizeof(buf) - 1) buf[len++] = ')';
+        buf[len] = '\0';
+        (void)args;
     }
     /* Occurrence indicators. `?` is unambiguous (postfix lookup
      * applies to primary exprs, never type names); `*`/`+` need
