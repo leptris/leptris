@@ -1131,6 +1131,120 @@ static int xq_temporal_lex_cmp(int op, const char* lvs, const char* rvs) {
     return -2;
 }
 
+/* ---- XPath 4.0 (QT4CG drafts) helpers ---- */
+
+/* 1 when the result is the empty sequence: an empty nodeset, or no
+ * result at all. Any scalar (string/number/boolean) is one item. */
+static int xp40_result_is_empty(const struct leptris_xpath_result* r) {
+    if (!r) return 1;
+    if (r->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        return !ns || ns->count == 0;
+    }
+    return 0;
+}
+
+/* The empty-sequence result (an empty is_sequence nodeset), as the
+ * sequence operators build it. */
+static struct leptris_xpath_result* xp40_empty_sequence(XPathContext* ctx) {
+    struct leptris_xpath_result* empty =
+        xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+    if (!empty) return NULL;
+    empty->value.nodeset_value = xpath_nodeset_new_ctx(ctx);
+    if (!empty->value.nodeset_value) return empty;
+    empty->value.nodeset_value->is_sequence = 1;
+    return empty;
+}
+
+/* String-template variable-part expansion: atomization, each atomic
+ * item cast to string, joined with single spaces; empty -> "".
+ * Dense arrays atomize to their flattened members; a map cannot be
+ * atomized — FOTY0013 (XPath 4.0 4.3 String Templates). */
+static char* xp40_template_expand(XPathContext* ctx,
+                                  struct leptris_xpath_result* r) {
+    if (!r) return leptris_strdup("");
+    if (r->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        size_t cnt = (ns) ? ns->count : 0;
+        if (cnt == 0) return leptris_strdup("");
+        char** parts = NULL;
+        size_t nparts = 0, pcap = 0;
+        for (size_t i = 0; i < cnt; i++) {
+            char* s = get_node_text(ns->nodes[i]);
+            if (!s) s = leptris_strdup("");
+            if (s[0] == '\x03' && strncmp(s, "\x03MAP", 4) == 0) {
+                char** mem = NULL;
+                size_t mn = 0;
+                if (!xpath_array_members_of(s, &mem, &mn)) {
+                    free(s);
+                    for (size_t k = 0; k < nparts; k++) free(parts[k]);
+                    free(parts);
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "FOTY0013");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "maps cannot be atomized");
+                    return NULL;
+                }
+                free(s);
+                for (size_t j = 0; j < mn; j++) {
+                    if (nparts == pcap) {
+                        size_t nc = pcap ? pcap * 2 : 8;
+                        char** grown =
+                            (char**)realloc(parts, nc * sizeof(char*));
+                        if (!grown) {
+                            for (size_t k = 0; k < mn; k++) free(mem[k]);
+                            free(mem);
+                            for (size_t k = 0; k < nparts; k++)
+                                free(parts[k]);
+                            free(parts);
+                            return NULL;
+                        }
+                        parts = grown;
+                        pcap = nc;
+                    }
+                    parts[nparts++] = mem[j] ? mem[j] : leptris_strdup("");
+                }
+                free(mem);
+                continue;
+            }
+            if (nparts == pcap) {
+                size_t nc = pcap ? pcap * 2 : 8;
+                char** grown = (char**)realloc(parts, nc * sizeof(char*));
+                if (!grown) {
+                    free(s);
+                    for (size_t k = 0; k < nparts; k++) free(parts[k]);
+                    free(parts);
+                    return NULL;
+                }
+                parts = grown;
+                pcap = nc;
+            }
+            parts[nparts++] = s;
+        }
+        if (nparts == 0) {
+            free(parts);
+            return leptris_strdup("");
+        }
+        size_t total = 1;
+        for (size_t i = 0; i < nparts; i++) total += strlen(parts[i]) + 1;
+        char* out = (char*)malloc(total);
+        if (out) {
+            size_t o = 0;
+            for (size_t i = 0; i < nparts; i++) {
+                if (i) out[o++] = ' ';
+                size_t l = strlen(parts[i]);
+                if (l) memcpy(out + o, parts[i], l);
+                o += l;
+            }
+            out[o] = '\0';
+        }
+        for (size_t i = 0; i < nparts; i++) free(parts[i]);
+        free(parts);
+        return out ? out : leptris_strdup("");
+    }
+    return xpath_to_string(r);
+}
+
 struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                               XPathASTNode* ast) {
     if (!ast) return NULL;
@@ -1167,10 +1281,75 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         op0 != XPATH_OP_TEXT_CTOR &&
         op0 != XPATH_OP_DOCUMENT_CTOR &&
         op0 != XPATH_OP_ARRAY_CONSTRUCTOR &&
-        op0 != XPATH_OP_MAP_CONSTRUCTOR)
+        op0 != XPATH_OP_MAP_CONSTRUCTOR &&
+        op0 != XPATH_OP_STRING_TEMPLATE)
         return NULL;
 
     XPathOperatorType op = (XPathOperatorType)ast->number_value;
+
+    /* ---- XPath 4.0 (QT4CG drafts) ---- */
+
+    /* `A otherwise B`: the value of A unless A is the empty sequence,
+     * in which case B. Short-circuit: B is not evaluated while A is
+     * non-empty (qt4tests otherwise-003). */
+    if (op == XPATH_OP_OTHERWISE) {
+        if (ast->child_count < 2) return NULL;
+        struct leptris_xpath_result* oleft =
+            evaluate_expr(ctx, ast->children[0]);
+        if (!oleft) return NULL;
+        if (!xp40_result_is_empty(oleft)) return oleft;
+        xpath_result_free_ctx(ctx, oleft);
+        return evaluate_expr(ctx, ast->children[1]);
+    }
+
+    /* String template (`lit {expr} lit`): fixed parts append verbatim;
+     * a variable part expands as its atomized items cast to string and
+     * joined with single spaces (XPath 4.0 4.3 String Templates). */
+    if (op == XPATH_OP_STRING_TEMPLATE) {
+        size_t tlen = 0, tcap = 32;
+        char* tbuf = (char*)malloc(tcap);
+        if (!tbuf) return NULL;
+        tbuf[0] = '\0';
+        for (size_t i = 0; i < ast->child_count; i++) {
+            XPathASTNode* ch = ast->children[i];
+            const char* piece = NULL;
+            char* owned = NULL;
+            if (ch->type == XPATH_AST_STRING) {
+                piece = ch->value ? ch->value : "";
+            } else {
+                struct leptris_xpath_result* v = evaluate_expr(ctx, ch);
+                if (!v) { free(tbuf); return NULL; }
+                owned = xp40_template_expand(ctx, v);
+                xpath_result_free_ctx(ctx, v);
+                if (!owned) { free(tbuf); return NULL; }
+                piece = owned;
+            }
+            size_t pl = piece ? strlen(piece) : 0;
+            if (pl) {
+                if (tlen + pl + 1 > tcap) {
+                    size_t nc = tcap;
+                    while (nc < tlen + pl + 1) nc *= 2;
+                    char* grown = (char*)realloc(tbuf, nc);
+                    if (!grown) {
+                        free(owned);
+                        free(tbuf);
+                        return NULL;
+                    }
+                    tbuf = grown;
+                    tcap = nc;
+                }
+                memcpy(tbuf + tlen, piece, pl);
+                tlen += pl;
+                tbuf[tlen] = '\0';
+            }
+            free(owned);
+        }
+        struct leptris_xpath_result* tresult =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
+        if (!tresult) { free(tbuf); return NULL; }
+        tresult->value.string_value = tbuf;
+        return tresult;
+    }
 
     /* XSLT 3.0 conditional (XPath 2.0+): lazy — evaluate the
      * condition, then only the chosen branch. */
@@ -4597,12 +4776,35 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             result->value.boolean_value = (op == XPATH_OP_AND) ? (lbool && rbool) : (lbool || rbool);
         }
     }
-    /* XPath 2.0 node comparisons (#684): apply to the FIRST node
-     * of each operand; an empty operand makes the result false.
-     * Document order rides the shared rank machinery through a
-     * two-node sort. */
+    /* Node comparisons: `is` / `is-not`, `<<` / `>>` and the XPath 4.0
+     * precedes / follows synonyms apply to the FIRST node of each
+     * operand. The operands must be nodes or the empty sequence: an
+     * empty operand yields the EMPTY SEQUENCE; a non-node operand is a
+     * type error (XPTY0004). Document order rides the shared rank
+     * machinery through a two-node sort. */
     else if (op == XPATH_OP_IS || op == XPATH_OP_NODE_BEFORE ||
-             op == XPATH_OP_NODE_AFTER) {
+             op == XPATH_OP_NODE_AFTER || op == XPATH_OP_IS_NOT ||
+             op == XPATH_OP_PRECEDES_OR_IS || op == XPATH_OP_FOLLOWS_OR_IS) {
+        int le = (left->type == XPATH_RESULT_NODESET)
+                     ? xp40_result_is_empty(left)
+                     : 0;
+        int re = (right->type == XPATH_RESULT_NODESET)
+                     ? xp40_result_is_empty(right)
+                     : 0;
+        if (le || re) {
+            xpath_result_free_ctx(ctx, left);
+            xpath_result_free_ctx(ctx, right);
+            return xp40_empty_sequence(ctx);
+        }
+        if (left->type != XPATH_RESULT_NODESET ||
+            right->type != XPATH_RESULT_NODESET) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "Node comparison operand is not a node");
+            xpath_result_free_ctx(ctx, left);
+            xpath_result_free_ctx(ctx, right);
+            return NULL;
+        }
         result = xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
         if (result) {
             void* lnode = NULL;
@@ -4617,28 +4819,34 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 rnode = right->value.nodeset_value->nodes[0];
             if (!lnode || !rnode) {
                 result->value.boolean_value = 0;
-            } else if (op == XPATH_OP_IS) {
+            } else if (op == XPATH_OP_IS || op == XPATH_OP_IS_NOT) {
                 /* synthetic members are deep-copied at each variable
                  * read (let-unwind safety) — pointer identity would
                  * be false for `$x is $x`. Content+kind equality is
                  * the identity proxy for them; DOM nodes keep
                  * pointer identity. */
+                int same;
                 int lty = XPATH_NODE_TYPE(lnode);
                 int rty = XPATH_NODE_TYPE(rnode);
                 if (lty == LEPTRIS_NODE_TEXT ||
                     rty == LEPTRIS_NODE_TEXT) {
                     char* ls = get_node_text(lnode);
                     char* rs = get_node_text(rnode);
-                    result->value.boolean_value =
-                        lty == rty && ls && rs &&
-                        strcmp(ls, rs) == 0;
+                    same = lty == rty && ls && rs &&
+                           strcmp(ls, rs) == 0;
                     free(ls);
                     free(rs);
                 } else {
-                    result->value.boolean_value = (lnode == rnode);
+                    same = (lnode == rnode);
                 }
+                result->value.boolean_value =
+                    (op == XPATH_OP_IS) ? same : !same;
             } else if (lnode == rnode) {
-                result->value.boolean_value = 0;
+                /* precedes / follows-or-is: a node is one of its own
+                 * union members; << / >> stay false on identity. */
+                result->value.boolean_value =
+                    (op == XPATH_OP_PRECEDES_OR_IS ||
+                     op == XPATH_OP_FOLLOWS_OR_IS) ? 1 : 0;
             } else {
                 XPathNodeSet* pair = xpath_nodeset_new_ctx(ctx);
                 int lb = 0;
@@ -4650,7 +4858,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     xpath_nodeset_free_ctx(ctx,pair);   /* members borrowed */
                 }
                 result->value.boolean_value =
-                    (op == XPATH_OP_NODE_BEFORE) ? lb : !lb;
+                    (op == XPATH_OP_NODE_BEFORE ||
+                     op == XPATH_OP_PRECEDES_OR_IS) ? lb : !lb;
             }
         }
     }

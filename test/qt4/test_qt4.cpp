@@ -1,0 +1,573 @@
+/* test/qt4/test_qt4.cpp — QT4CG XPath 4.0 test-suite subset (P0 of the
+ * QT4 lane).
+ *
+ * The runner parses each vendored qt4tests set with libleptris itself,
+ * adopts every test-case whose assertions and environment are within
+ * the supported surface, evaluates the embedded expression through the
+ * public XQuery API (the parser is shared with XPath: xpath_parse), and
+ * gates EXACT: agree == run == kExpected. A future divergence is an
+ * immediate red; raising the adopted count is the conformance climb.
+ *
+ * Vendored from https://github.com/qt4cg/qt4tests at the commit pinned
+ * in test/qt4/PIN (see test/qt4/README.md).
+ *
+ * Supported assertions: assert-string-value, assert-eq, assert-true,
+ * assert-false, assert-empty, assert-count, assert-xml, assert-type
+ * (xs:string), all-of (flattened), any-of, and <error> (a failed
+ * evaluation satisfies an error alternative; code-exact matching is a
+ * later channel — the qt3 runner's rule).
+ *
+ * Env refs: staff / works ride their source document as context;
+ * works-and-staff binds $works / $staff documents as external params;
+ * an absent environment is the scratch document. */
+
+#include "leptris.h"
+#include "leptris/error.h"
+#include "leptris/xquery/xquery.h"
+#include <gtest/gtest.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifndef LEPTRIS_QT4_DIR
+#define LEPTRIS_QT4_DIR "test/qt4"
+#endif
+
+namespace {
+
+std::string slurp(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return "";
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    fclose(f);
+    return s;
+}
+
+const char* local_name(const char* name) {
+    const char* c = name ? strchr(name, ':') : NULL;
+    return c ? c + 1 : name;
+}
+
+LeptrisElement first_child_elem(LeptrisElement e) {
+    for (LeptrisElement c = leptris_element_first_child_any(e); c;
+         c = leptris_element_next_sibling_any(c)) {
+        if (leptris_node_get_type((LeptrisNodeRef)c) ==
+            LEPTRIS_NODE_TYPE_ELEMENT)
+            return c;
+    }
+    return NULL;
+}
+
+LeptrisElement next_elem(LeptrisElement e) {
+    for (LeptrisElement c = leptris_element_next_sibling_any(e); c;
+         c = leptris_element_next_sibling_any(c)) {
+        if (leptris_node_get_type((LeptrisNodeRef)c) ==
+            LEPTRIS_NODE_TYPE_ELEMENT)
+            return c;
+    }
+    return NULL;
+}
+
+LeptrisElement find_child(LeptrisElement e, const char* ln) {
+    for (LeptrisElement c = first_child_elem(e); c; c = next_elem(c))
+        if (strcmp(local_name(leptris_element_name(c)), ln) == 0) return c;
+    return NULL;
+}
+
+std::string result_string(LeptrisXPathResult r) {
+    std::string out;
+    if (!r) return out;
+    if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
+        size_t n = leptris_xpath_result_count(r);
+        for (size_t i = 0; i < n; i++) {
+            const char* v = leptris_xpath_result_node_value(r, i);
+            if (i) out += ' ';
+            if (v) {
+                out += v;
+                continue;
+            }
+            /* Real DOM element nodes carry no synthetic value: their
+             * XPath string value is the element text. */
+            LeptrisElement el = leptris_xpath_result_get(r, i);
+            const char* t = el ? leptris_element_text(el) : NULL;
+            out += t ? t : "";
+        }
+    } else {
+        char* s = leptris_xpath_result_string(r);
+        out = s ? s : "";
+        leptris_free_string(s);
+    }
+    return out;
+}
+
+/* QT4 spec dependency: a token satisfies the engine when it names a
+ * 4.0 spec or an open-ended "+" range (XP40+, XQ40+, XP30+).
+ * Exact-version tokens (XP30 XP31 XQ30 XQ31) describe tests pinned to
+ * 3.x behaviour and are not applicable. */
+bool spec_dep_satisfied(const std::string& value) {
+    size_t i = 0, n = value.size();
+    while (i < n) {
+        while (i < n && isspace((unsigned char)value[i])) i++;
+        size_t j = i;
+        while (j < n && !isspace((unsigned char)value[j])) j++;
+        if (j > i) {
+            std::string tok = value.substr(i, j - i);
+            if (!tok.empty() && tok.back() == '+') return true;
+            if (tok.find("40") != std::string::npos) return true;
+        }
+        i = j;
+    }
+    return false;
+}
+
+struct Assertion {
+    std::string kind;
+    std::string text;
+    std::vector<Assertion> children;
+};
+
+/* Flatten all-of; keep any-of as a group; <error> stays its own kind. */
+void collect(LeptrisElement e, std::vector<Assertion>* out) {
+    const char* ln = local_name(leptris_element_name(e));
+    if (strcmp(ln, "all-of") == 0) {
+        for (LeptrisElement c = first_child_elem(e); c; c = next_elem(c))
+            collect(c, out);
+        return;
+    }
+    Assertion a;
+    a.kind = ln;
+    if (strcmp(ln, "any-of") == 0) {
+        for (LeptrisElement c = first_child_elem(e); c; c = next_elem(c))
+            collect(c, &a.children);
+        out->push_back(a);
+        return;
+    }
+    const char* t = leptris_element_text(e);
+    a.text = t ? t : "";
+    out->push_back(a);
+}
+
+std::string trim_copy(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+bool is_number(const std::string& s) {
+    if (s.empty()) return false;
+    char* end = NULL;
+    strtod(s.c_str(), &end);
+    return end && *end == '\0';
+}
+
+bool is_supported(const Assertion& a) {
+    if (a.kind == "any-of") {
+        for (const Assertion& c : a.children)
+            if (is_supported(c)) return true;
+        return false;
+    }
+    if (a.kind == "error") return true; /* satisfied by a failed eval */
+    if (a.kind == "assert-type")
+        return trim_copy(a.text) == "xs:string";
+    return a.kind == "assert-string-value" || a.kind == "assert-eq" ||
+           a.kind == "assert-true" || a.kind == "assert-false" ||
+           a.kind == "assert-empty" || a.kind == "assert-count" ||
+           a.kind == "assert-xml";
+}
+
+/* assert-xml: serialized-fragment compare with inter-tag whitespace
+ * collapsed and self-closing tags folded open (QT comparison is over
+ * the infoset, not the serialization spelling). */
+std::string norm_xml(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            size_t j = i;
+            while (j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' ||
+                             s[j] == '\r'))
+                j++;
+            char prev = out.empty() ? '>' : out.back();
+            char next = j < n ? s[j] : '<';
+            if (prev != '>' && next != '<') out += ' ';
+            i = j;
+        } else {
+            out += c;
+            i++;
+        }
+    }
+    return out;
+}
+
+bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc) {
+    if (a.kind == "any-of") {
+        for (const Assertion& c : a.children) {
+            if (c.kind == "error" && r == NULL) return true;
+            if (c.kind != "error" && is_supported(c) && check(c, r, doc))
+                return true;
+        }
+        return false;
+    }
+    if (a.kind == "error") return r == NULL;
+    if (!r) return false;
+    if (a.kind == "assert-true") return leptris_xpath_result_boolean(r);
+    if (a.kind == "assert-false") return !leptris_xpath_result_boolean(r);
+    if (a.kind == "assert-type") {
+        /* xs:string: the result is an xs:string (templates, concat,
+         * string literals all land on the STRING result type). */
+        return leptris_xpath_result_type(r) == LEPTRIS_XPATH_STRING;
+    }
+    if (a.kind == "assert-empty") {
+        if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET)
+            return leptris_xpath_result_count(r) == 0;
+        return result_string(r).empty();
+    }
+    if (a.kind == "assert-count") {
+        if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET)
+            return trim_copy(a.text) ==
+                   std::to_string((long long)leptris_xpath_result_count(r));
+        const std::string want = trim_copy(a.text);
+        const std::string got = result_string(r);
+        if (got.empty()) return want == "0";
+        return want == "1";
+    }
+    if (a.kind == "assert-xml") {
+        std::string got;
+        if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET) {
+            size_t n = leptris_xpath_result_count(r);
+            for (size_t i = 0; i < n; i++) {
+                LeptrisElement el = leptris_xpath_result_get(r, i);
+                if (el) {
+                    char* s = leptris_element_serialize(el, NULL);
+                    if (s) {
+                        got += s;
+                        leptris_free_string(s);
+                    }
+                    continue;
+                }
+                const char* v = leptris_xpath_result_node_value(r, i);
+                if (v) got += v;
+            }
+        } else {
+            got = result_string(r);
+        }
+        return norm_xml(got) == norm_xml(a.text);
+    }
+    std::string got = result_string(r);
+    if (a.kind == "assert-string-value") return got == a.text;
+    /* assert-eq: a quoted literal compares verbatim; numeric literals
+     * numerically; other literals verbatim. */
+    if (a.text.size() >= 2 && (a.text[0] == '"' || a.text[0] == '\'') &&
+        a.text.back() == a.text[0])
+        return got == a.text.substr(1, a.text.size() - 2);
+    if (is_number(a.text) && is_number(got))
+        return strtod(a.text.c_str(), NULL) == strtod(got.c_str(), NULL);
+    return got == a.text;
+}
+
+}  // namespace
+
+/* Run one vendored QT4 test-set. ctx_envs maps an environment ref to
+ * its context document path (relative to LEPTRIS_QT4_DIR);
+ * param_envs maps a ref to (var, select) pairs. expected_adopted is the
+ * exact-N gate. */
+static void run_test_set(
+    const char* set_path,
+    const std::vector<std::pair<const char*, const char*>>& ctx_envs,
+    const std::vector<std::pair<const char*,
+                                std::vector<std::pair<const char*,
+                                                      const char*>>>>&
+        param_envs,
+    int expected_adopted,
+    const std::vector<const char*>& extra_excludes = {},
+    const std::vector<const char*>& excluded_cases = {}) {
+    std::string xml = slurp(std::string(LEPTRIS_QT4_DIR) + "/" + set_path);
+    ASSERT_FALSE(xml.empty());
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument ts = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(ts, nullptr);
+
+    std::vector<std::pair<std::string, LeptrisDocument>> envs;
+    for (const auto& es : ctx_envs) {
+        std::string src = slurp(std::string(LEPTRIS_QT4_DIR) + "/" +
+                                es.second);
+        if (!src.empty()) {
+            LeptrisDocument d =
+                leptris_parse_string(src.data(), src.size(), &st);
+            if (d) envs.emplace_back(es.first, d);
+        }
+    }
+
+    LeptrisDocument scratch = leptris_parse_string("<e/>", 4, &st);
+    ASSERT_NE(scratch, nullptr);
+
+    int run = 0, agree = 0, skipped = 0;
+    const int report = getenv("QT4_REPORT") != NULL;
+    std::vector<std::string> red;
+    for (LeptrisElement tc = find_child(leptris_document_root(ts),
+                                        "test-case");
+         tc; tc = next_elem(tc)) {
+        if (strcmp(local_name(leptris_element_name(tc)), "test-case") != 0)
+            continue;
+        const char* case_name = leptris_element_attribute(tc, "name");
+        const std::string cname = case_name ? case_name : "?";
+        bool named_out = false;
+        for (const char* ex : excluded_cases)
+            if (strcmp(cname.c_str(), ex) == 0) {
+                named_out = true;
+                break;
+            }
+        if (named_out) {
+            skipped++;
+            if (report)
+                fprintf(stderr, "QT4PIN %s %s named-exclude\n", set_path,
+                        cname.c_str());
+            continue;
+        }
+        {
+            bool dep_out = false;
+            std::string dep_why;
+            for (LeptrisElement dp = find_child(tc, "dependency"); dp;
+                 dp = next_elem(dp)) {
+                const char* dt = leptris_element_attribute(dp, "type");
+                const char* dv = leptris_element_attribute(dp, "value");
+                const char* sat = leptris_element_attribute(dp, "satisfied");
+                if (sat && strcmp(sat, "false") == 0) continue;
+                if (dt && strcmp(dt, "spec") == 0 && dv &&
+                    !spec_dep_satisfied(dv)) {
+                    dep_out = true;
+                    dep_why = std::string("dep-spec:") + dv;
+                    break;
+                }
+            }
+            if (dep_out) {
+                skipped++;
+                if (report)
+                    fprintf(stderr, "QT4PIN %s %s %s\n", set_path,
+                            cname.c_str(), dep_why.c_str());
+                continue;
+            }
+        }
+        LeptrisElement test = find_child(tc, "test");
+        LeptrisElement result = find_child(tc, "result");
+        LeptrisElement env = find_child(tc, "environment");
+        if (!test || !result) continue;
+        const char* q = leptris_element_text(test);
+        if (!q || !q[0]) continue;
+
+        std::string expect_error;
+        for (LeptrisElement rc = first_child_elem(result); rc;
+             rc = next_elem(rc)) {
+            if (strcmp(local_name(leptris_element_name(rc)), "error") == 0) {
+                const char* code = leptris_element_attribute(rc, "code");
+                expect_error = code ? code : "?";
+                break;
+            }
+        }
+        std::vector<Assertion> asserts;
+        for (LeptrisElement c = first_child_elem(result); c;
+             c = next_elem(c))
+            collect(c, &asserts);
+        bool ok_kinds = !asserts.empty() || !expect_error.empty();
+        std::string why = "assert-unsupported";
+        for (const Assertion& a : asserts)
+            if (!is_supported(a)) {
+                ok_kinds = false;
+                if (why == "assert-unsupported")
+                    why = std::string("assert-unsupported:") + a.kind;
+            }
+        for (const char* ex : extra_excludes)
+            if (ok_kinds && strstr(q, ex)) {
+                ok_kinds = false;
+                why = std::string("query-exclude:") + ex;
+            }
+        if (!ok_kinds) {
+            skipped++;
+            if (report)
+                fprintf(stderr, "QT4PIN %s %s %s\n", set_path,
+                        cname.c_str(), why.c_str());
+            continue;
+        }
+
+        /* environment */
+        LeptrisDocument doc = scratch;
+        std::vector<std::pair<std::string, std::string>> inline_params;
+        std::vector<std::pair<std::string, std::string>>* params = nullptr;
+        if (env) {
+            const char* ref = leptris_element_attribute(env, "ref");
+            if (ref) {
+                for (const auto& e : envs)
+                    if (e.first == ref) {
+                        doc = e.second;
+                        break;
+                    }
+                if (doc == scratch) {
+                    for (const auto& pe : param_envs) {
+                        if (strcmp(pe.first, ref) == 0) {
+                            for (const auto& pr : pe.second) {
+                                std::string src = slurp(
+                                    std::string(LEPTRIS_QT4_DIR) + "/" +
+                                    pr.second);
+                                if (src.empty() ||
+                                    src.find('\'') != std::string::npos)
+                                    continue;
+                                inline_params.emplace_back(
+                                    pr.first, "parse-xml('" + src + "')");
+                            }
+                            if (!inline_params.empty())
+                                params = &inline_params;
+                            break;
+                        }
+                    }
+                }
+                bool known = (doc != scratch) || params != nullptr;
+                if (!known) {
+                    skipped++;
+                    if (report)
+                        fprintf(stderr, "QT4PIN %s %s env-unsupported:%s\n",
+                                set_path, cname.c_str(), ref);
+                    continue;
+                }
+            }
+        }
+
+        run++;
+        std::string qtext;
+        if (params) {
+            for (const auto& pr : *params)
+                if (!strstr(q, ("declare variable $" + pr.first).c_str()))
+                    qtext += "declare variable $" + pr.first +
+                             " external; ";
+        }
+        qtext += q;
+        LeptrisXQuery xq = leptris_xquery_parse(qtext.c_str(), qtext.size());
+        LeptrisXPathResult r = NULL;
+        if (xq && params) {
+            std::vector<const char*> pnames, pselects;
+            for (const auto& pr : *params) {
+                pnames.push_back(pr.first.c_str());
+                pselects.push_back(pr.second.c_str());
+            }
+            r = leptris_xquery_eval_params(xq, doc, NULL, pnames.data(),
+                                           pselects.data(), pnames.size());
+        } else if (xq) {
+            r = leptris_xquery_eval(xq, doc, NULL);
+        }
+        std::string got = r ? result_string(r)
+                            : std::string("(no result)");
+        bool pass;
+        if (!expect_error.empty()) {
+            pass = (r == NULL);
+        } else if (r != NULL) {
+            pass = true;
+            for (const Assertion& a : asserts)
+                if (!check(a, r, doc)) pass = false;
+        } else {
+            pass = false;
+            for (const Assertion& a : asserts)
+                if (a.kind == "any-of" && check(a, r, doc)) pass = true;
+        }
+        if (r) leptris_xpath_result_free(r);
+        if (xq) leptris_xquery_free(xq);
+        if (pass) {
+            agree++;
+        } else {
+            if (report)
+                fprintf(stderr, "QT4PIN %s %s red\n", set_path,
+                        cname.c_str());
+            red.push_back(cname + ": [" + q + "] got [" + got + "]");
+        }
+    }
+    if (report)
+        fprintf(stderr, "QT4SETSUM %s run=%d skipped=%d red=%zu\n",
+                set_path, run, skipped, red.size());
+    for (const std::string& r : red) ADD_FAILURE() << r;
+    EXPECT_EQ(agree, run);
+    EXPECT_EQ(run, expected_adopted);
+    for (auto& e : envs) leptris_document_free(e.second);
+    leptris_document_free(scratch);
+    leptris_document_free(ts);
+}
+
+namespace {
+const std::vector<std::pair<const char*, const char*>> kCtxEnvs = {
+    {"staff", "docs/staff.xml"},
+    {"works", "docs/works.xml"},
+};
+const std::vector<std::pair<
+    const char*,
+    std::vector<std::pair<const char*, const char*>>>>
+    kParamEnvs = {
+        {"works-and-staff", {{"works", "docs/works.xml"},
+                             {"staff", "docs/staff.xml"}}},
+    };
+}  // namespace
+
+/* OtherwiseExpr: 28 cases. The 4.0 OtherwiseExpr production and its
+ * short-circuit / precedence rules.
+ * Deferred (named excludes):
+ *   otherwise-008 / otherwise-033 — rely on XPath 2.0+ empty-sequence
+ *     propagation through `*` / `+` (engine's arithmetic keeps the
+ *     XPath 1.0 NaN model on an empty operand; value-model work, P2).
+ *   otherwise-050 — uses the 4.0 `=>`/`->` arrow/pipeline operator
+ *     (not yet implemented, P1). */
+TEST(Qt4Subset, OtherwiseExpr) {
+    run_test_set("prod/OtherwiseExpr.xml", kCtxEnvs, kParamEnvs, 20, {},
+                 {"otherwise-008", "otherwise-033", "otherwise-050"});
+}
+
+/* is-not: 38 cases (the is-not operator introduced in 4.0).
+ * Deferred: is-not-303 — relies on XQuery user-declared functions
+ * (`declare function local:f()`) (P4). */
+TEST(Qt4Subset, IsNotSameNode) {
+    run_test_set("op/is-not-same-node.xml", kCtxEnvs, kParamEnvs, 37, {},
+                 {"is-not-303"});
+}
+
+/* String templates (the 4.0 backtick grammar). XQ40-only cases using
+ * XQuery element constructors run through the value-level ctor model
+ * where possible; the rest are pinned by the adopted-count gate.
+ * Deferred (named excludes):
+ *   string-template-023 — Q{uri}local EQName literal (P1).
+ *   string-template-913 — template literal as a direct-constructor
+ *     attribute value must raise XPST0003 (XQuery direct-constructor
+ *     validation, P4).
+ *   string-template-919 — the XQuery 3.1 `` `` `` delimiter
+ *     disambiguation tokenization rule (P4).
+ *   string-template-021 — uses matches(); MSVC has no POSIX <regex.h>,
+ *     so the regex trio is unavailable on Windows (issue #686 family). */
+TEST(Qt4Subset, StringTemplate) {
+#ifdef _WIN32
+    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 47, {},
+                 {"string-template-023", "string-template-913",
+                  "string-template-919", "string-template-021"});
+#else
+    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 48, {},
+                 {"string-template-023", "string-template-913",
+                  "string-template-919"});
+#endif
+}
+
+/* node-before / node-after: the GNode comparisons (<<, >> and the
+ * 4.0 precedes / follows synonyms). precedes-415 / follows-415 are
+ * dependency-gated (spec dependency XP30 XP31 XQ30 XQ31 pins 3.x
+ * behaviour).
+ * Deferred: precedes-414 / follows-414 — pipeline operator `->` (P1);
+ *   precedes-416 / precedes-417 — jtree() + map-literal syntax (P1/P3). */
+TEST(Qt4Subset, NodeBefore) {
+    run_test_set("op/node-before.xml", kCtxEnvs, kParamEnvs, 39, {},
+                 {"precedes-414", "precedes-416", "precedes-417"});
+}
+
+TEST(Qt4Subset, NodeAfter) {
+    run_test_set("op/node-after.xml", kCtxEnvs, kParamEnvs, 38, {},
+                 {"follows-414"});
+}

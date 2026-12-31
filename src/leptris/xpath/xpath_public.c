@@ -33,7 +33,9 @@
 /* Lane 15: versioned eval — LEPTRIS_XPATH_10 gates the 3.x-only
  * SYNTAX (arrow, bang, lookup, let, inline functions, string
  * templates) off with a lexical scan outside literals; 3.1 is the
- * unmodified leptris_xpath_eval. */
+ * unmodified leptris_xpath_eval. A back-tick is never XPath 1.0
+ * syntax (XQuery string constructors / XPath 4.0 string templates),
+ * so any back-tick outside a quoted literal is rejected. */
 static int x10_has_3x_syntax(const char* e) {
     int q = 0;   /* 0 none, '\'' , '"' */
     for (const char* p = e; *p; p++) {
@@ -41,14 +43,15 @@ static int x10_has_3x_syntax(const char* e) {
             if (*p == q) q = 0;
             continue;
         }
-        if (*p == '\'' || *p == '"' || *p == '`') {
+        if (*p == '\'' || *p == '"') {
             q = *p;
             continue;
         }
+        if (*p == '`') return 1;
         if (p[0] == '=' && p[1] == '>') return 1;
         /* `!=` is the XPath 1.0 not-equal operator — only a bare
          * bang (the 3.x simple-map operator) is 3.x-only (#2537). */
-        if ((*p == '!' && p[1] != '=') || *p == '?' || *p == '`') return 1;
+        if ((*p == '!' && p[1] != '=') || *p == '?') return 1;
         if ((p == e || !isalnum((unsigned char)p[-1])) &&
             strncmp(p, "let ", 4) == 0) return 1;
         if ((p == e || !isalnum((unsigned char)p[-1])) &&
@@ -70,7 +73,7 @@ static int x10_has_3x_syntax(const char* e) {
             }
         }
     }
-    return q == '`';   /* unterminated template is 3.x anyway */
+    return 0;
 }
 
 LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(

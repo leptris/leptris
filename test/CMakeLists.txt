@@ -107,6 +107,10 @@ leptris_add_test(test_sch_corpus  sch/test_schematron_corpus.cpp)
 leptris_add_test(test_qt3          xquery/test_qt3.cpp)
 target_compile_definitions(test_qt3 PRIVATE
     LEPTRIS_QT3_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xquery/qt3")
+# QT4CG XPath 4.0 subset runner (qt4tests pinned in test/qt4/PIN).
+leptris_add_test(test_qt4          qt4/test_qt4.cpp)
+target_compile_definitions(test_qt4 PRIVATE
+    LEPTRIS_QT4_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qt4")
 # leptris_static aggregates leptris_objects as SOURCES, so the
 # objects' INTERFACE compile definition does not flow through to
 # test consumers — mirror the capability flag the runner's corpus
@@ -417,6 +421,9 @@ leptris_add_test(test_mut_recycle memory/test_mut_recycle.cpp)
 # leptris-ruby#778: the batch-drop residency gate (document lifecycle).
 leptris_add_test(test_document_lifecycle memory/test_document_lifecycle.cpp)
 leptris_add_test(test_xpath      xpath/test_xpath.cpp)
+# QT4CG XPath 4.0 syntax slice: otherwise, string templates, GNode
+# comparisons (is-not, precedes/follows, precedes-or-is/follows-or-is).
+leptris_add_test(test_xpath40    xpath/test_xpath40.cpp)
 leptris_add_test(test_exslt       xpath/test_exslt.cpp)
 leptris_add_test(test_compiled   xpath/test_compiled.cpp)
 leptris_add_test(test_xpath_conf xpath/test_xpath_conformance.cpp)

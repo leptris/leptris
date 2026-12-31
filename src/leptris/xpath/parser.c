@@ -25,6 +25,11 @@ static XPathASTNode* parse_or_expr(XPathParser* parser);
 static XPathASTNode* parse_and_expr(XPathParser* parser);
 static XPathASTNode* parse_equality_expr(XPathParser* parser);
 static XPathASTNode* parse_relational_expr(XPathParser* parser);
+/* XPath 4.0 OtherwiseExpr (A otherwise B): sits between the
+ * comparison level and string concatenation. */
+static XPathASTNode* parse_otherwise_expr(XPathParser* parser);
+/* XPath 4.0 string template (`lit {expr} lit`). */
+static XPathASTNode* parse_string_template(XPathParser* parser);
 static XPathASTNode* parse_additive_expr(XPathParser* parser);
 static XPathASTNode* parse_multiplicative_expr(XPathParser* parser);
 static XPathASTNode* parse_unary_expr(XPathParser* parser);
@@ -695,7 +700,8 @@ static int kw_operand_boundary(XPathParser* parser, XPathToken* nx) {
     switch (nx->type) {
         case TOK_EOF: case TOK_RPAREN: case TOK_COMMA:
         case TOK_RBRACE: case TOK_LBRACE: case TOK_NUMBER:
-        case TOK_STRING: case TOK_DOLLAR: case TOK_LPAREN:
+        case TOK_STRING: case TOK_STRING_TEMPLATE: case TOK_DOLLAR:
+        case TOK_LPAREN: case TOK_LBRACKET:
         case TOK_MINUS: case TOK_PLUS:
         case TOK_SLASH: case TOK_DOUBLE_SLASH: case TOK_AT:
         case TOK_DOT: case TOK_DOUBLE_DOT: case TOK_STAR:
@@ -707,6 +713,41 @@ static int kw_operand_boundary(XPathParser* parser, XPathToken* nx) {
         default:
             return 0;
     }
+}
+
+/* XPath 4.0 OtherwiseExpr:
+ *   OtherwiseExpr ::= StringConcatExpr ("otherwise" StringConcatExpr)*
+ * Contextual keyword: `otherwise` stays a plain NCName in name-test
+ * position (//otherwise keeps selecting an element); it is the
+ * operator only where an operand just ended AND the next token can
+ * start an operand (the eq/is boundary rule). Left-associative; binds
+ * tighter than every comparison, looser than `||`. */
+static int otherwise_operand_follows(XPathParser* parser) {
+    XPathToken* nx = (parser->token_pos + 1 < parser->token_count)
+                         ? &parser->tokens[parser->token_pos + 1] : NULL;
+    if (!nx) return 0;
+    if (nx->type == TOK_EOF || nx->type == TOK_RPAREN ||
+        nx->type == TOK_COMMA || nx->type == TOK_RBRACE ||
+        nx->type == TOK_RBRACKET)
+        return 0;
+    return kw_operand_boundary(parser, nx);
+}
+
+static XPathASTNode* parse_otherwise_expr(XPathParser* parser) {
+    XPathASTNode* left = parse_string_concat_expr(parser);
+    if (!left) return NULL;
+    while (ncname_is(current_token(parser), "otherwise", 9) &&
+           otherwise_operand_follows(parser)) {
+        advance_token(parser);
+        XPathASTNode* right = parse_string_concat_expr(parser);
+        if (!right) {
+            ast_node_free(left);
+            return NULL;
+        }
+        left = create_operator_node(XPATH_OP_OTHERWISE, left, right);
+        if (!left) return NULL;
+    }
+    return left;
 }
 
 /* ---- #2184: the type-op tail fold ---------------------------------
@@ -730,6 +771,7 @@ static XPathASTNode* type_op_tail_level(XPathParser* parser,
 enum {
     TAIL_MULT = 0,
     TAIL_ADD,
+    TAIL_OTHERWISE,
     TAIL_RELATIONAL,
     TAIL_EQUALITY,
     TAIL_AND,
@@ -747,6 +789,13 @@ static int type_op_tail_token_op(XPathParser* parser, int level,
         case TAIL_ADD:
             if (t->type == TOK_PLUS) { *op = XPATH_OP_PLUS; return 1; }
             if (t->type == TOK_MINUS) { *op = XPATH_OP_MINUS; return 1; }
+            return 0;
+        case TAIL_OTHERWISE:
+            if (ncname_is(t, "otherwise", 9) &&
+                otherwise_operand_follows(parser)) {
+                *op = XPATH_OP_OTHERWISE;
+                return 1;
+            }
             return 0;
         case TAIL_RELATIONAL:
             if (t->type == TOK_LT) { *op = XPATH_OP_LESS; return 1; }
@@ -838,7 +887,7 @@ XPathASTNode* xpath_type_op_tail_fold(XPathParser* parser,
 }
 
 static XPathASTNode* parse_relational_expr(XPathParser* parser) {
-    XPathASTNode* left = parse_string_concat_expr(parser);
+    XPathASTNode* left = parse_otherwise_expr(parser);
     if (!left) return NULL;
 
     while (1) {
@@ -847,9 +896,15 @@ static XPathASTNode* parse_relational_expr(XPathParser* parser) {
         /* XPath 2.0 value-comparison keywords (eq/ne/lt/le/gt/ge)
          * — XQuery window conditions use them heavily. Only bare
          * NCNames followed by whitespace/operand qualify. `is`
-         * joins the family as the node-identity comparison. */
+         * joins the family as the node-identity comparison; the 4.0
+         * GNode comparisons (is-not, precedes, follows,
+         * precedes-or-is, follows-or-is) ride the same contextual
+         * gate (all remain valid element names in name-test
+         * position). */
         int kw_op = 0;
         int kw_is = 0;
+        int kw_nodeop = 0;
+        XPathOperatorType kw_node_type = XPATH_OP_IS;
         {
             XPathToken* t = current_token(parser);
             if (t && t->type == TOK_NCNAME) {
@@ -858,33 +913,45 @@ static XPathASTNode* parse_relational_expr(XPathParser* parser) {
                         ? &parser->tokens[parser->token_pos + 1]
                         : NULL;
                 int boundary = kw_operand_boundary(parser, nx);
-                if (boundary) {
+                /* GNode-comparison operands are node-y: accept path
+                 * starts (//x is //y, . is $v) beyond the scalar
+                 * boundary list. */
+                int node_y = boundary || token_starts_path(nx);
+                if (boundary && t->value_len == 2 &&
+                    (memcmp(t->value, "eq", 2) == 0 ||
+                     memcmp(t->value, "ne", 2) == 0 ||
+                     memcmp(t->value, "lt", 2) == 0 ||
+                     memcmp(t->value, "le", 2) == 0 ||
+                     memcmp(t->value, "gt", 2) == 0 ||
+                     memcmp(t->value, "ge", 2) == 0))
+                    kw_op = 1;
+                if (node_y) {
                     if (t->value_len == 2 &&
-                        (memcmp(t->value, "eq", 2) == 0 ||
-                         memcmp(t->value, "ne", 2) == 0 ||
-                         memcmp(t->value, "lt", 2) == 0 ||
-                         memcmp(t->value, "le", 2) == 0 ||
-                         memcmp(t->value, "gt", 2) == 0 ||
-                         memcmp(t->value, "ge", 2) == 0))
-                        kw_op = 1;
-                    else if (t->value_len == 2 &&
-                             memcmp(t->value, "is", 2) == 0)
+                        memcmp(t->value, "is", 2) == 0) {
                         kw_is = 1;
+                    } else if (t->value_len == 6 &&
+                               memcmp(t->value, "is-not", 6) == 0) {
+                        kw_nodeop = 1;
+                        kw_node_type = XPATH_OP_IS_NOT;
+                    } else if (t->value_len == 8 &&
+                               memcmp(t->value, "precedes", 8) == 0) {
+                        kw_nodeop = 1;
+                        kw_node_type = XPATH_OP_NODE_BEFORE;
+                    } else if (t->value_len == 7 &&
+                               memcmp(t->value, "follows", 7) == 0) {
+                        kw_nodeop = 1;
+                        kw_node_type = XPATH_OP_NODE_AFTER;
+                    } else if (t->value_len == 14 &&
+                               memcmp(t->value, "precedes-or-is", 14) == 0) {
+                        kw_nodeop = 1;
+                        kw_node_type = XPATH_OP_PRECEDES_OR_IS;
+                    } else if (t->value_len == 13 &&
+                               memcmp(t->value, "follows-or-is", 13) == 0) {
+                        kw_nodeop = 1;
+                        kw_node_type = XPATH_OP_FOLLOWS_OR_IS;
+                    }
                 }
             }
-        }
-        /* `is` operands are node-y: accept path starts as followers
-         * (//x is //y, . is $v) beyond the scalar boundary list. */
-        if (!kw_is) {
-            XPathToken* t = current_token(parser);
-            XPathToken* nx =
-                parser->token_pos + 1 < parser->token_count
-                    ? &parser->tokens[parser->token_pos + 1]
-                    : NULL;
-            if (t && t->type == TOK_NCNAME && t->value_len == 2 &&
-                memcmp(t->value, "is", 2) == 0 &&
-                token_starts_path(nx))
-                kw_is = 1;
         }
         if (current_token_is(parser, TOK_LT)) {
             op_type = XPATH_OP_LESS;
@@ -900,6 +967,8 @@ static XPathASTNode* parse_relational_expr(XPathParser* parser) {
             op_type = XPATH_OP_NODE_AFTER;
         } else if (kw_is) {
             op_type = XPATH_OP_IS;
+        } else if (kw_nodeop) {
+            op_type = kw_node_type;
         } else if (kw_op) {
             XPathToken* t = current_token(parser);
             if (t->value[0] == 'e' && t->value[1] == 'q')
@@ -919,7 +988,7 @@ static XPathASTNode* parse_relational_expr(XPathParser* parser) {
         }
 
         advance_token(parser);
-        XPathASTNode* right = parse_string_concat_expr(parser);
+        XPathASTNode* right = parse_otherwise_expr(parser);
         if (!right) {
             ast_node_free(left);
             return NULL;
@@ -2997,6 +3066,150 @@ static char* decode_string_literal(const char* p, size_t n, char quote) {
     return out;
 }
 
+/* ============================================================================
+ * XPath 4.0 string templates (`lit {expr} lit`)
+ * ============================================================================ */
+
+typedef struct {
+    char* s;
+    size_t len;
+    size_t cap;
+} TplBuf;
+
+static int tpl_put(TplBuf* b, const char* s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 32;
+        while (nc < b->len + n + 1) nc *= 2;
+        char* g = (char*)realloc(b->s, nc);
+        if (!g) return 0;
+        b->s = g;
+        b->cap = nc;
+    }
+    if (n) memcpy(b->s + b->len, s, n);
+    b->len += n;
+    b->s[b->len] = '\0';
+    return 1;
+}
+
+/* Flush the accumulated fixed-part bytes as one literal child. */
+static int tpl_flush_literal(XPathASTNode* node, TplBuf* lit) {
+    if (lit->len == 0) return 1;
+    XPathASTNode* child = ast_node_new(XPATH_AST_STRING);
+    if (!child) return 0;
+    child->value = (char*)malloc(lit->len + 1);
+    if (!child->value) {
+        ast_node_free(child);
+        return 0;
+    }
+    memcpy(child->value, lit->s, lit->len + 1);
+    ast_node_add_child(node, child);
+    lit->len = 0;
+    lit->s[0] = '\0';
+    return 1;
+}
+
+/* TOK_STRING_TEMPLATE -> XPATH_AST_OPERATOR(XPATH_OP_STRING_TEMPLATE)
+ * whose children are the XPATH_AST_STRING fixed parts (escapes {{ }}
+ * `` collapsed) and the enclosed-expression ASTs (`{expr}`; an omitted,
+ * whitespace-only or comment-only expression contributes nothing). */
+static XPathASTNode* parse_string_template(XPathParser* parser) {
+    XPathToken* tok = current_token(parser);
+    if (!tok || tok->type != TOK_STRING_TEMPLATE) return NULL;
+    const char* p = tok->value + 1;                     /* past ` */
+    const char* end = tok->value + tok->value_len - 1;  /* at closing ` */
+
+    XPathASTNode* node = ast_node_new(XPATH_AST_OPERATOR);
+    if (!node) return NULL;
+    node->number_value = (double)XPATH_OP_STRING_TEMPLATE;
+
+    TplBuf lit = {NULL, 0, 0};
+    if (!tpl_put(&lit, "", 0)) {
+        ast_node_free(node);
+        return NULL;
+    }
+
+    int ok = 1;
+    while (p < end && ok) {
+        char c = *p;
+        if (c == '`' && p + 1 < end && p[1] == '`') {
+            if (!tpl_put(&lit, "`", 1)) { ok = 0; break; }
+            p += 2;
+            continue;
+        }
+        if (c == '{') {
+            if (p + 1 < end && p[1] == '{') {
+                if (!tpl_put(&lit, "{", 1)) { ok = 0; break; }
+                p += 2;
+                continue;
+            }
+            if (!tpl_flush_literal(node, &lit)) { ok = 0; break; }
+            const char* close = xpath_template_expr_end(p + 1, end);
+            if (!close) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Unterminated string-template expression");
+                ok = 0;
+                break;
+            }
+            const char* inner = p + 1;
+            size_t inner_len = (size_t)((close - 1) - inner);
+            char* copy = (char*)malloc(inner_len + 1);
+            if (!copy) { ok = 0; break; }
+            memcpy(copy, inner, inner_len);
+            copy[inner_len] = '\0';
+            /* An omitted / whitespace-only / comment-only expression is
+             * the zero-length string: probe the lexer; a first token of
+             * EOF means there is nothing to evaluate. */
+            int has_expr = 0;
+            XPathLexer* probe = xpath_lexer_new(copy, inner_len);
+            if (probe) {
+                XPathToken t0 = xpath_lexer_next_token(probe);
+                has_expr = t0.type != TOK_EOF;
+                xpath_lexer_free(probe);
+            }
+            if (has_expr) {
+                XPathParser* sub = xpath_parser_new(copy, inner_len);
+                XPathASTNode* child = sub ? xpath_parse(sub) : NULL;
+                if (!child) {
+                    const char* se = sub ? xpath_parser_error(sub) : NULL;
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Invalid string-template expression: %s",
+                             se ? se : "parse error");
+                    if (sub) xpath_parser_free(sub);
+                    free(copy);
+                    ok = 0;
+                    break;
+                }
+                xpath_parser_free(sub);
+                ast_node_add_child(node, child);
+            }
+            free(copy);
+            p = close;   /* xpath_template_expr_end returns past '}' */
+            continue;
+        }
+        if (c == '}' && p + 1 < end && p[1] == '}') {
+            if (!tpl_put(&lit, "}", 1)) { ok = 0; break; }
+            p += 2;
+            continue;
+        }
+        if (c == '}') {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Unpaired '}' in string template");
+            ok = 0;
+            break;
+        }
+        if (!tpl_put(&lit, p, 1)) { ok = 0; break; }
+        p++;
+    }
+    if (ok && !tpl_flush_literal(node, &lit)) ok = 0;
+    free(lit.s);
+    if (!ok) {
+        ast_node_free(node);
+        return NULL;
+    }
+    advance_token(parser);
+    return node;
+}
+
 static XPathASTNode* parse_primary_expr(XPathParser* parser) {
     XPathToken* tok = current_token(parser);
     if (!tok) {
@@ -3017,6 +3230,11 @@ static XPathASTNode* parse_primary_expr(XPathParser* parser) {
         snprintf(parser->error_msg, sizeof(parser->error_msg),
                  "Unexpected EOF in primary expression");
         return NULL;
+    }
+
+    /* XPath 4.0 string template `lit {expr} lit` */
+    if (tok->type == TOK_STRING_TEMPLATE) {
+        return parse_string_template(parser);
     }
 
     /* Number literal */
