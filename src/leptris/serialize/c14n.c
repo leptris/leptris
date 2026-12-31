@@ -1,7 +1,10 @@
-/* serialize/c14n.c — Canonical XML (C14N 1.0) implementation.
+/* serialize/c14n.c — Canonical XML (C14N 1.0 and 1.1) implementation.
  *
  * Extracted from leptris.c (TODO 42 phase 4). Implements
- * leptris_c14n_canonicalize and its supporting helpers.
+ * leptris_c14n_canonicalize and its supporting helpers. C14N 1.1
+ * (REC-xml-c14n11) adds the document-subset apex rules — xml:lang /
+ * xml:space inheritance and xml:base fixup — see the block above the
+ * inclusive walker.
  */
 
 #include "../include/leptris.h"
@@ -301,6 +304,561 @@ static int compare_namespaces(const void* a, const void* b) {
  * _ex variants flip this around their call to the walk. */
 static LEPTRIS_THREAD_LOCAL int c14n_include_comments = 0;
 
+/* ============================================================================
+ * Canonical XML 1.1 (REC-xml-c14n11, issue #2617)
+ *
+ * C14N 1.1 is C14N 1.0 plus two changes that apply to document subsets
+ * — apex elements whose ancestors are omitted from the node-set:
+ *
+ *   1. Simple inheritable attributes (§2.4): only xml:lang and
+ *      xml:space are inherited, each from its nearest occurrence on
+ *      the ancestor axis. xml:id is NOT inheritable.
+ *   2. xml:base fixup (§2.4): when at least one omitted ancestor
+ *      carries xml:base, the contiguously omitted ancestors' values
+ *      (plus the element's own, if present) are reduced innermost to
+ *      outermost with join-URI-References — RFC 3986 §5.2.1/§5.2.2/
+ *      §5.2.4 with the modifications listed in the spec. An empty
+ *      result suppresses xml:base entirely.
+ *
+ * Whole-document canonicalization has no omitted ancestors, so 1.0 and
+ * 1.1 produce identical output there. Exclusive C14N (xml-exc-c14n
+ * 1.0) has no 1.1 revision and keeps its own attribute rules.
+ * ============================================================================ */
+
+#define C14N_XML_NS_URI "http://www.w3.org/XML/1998/namespace"
+
+/* Small growable string buffer for the URI algebra below. Allocation
+ * failure latches failed = 1 and all later appends become no-ops; the
+ * caller checks once at the end. */
+struct c14n_sbuf {
+    char* data;
+    size_t len;
+    size_t cap;
+    int failed;
+};
+
+static void c14n_sbuf_append(struct c14n_sbuf* sb, const char* s, size_t n) {
+    if (sb->failed) return;
+    if (sb->len + n + 1 > sb->cap) {
+        size_t cap = sb->cap ? sb->cap : 32;
+        while (cap < sb->len + n + 1) cap *= 2;
+        char* grown = (char*)realloc(sb->data, cap);
+        if (!grown) {
+            sb->failed = 1;
+            return;
+        }
+        sb->data = grown;
+        sb->cap = cap;
+    }
+    if (n) memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void c14n_sbuf_putc(struct c14n_sbuf* sb, char c) {
+    c14n_sbuf_append(sb, &c, 1);
+}
+
+/* remove-dot-segments with the REC-xml-c14n11 §2.4 modifications of
+ * RFC 3986 §5.2.4: collapse runs of '/', keep leading "../" segments
+ * (unless the path is rooted at "/"), and append a "/" to a trailing
+ * ".." segment. Returns a malloc'd string (never NULL unless OOM). */
+static char* c14n11_remove_dot_segments(const char* path, size_t plen) {
+    if (!path) return NULL;
+    /* Step 1: collapse consecutive '/' runs into a single '/'. */
+    char* input = (char*)malloc(plen + 2);
+    if (!input) return NULL;
+    size_t ilen = 0;
+    for (size_t i = 0; i < plen; i++) {
+        if (path[i] == '/' && ilen > 0 && input[ilen - 1] == '/') continue;
+        input[ilen++] = path[i];
+    }
+    input[ilen] = '\0';
+
+    struct c14n_sbuf output = {0};
+    size_t pos = 0;
+    if (ilen > 0 && input[0] == '/') {
+        c14n_sbuf_putc(&output, '/');
+        pos = 1;
+    }
+    while (pos < ilen) {
+        const char* s = input + pos;
+        size_t rem = ilen - pos;
+        if (rem >= 2 && s[0] == '.' && s[1] == '/') {
+            pos += 2;                                   /* "./" prefix */
+        } else if (rem >= 3 && strncmp(s, "../", 3) == 0) {
+            pos += 3;                                   /* "../" prefix */
+            if (!(output.len == 1 && output.data[0] == '/'))
+                c14n_sbuf_append(&output, "../", 3);
+        } else if (rem >= 3 && strncmp(s, "/./", 3) == 0) {
+            pos += 2;                                   /* "/./" -> "/" */
+        } else if (rem == 2 && strncmp(s, "/.", 2) == 0) {
+            input[0] = '/'; ilen = 1; pos = 0;          /* trailing "/." */
+        } else if ((rem >= 4 && strncmp(s, "/../", 4) == 0) ||
+                   (rem == 3 && strncmp(s, "/..", 3) == 0)) {
+            if (rem >= 4) {
+                pos += 3;
+            } else {
+                input[0] = '/'; ilen = 1; pos = 0;      /* trailing "/.." */
+            }
+            if (output.len == 0) {
+                c14n_sbuf_putc(&output, '/');
+            } else if (output.len >= 3 &&
+                       memcmp(output.data + output.len - 3, "../", 3) == 0) {
+                c14n_sbuf_append(&output, "..", 2);
+            } else if (output.len >= 2 &&
+                       memcmp(output.data + output.len - 2, "..", 2) == 0) {
+                c14n_sbuf_append(&output, "/..", 3);
+            } else {
+                size_t idx = output.len;
+                while (idx > 0 && output.data[idx - 1] != '/') idx--;
+                if (idx == 0) {
+                    output.len = 0;
+                    if (output.data) output.data[0] = '\0';
+                    if (pos < ilen && input[pos] == '/') pos++;
+                } else {
+                    output.len = idx - 1;
+                    if (output.data) output.data[output.len] = '\0';
+                }
+            }
+        } else if (rem == 1 && s[0] == '.') {
+            pos = ilen;                                 /* trailing "." */
+        } else if (rem == 2 && strncmp(s, "..", 2) == 0) {
+            if (!(output.len == 1 && output.data[0] == '/'))
+                c14n_sbuf_append(&output, "..", 2);
+            pos = ilen;                                 /* trailing ".." */
+        } else {
+            /* Move the first path segment (with its initial '/') over. */
+            size_t start = pos;
+            size_t end = (s[0] == '/') ? pos + 1 : pos;
+            while (end < ilen && input[end] != '/') end++;
+            c14n_sbuf_append(&output, input + start, end - start);
+            pos = end;
+        }
+    }
+    /* Step 3: append "/" to a trailing ".." segment. */
+    if (output.len >= 2 &&
+        memcmp(output.data + output.len - 2, "..", 2) == 0)
+        c14n_sbuf_putc(&output, '/');
+    free(input);
+    if (output.failed) {
+        free(output.data);
+        return NULL;
+    }
+    if (!output.data) return leptris_strdup("");
+    return output.data;
+}
+
+/* Parsed URI reference for join-URI-References (the fragment is
+ * intentionally dropped: REC-xml-c14n11 says "ignore the fragment
+ * part of R"). */
+struct c14n_uri_parts {
+    const char* scheme;
+    size_t scheme_len;
+    int has_scheme;
+    const char* authority;
+    size_t authority_len;
+    int has_authority;
+    const char* path;
+    size_t path_len;
+    const char* query;
+    size_t query_len;
+    int has_query;
+};
+
+static void c14n11_parse_uri(const char* s, size_t len,
+                             struct c14n_uri_parts* out) {
+    memset(out, 0, sizeof(*out));
+    size_t i = 0;
+    if (len > 0) {
+        unsigned char c0 = (unsigned char)s[0];
+        if ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+            size_t j = 1;
+            while (j < len) {
+                unsigned char c = (unsigned char)s[j];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '+' || c == '-' ||
+                    c == '.') {
+                    j++;
+                    continue;
+                }
+                break;
+            }
+            if (j < len && s[j] == ':') {
+                out->has_scheme = 1;
+                out->scheme = s;
+                out->scheme_len = j;
+                i = j + 1;
+            }
+        }
+    }
+    if (i + 1 < len && s[i] == '/' && s[i + 1] == '/') {
+        i += 2;
+        size_t a0 = i;
+        while (i < len && s[i] != '/' && s[i] != '?' && s[i] != '#') i++;
+        out->has_authority = 1;
+        out->authority = s + a0;
+        out->authority_len = i - a0;
+    }
+    size_t p0 = i;
+    while (i < len && s[i] != '?' && s[i] != '#') i++;
+    out->path = s + p0;
+    out->path_len = i - p0;
+    if (i < len && s[i] == '?') {
+        i++;
+        size_t q0 = i;
+        while (i < len && s[i] != '#') i++;
+        out->has_query = 1;
+        out->query = s + q0;
+        out->query_len = i - q0;
+    }
+}
+
+/* join-URI-References (REC-xml-c14n11 §2.4): resolve rel_uri against
+ * base_uri per RFC 3986 §5.2.1/§5.2.2/§5.2.4 with the spec's
+ * modifications. Returns a malloc'd string, or NULL on OOM. */
+static char* c14n11_join_uri(const char* base_uri, const char* rel_uri) {
+    if (!rel_uri) return NULL;
+    char* base_copy = NULL;
+    const char* base = base_uri ? base_uri : "";
+    size_t blen = strlen(base);
+    /* Pre-parse the base: a trailing ".." segment gains a "/" (so a
+     * subsequent merge cannot pop the ".."). */
+    if (blen >= 2 && base[blen - 1] == '.' && base[blen - 2] == '.') {
+        base_copy = (char*)malloc(blen + 2);
+        if (!base_copy) return NULL;
+        memcpy(base_copy, base, blen);
+        base_copy[blen] = '/';
+        base_copy[blen + 1] = '\0';
+        base = base_copy;
+        blen += 1;
+    }
+    struct c14n_uri_parts b, r;
+    c14n11_parse_uri(base, blen, &b);
+    c14n11_parse_uri(rel_uri, strlen(rel_uri), &r);
+
+    int r_has_scheme = r.has_scheme;
+    if (r_has_scheme && b.has_scheme && r.scheme_len == b.scheme_len &&
+        memcmp(r.scheme, b.scheme, r.scheme_len) == 0)
+        r_has_scheme = 0;   /* same scheme: treat as relative */
+
+    int t_has_scheme = 0;
+    const char* tscheme = NULL;
+    size_t tscheme_len = 0;
+    int t_has_authority = 0;
+    const char* tauthority = NULL;
+    size_t tauthority_len = 0;
+    char* tpath = NULL;
+    int t_has_query = 0;
+    const char* tquery = NULL;
+    size_t tquery_len = 0;
+
+    if (r_has_scheme) {
+        t_has_scheme = 1;
+        tscheme = r.scheme;
+        tscheme_len = r.scheme_len;
+        t_has_authority = r.has_authority;
+        tauthority = r.authority;
+        tauthority_len = r.authority_len;
+        tpath = c14n11_remove_dot_segments(r.path, r.path_len);
+        t_has_query = r.has_query;
+        tquery = r.query;
+        tquery_len = r.query_len;
+    } else {
+        if (r.has_authority) {
+            t_has_authority = 1;
+            tauthority = r.authority;
+            tauthority_len = r.authority_len;
+            tpath = c14n11_remove_dot_segments(r.path, r.path_len);
+            t_has_query = r.has_query;
+            tquery = r.query;
+            tquery_len = r.query_len;
+        } else {
+            if (r.path_len == 0) {
+                tpath = (char*)malloc(b.path_len + 1);
+                if (tpath) {
+                    memcpy(tpath, b.path, b.path_len);
+                    tpath[b.path_len] = '\0';
+                }
+                if (r.has_query || b.has_query) {
+                    t_has_query = 1;
+                    if (r.has_query) {
+                        tquery = r.query;
+                        tquery_len = r.query_len;
+                    } else {
+                        tquery = b.query;
+                        tquery_len = b.query_len;
+                    }
+                }
+            } else if (r.path[0] == '/') {
+                tpath = c14n11_remove_dot_segments(r.path, r.path_len);
+                t_has_query = r.has_query;
+                tquery = r.query;
+                tquery_len = r.query_len;
+            } else {
+                /* RFC 3986 §5.2.3 merge, then remove dot segments. */
+                struct c14n_sbuf merged = {0};
+                if (b.has_authority && b.path_len == 0) {
+                    c14n_sbuf_append(&merged, "/", 1);
+                    c14n_sbuf_append(&merged, r.path, r.path_len);
+                } else {
+                    size_t slash = b.path_len;
+                    while (slash > 0 && b.path[slash - 1] != '/') slash--;
+                    if (slash > 0)
+                        c14n_sbuf_append(&merged, b.path, slash);
+                    c14n_sbuf_append(&merged, r.path, r.path_len);
+                }
+                if (!merged.failed)
+                    tpath = c14n11_remove_dot_segments(
+                        merged.data ? merged.data : "", merged.len);
+                free(merged.data);
+                t_has_query = r.has_query;
+                tquery = r.query;
+                tquery_len = r.query_len;
+            }
+            t_has_authority = b.has_authority;
+            tauthority = b.authority;
+            tauthority_len = b.authority_len;
+        }
+        t_has_scheme = b.has_scheme;
+        tscheme = b.scheme;
+        tscheme_len = b.scheme_len;
+    }
+
+    struct c14n_sbuf out = {0};
+    if (t_has_scheme) {
+        c14n_sbuf_append(&out, tscheme, tscheme_len);
+        c14n_sbuf_putc(&out, ':');
+    }
+    if (t_has_authority) {
+        c14n_sbuf_append(&out, "//", 2);
+        c14n_sbuf_append(&out, tauthority, tauthority_len);
+    }
+    if (tpath) c14n_sbuf_append(&out, tpath, strlen(tpath));
+    if (t_has_query) {
+        c14n_sbuf_putc(&out, '?');
+        c14n_sbuf_append(&out, tquery, tquery_len);
+    }
+    free(tpath);
+    free(base_copy);
+    if (out.failed) {
+        free(out.data);
+        return NULL;
+    }
+    if (!out.data) return leptris_strdup("");
+    return out.data;
+}
+
+/* Does the attribute's expanded name equal (XML namespace, local)? */
+static int c14n_attr_is_xml_local(LeptrisElement owner,
+                                  const struct leptris_attribute* a,
+                                  const char* local) {
+    if (!a || !a->name_view.data || !local) return 0;
+    const char* name = a->name_view.data;
+    size_t nl = a->name_view.length;
+    const char* colon = (const char*)memchr(name, ':', nl);
+    const char* l = name;
+    size_t ll = nl;
+    if (colon) {
+        l = colon + 1;
+        ll = nl - (size_t)(colon - name) - 1;
+    }
+    size_t want = strlen(local);
+    if (ll != want || memcmp(l, local, want) != 0) return 0;
+    if (!colon) return 0;   /* xml:* attributes are prefix-qualified */
+    size_t pl = (size_t)(colon - name);
+    if (pl == 3 && memcmp(name, "xml", 3) == 0) return 1;
+    const char* uri = leptris_attribute_namespace_uri((LeptrisAttribute)a);
+    if (!uri && owner && pl > 0 && pl < 64) {
+        char pfx[64];
+        memcpy(pfx, name, pl);
+        pfx[pl] = '\0';
+        uri = leptris_element_lookup_namespace(owner, pfx);
+    }
+    return uri && strcmp(uri, C14N_XML_NS_URI) == 0;
+}
+
+/* Decoded heap copy of an attribute value (lenient entity decoding,
+ * matching the attribute emission path). */
+static char* c14n_attr_value_dup(const struct leptris_attribute* a) {
+    if (!a) return NULL;
+    LeptrisStringView av = leptris_attr_value_sv((LeptrisAttribute)a);
+    if (attr_has_entities((struct leptris_attribute*)a) &&
+        !leptris_sv_is_empty(&av)) {
+        int old_strict = leptris_get_strict_mode();
+        leptris_set_strict_mode(0);
+        const char* decoded = leptris_decode_entities_view(&av, NULL);
+        leptris_set_strict_mode(old_strict);
+        if (decoded) {
+            char* copy = leptris_strdup(decoded);
+            free((void*)decoded);
+            return copy;
+        }
+    }
+    return leptris_strdup(attr_cvalue((struct leptris_attribute*)a));
+}
+
+/* C14N 1.1 apex rules: inherited simple attributes + fixed-up base. */
+struct c14n_apex11 {
+    int active;        /* element has ancestor elements (subset apex) */
+    char* base_value;  /* effective xml:base (owned), or NULL = none */
+    int base_fixup;    /* 1 = fixup ran: replace or suppress own xml:base */
+    char* lang;        /* inherited xml:lang (owned), or NULL */
+    char* space;       /* inherited xml:space (owned), or NULL */
+};
+
+static void c14n_apex11_free(struct c14n_apex11* a) {
+    if (!a) return;
+    free(a->base_value);
+    free(a->lang);
+    free(a->space);
+    a->base_value = NULL;
+    a->lang = NULL;
+    a->space = NULL;
+}
+
+static void c14n_apex11_collect(LeptrisElement elem, struct c14n_apex11* out) {
+    memset(out, 0, sizeof(*out));
+    LeptrisElement parent = elem ? leptris_element_get_parent(elem) : NULL;
+    if (!parent) return;
+    out->active = 1;
+
+    struct leptris_attribute* own_base = NULL;
+    int own_lang = 0;
+    int own_space = 0;
+    for (struct leptris_attribute* a = leptris_element_get_first_attribute(elem);
+         a; a = leptris_attr_next(a)) {
+        if (c14n_attr_is_xml_local(elem, a, "base")) {
+            if (!own_base) own_base = a;
+        } else if (c14n_attr_is_xml_local(elem, a, "lang")) {
+            own_lang = 1;
+        } else if (c14n_attr_is_xml_local(elem, a, "space")) {
+            own_space = 1;
+        }
+    }
+
+    /* Nearest occurrence of xml:lang / xml:space along the ancestor
+     * axis. xml:id is not a simple inheritable attribute in 1.1. */
+    for (LeptrisElement p = parent; p && (!out->lang || !out->space);
+         p = leptris_element_get_parent(p)) {
+        for (struct leptris_attribute* a = leptris_element_get_first_attribute(p);
+             a; a = leptris_attr_next(a)) {
+            if (!out->lang && !own_lang && c14n_attr_is_xml_local(p, a, "lang")) {
+                out->lang = c14n_attr_value_dup(a);
+            } else if (!out->space && !own_space &&
+                       c14n_attr_is_xml_local(p, a, "space")) {
+                out->space = c14n_attr_value_dup(a);
+            }
+        }
+    }
+
+    /* xml:base fixup. Only when at least one omitted ancestor carries
+     * xml:base; reduce innermost to outermost (the accumulator is the
+     * reference, each outer ancestor's value is the base). */
+    char* acc = own_base ? c14n_attr_value_dup(own_base) : NULL;
+    int hidden_base = 0;
+    for (LeptrisElement p = parent; p; p = leptris_element_get_parent(p)) {
+        struct leptris_attribute* ab = NULL;
+        for (struct leptris_attribute* a = leptris_element_get_first_attribute(p);
+             a; a = leptris_attr_next(a)) {
+            if (c14n_attr_is_xml_local(p, a, "base")) {
+                ab = a;
+                break;
+            }
+        }
+        if (!ab) continue;
+        hidden_base = 1;
+        char* val = c14n_attr_value_dup(ab);
+        if (!val) continue;
+        if (!acc) {
+            acc = val;
+        } else {
+            char* joined = c14n11_join_uri(val, acc);
+            free(val);
+            if (joined) {
+                free(acc);
+                acc = joined;
+            }
+        }
+    }
+    if (hidden_base) {
+        out->base_fixup = 1;
+        if (acc && acc[0] != '\0') {
+            out->base_value = acc;
+        } else {
+            free(acc);
+            out->base_value = NULL;  /* empty result: xml:base not rendered */
+        }
+    } else {
+        free(acc);
+    }
+}
+
+/* One synthetic attribute contributed by the C14N 1.1 apex rules. */
+struct c14n_syn_attr {
+    const char* name;   /* qualified name to render ("xml:base" ...) */
+    const char* local;  /* local name for canonical ordering ("base") */
+    const char* value;
+};
+
+/* Namespace URI of an attribute, resolved through the owner element's
+ * in-scope declarations. leptris_attribute_namespace_uri relies on a
+ * stamped ns cache, which parser attributes do not always carry, so
+ * derive it from the prefix when the cache is absent. */
+static const char* c14n_attr_ns_uri(LeptrisElement owner,
+                                    const struct leptris_attribute* a) {
+    if (!a) return NULL;
+    const char* uri = leptris_attribute_namespace_uri((LeptrisAttribute)a);
+    if (uri) return uri;
+    const char* name = a->name_view.data;
+    size_t nl = a->name_view.length;
+    const char* colon = name ? (const char*)memchr(name, ':', nl) : NULL;
+    if (!colon || colon == name) return NULL;
+    size_t pl = (size_t)(colon - name);
+    if (pl == 3 && memcmp(name, "xml", 3) == 0) return C14N_XML_NS_URI;
+    if (pl == 0 || pl >= 64) return NULL;
+    char pfx[64];
+    memcpy(pfx, name, pl);
+    pfx[pl] = '\0';
+    return leptris_element_lookup_namespace(owner, pfx);
+}
+
+/* 1 when the synthetic attribute sorts strictly before the own
+ * attribute in canonical attribute order (namespace URI, then local
+ * name — compare_attributes' key). */
+static int c14n_syn_before_attr(LeptrisElement owner,
+                                const struct c14n_syn_attr* s,
+                                const struct leptris_attribute* attr) {
+    const char* uri_a = c14n_attr_ns_uri(owner, attr);
+    int cmp = strcmp(C14N_XML_NS_URI, uri_a ? uri_a : "");
+    if (cmp != 0) return cmp < 0;
+    const char* name = attr->name_view.data;
+    size_t nl = attr->name_view.length;
+    const char* colon = name ? (const char*)memchr(name, ':', nl) : NULL;
+    const char* l = name ? name : "";
+    size_t ll = nl;
+    if (colon) {
+        l = colon + 1;
+        ll = nl - (size_t)(colon - name) - 1;
+    }
+    size_t sl = strlen(s->local);
+    size_t m = ll < sl ? ll : sl;
+    int lcmp = m ? memcmp(s->local, l, m) : 0;
+    if (lcmp != 0) return lcmp < 0;
+    return sl < ll;
+}
+
+static int c14n_emit_syn_attr(const struct c14n_syn_attr* s, char** buffer,
+                              size_t* size, size_t* capacity) {
+    if (c14n_append_n(buffer, size, capacity, " ", 1) != 0 ||
+        c14n_append_cstr(buffer, size, capacity, s->name) != 0 ||
+        c14n_append_n(buffer, size, capacity, "=\"", 2) != 0 ||
+        c14n_append_escaped(buffer, size, capacity, s->value, 1) != 0 ||
+        c14n_append_n(buffer, size, capacity, "\"", 1) != 0)
+        return -1;
+    return 0;
+}
+
 /**
  * Recursive helper to serialize element in C14N format
  */
@@ -334,16 +892,28 @@ static const struct c14n_ns_frame* c14n_ns_lookup(
 
 static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                                           size_t* size, size_t* capacity,
-                                          struct c14n_ns_frame* scope);
+                                          struct c14n_ns_frame* scope,
+                                          int entry, int apex_1_1);
 
-static void c14n_serialize_element(LeptrisElement elem, char** buffer, size_t* size, size_t* capacity) {
-    c14n_serialize_element_scoped(elem, buffer, size, capacity, NULL);
+/* Entry-point serializer that honours the C14N version: under
+ * LEPTRIS_C14N_1_1 the element is the apex of a document subset, so
+ * the 1.1 inheritance and xml:base fixup rules apply to it. */
+static void c14n_serialize_element_apex(LeptrisElement elem, char** buffer,
+                                        size_t* size, size_t* capacity,
+                                        int version) {
+    c14n_serialize_element_scoped(elem, buffer, size, capacity, NULL, 1,
+                                  version == (int)LEPTRIS_C14N_1_1);
 }
 
 static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                                          size_t* size, size_t* capacity,
-                                         struct c14n_ns_frame* scope) {
+                                         struct c14n_ns_frame* scope,
+                                         int entry, int apex_1_1) {
     if (!elem) return;
+
+    struct c14n_apex11 apex11;
+    memset(&apex11, 0, sizeof(apex11));
+    if (apex_1_1) c14n_apex11_collect(elem, &apex11);
 
     /* Get element name. #1015: canonical form keeps the original
      * prefix (REC-xml-c14n §2.1) — print prefix:local, mirroring
@@ -414,10 +984,52 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     }
 
     /* Add namespace declarations, sorted by prefix with the default
-     * namespace first (REC-xml-c14n section 2.2, issue #881). */
+     * namespace first (REC-xml-c14n section 2.2, issue #881).
+     *
+     * The element's namespace axis holds every in-scope namespace
+     * node, so the apex element of a subtree entry also carries the
+     * declarations still in effect from its omitted ancestors (the
+     * nearest binding per prefix; the element's own declarations
+     * shadow them). Without this a subtree C14N of a prefixed element
+     * dropped the in-scope bindings and the output was not
+     * namespace-well-formed. */
+    struct leptris_namespace** all_ns = NULL;
     size_t ns_count = 0;
+    size_t ns_cap = 0;
     for (struct leptris_namespace* n = leptris_elem_namespaces(elem); n; n = n->next) {
-        ns_count++;
+        if (ns_count == ns_cap) {
+            size_t cap = ns_cap ? ns_cap * 2 : 8;
+            struct leptris_namespace** grown = (struct leptris_namespace**)realloc(
+                all_ns, cap * sizeof(struct leptris_namespace*));
+            if (!grown) break;
+            all_ns = grown;
+            ns_cap = cap;
+        }
+        all_ns[ns_count++] = n;
+    }
+    if (entry) {
+        for (LeptrisElement p = leptris_element_get_parent(elem); p;
+             p = leptris_element_get_parent(p)) {
+            for (struct leptris_namespace* n = leptris_elem_namespaces(p); n; n = n->next) {
+                if (!n->uri) continue;
+                const char* np = n->prefix ? n->prefix : "";
+                int have = 0;
+                for (size_t i = 0; i < ns_count && !have; i++) {
+                    const char* ip = all_ns[i]->prefix ? all_ns[i]->prefix : "";
+                    if (strcmp(ip, np) == 0) have = 1;
+                }
+                if (have) continue;
+                if (ns_count == ns_cap) {
+                    size_t cap = ns_cap ? ns_cap * 2 : 8;
+                    struct leptris_namespace** grown = (struct leptris_namespace**)realloc(
+                        all_ns, cap * sizeof(struct leptris_namespace*));
+                    if (!grown) break;
+                    all_ns = grown;
+                    ns_cap = cap;
+                }
+                all_ns[ns_count++] = n;
+            }
+        }
     }
     /* #1096: frame list for this element's bindings — prepended to
      * the inherited scope after emission, freed when the element's
@@ -426,15 +1038,10 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     struct c14n_ns_frame** push_tail = &pushed;
     size_t pushed_count = 0;
     if (ns_count > 0) {
-        struct leptris_namespace** sorted_ns =
-            (struct leptris_namespace**)malloc(ns_count * sizeof(struct leptris_namespace*));
+        struct leptris_namespace** sorted_ns = all_ns;
         if (sorted_ns) {
-            size_t ni = 0;
-            for (struct leptris_namespace* n = leptris_elem_namespaces(elem); n && ni < ns_count; n = n->next) {
-                sorted_ns[ni++] = n;
-            }
-            qsort(sorted_ns, ni, sizeof(struct leptris_namespace*), compare_namespaces);
-            for (size_t i = 0; i < ni; i++) {
+            qsort(sorted_ns, ns_count, sizeof(struct leptris_namespace*), compare_namespaces);
+            for (size_t i = 0; i < ns_count; i++) {
                 struct leptris_namespace* ns = sorted_ns[i];
                 /* xml is implicitly bound to its standard URI
                  * everywhere — never rendered (#1096). */
@@ -481,13 +1088,13 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
                         goto cleanup;
                 }
             }
-            free(sorted_ns);
         }
         /* Push EVERY declaration (rendered or skipped): skipped ones
          * re-state an identical binding, so their frame equals what
          * the ancestor's already says; rebinds shadow correctly via
          * head-first lookup. */
-        for (struct leptris_namespace* n = leptris_elem_namespaces(elem); n; n = n->next) {
+        for (size_t i = 0; i < ns_count; i++) {
+            struct leptris_namespace* n = all_ns[i];
             struct c14n_ns_frame* f =
                 (struct c14n_ns_frame*)malloc(sizeof(*f));
             if (!f) break;
@@ -499,6 +1106,7 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
             pushed_count++;
         }
     }
+    free(all_ns);
     if (pushed) {
         /* Splice: pushed frames go UNDER the inherited scope (they're
          * nearer, so they must be reached first by the lookup). */
@@ -508,47 +1116,91 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
         scope = pushed;
     }
 
-    /* Add sorted attributes */
-    if (sorted_attrs) {
-        for (size_t i = 0; i < attr_count; i++) {
-            struct leptris_attribute* attr = sorted_attrs[i];
-            const char* attr_name = attr->name_view.data;
-            size_t attr_name_len = attr->name_view.length;
-
-            /* Get attribute value. Single representation (round 4):
-             * no-entity values read the view directly (NUL-terminated
-             * in the doc buffer); entity values decode to a temporary
-             * that this loop frees. */
-            const char* attr_value;
-            int attr_value_owned = 0;
-            LeptrisStringView av = leptris_attr_value_sv(attr);
-            if (attr_has_entities(attr) && !leptris_sv_is_empty(&av)) {
-                /* Use lenient mode for C14N to handle edge cases like "&" in attributes */
-                int old_strict = leptris_get_strict_mode();
-                leptris_set_strict_mode(0);  /* Enable lenient mode */
-                attr_value = leptris_decode_entities_view(&av, NULL);
-                leptris_set_strict_mode(old_strict);  /* Restore strict mode */
-                attr_value_owned = (attr_value != NULL);
-            } else {
-                attr_value = attr_cvalue(attr);
+    /* Add sorted attributes. Under C14N 1.1 the apex element also
+     * renders inherited simple attributes and the fixed-up xml:base;
+     * synthetic entries merge into the same (namespace URI, local
+     * name) order as the element's own sorted attributes. */
+    {
+        struct c14n_syn_attr syn[3];
+        size_t syn_count = 0;
+        size_t syn_next = 0;
+        if (apex11.active) {
+            if (apex11.base_fixup && apex11.base_value) {
+                syn[syn_count].name = "xml:base";
+                syn[syn_count].local = "base";
+                syn[syn_count].value = apex11.base_value;
+                syn_count++;
             }
+            if (apex11.lang) {
+                syn[syn_count].name = "xml:lang";
+                syn[syn_count].local = "lang";
+                syn[syn_count].value = apex11.lang;
+                syn_count++;
+            }
+            if (apex11.space) {
+                syn[syn_count].name = "xml:space";
+                syn[syn_count].local = "space";
+                syn[syn_count].value = apex11.space;
+                syn_count++;
+            }
+        }
+        if (sorted_attrs) {
+            for (size_t i = 0; i < attr_count; i++) {
+                struct leptris_attribute* attr = sorted_attrs[i];
+                if (apex11.base_fixup &&
+                    c14n_attr_is_xml_local(elem, attr, "base"))
+                    continue;   /* replaced (or suppressed) by the fixup */
+                while (syn_next < syn_count &&
+                       c14n_syn_before_attr(elem, &syn[syn_next], attr)) {
+                    if (c14n_emit_syn_attr(&syn[syn_next], buffer, size,
+                                           capacity) != 0)
+                        goto cleanup;
+                    syn_next++;
+                }
+                const char* attr_name = attr->name_view.data;
+                size_t attr_name_len = attr->name_view.length;
 
-            if (attr_name && attr_value) {
-                /* Escape attribute value for C14N (<, &, and " need escaping) */
-                if (c14n_append_n(buffer, size, capacity, " ", 1) != 0 ||
-                    c14n_append_n(buffer, size, capacity, attr_name, attr_name_len) != 0 ||
-                    c14n_append_n(buffer, size, capacity, "=\"", 2) != 0 ||
-                    c14n_append_escaped(buffer, size, capacity, attr_value, 1) != 0 ||
-                    c14n_append_n(buffer, size, capacity, "\"", 1) != 0) {
-                    if (attr_value_owned) free((void*)attr_value);
-                    goto cleanup;
+                /* Get attribute value. Single representation (round 4):
+                 * no-entity values read the view directly (NUL-terminated
+                 * in the doc buffer); entity values decode to a temporary
+                 * that this loop frees. */
+                const char* attr_value;
+                int attr_value_owned = 0;
+                LeptrisStringView av = leptris_attr_value_sv(attr);
+                if (attr_has_entities(attr) && !leptris_sv_is_empty(&av)) {
+                    /* Use lenient mode for C14N to handle edge cases like "&" in attributes */
+                    int old_strict = leptris_get_strict_mode();
+                    leptris_set_strict_mode(0);  /* Enable lenient mode */
+                    attr_value = leptris_decode_entities_view(&av, NULL);
+                    leptris_set_strict_mode(old_strict);  /* Restore strict mode */
+                    attr_value_owned = (attr_value != NULL);
+                } else {
+                    attr_value = attr_cvalue(attr);
                 }
 
-                /* Free temporary value only if we allocated it */
-                if (attr_value_owned) {
-                    free((void*)attr_value);
+                if (attr_name && attr_value) {
+                    /* Escape attribute value for C14N (<, &, and " need escaping) */
+                    if (c14n_append_n(buffer, size, capacity, " ", 1) != 0 ||
+                        c14n_append_n(buffer, size, capacity, attr_name, attr_name_len) != 0 ||
+                        c14n_append_n(buffer, size, capacity, "=\"", 2) != 0 ||
+                        c14n_append_escaped(buffer, size, capacity, attr_value, 1) != 0 ||
+                        c14n_append_n(buffer, size, capacity, "\"", 1) != 0) {
+                        if (attr_value_owned) free((void*)attr_value);
+                        goto cleanup;
+                    }
+
+                    /* Free temporary value only if we allocated it */
+                    if (attr_value_owned) {
+                        free((void*)attr_value);
+                    }
                 }
             }
+        }
+        while (syn_next < syn_count) {
+            if (c14n_emit_syn_attr(&syn[syn_next], buffer, size,
+                                   capacity) != 0)
+                goto cleanup;
+            syn_next++;
         }
     }
 
@@ -576,7 +1228,7 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
         while (sub_child) {
             if (sub_child->type == LEPTRIS_NODE_TYPE_ELEMENT) {
                 c14n_serialize_element_scoped((LeptrisElement)sub_child,
-                                              buffer, size, capacity, scope);
+                                              buffer, size, capacity, scope, 0, 0);
                 sub_child = leptris_node_get_next_sibling(sub_child);
             } else if (sub_child->type == LEPTRIS_NODE_TYPE_TEXT) {
                 const char* text = leptris_text_get_content((LeptrisTextNode*)sub_child);
@@ -660,6 +1312,7 @@ static void c14n_serialize_element_scoped(LeptrisElement elem, char** buffer,
     if (sorted_attrs && sorted_attrs != stack_attrs) free(sorted_attrs);
 
 cleanup:
+    c14n_apex11_free(&apex11);
     return;
 }
 
@@ -700,7 +1353,6 @@ cleanup:
  * Canonicalize document to C14N format (Public API)
  */
 LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc, int version, int flags) {
-    (void)version;  /* Version reserved for future C14N 1.1 differences */
     (void)flags;    /* Flags reserved for future use */
 
     if (!doc) return NULL;
@@ -753,8 +1405,11 @@ LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc, int ve
     if (emitted)
         c14n_append_raw("\n", 1, &buffer, &size, &capacity);
 
-    /* Serialize document in C14N format */
-    c14n_serialize_element(root, &buffer, &size, &capacity);
+    /* Serialize document in C14N format.
+     * A whole document's root element has no omitted ancestors, so the
+     * C14N 1.1 subset rules never fire here; version is still passed
+     * through so the call is uniform with the subtree entry. */
+    c14n_serialize_element_apex(root, &buffer, &size, &capacity, version);
     if (!buffer) return NULL;
 
     /* Epilog PIs/comments (#1015): document order continues past the
@@ -797,7 +1452,6 @@ LEPTRIS_API char* leptris_c14n_canonicalize(struct leptris_document* doc, int ve
 LEPTRIS_API char* leptris_c14n_canonicalize_subtree(LeptrisElement elem,
                                                     int version,
                                                     int flags) {
-    (void)version;
     (void)flags;
     if (!elem) return NULL;
 
@@ -811,9 +1465,11 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree(LeptrisElement elem,
     /* Subtree C14N: serialize just this element + descendants. The
      * document-level PIs and XML declaration are NOT included
      * (subtree C14N is element-scoped, matching xmlsec and Nokogiri
-     * semantics). */
+     * semantics). Under C14N 1.1 this element is the apex of the
+     * subset — its ancestors are omitted, so inherited simple
+     * attributes and the xml:base fixup apply. */
     char* buffer = buf;
-    c14n_serialize_element(elem, &buffer, &size, &capacity);
+    c14n_serialize_element_apex(elem, &buffer, &size, &capacity, version);
     if (!buffer) return NULL;
     buf = buffer;
     buf[size] = '\0';
@@ -1684,7 +2340,6 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree_ex(
     LeptrisC14NMode mode,
     const char** inclusive_ns_prefixes,
     int with_comments) {
-    (void)version;
     if (!elem) return NULL;
     leptris_document_ensure_promoted(leptris_element_get_document(elem));
 
@@ -1720,7 +2375,10 @@ LEPTRIS_API char* leptris_c14n_canonicalize_subtree_ex(
         }
     } else {
         char* buffer = buf;
-        c14n_serialize_element(elem, &buffer, &size, &capacity);
+        /* Inclusive canonical mode honours the version (C14N 1.1 apex
+         * rules); exclusive mode is xml-exc-c14n 1.0, which has no 1.1
+         * revision, so the version does not change it. */
+        c14n_serialize_element_apex(elem, &buffer, &size, &capacity, version);
         buf = buffer;
         if (!buf) {
             c14n_include_comments = saved;
@@ -1769,7 +2427,7 @@ LEPTRIS_API char *
 leptris_c14n_canonicalize_nodeset(struct leptris_document *doc, int version, LeptrisC14NMode mode,
                                   const char **inclusive_ns_prefixes, int with_comments,
                                   LeptrisC14nNodeFilterFn visible, void *user_data) {
-    (void)version;
+    (void)version;   /* node-set mode is exclusive only (xml-exc-c14n 1.0) */
     if (!doc || mode != LEPTRIS_C14N_MODE_EXCLUSIVE)
         return NULL;
     leptris_document_ensure_promoted(doc);
