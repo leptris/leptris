@@ -2817,6 +2817,13 @@ typedef struct {
     /* #659 per-template insertion mode, indexed by the template's
      * open-stack index (see h_tmpl_content_start). */
     unsigned char tmpl_mode[256];
+    /* Internal fragment-context wrapper: when a root foreign wrapper
+     * carries data-moxml-fctx-root, tokens seen after the wrapper is
+     * popped by a breakout are parsed with the context element as
+     * adjusted current node (WHATWG fragment parsing). */
+    int fctx_active;
+    int fctx_ns;
+    size_t fctx_base;
 } HBuilder;
 
 /* Pool a NUL-terminated ASCII-lowercased copy of [s, s+len). */
@@ -3479,6 +3486,7 @@ static int h_template_idx(HBuilder* b);
 /* The CURRENT insertion point is foreign (and not an HTML
  * integration point): foreign processing rules apply. */
 static int h_top_foreign(HBuilder* b) {
+    if (b->fctx_active && b->depth <= b->fctx_base) return 1;
     return b->depth > 0 && b->open_ns[b->depth - 1] != H_NS_HTML &&
            !h_is_int_point(b, b->depth - 1);
 }
@@ -3764,6 +3772,11 @@ static const char* h_attr_name(int ns, const char* n) {
  * stack: integration points resume HTML rules (12.2.6.5); math
  * text-integration keeps mglyph/malignmark MathML. */
 static int h_start_ns(HBuilder* b, const char* name) {
+    if (b->fctx_active && b->depth <= b->fctx_base) {
+        if (strcmp(name, "svg") == 0) return H_NS_SVG;
+        if (strcmp(name, "math") == 0) return H_NS_MATH;
+        return b->fctx_ns;
+    }
     if (b->depth == 0) return H_NS_HTML;
     /* svg/math starts are namespace ROOTS wherever they appear
      * (13.2.6.5 any-other-start-tag): <svg> inside a MathML
@@ -4709,6 +4722,17 @@ static int h_afe_find(HBuilder* b, const char* subject) {
     return -1;
 }
 
+/* Any formatting entry regardless of markers (adoption agency
+ * searches the whole list; markers only fence the a-dup rule). */
+static int h_afe_find_any(HBuilder* b, const char* subject) {
+    for (int i = b->afe_n - 1; i >= 0; i--) {
+        if (b->afe_marker[i]) continue;
+        const char* n = leptris_element_name(b->afe[i]);
+        if (n && strcmp(n, subject) == 0) return i;
+    }
+    return -1;
+}
+
 static void h_afe_remove_idx(HBuilder* b, int idx) {
     if (idx < 0 || idx >= b->afe_n) return;
     memmove(&b->afe[idx], &b->afe[idx + 1],
@@ -4888,7 +4912,7 @@ static int h_afe_end(HBuilder* b, const char* subject, size_t off) {
         }
     }
     for (int outer = 0; outer < 8; outer++) {
-        int fi = h_afe_find(b, subject);
+        int fi = h_afe_find_any(b, subject);
         if (fi < 0) return 0;
         LeptrisElement fe = b->afe[fi];
         int si = h_stack_find(b, fe);
@@ -5935,7 +5959,7 @@ static LeptrisTextNode* h_text_node(HBuilder* b, const char* s,
          * the decode path scans the decoded string; the borrow
          * path scans the raw run (identical for entity-free
          * runs; FFFD in body counts as non-ws, :21). */
-        if (b->whatwg && b->frameset_ok) {
+        if (b->whatwg && b->frameset_ok && h_template_idx(b) < 0) {
             for (const char* c = s; c < e; c++) {
                 if ((unsigned char)c[0] == 0xEF && c + 2 < e &&
                     (unsigned char)c[1] == 0xBF &&
@@ -7039,7 +7063,19 @@ static LeptrisDocument html_parse_shared(
                             }
                             break;
                         }
-                        if (b.depth > 0) {
+                        if (h_template_idx(&b) >= 0) {
+                            /* With a template on the stack the end
+                             * tag pops through the form pointer
+                             * (template.dat:124). */
+                            for (size_t d2 = b.depth; d2 > 0; d2--) {
+                                const char* ft = leptris_element_name(
+                                    b.open[d2 - 1]);
+                                if (ft && strcmp(ft, "form") == 0) {
+                                    b.depth = d2 - 1;
+                                    break;
+                                }
+                            }
+                        } else if (b.depth > 0) {
                             const char* ft = leptris_element_name(
                                 b.open[b.depth - 1]);
                             if (ft && strcmp(ft, "form") == 0)
@@ -7187,6 +7223,32 @@ static LeptrisDocument html_parse_shared(
                      * consumes the tag when a formatting entry
                      * matched; otherwise the generic path below
                      * is the any-other-end-tag run. */
+                    if (b.whatwg && h_in_select(&b) &&
+                        h_is_formatting(lname)) {
+                        /* A formatting element opened before an open
+                         * select is not adopted across the select
+                         * boundary (webkit02:49). */
+                        size_t sel_idx = 0, fmt_idx = 0;
+                        int have_sel = 0, have_fmt = 0;
+                        for (size_t d2 = 0; d2 < b.depth; d2++) {
+                            const char* on = leptris_element_name(
+                                b.open[d2]);
+                            if (!on) continue;
+                            if (strcmp(on, "select") == 0) {
+                                sel_idx = d2;
+                                have_sel = 1;
+                            }
+                            if (strcmp(on, lname) == 0) {
+                                fmt_idx = d2;
+                                have_fmt = 1;
+                            }
+                        }
+                        if (have_sel && have_fmt && sel_idx > fmt_idx) {
+                            p = q;
+                            text = p;
+                            continue;
+                        }
+                    }
                     if (b.whatwg_adopt && h_is_formatting(lname) &&
                         h_afe_end(&b, lname,
                                   (size_t)(p - b.input_base))) {
@@ -7466,7 +7528,7 @@ static LeptrisDocument html_parse_shared(
                                           (h_is_rawtext_name(lname) &&
                                            h_is_special_ww(on));
                             }
-                            if (fenced) {
+                            if (fenced && strcmp(lname, "table") != 0) {
                                 /* #1771: html5lib's walk reports
                                  * unexpected-end-tag when a special
                                  * element stops the search before
@@ -7815,7 +7877,7 @@ static LeptrisDocument html_parse_shared(
         /* 13.2.5.4.4: non-whitespace body text (NUL ignored — an
          * ignored token cannot clear the flag) clears frameset-ok;
          * the pending run [text, p) is body text here. */
-        if (b.whatwg && b.frameset_ok && text < p) {
+        if (b.whatwg && b.frameset_ok && h_template_idx(&b) < 0 && text < p) {
             for (const char* c = text; c < p; c++)
                 if (*c != 0 && !h_is_ws(*c)) { b.frameset_ok = 0; break; }
         }
@@ -8438,7 +8500,8 @@ static LeptrisDocument html_parse_shared(
          * every mode but "in template" (dropped wholesale above,
          * template.dat:64-67) and in-frameset. */
         if (b.whatwg && strcmp(name, "html") == 0 &&
-            (b.html_seen ||
+            (b.html_seen || b.body_seen || b.body_tag_seen ||
+             b.head_tag_seen || b.head_end_seen || b.after_body ||
              (h_in_select(&b) &&
               (b.body_seen || b.body_tag_seen || b.head_tag_seen)))) {
             if (text < p) {
@@ -9017,13 +9080,43 @@ static LeptrisDocument html_parse_shared(
         int afe_dup_ok = h_template_idx(&b) < 0;
         if (afe_dup_ok && b.whatwg_adopt && elem_ns == H_NS_HTML &&
             (strcmp(name, "a") == 0 || strcmp(name, "nobr") == 0)) {
-            if (h_afe_find_kind(&b, name) >= 0) {
+            int dup_found = 0;
+            if (strcmp(name, "nobr") == 0) {
+                /* Start tag nobr checks the OPEN STACK for an
+                 * open nobr in scope (13.2.6.4.7), not the
+                 * marker-fenced tail of the formatting list. */
+                for (size_t d2 = b.depth; d2 > 0; d2--) {
+                    const char* on2 = leptris_element_name(
+                        b.open[d2 - 1]);
+                    if (!on2) break;
+                    if (strcmp(on2, "nobr") == 0) {
+                        dup_found = 1;
+                        break;
+                    }
+                    if (b.open_ns[d2 - 1] != H_NS_HTML ||
+                        strcmp(on2, "applet") == 0 ||
+                        strcmp(on2, "caption") == 0 ||
+                        strcmp(on2, "table") == 0 ||
+                        strcmp(on2, "td") == 0 ||
+                        strcmp(on2, "th") == 0 ||
+                        strcmp(on2, "marquee") == 0 ||
+                        strcmp(on2, "object") == 0 ||
+                        strcmp(on2, "template") == 0 ||
+                        h_is_int_point(&b, (int)(d2 - 1)))
+                        break;
+                }
+            } else {
+                dup_found = h_afe_find_kind(&b, name) >= 0;
+            }
+            if (dup_found) {
                 /* Scope guard: when the entry sits behind a scope
                  * terminator (a table above it), the duplicate
                  * close must NOT run - the new <a> simply inserts
                  * (and fosters out of the table, into the original
                  * a: tests1:91). */
                 int ai0 = h_afe_find(&b, name);
+                if (ai0 < 0) ai0 = h_afe_find_any(&b, name);
+                if (ai0 < 0) ai0 = 0;
                 LeptrisElement fe0 = b.afe[ai0];
                 int ri0 = h_stack_find(&b, fe0);
                 int dup_out_of_scope = 0;
@@ -9149,6 +9242,12 @@ static LeptrisDocument html_parse_shared(
             if (!alen) { q++; continue; }
             char* aname = h_pooled_lower(b.pool, as, alen);
             if (!aname) goto done;
+            if ((elem_ns == H_NS_SVG || elem_ns == H_NS_MATH) &&
+                strcmp(aname, "data-moxml-fctx-root") == 0) {
+                b.fctx_active = 1;
+                b.fctx_ns = elem_ns;
+                b.fctx_base = b.depth > 0 ? b.depth - 1 : 0;
+            }
             const char* vs = NULL;
             size_t vlen = 0;
             const char* scan = q;
