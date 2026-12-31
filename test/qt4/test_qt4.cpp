@@ -1043,6 +1043,21 @@ static void run_test_set(
                                " external; ";
         }
         const std::string qraw = q;
+        /* Vendored resources (fn/highest/ documents, transitive-closure's
+         * xpath-grammar.xml) load through relative doc('…') calls:
+         * anchor the static base URI at the vendored fn/ directory for
+         * any query that calls doc(), so those loads resolve. Queries
+         * without doc() keep their original prolog. */
+        if (strstr(q, "doc(") && !strstr(q, "declare base-uri")) {
+            std::string base = std::string(LEPTRIS_QT4_DIR) + "/fn/";
+            std::string esc;
+            for (char ch : base) {
+                if (ch == '"') esc += "&quot;";
+                else if (ch == '&') esc += "&amp;";
+                else esc += ch;
+            }
+            qprefix += "declare base-uri \"" + esc + "\"; ";
+        }
         std::string qtext = qprefix + qraw;
         LeptrisXQuery xq = leptris_xquery_parse(qtext.c_str(), qtext.size());
         LeptrisXPathResult r = NULL;
@@ -1104,6 +1119,8 @@ const std::vector<std::pair<const char*, const char*>> kCtxEnvs = {
     {"nw_Customers", "docs/nw_Customers.xml"},
     {"acme_corp", "docs/acme_corp.xml"},
     {"xq311A", "docs/xq311A.xml"},
+    {"compass", "prod/AxisStep/TreeCompass.xml"},
+    {"trans-A", "fn/transitive-closure/xpath-grammar.xml"},
 };
 const std::vector<std::pair<
     const char*,
@@ -1149,18 +1166,17 @@ TEST(Qt4Subset, IsNotSameNode) {
  *     disambiguation tokenization rule (P4).
  *   string-template-021 — uses matches(); MSVC has no POSIX <regex.h>,
  *     so the regex trio is unavailable on Windows (issue #686 family).
- *   string-template-034 — `<assert>matches($result, …)</assert>` now
- *     wraps, but the query calls fn:char('\r') (P2 next). */
+ *   string-template-034 adopts: the query calls fn:char('\r') /
+ *     char('\n') — the F&O 4.0 backslash-escape forms of fn:char. */
 TEST(Qt4Subset, StringTemplate) {
 #ifdef _WIN32
-    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 48, {},
-                 {"string-template-913",
-                  "string-template-919", "string-template-021",
-                  "string-template-034"});
-#else
     run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 49, {},
                  {"string-template-913",
-                  "string-template-919", "string-template-034"});
+                  "string-template-919", "string-template-021"});
+#else
+    run_test_set("prod/StringTemplate.xml", kCtxEnvs, kParamEnvs, 50, {},
+                 {"string-template-913",
+                  "string-template-919"});
 #endif
 }
 
@@ -1303,13 +1319,14 @@ TEST(Qt4Subset, FnDecodeFromUri) {
     run_test_set("fn/decode-from-uri.xml", kCtxEnvs, kParamEnvs, 29, {}, {});
 }
 
-/* fn:parse-integer — 51 cases: 49 adopt.
- * Deferred: parse-integer-024 — uses F&O 4.0 fn:char() (P2 next);
- * parse-integer-916 — assert-eq operand is the expression
+/* fn:parse-integer — 51 cases: 50 adopt.
+ * parse-integer-024 adopts via fn:char()'s backslash escapes
+ * (`char('\t')`, `char('\r')`, `char('\n')`).
+ * Deferred: parse-integer-916 — assert-eq operand is the expression
  * `(-9223372036854775807 - 1)` (harness compares literals only). */
 TEST(Qt4Subset, FnParseInteger) {
-    run_test_set("fn/parse-integer.xml", kCtxEnvs, kParamEnvs, 49, {},
-                 {"parse-integer-024", "parse-integer-916"});
+    run_test_set("fn/parse-integer.xml", kCtxEnvs, kParamEnvs, 50, {},
+                 {"parse-integer-916"});
 }
 
 /* fn:insert-separator — 13 cases: 10 adopt.
@@ -1499,46 +1516,86 @@ TEST(Qt4Subset, FnEndsWithSubsequence) {
                   "ends-with-subsequence-012", "ends-with-subsequence-013"});
 }
 
-/* fn:char — 48 cases: 38 adopt (numeric code points; WHATWG HTML5
- * named character references from the generated table).
+/* fn:char — 48 cases: 47 adopt (numeric code points; WHATWG HTML5
+ * named character references from the generated table; F&O 4.0
+ * backslash-escape sequences \n \r \t \b \f — PR2622/PR546 —
+ * including their use in XQuery string literals, which the lexer keeps
+ * literal so fn:char() itself decodes the two-character form).
  * Deferred (named excludes): char-001 — the all-entities sweep needs
  * `json-doc('char/entities.json')` (a relative file load the runner's
- * scratch context cannot serve); char-200..206, char-310/311 — these
- * pass backslash escapes (`'\n'`, `'\b'`, `'\\'`) in string literals,
- * which the XPath 3.1 lexer keeps literal until XQuery 4.0 string
- * escapes land (P4). */
+ * scratch context cannot serve). */
 TEST(Qt4Subset, FnChar) {
-    run_test_set("fn/char.xml", kCtxEnvs, kParamEnvs, 38, {},
-                 {"char-001", "char-200", "char-201", "char-202", "char-203",
-                  "char-204", "char-205", "char-206", "char-310", "char-311"});
+    run_test_set("fn/char.xml", kCtxEnvs, kParamEnvs, 47, {},
+                 {"char-001"});
 }
 
-/* fn:highest — 36 cases: 26 run/adopt (collation arg, $key function
+/* fn:highest — 36 cases: 31 run/adopt (collation arg, $key function
  * item, exact numeric key ordering via the marked-numeric carriers,
  * node keys atomized as xs:untypedAtomic cast to double, FOTY0013 on
  * function items, XPTY0004 on mixed numeric/string keys, FOCH0002 on
- * unknown collation).
+ * unknown collation; doc('highest/…') relative loads resolve against
+ * the runner's fn/ base URI, and node default keys cast as
+ * untypedAtomic — highest-902's FORG0001).
  * Deferred (named excludes):
- *   highest-001..005 — doc('highest/…') relative loads: the runner
- *     supplies no static base URI (fn:doc() falls back to the process
- *     cwd, which is the build dir under ctest).
- *   highest-901/902 — same doc() dependency.
- *   highest-122/123/124 — xs:untypedAtomic constructor results do not
- *     carry the 'U' family mark (value model, P3), so the
+ *   highest-003 / highest-004 — declare default collation (a static
+ *     collation context, not yet captured by the XQuery prolog).
+ *   highest-122/123/124 — xs:untypedAtomic() constructor results do
+ *     not carry the 'U' family mark (value model P3: tagging them
+ *     changes fn:max/min promotion, QT3 K-SeqMAXFunc-13), so the
  *     untypedAtomic→double FORG0001 cast error is not observable. */
 TEST(Qt4Subset, FnHighest) {
-    run_test_set("fn/highest.xml", kCtxEnvs, kParamEnvs, 26, {},
-                 {"highest-001", "highest-002", "highest-003", "highest-004",
-                  "highest-005", "highest-122", "highest-123", "highest-124",
-                  "highest-901", "highest-902"});
+    run_test_set("fn/highest.xml", kCtxEnvs, kParamEnvs, 31, {},
+                 {"highest-003", "highest-004", "highest-122",
+                  "highest-123", "highest-124"});
 }
 
-/* fn:lowest — 36 cases: 26 run/adopt (same machinery as fn:highest).
- * Deferred (named excludes): lowest-001..005 / 901/902 (doc() relative
- * loads), lowest-122/123/124 (xs:untypedAtomic type mark, P3). */
+/* fn:lowest — 36 cases: 32 run/adopt (same machinery as fn:highest;
+ * lowest-003 passes an explicit collation URI).
+ * Deferred (named excludes): lowest-004 — declare default collation;
+ * lowest-122/123/124 — xs:untypedAtomic() lacks the 'U' family mark
+ * (value model P3). */
 TEST(Qt4Subset, FnLowest) {
-    run_test_set("fn/lowest.xml", kCtxEnvs, kParamEnvs, 26, {},
-                 {"lowest-001", "lowest-002", "lowest-003", "lowest-004",
-                  "lowest-005", "lowest-122", "lowest-123", "lowest-124",
-                  "lowest-901", "lowest-902"});
+    run_test_set("fn/lowest.xml", kCtxEnvs, kParamEnvs, 32, {},
+                 {"lowest-004", "lowest-122", "lowest-123", "lowest-124"});
+}
+
+/* fn:siblings — 19 cases: 12 run/adopt (the GNode itself together with
+ * its siblings: all children of the parent, in document order;
+ * parentless / document / attribute nodes return themselves; the
+ * context item is the default argument; () -> empty; absent context
+ * XPDY0002; atomic or multi-node argument XPTY0004). The older siblings
+ * tests carry the JNode-wrapping array/map cases (101–106: jtree,
+ * jvalue) and the XQuery namespace constructor (012, XQ40+). */
+TEST(Qt4Subset, FnSiblings) {
+    run_test_set("fn/siblings.xml", kCtxEnvs, kParamEnvs, 12, {},
+                 {"fn-siblings-012", "fn-siblings-101", "fn-siblings-102",
+                  "fn-siblings-103", "fn-siblings-104", "fn-siblings-105",
+                  "fn-siblings-106"});
+}
+
+/* fn:transitive-closure — 13 cases: 4 run/adopt (empty start, the spec
+ * example over parse-xml with an inline-function step, non-node start
+ * XPTY0004 via root#1, non-node step result XPTY0004 via fn{1}).
+ * Deferred (named excludes):
+ *   trans-closure-002 — identity#1 as $step with the document node: a
+ *     named-function call atomizes its node argument (the FR carrier
+ *     keeps node identity only for identity#1 at scalar positions).
+ *   trans-closure-003 / 004 — queries use the star-prefix wildcard
+ *     name test (wildcard prefix, local name), which the parser does
+ *     not support yet.
+ *   trans-closure-003a / 004a — XQuery declared functions (`declare
+ *     function`).
+ *   trans-closure-008 / 009 — focus-function steps (`function{child::*}`)
+ *     invoked through xpath_call_function_item: its FN path binds the
+ *     focus marker as a plain parameter instead of the context value.
+ *   trans-closure-025 — JNode / jtree / jnode forms (XDM 4.0 JNodes).
+ *   trans-closure-911 — arity-2 $step must raise XPTY0004 before the
+ *     call binds its unbound second parameter. */
+TEST(Qt4Subset, FnTransitiveClosure) {
+    run_test_set("fn/transitive-closure.xml", kCtxEnvs, kParamEnvs, 4, {},
+                 {"trans-closure-002", "trans-closure-003",
+                  "trans-closure-003a", "trans-closure-004",
+                  "trans-closure-004a", "trans-closure-008",
+                  "trans-closure-009", "trans-closure-025",
+                  "trans-closure-911"});
 }

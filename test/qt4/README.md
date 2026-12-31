@@ -44,6 +44,11 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/char.xml` | 48 | `fn:char` (F&O 4.0; WHATWG HTML5 named entities) |
 | `fn/highest.xml` | 36 | `fn:highest` (F&O 4.0) |
 | `fn/lowest.xml` | 36 | `fn:lowest` (F&O 4.0) |
+| `fn/siblings.xml` | 19 | `fn:siblings` (F&O 4.0 §12.2.11) |
+| `fn/transitive-closure.xml` | 13 | `fn:transitive-closure` (F&O 4.0 §2.5.23) |
+| `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
+| `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
+| `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
 | `docs/staff.xml`, `docs/works.xml`, `docs/works-mod.xml` | — | catalog `staff` / `works` / `works-mod` environments |
 | `docs/fsx.xml`, `docs/nw_Customers.xml`, `docs/acme_corp.xml`, `docs/xq311A.xml` | — | `BracedActions.xml` environments (`fsx`, `nw_Customers`, `acme_corp`, `xq311A`) |
 
@@ -78,10 +83,15 @@ channel, as in `test_qt3.cpp`).
 Environments: `staff` / `works` / `works-mod` ride their source document
 as context; `works-and-staff` binds `$works` / `$staff` as
 `parse-xml(...)` external params; `fsx`, `nw_Customers`, `acme_corp`,
-`xq311A` ride their vendored source documents (`docs/`); the catalog
-namespace-only environments `array` / `map` / `math` / `array-and-map`
-bind prefixes the engine already resolves (context: scratch `<e/>`);
-no environment = the scratch `<e/>` document.
+`xq311A` ride their vendored source documents (`docs/`); `compass`
+(`prod/AxisStep/TreeCompass.xml`, siblings) and `trans-A`
+(`fn/transitive-closure/xpath-grammar.xml`, transitive-closure) ride
+their vendored sources; the catalog namespace-only environments `array`
+/ `map` / `math` / `array-and-map` bind prefixes the engine already
+resolves (context: scratch `<e/>`); no environment = the scratch `<e/>`
+document. Queries that call `doc(...)` get a `declare base-uri
+"<LEPTRIS_QT4_DIR>/fn/"` prolog declaration so the vendored relative
+resources (`doc('highest/highest-001.xml')`) resolve.
 
 `QT4_REPORT=1` prints one `QT4PIN` line per skipped or red case and a
 `QT4SETSUM` line per set — the re-pin inventory channel used when
@@ -93,7 +103,7 @@ widening the adopted set.
 |---|---|---|---|---|
 | `OtherwiseExpr` | 28 | 25 | 3 | — |
 | `is-not-same-node` | 38 | 37 | 1 | — |
-| `StringTemplate` | 53 | 49 | 3 | 1 (`assert-type element(a)`; on Windows 021 is also excluded: 48 adopted / 4 named) |
+| `StringTemplate` | 53 | 50 | 2 | 1 (`assert-type element(a)`; on Windows 021 is also excluded: 49 adopted / 3 named) |
 | `node-before` | 46 | 39 | 3 | 4 (dep-spec `XP30 XP31 XQ30 XQ31` + 3 cases without `<test>`/`<result>`) |
 | `node-after` | 43 | 38 | 1 | 4 (same) |
 | `PipelineExpr` | 17 | 17 | 0 | — |
@@ -105,7 +115,7 @@ widening the adopted set.
 | `characters` | 12 | 8 | 4 | — |
 | `is-NaN` | 16 | 15 | 1 | — |
 | `decode-from-uri` | 29 | 29 | 0 | — |
-| `parse-integer` | 51 | 49 | 2 | — |
+| `parse-integer` | 51 | 50 | 1 | — |
 | `insert-separator` | 13 | 10 | 3 | — |
 | `replicate` | 21 | 18 | 3 | — |
 | `items-at` | 30 | 29 | 1 | — |
@@ -121,10 +131,12 @@ widening the adopted set.
 | `contains-subsequence` | 32 | 28 | 4 | — |
 | `starts-with-subsequence` | 33 | 27 | 6 | — |
 | `ends-with-subsequence` | 33 | 27 | 6 | — |
-| `char` | 48 | 38 | 10 | — |
-| `highest` | 36 | 26 | 10 | — |
-| `lowest` | 36 | 26 | 10 | — |
-| **total** | **1203** | **1032** | **158** | **13** |
+| `char` | 48 | 47 | 1 | — |
+| `highest` | 36 | 31 | 5 | — |
+| `lowest` | 36 | 32 | 4 | — |
+| `siblings` | 19 | 12 | 7 | — |
+| `transitive-closure` | 13 | 4 | 9 | — |
+| **total** | **1225** | **1070** | **152** | **3** |
 
 The 1203 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
