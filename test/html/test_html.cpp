@@ -525,20 +525,20 @@ TEST(HtmlParse, ProcessingInstructionAndBogus) {
     ASSERT_NE(body, nullptr);
     LeptrisElement dv = leptris_element_first_child_any(body);
     ASSERT_NE(dv, nullptr);
-    /* children: text "a", bogus comment "?foo bar?", text "b" —
-     * html5lib has no PI tokenizer, "<?" makes a comment whose
-     * data is "?" + the raw bytes to '>' (tests1:44). The html4
-     * entry keeps the libxml2 PI node. */
+    /* children: text "a", PI target "foo" data "bar", text "b" —
+     * WPT processing-instructions.dat (2026): valid `<?target
+     * data?>` is a PI node in the WHATWG lane; invalid targets and
+     * "xml"-prefixed targets stay bogus comments. The html4 entry
+     * keeps the libxml2 PI node. */
     LeptrisNodeRef c1 = leptris_node_first_child(
         leptris_element_as_node(dv));
     ASSERT_NE(c1, nullptr);
     EXPECT_EQ(leptris_node_get_type(c1), LEPTRIS_NODE_TYPE_TEXT);
     LeptrisNodeRef c2 = leptris_node_next_sibling(c1);
     ASSERT_NE(c2, nullptr);
-    EXPECT_EQ(leptris_node_get_type(c2),
-              LEPTRIS_NODE_TYPE_COMMENT);
-    const char* cd = leptris_comment_node_get_content(c2);
-    EXPECT_STREQ(cd ? cd : "", "?foo bar?");
+    EXPECT_EQ(leptris_node_get_type(c2), LEPTRIS_NODE_TYPE_PI);
+    EXPECT_STREQ(leptris_pi_node_get_target(c2), "foo");
+    EXPECT_STREQ(leptris_pi_node_get_data(c2), "bar");
     LeptrisNodeRef c3 = leptris_node_next_sibling(c2);
     ASSERT_NE(c3, nullptr);
     EXPECT_EQ(leptris_node_get_type(c3), LEPTRIS_NODE_TYPE_TEXT);
@@ -1136,10 +1136,11 @@ TEST(HtmlForeign, CdataInForeignContentIsText) {
     leptris_document_free(d);
 }
 
-TEST(HtmlForeign, SelectSwallowsForeignStartTag) {
+TEST(HtmlForeign, SelectAllowsForeignStartTag) {
     LeptrisDocument d = ForeignDoc("<select><svg></svg></select>");
     ASSERT_NE(d, nullptr);
-    EXPECT_EQ(XQ(d, "count(/html/body/select/*)"), "0");
+    EXPECT_EQ(XQ(d, "count(/html/body/select/*)"), "1");
+    EXPECT_EQ(XQ(d, "name(/html/body/select/*)"), "svg");
     leptris_document_free(d);
 }
 
@@ -1509,11 +1510,12 @@ TEST(HtmlParse, ForeignIntegrationPointsAreScopeBoundaries) {
     EXPECT_EQ(Html("<div><svg><path><foreignObject><p></div>a"),
               "<div><svg><path><foreignObject><p>a</p></foreignObject>"
               "</path></svg></div>");
-    /* In-select swallows foreign/block start tags as ignorable —
-     * their text content joins the select's text (tests10:17/18). */
+    /* Customizable select (WPT tests10:17/18): foreign content and
+     * block starts inside <select> are ordinary content. */
     EXPECT_EQ(Html("<body><table><select><svg><g>foo</g><g>bar</g>"
                    "<p>baz</table><p>quux"),
-              "<select>foobarbaz</select><table/><p>quux</p>");
+              "<select><svg><g>foo</g><g>bar</g></svg><p>baz</p>"
+              "</select><table/><p>quux</p>");
 }
 
 TEST(HtmlParse, FramesetAndInTableClearStack) {
@@ -1533,26 +1535,25 @@ TEST(HtmlParse, FramesetAndInTableClearStack) {
 }
 
 TEST(HtmlParse, BogusMarkupEdgesAndHeadingSelfClose) {
-    /* WHATWG tokenizer tails (html5lib tests1:38-49): eof before
-     * a tag name emits the pending characters as text; an invalid
-     * first tag/comment char makes a bogus comment (<? makes
-     * "?"+data — html5lib has no PI tokenizer). Headings
-     * self-close: a heading start pops a current heading
+    /* WPT tokenizer tails (2026): invalid target / eof before a tag
+     * name still makes a bogus comment; valid `<?target data>` and
+     * `<?target?>` are PI nodes (processing-instructions.dat).
+     * Headings self-close: a heading start pops a current heading
      * (tests1:22/95). html4 keeps libxml2 PI/bogus shapes. */
     EXPECT_EQ(Html("</"), "&lt;/");
     EXPECT_EQ(Html("</#"), "<!--#--><html><head/><body/></html>");
-    EXPECT_EQ(Html("<?"), "<!--?--><html><head/><body/></html>");
+    EXPECT_EQ(Html("<?"), "<html><head/><body/></html>");
     EXPECT_EQ(Html("<?#"), "<!--?#--><html><head/><body/></html>");
     EXPECT_EQ(Html("<!"), "<!----><html><head/><body/></html>");
     EXPECT_EQ(Html("<!#"), "<!--#--><html><head/><body/></html>");
     EXPECT_EQ(Html("<?COMMENT?>"),
-              "<!--?COMMENT?--><html><head/><body/></html>");
+              "<?COMMENT?><html><head/><body/></html>");
     EXPECT_EQ(Html("<!COMMENT>"),
               "<!--COMMENT--><html><head/><body/></html>");
     EXPECT_EQ(Html("</ COMMENT >"),
               "<!-- COMMENT --><html><head/><body/></html>");
     EXPECT_EQ(Html("<?COM--MENT?>"),
-              "<!--?COM--MENT?--><html><head/><body/></html>");
+              "<?COM--MENT?><html><head/><body/></html>");
     EXPECT_EQ(Html("<!COM--MENT>"),
               "<!--COM--MENT--><html><head/><body/></html>");
     EXPECT_EQ(Html("</ COM--MENT >"),
@@ -2233,13 +2234,14 @@ TEST(HtmlParse, AfterFramesetWhitespaceStaysHtmlChild) {
 TEST(HtmlParse, SelectInsertsHr) {
     /* Vendored corpus webkit02.dat 26/27: an <hr> start tag in
      * "in select" is an ordinary insert; a current <option> pops
-     * first (sibling, like option-on-option). input/keygen/
-     * textarea still pop the select and reprocess in body, and a
-     * dropped tag's text joins the select's text (tests4). */
+     * first (sibling, like option-on-option). Customizable select
+     * (2026): button and other elements are ordinary children too;
+     * input/textarea still pop the select and reprocess in body. */
     EXPECT_EQ(Html("<select><hr>"), "<select><hr/></select>");
     EXPECT_EQ(Html("<select><option><hr>"),
               "<select><option/><hr/></select>");
-    EXPECT_EQ(Html("<select><button>b</button>"), "<select>b</select>");
+    EXPECT_EQ(Html("<select><button>b</button>"),
+              "<select><button>b</button></select>");
 }
 
 TEST(HtmlParse, SetTextSurvivesSerialization) {

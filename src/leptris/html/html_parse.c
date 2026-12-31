@@ -2363,12 +2363,10 @@ static char* h_decode_ex(LeptrisMemoryPool* pool, const char* s,
                          * FFFD bucket with everything else; the
                          * missing semicolon is tolerated. */
                         cp = h_numref_fix(v);
-                        /* Input preprocessing (13.2.3.1): an
-                         * emitted U+000D normalizes to LF -
-                         * &#x000D;/&#13; yields a newline, not a
-                         * dropped control byte (plain-text-
-                         * unsafe:1). */
-                        if (cp == 0x000D) cp = 0x000A;
+                        /* Character references are decoded after input
+                         * preprocessing: &#x0D; stays U+000D in the
+                         * tree (plain-text-unsafe:1 expects the CR,
+                         * not an LF). */
                         adv = q;
                         if (adv < e && *adv == ';') adv++;
                     } else {
@@ -2708,6 +2706,11 @@ typedef struct {
      * the body only while this is true (NUL chars are ignored in
      * body and do NOT clear it — plain-text-unsafe.dat 2/3/5/6). */
     int frameset_ok;
+    /* #659 document quirks mode (WHATWG 13.2.6.4.7): a <table>
+     * start tag keeps an open <p> ONLY in quirks mode; standards
+     * and limited-quirks modes close it. Default is quirks (no
+     * doctype); an accepted doctype classifies it. */
+    int quirks;
     /* #659: structural <head>/<body> tags are dropped but their
      * ATTRIBUTES land on the synthesized elements (name/value
      * pool-string pairs). */
@@ -3159,7 +3162,8 @@ static uint8_t h_id_p, h_id_li, h_id_dd, h_id_dt, h_id_ol, h_id_ul,
     h_id_option, h_id_optgroup, h_id_hr, h_id_td, h_id_th,
     h_id_frameset, h_id_button, h_id_applet, h_id_caption,
     h_id_colgroup, h_id_marquee, h_id_object, h_id_html, h_id_rb,
-    h_id_rt, h_id_rp, h_id_rtc, h_id_listing, h_id_plaintext;
+    h_id_rt, h_id_rp, h_id_rtc, h_id_listing, h_id_plaintext,
+    h_id_search;
 static uint8_t h_id_textarea, h_id_title, h_id_xmp, h_id_iframe,
     h_id_noembed, h_id_noframes;
 static uint8_t h_heading_lut[256], h_ruby_lut[256], h_p_fence_lut[256],
@@ -3209,6 +3213,7 @@ static void h_id_luts_init(void) {
     h_id_rtc = h_tag_id("rtc");
     h_id_listing = h_tag_id("listing");
     h_id_plaintext = h_tag_id("plaintext");
+    h_id_search = h_tag_id("search");
     h_id_textarea = h_tag_id("textarea");
     h_id_title = h_tag_id("title");
     h_id_xmp = h_tag_id("xmp");
@@ -3280,6 +3285,7 @@ static void h_id_luts_init(void) {
     h_li_fence_lut[h_id_object] = 1;
     h_li_fence_lut[h_id_template] = 1;
     h_li_fence_lut[h_id_html] = 1;
+    h_li_fence_lut[h_id_search] = 1;
     h_dd_fence_lut[h_id_applet] = 1;
     h_dd_fence_lut[h_id_caption] = 1;
     h_dd_fence_lut[h_id_table] = 1;
@@ -3289,6 +3295,7 @@ static void h_id_luts_init(void) {
     h_dd_fence_lut[h_id_object] = 1;
     h_dd_fence_lut[h_id_template] = 1;
     h_dd_fence_lut[h_id_button] = 1;
+    h_dd_fence_lut[h_id_search] = 1;
     h_dd_fence_lut[h_id_select] = 1;
     h_dd_fence_lut[h_id_html] = 1;
 }
@@ -3467,6 +3474,8 @@ static char* h_decode_foreign(LeptrisMemoryPool* pool, const char* s,
                               const char* e, int whatwg,
                               size_t* out_len);
 
+static int h_template_idx(HBuilder* b);
+
 /* The CURRENT insertion point is foreign (and not an HTML
  * integration point): foreign processing rules apply. */
 static int h_top_foreign(HBuilder* b) {
@@ -3493,19 +3502,30 @@ static char* h_decode_text(HBuilder* b, const char* s, const char* e,
      * token, not an "any other" character (no clear — :19/20);
      * ordinary characters clear everywhere (:21). One home, every
      * flush site. */
-    if (dec && b->whatwg && b->frameset_ok) {
+    if (dec && b->whatwg && b->frameset_ok && h_template_idx(b) < 0) {
         int foreign = h_top_foreign(b);
-        for (const char* c = dec; *c; ) {
-            if ((unsigned char)c[0] == 0xEF &&
-                (unsigned char)c[1] == 0xBF &&
-                (unsigned char)c[2] == 0xBD) {
-                if (!foreign) { b->frameset_ok = 0; break; }
-                c += 3;
-                continue;
+        if (foreign) {
+            /* A NUL character token in foreign content becomes
+             * U+FFFD but is the NULL rule's own token, so it does
+             * not clear frameset-ok; whitespace is neutral; any
+             * other source character (including a character
+             * reference such as &#xFFFD; after a NUL) is an "any
+             * other" token and clears frameset-ok (plain-text-
+             * unsafe:19-24). */
+            for (const char* raw = s; raw < e; raw++) {
+                if (*raw == '\0') continue;
+                if ((unsigned char)*raw < 0x80 && h_is_ws(*raw))
+                    continue;
+                b->frameset_ok = 0;
+                break;
             }
-            if ((unsigned char)*c < 0x80 && h_is_ws(*c)) { c++; continue; }
-            b->frameset_ok = 0;
-            break;
+        } else {
+            for (const char* c = dec; *c; c++) {
+                if ((unsigned char)*c < 0x80 && h_is_ws(*c))
+                    continue;
+                b->frameset_ok = 0;
+                break;
+            }
         }
     }
     return dec;
@@ -4345,9 +4365,16 @@ static void h_append(HBuilder* b, LeptrisNodeRef n) {
                    b->err_line_memo_off,
                    "node fostered out of the table context");
             int ti = (int)b->depth - 1;
+            /* Foster-parent table search is fenced by an open
+             * template: a table outside the template content is
+             * not the foster parent (template.dat:52: div inside
+             * template content after tr stays in the template). */
             while (ti >= 0 && !h_ieq_raw(
-                       leptris_element_name(b->open[ti]), "table"))
+                       leptris_element_name(b->open[ti]), "table") &&
+                   b->open_id[ti] != h_id_template)
                 ti--;
+            if (ti >= 0 && b->open_id[ti] == h_id_template)
+                ti = -1;
             if (ti < 0) {
                 /* No table in scope (template content): foster to
                  * the OUTERMOST table-context element's level -
@@ -4356,7 +4383,9 @@ static void h_append(HBuilder* b, LeptrisNodeRef n) {
                  * template.dat:45/91: <tr><div> and <tbody><select>
                  * end up as content siblings). */
                 int oi = -1;
-                for (int k = (int)b->depth - 1; k >= 0; k--)
+                int tmpl_lo = h_template_idx(b);
+                int k_lo = tmpl_lo >= 0 ? tmpl_lo + 1 : 0;
+                for (int k = (int)b->depth - 1; k >= k_lo; k--)
                     if (b->open_ns[k] == H_NS_HTML &&
                         h_id_table_ctx(b->open_id[k])) {
                         oi = k;
@@ -4447,6 +4476,64 @@ static void h_append(HBuilder* b, LeptrisNodeRef n) {
     } else {
         h_top_append(b, n);
     }
+}
+
+/* Place a comment-like misc node (comment or PI) according to the
+ * WHATWG insertion phase. PI tokens follow the same document-position
+ * rules as comments (prolog / in head / after head / after body /
+ * after html); callers already set owner_doc. */
+static void h_place_misc_node(HBuilder* b, LeptrisNodeRef n) {
+    if (b->whatwg && !b->left_initial) {
+        /* Initial mode: a Document-level child (the prolog
+         * chain), exactly like a leading <!-- comment. */
+        if (b->prolog_tail)
+            leptris_node_set_next_sibling(b->prolog_tail, n);
+        else
+            b->prolog_head = n;
+        b->prolog_tail = n;
+        return;
+    }
+    if (b->after_body && !b->after_body_done && b->after_html) {
+        /* Past </html>: a DOCUMENT epilog node. */
+        if (!b->epilog_first)
+            b->epilog_first = n;
+        else
+            leptris_node_set_next_sibling(b->epilog_last, n);
+        b->epilog_last = n;
+    } else if (b->after_body && b->after_body_done) {
+        /* In-body mode restored by non-ws text: body content. */
+        b->ab_body_last = n;
+        h_append(b, n);
+    } else if (b->after_body && !b->after_body_done &&
+               b->depth > 0 && b->html_tag_seen) {
+        h_append(b, n);
+    } else if (b->after_body && !b->after_body_done) {
+        /* Synthesized-root docs: rides the top chain; the commit
+         * split peels it to the html level after the body. */
+        h_top_append(b, n);
+    } else {
+        h_append(b, n);
+    }
+}
+
+/* WHATWG processing-instruction target: ASCII alpha or '_' first,
+ * then ASCII alnum / '_' / '-'; targets starting with "xml"
+ * (case-insensitive) stay bogus comments, as do invalid names. */
+static int h_pi_valid_target(const char* s, size_t len) {
+    if (len == 0) return 0;
+    unsigned char c = (unsigned char)s[0];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'))
+        return 0;
+    for (size_t i = 1; i < len; i++) {
+        unsigned char d = (unsigned char)s[i];
+        if (!((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z') ||
+              (d >= '0' && d <= '9') || d == '_' || d == '-'))
+            return 0;
+    }
+    if (len >= 3 && h_lower(s[0]) == 'x' && h_lower(s[1]) == 'm' &&
+        h_lower(s[2]) == 'l')
+        return 0;
+    return 1;
 }
 
 /* WHATWG bogus comment (13.2.5.41/13.2.5.7): a comment whose
@@ -5555,15 +5642,27 @@ head_end = leptris_node_get_next_sibling(head_end);
     if (b->whatwg_head_set && !b->frameset &&
         (rest || b->head_end_seen)) {
         if (b->head_end_seen) {
-            /* leptris#389: a structural <body> start tag opens the
-             * in-body window — comments after it insert at the
-             * current node (13.2.6.4.4 in-body comment insertion)
-             * and belong INSIDE the body. The after-head front
-             * peel (13.2.6.4.6) only governs the pre-body window;
-             * once body_tag_seen armed the body, leading comments
-             * of the rest stay body content. The head-commit and
-             * after-body peel below stay unconditional. */
-            int in_body_window = b->body_tag_seen;
+            /* A structural <body> start tag opens the in-body window:
+             * comments after it insert inside the body. Comments/PIs
+             * tokenized after </head> but BEFORE the <body> tag are
+             * after-head misc nodes and belong on the html level
+             * (processing-instructions.dat#117). lift_boundary marks
+             * the last node before the <body> token. */
+            LeptrisNodeRef peel_limit = NULL;
+            if (b->body_tag_seen && b->lift_boundary) {
+                for (LeptrisNodeRef t0 = rest; t0;
+                     t0 = leptris_node_get_next_sibling(t0)) {
+                    int ty0 = leptris_node_get_type(t0);
+                    if (ty0 != LEPTRIS_NODE_TYPE_COMMENT &&
+                        ty0 != LEPTRIS_NODE_TYPE_PI)
+                        break;
+                    if (t0 == b->lift_boundary) {
+                        peel_limit = t0;
+                        break;
+                    }
+                }
+            }
+            int in_body_window = b->body_tag_seen && !peel_limit;
             if (!in_body_window) {
             /* Front peel: leading comments/PIs of the rest. Uses
              * its OWN last-marker so the ws-registered suffix
@@ -5576,6 +5675,7 @@ head_end = leptris_node_get_next_sibling(head_end);
                         LEPTRIS_NODE_TYPE_COMMENT ||
                     leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_PI)) {
                 peel_last = c;
+                if (peel_limit && c == peel_limit) break;
                 c = leptris_node_get_next_sibling(c);
             }
             if (peel_last) {
@@ -5908,6 +6008,124 @@ static void h_initial_chars_diag(HBuilder* b, const char* from,
         }
 }
 
+/* Customizable-select selectedcontent mirroring (WHATWG): the
+ * selectedcontent element inside a select's button mirrors the
+ * children of the selected option (first option with a `selected`
+ * attribute, else the first option). The parser performs this at
+ * the end of tree construction (webkit02.dat:45-48). */
+static const char* h_attr_value_ci(LeptrisElement e, const char* want) {
+    for (LeptrisAttribute a = leptris_element_first_attribute(e); a;
+         a = leptris_attribute_next(a)) {
+        const char* n = leptris_attribute_get_name(a);
+        if (n && h_ieq_raw(n, want))
+            return leptris_attribute_get_value(e, a);
+    }
+    return NULL;
+}
+
+static LeptrisElement h_find_descendant_elem(LeptrisElement e,
+                                              const char* name) {
+    if (!e) return NULL;
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)e);
+         c; c = leptris_node_next_sibling(c)) {
+        if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT)
+            continue;
+        LeptrisElement ce = (LeptrisElement)c;
+        const char* cn = leptris_element_name(ce);
+        if (cn && strcmp(cn, name) == 0) return ce;
+        LeptrisElement d = h_find_descendant_elem(ce, name);
+        if (d) return d;
+    }
+    return NULL;
+}
+
+static LeptrisNodeRef h_clone_node_tree(LeptrisDocument doc,
+                                        LeptrisMemoryPool* pool,
+                                        LeptrisNodeRef src) {
+    if (!src) return NULL;
+    int ty = leptris_node_get_type(src);
+    if (ty == LEPTRIS_NODE_TYPE_TEXT || ty == LEPTRIS_NODE_TYPE_CDATA) {
+        const char* t = leptris_text_node_get_content(src);
+        if (!t) t = "";
+        return (LeptrisNodeRef)leptris_text_create(t, strlen(t), pool, doc);
+    }
+    if (ty == LEPTRIS_NODE_TYPE_COMMENT) {
+        const char* t = leptris_comment_node_get_content(src);
+        if (!t) t = "";
+        LeptrisCommentNode* c = leptris_comment_create(t, strlen(t), pool);
+        if (c) c->owner_doc = doc;
+        return (LeptrisNodeRef)c;
+    }
+    if (ty == LEPTRIS_NODE_TYPE_PI) {
+        const char* tg = leptris_pi_node_get_target(src);
+        const char* da = leptris_pi_node_get_data(src);
+        return leptris_pi_node_create(doc, tg ? tg : "", da ? da : "");
+    }
+    if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
+        LeptrisElement se = (LeptrisElement)src;
+        const char* name = leptris_element_name(se);
+        if (!name) return NULL;
+        LeptrisElement e = leptris_element_create_with_view(
+            leptris_sv_from_cstr(name), pool);
+        if (!e) return NULL;
+        leptris_root_doc_register(e, doc);
+        for (LeptrisAttribute a = leptris_element_first_attribute(se); a;
+             a = leptris_attribute_next(a)) {
+            const char* an = leptris_attribute_get_name(a);
+            const char* av = leptris_attribute_get_value(se, a);
+            if (an)
+                leptris_element_add_attribute(
+                    e, leptris_sv_from_cstr(an),
+                    leptris_sv_from_cstr(av ? av : ""), pool);
+        }
+        for (LeptrisNodeRef c = leptris_node_first_child(src); c;
+             c = leptris_node_next_sibling(c)) {
+            LeptrisNodeRef cl = h_clone_node_tree(doc, pool, c);
+            if (cl) leptris_element_append_child_internal_doc(e, cl, doc);
+        }
+        return (LeptrisNodeRef)e;
+    }
+    return NULL;
+}
+
+static void h_sync_selectedcontent(LeptrisDocument doc,
+                                   LeptrisMemoryPool* pool,
+                                   LeptrisElement e, int depth) {
+    if (!e || depth > 256) return;
+    const char* en = leptris_element_name(e);
+    if (en && strcmp(en, "select") == 0) {
+        LeptrisElement sc = h_find_descendant_elem(e, "selectedcontent");
+        LeptrisElement first_opt = NULL, selected_opt = NULL;
+        for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)e);
+             c; c = leptris_node_next_sibling(c)) {
+            if (leptris_node_get_type(c) != LEPTRIS_NODE_TYPE_ELEMENT)
+                continue;
+            LeptrisElement ce = (LeptrisElement)c;
+            const char* cn = leptris_element_name(ce);
+            if (!cn || strcmp(cn, "option") != 0) continue;
+            if (!first_opt) first_opt = ce;
+            if (h_attr_value_ci(ce, "selected")) selected_opt = ce;
+        }
+        LeptrisElement opt = selected_opt ? selected_opt : first_opt;
+        if (sc && opt) {
+            leptris_element_remove_children(sc);
+            for (LeptrisNodeRef c = leptris_node_first_child(
+                     (LeptrisNodeRef)opt);
+                 c; c = leptris_node_next_sibling(c)) {
+                LeptrisNodeRef cl = h_clone_node_tree(doc, pool, c);
+                if (cl)
+                    leptris_element_append_child_internal_doc(sc, cl, doc);
+            }
+        }
+    }
+    for (LeptrisNodeRef c = leptris_node_first_child((LeptrisNodeRef)e);
+         c; c = leptris_node_next_sibling(c)) {
+        if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT)
+            h_sync_selectedcontent(doc, pool, (LeptrisElement)c,
+                                   depth + 1);
+    }
+}
+
 static LeptrisDocument html_parse_shared(
     const char* buf, size_t len, LeptrisStatus* status, int whatwg,
     LeptrisParseFlags flags) {
@@ -5934,6 +6152,7 @@ static LeptrisDocument html_parse_shared(
     doc->html_mode = 1;
     HBuilder b;
     memset(&b, 0, sizeof(b));
+    b.quirks = 1;   /* no doctype => quirks mode */
     b.frameset_ok = 1;
     b.doc = doc;
     b.pool = doc->pool;
@@ -6166,18 +6385,27 @@ static LeptrisDocument html_parse_shared(
                     while (q < end && !h_is_ws(*q) && *q != '>') q++;
                     size_t nlen = (size_t)(q - nstart);
 
-                    /* Legacy external ids: keyword, then one
-                     * (SYSTEM) or two (PUBLIC) quoted strings. */
+                    /* Legacy external ids: SYSTEM "sys" or
+                     * PUBLIC "pub" ["sys"] (a PUBLIC id may be
+                     * followed directly by a second quoted string,
+                     * or optionally by SYSTEM + quoted string).
+                     * WHATWG tokenizer: the keyword must end at
+                     * whitespace followed by a quoted string; any
+                     * unexpected character aborts identifier
+                     * parsing (already-parsed public id is kept,
+                     * system id stays empty). */
                     char pub[256] = {0};
                     char sys[256] = {0};
-                    int last_kw = 0;   /* 1 = PUBLIC, 2 = SYSTEM */
                     const char* s = q;
-                    while (s < end && *s != '>') {
+                    int expect = 0;   /* 0 start, 1 public, 2 system */
+                    int aborted = 0;
+                    while (!aborted && s < end && *s != '>') {
                         if (h_is_ws(*s)) {
                             s++;
                             continue;
                         }
-                        if (end - s >= 6) {
+                        int kw_len = 0;
+                        if (expect == 0 && end - s >= 7) {
                             int pub_kw = 1, sys_kw = 1;
                             static const char pkw[] = "public";
                             static const char skw[] = "system";
@@ -6185,36 +6413,57 @@ static LeptrisDocument html_parse_shared(
                                 if (h_lower(s[i]) != pkw[i]) pub_kw = 0;
                                 if (h_lower(s[i]) != skw[i]) sys_kw = 0;
                             }
+                            if (!h_is_ws(s[6]) && s[6] != '"' &&
+                                s[6] != '\'') {
+                                pub_kw = 0;
+                                sys_kw = 0;
+                            }
                             if (pub_kw) {
-                                last_kw = 1;
-                                s += 6;
-                                continue;
+                                expect = 1;
+                                kw_len = 6;
+                            } else if (sys_kw) {
+                                expect = 2;
+                                kw_len = 6;
                             }
-                            if (sys_kw) {
-                                last_kw = 2;
-                                s += 6;
-                                continue;
-                            }
+                        } else if (expect == 2 && end - s >= 7) {
+                            static const char skw[] = "system";
+                            int sys_kw = 1;
+                            for (int i = 0; i < 6; i++)
+                                if (h_lower(s[i]) != skw[i]) sys_kw = 0;
+                            if (sys_kw && (h_is_ws(s[6]) || s[6] == '"' ||
+                                           s[6] == '\''))
+                                kw_len = 6;
                         }
-                        if ((*s == '"' || *s == '\'') && last_kw) {
+                        if (kw_len) {
+                            s += kw_len;
+                            continue;
+                        }
+                        if ((expect == 1 || expect == 2) &&
+                            (*s == '"' || *s == '\'')) {
                             char quote = *s++;
                             const char* vs = s;
                             while (s < end && *s != quote) s++;
+                            if (s >= end) {
+                                /* Unterminated identifier: drop. */
+                                aborted = 1;
+                                break;
+                            }
                             size_t vl = (size_t)(s - vs);
-                            if (s < end) s++;
-                            if (last_kw == 1 && !pub[0] &&
+                            s++;
+                            if (expect == 1 && !pub[0] &&
                                 vl < sizeof(pub)) {
                                 memcpy(pub, vs, vl);
                                 pub[vl] = 0;
-                                last_kw = 2;   /* 2nd quoted = system */
-                            } else if (!sys[0] && vl < sizeof(sys)) {
+                                expect = 2;   /* second quote = system */
+                            } else if (expect == 2 && !sys[0] &&
+                                       vl < sizeof(sys)) {
                                 memcpy(sys, vs, vl);
                                 sys[vl] = 0;
-                                last_kw = 0;
+                                expect = 0;
                             }
                             continue;
                         }
-                        s++;
+                        aborted = 1;
                     }
                     while (q < end && *q != '>') q++;
                     p = (q < end) ? q + 1 : end;
@@ -6263,6 +6512,44 @@ static LeptrisDocument html_parse_shared(
                                 leptris_doctype_set_system_id(
                                     dt, sys, b.pool);
                             doc->doctype = dt;
+                            if (b.whatwg) {
+                                int name_html_q = nlen == 4;
+                                for (size_t i = 0; name_html_q && i < 4;
+                                     i++)
+                                    if (h_lower(nstart[i]) != "html"[i])
+                                        name_html_q = 0;
+                                int q2 = 1;
+                                if (name_html_q && !pub[0] &&
+                                    (!sys[0] ||
+                                     strcmp(sys,
+                                            "about:legacy-compat") == 0))
+                                    q2 = 0;   /* standards doctype */
+                                /* XHTML 1.0 Frameset/Transitional with a
+                                 * system id is limited-quirks: closes p
+                                 * before table (quirks01:1). */
+                                if (pub[0] && sys[0]) {
+                                    static const char xf[] =
+                                        "-//w3c//dtd xhtml 1.0 frameset//";
+                                    static const char xt[] =
+                                        "-//w3c//dtd xhtml 1.0 transitional//";
+                                    int ok = 1;
+                                    for (size_t i = 0; i < 32; i++)
+                                        if (h_lower(pub[i]) != xf[i]) {
+                                            ok = 0;
+                                            break;
+                                        }
+                                    if (!ok) {
+                                        ok = 1;
+                                        for (size_t i = 0; i < 36; i++)
+                                            if (h_lower(pub[i]) != xt[i]) {
+                                                ok = 0;
+                                                break;
+                                            }
+                                    }
+                                    if (ok) q2 = 0;
+                                }
+                                b.quirks = q2;
+                            }
                         }
                     }
                     text = p;
@@ -6279,7 +6566,8 @@ static LeptrisDocument html_parse_shared(
                  * real "<![CDATA[" opener is a CDATA section in
                  * foreign content; every other "<!" is the
                  * bogus-comment path below. */
-                if (b.whatwg && h_cur_ns(&b) != H_NS_HTML &&
+                if (b.whatwg && b.depth > 0 &&
+                    b.open_ns[b.depth - 1] != H_NS_HTML &&
                     end - p >= 9 && memcmp(p, "<![CDATA[", 9) == 0) {
                     const char* cs = p + 9;   /* past "<![CDATA[" */
                     const char* ce = cs;
@@ -6291,20 +6579,23 @@ static LeptrisDocument html_parse_shared(
                                       ? (size_t)(ce - cs)
                                       : (size_t)(end - cs);
                     if (clen) {
-                        /* NUL in foreign CDATA is U+FFFD (13.2.5.2
-                         * character token rule; plain-text-unsafe
-                         * 11). */
+                        /* NUL in foreign CDATA: U+FFFD in a foreign
+                         * element; dropped under an HTML integration
+                         * point (foreignObject/title/desc/mtext),
+                         * which uses body character-token rules. */
+                        int drop_nul = !h_top_foreign(&b);
                         size_t nuls = 0;
                         for (const char* c2 = cs; c2 < cs + clen; c2++)
                             if (*c2 == '\0') nuls++;
                         if (nuls) {
                             char* buf = (char*)leptris_pool_alloc(
-                                b.pool, clen + 2 * nuls);
+                                b.pool, clen + 2 * nuls + 1);
                             if (buf) {
                                 size_t o = 0;
                                 for (const char* c2 = cs;
                                      c2 < cs + clen; c2++) {
                                     if (*c2 == '\0') {
+                                        if (drop_nul) continue;
                                         buf[o++] = (char)0xEF;
                                         buf[o++] = (char)0xBF;
                                         buf[o++] = (char)0xBD;
@@ -6312,10 +6603,15 @@ static LeptrisDocument html_parse_shared(
                                         buf[o++] = *c2;
                                     }
                                 }
-                                LeptrisTextNode* t =
-                                    leptris_text_create(buf, o, b.pool, b.doc);
-                                if (t)
-                                    h_append(&b, (LeptrisNodeRef)t);
+                                if (o) {
+                                    buf[o] = 0;
+                                    LeptrisTextNode* t =
+                                        leptris_text_create(
+                                            buf, o, b.pool, b.doc);
+                                    if (t)
+                                        h_append(&b,
+                                                 (LeptrisNodeRef)t);
+                                }
                             }
                         } else {
                             LeptrisTextNode* t = leptris_text_create(
@@ -6898,37 +7194,20 @@ static LeptrisDocument html_parse_shared(
                         text = p;
                         continue;
                     }
-                    /* #659 in-select end tags: option/optgroup/
-                     * select take the generic path; </table>
-                     * closes the select first (in select in
-                     * table) and reprocesses; the rest drop. */
-                    if (b.whatwg && h_in_select(&b)) {
-                        if (strcmp(lname, "table") == 0) {
-                            for (size_t d2 = b.depth; d2 > 0; d2--)
-                                if (strcmp(leptris_element_name(
-                                               b.open[d2 - 1]),
-                                           "select") == 0) {
-                                    b.depth = d2 - 1;
-                                    break;
-                                }
-                        } else if (strcmp(lname, "option") != 0 &&
-
-                                   strcmp(lname, "optgroup") != 0 &&
-
-                                   strcmp(lname, "select") != 0 &&
-
-                                   strcmp(lname, "template") != 0) {
-                            /* #1771: html5lib's InSelect endTagOther
-                             * reports the drop (unexpected-end-tag-
-                             * in-select). */
-                            h_diag(&b, "unexpected-end-tag-in-select",
-                                   (size_t)(p - b.input_base),
-                                   "</%s> ignored inside <select>",
-                                   lname);
-                            p = q;
-                            text = p;
-                            continue;
-                        }
+                    /* Customizable select (WPT webkit02): end tags
+                     * inside <select> process normally (div/button/
+                     * datalist/foreign/formatting closes); only
+                     * </table> closes the select first and
+                     * reprocesses in table context. */
+                    if (b.whatwg && h_in_select(&b) &&
+                        strcmp(lname, "table") == 0) {
+                        for (size_t d2 = b.depth; d2 > 0; d2--)
+                            if (strcmp(leptris_element_name(
+                                           b.open[d2 - 1]),
+                                       "select") == 0) {
+                                b.depth = d2 - 1;
+                                break;
+                            }
                     }
                     /* #659 </html> closing an explicit html element
                      * starts the after-html phase (the depth-0
@@ -7394,9 +7673,13 @@ static LeptrisDocument html_parse_shared(
         }
 
         if (k1 == '?') {
-            /* Processing-instruction-ish bogus construct (#659):
-             * libxml2 keeps a PI node whose data INCLUDES the
-             * trailing '?' — content runs to the first '>'. */
+            /* Processing instructions (WPT processing-instructions.dat):
+             * `<?target data>` / `<?target?>` is a PI node for a valid
+             * target (ASCII NameStart `[A-Za-z_]`, then `[A-Za-z0-9_-]`,
+             * not starting with "xml" case-insensitively) followed by
+             * whitespace, `?` or `>`. Other `<?` constructs stay bogus
+             * comments; an unterminated PI at EOF is dropped. The html4
+             * entry keeps libxml2's PI shape. */
             if (text < p) {
                 size_t dlen = 0;
                 LeptrisTextNode* t = h_text_node(&b, text, p);
@@ -7406,11 +7689,53 @@ static LeptrisDocument html_parse_shared(
                 }
             }
             const char* ts = p + 2;   /* skip "<?" */
-            /* #659 WHATWG: html5lib has no PI tokenizer — "<?"
-             * makes a bogus comment whose data is "?" plus the
-             * raw bytes to the first '>' (tests1:40/41/44/47).
-             * The html4 entry keeps the libxml2 PI node. */
             if (b.whatwg) {
+                if (ts >= end) { p = end; text = p; continue; }
+                const char* q = ts;
+                while (q < end) {
+                    unsigned char uc = (unsigned char)*q;
+                    if ((uc >= 'A' && uc <= 'Z') ||
+                        (uc >= 'a' && uc <= 'z') ||
+                        (uc >= '0' && uc <= '9') || uc == '_' ||
+                        uc == '-')
+                        q++;
+                    else
+                        break;
+                }
+                int next_ok = q >= end || *q == '>' || *q == '?' ||
+                              h_is_ws(*q);
+                if (h_pi_valid_target(ts, (size_t)(q - ts)) && next_ok) {
+                    const char* gt = q;
+                    while (gt < end && *gt != '>') gt++;
+                    if (gt >= end) {
+                        /* Unterminated processing instruction at EOF. */
+                        p = end;
+                        text = p;
+                        continue;
+                    }
+                    const char* ds = q;
+                    while (ds < gt && h_is_ws(*ds)) ds++;
+                    const char* de = gt;
+                    if (de > ds && de[-1] == '?') de--;
+                    size_t tlen2 = (size_t)(q - ts);
+                    size_t dlen2 = (size_t)(de - ds);
+                    char* tgt = (char*)leptris_pool_alloc(
+                        b.pool, tlen2 + 1);
+                    char* dat2 = (char*)leptris_pool_alloc(
+                        b.pool, dlen2 + 1);
+                    if (tgt && dat2) {
+                        memcpy(tgt, ts, tlen2);
+                        tgt[tlen2] = 0;
+                        if (dlen2) memcpy(dat2, ds, dlen2);
+                        dat2[dlen2] = 0;
+                        LeptrisNodeRef pi =
+                            leptris_pi_node_create(doc, tgt, dat2);
+                        if (pi) h_place_misc_node(&b, pi);
+                    }
+                    p = gt + 1;
+                    text = p;
+                    continue;
+                }
                 const char* q2 = ts;
                 while (q2 < end && *q2 != '>') q2++;
                 char* dat = (char*)leptris_pool_alloc(
@@ -7628,6 +7953,12 @@ static LeptrisDocument html_parse_shared(
               h_input_type_hidden(q, end))) {
             b.frameset_ok = 0;
         }
+        /* A <template> processed as body content clears frameset-ok
+         * (template.dat:47/661: <p><template></template><frameset>
+         * keeps the body); a template in the head phase does not
+         * (template.dat:45). */
+        if (b.whatwg && strcmp(name, "template") == 0 && b.body_seen)
+            b.frameset_ok = 0;
         /* #659 in-body proxy: anything that is not head-only
          * content or a structural tag means body content. */
         if (b.whatwg && !b.body_seen) {
@@ -7956,71 +8287,40 @@ static LeptrisDocument html_parse_shared(
             text = p;
             continue;
         }
+        /* Customizable select (WPT webkit02/tests9/tests10/tests18):
+         * arbitrary content is now allowed inside <select>; only the
+         * dedicated select/option/optgroup and input/textarea rules
+         * below change the insertion mode. Table-context tags with a
+         * table below the select still close and reprocess. */
         if (b.whatwg && h_in_select(&b) &&
-            strcmp(name, "option") != 0 &&
-            strcmp(name, "optgroup") != 0 &&
-            strcmp(name, "select") != 0 &&
-            strcmp(name, "input") != 0 &&
-            strcmp(name, "keygen") != 0 &&
-            strcmp(name, "textarea") != 0 &&
-            strcmp(name, "script") != 0 &&
-            strcmp(name, "template") != 0 &&
-            strcmp(name, "hr") != 0) {
-            /* NOTE: the raw-text family (plaintext/xmp/iframe/
-             * noembed/noframes) is NOT whitelisted - "in select"
-             * ignores anything-else start tags INCLUDING them, so
-             * their content parses as ordinary text and tags
-             * (tests18:15: <plaintext> inside a select). */
-            /* 13.2.6.4.12 "in select in table": a table-context
-             * tag with a table open BELOW the select closes the
-             * select first and REPROCESSES in table
-             * (tests17:1/3: <tr>/<td> land in the table, not the
-             * select). */
-            int is_tbl_tag =
-                strcmp(name, "tr") == 0 ||
-                strcmp(name, "td") == 0 ||
-                strcmp(name, "th") == 0 ||
-                strcmp(name, "tbody") == 0 ||
-                strcmp(name, "thead") == 0 ||
-                strcmp(name, "tfoot") == 0 ||
-                strcmp(name, "caption") == 0 ||
-                strcmp(name, "table") == 0;
+            (strcmp(name, "tr") == 0 ||
+             strcmp(name, "td") == 0 ||
+             strcmp(name, "th") == 0 ||
+             strcmp(name, "tbody") == 0 ||
+             strcmp(name, "thead") == 0 ||
+             strcmp(name, "tfoot") == 0 ||
+             strcmp(name, "caption") == 0 ||
+             strcmp(name, "table") == 0)) {
             int sel_idx = -1, tbl_idx = -1;
-            if (is_tbl_tag) {
-                for (size_t d2 = b.depth; d2 > 0; d2--) {
-                    const char* on2 =
-                        leptris_element_name(b.open[d2 - 1]);
-                    if (!on2) break;
-                    if (sel_idx < 0 && strcmp(on2, "select") == 0)
-                        sel_idx = (int)d2 - 1;
-                    if (strcmp(on2, "table") == 0) {
-                        tbl_idx = (int)d2 - 1;
-                        break;
-                    }
+            for (size_t d2 = b.depth; d2 > 0; d2--) {
+                const char* on2 = leptris_element_name(b.open[d2 - 1]);
+                if (!on2) break;
+                if (sel_idx < 0 && strcmp(on2, "select") == 0)
+                    sel_idx = (int)d2 - 1;
+                if (strcmp(on2, "table") == 0) {
+                    tbl_idx = (int)d2 - 1;
+                    break;
                 }
             }
-            if (sel_idx >= 0 && tbl_idx >= 0 && sel_idx > tbl_idx) {
-                b.depth = (size_t)sel_idx;   /* pop the select;
-                                               * reprocess below */
-            } else {
-                /* #1771: html5lib's InSelect startTagOther reports
-                 * the drop (unexpected-start-tag-in-select). */
-                h_diag(&b, "unexpected-start-tag-in-select",
-                       (size_t)(p - b.input_base),
-                       "<%s> ignored inside <select>", name);
-                while (q < end && *q != '>') q++;
-                p = (q < end) ? q + 1 : end;
-                text = p;
-                continue;
-            }
+            if (sel_idx >= 0 && tbl_idx >= 0 && sel_idx > tbl_idx)
+                b.depth = (size_t)sel_idx;   /* pop; reprocess below */
         }
 
-        /* 13.2.6.4.11: input/keygen/textarea in select close the
-         * select and REPROCESS in body - <select><keygen> gives
-         * siblings (tests7:14/31). */
+        /* 13.2.6.4.11: input/textarea in select close the select and
+         * reprocess in body (webkit02:44: <select><input> leaves
+         * input as a sibling). */
         if (b.whatwg && h_in_select(&b) &&
             (strcmp(name, "input") == 0 ||
-             strcmp(name, "keygen") == 0 ||
              strcmp(name, "textarea") == 0)) {
             /* InSelect startTagInput (shared by input/keygen/
              * textarea) reports before popping the select
@@ -8096,9 +8396,12 @@ static LeptrisDocument html_parse_shared(
                        (size_t)(p - b.input_base),
                        "<form> while a form is open");
         }
-        if (b.whatwg && strcmp(name, "form") == 0 && b.form_open) {
+        if (b.whatwg && strcmp(name, "form") == 0 && b.form_open &&
+            h_template_idx(&b) < 0) {
             /* The generic pre-element flush above already drained
-             * the pending run. */
+             * the pending run. Template contents have their own
+             * form-element-pointer scope, so nested <form> elements
+             * inside <template> are allowed (template.dat:119-123). */
             while (q < end && *q != '>') q++;
             p = (q < end) ? q + 1 : end;
             text = p;
@@ -8134,7 +8437,10 @@ static LeptrisDocument html_parse_shared(
          * html element and ignores the token itself. Applies in
          * every mode but "in template" (dropped wholesale above,
          * template.dat:64-67) and in-frameset. */
-        if (b.whatwg && strcmp(name, "html") == 0 && b.html_seen) {
+        if (b.whatwg && strcmp(name, "html") == 0 &&
+            (b.html_seen ||
+             (h_in_select(&b) &&
+              (b.body_seen || b.body_tag_seen || b.head_tag_seen)))) {
             if (text < p) {
                 LeptrisTextNode* t = h_text_node(&b, text, p);
                 if (t) h_append(&b, (LeptrisNodeRef)t);
@@ -8242,15 +8548,6 @@ static LeptrisDocument html_parse_shared(
          * namespace the element this tag creates lands in. */
         int elem_ns = H_NS_HTML;
         if (b.whatwg) {
-            /* An open <select> swallows foreign roots (in-select
-             * ignores unknown start tags). */
-            if ((strcmp(name, "svg") == 0 || strcmp(name, "math") == 0) &&
-                h_in_select(&b)) {
-                while (q < end && *q != '>') q++;
-                p = (q < end) ? q + 1 : end;
-                text = p;
-                continue;
-            }
             int sns = h_start_ns(&b, name);
             if (sns != H_NS_HTML) {
                 if (h_is_breakout(name) ||
@@ -8395,12 +8692,12 @@ static LeptrisDocument html_parse_shared(
                        oid == h_id_optgroup &&
                        (tid == h_id_hr ||
                         tid == h_id_select)))) {
-                    /* The vendored reference keeps <table> INSIDE
-                     * an open p in the bare shape (tests3:24,
-                     * tests20:42) but closes it under an explicit
-                     * <body> (tests3:23) - gate on the structural
-                     * body tag. */
-                    if (b.whatwg && !b.body_tag_seen &&
+                    /* HTML quirks mode keeps <table> inside an open
+                     * <p> (tests3:297, tests20:537); standards and
+                     * limited-quirks close it (tests3:286,
+                     * quirks01:1). Explicit <body> also closes it
+                     * for the legacy shape. */
+                    if (b.whatwg && b.quirks && !b.body_tag_seen &&
                         oid == h_id_p &&
                         tid == h_id_table)
                         break;
@@ -9395,6 +9692,8 @@ done:
         b.top_tail = b.epilog_last;
         doc->doc_children_tail = b.top_tail;
     }
+    if (b.whatwg && b.root)
+        h_sync_selectedcontent(doc, b.pool, b.root, 0);
     return doc;
 }
 
