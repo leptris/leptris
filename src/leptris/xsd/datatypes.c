@@ -35,19 +35,73 @@ enum {
 
 /* ---- character-class helpers ------------------------------------- */
 
-static int xsd_ncname_start(char c) {
-    return isalpha((unsigned char)c) || c == '_' ||
-           (unsigned char)c >= 0x80;
+/* XML 1.0/1.1 NameStartChar / NameChar codepoint sets (the same
+ * productions XSD \i / \c refer to). UTF-8 input is decoded so
+ * characters outside the XML name sets (U+0085 NEL, U+2028 LS, C0
+ * controls, etc.) are rejected instead of the old byte >= 0x80
+ * blanket accepting every non-ASCII byte (xv009). */
+static int xsd_cp_name_start(unsigned cp) {
+    return cp == ':' || cp == '_' ||
+           (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+           (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) ||
+           (cp >= 0xF8 && cp <= 0x2FF) || (cp >= 0x370 && cp <= 0x37D) ||
+           (cp >= 0x37F && cp <= 0x1FFF) ||
+           (cp >= 0x200C && cp <= 0x200D) ||
+           (cp >= 0x2070 && cp <= 0x218F) ||
+           (cp >= 0x2C00 && cp <= 0x2FEF) ||
+           (cp >= 0x3001 && cp <= 0xD7FF) ||
+           (cp >= 0xF900 && cp <= 0xFDCF) ||
+           (cp >= 0xFDF0 && cp <= 0xFFFD) ||
+           (cp >= 0x10000 && cp <= 0xEFFFF);
 }
-static int xsd_ncname_char(char c) {
-    return xsd_ncname_start(c) || isdigit((unsigned char)c) ||
-           c == '-' || c == '.';
+static int xsd_cp_name_char(unsigned cp) {
+    return xsd_cp_name_start(cp) || (cp >= '0' && cp <= '9') ||
+           cp == '-' || cp == '.' || cp == 0xB7 ||
+           (cp >= 0x300 && cp <= 0x36F) ||
+           (cp >= 0x203F && cp <= 0x2040);
+}
+static int xsd_utf8_cp(const char* p, unsigned* cp, int* len) {
+    const unsigned char c = (unsigned char)p[0];
+    if (c < 0x80) {
+        *cp = c;
+        *len = 1;
+        return 1;
+    }
+    int n;
+    unsigned v;
+    if (c >= 0xC2 && c <= 0xDF) { n = 2; v = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { n = 3; v = c & 0x0F; }
+    else if (c >= 0xF0 && c <= 0xF4) { n = 4; v = c & 0x07; }
+    else return 0;
+    for (int i = 1; i < n; i++) {
+        if (p[i] == 0 || ((unsigned char)p[i] & 0xC0) != 0x80)
+            return 0;
+        v = (v << 6) | ((unsigned char)p[i] & 0x3F);
+    }
+    *cp = v;
+    *len = n;
+    return 1;
+}
+static int xsd_name_utf8(const char* s, int allow_colon, int require_start) {
+    if (!s || !*s) return 0;
+    int first = 1;
+    for (const char* p = s; *p;) {
+        unsigned cp;
+        int len;
+        if (!xsd_utf8_cp(p, &cp, &len)) return 0;
+        if (!allow_colon && cp == ':') return 0;
+        if (first && require_start) {
+            if (!xsd_cp_name_start(cp)) return 0;
+        } else if (!xsd_cp_name_char(cp)) {
+            return 0;
+        }
+        first = 0;
+        p += len;
+    }
+    return 1;
 }
 static int xsd_is_ncname(const char* s) {
-    if (!s || !*s || !xsd_ncname_start(*s)) return 0;
-    for (const char* p = s + 1; *p; p++)
-        if (!xsd_ncname_char(*p)) return 0;
-    return 1;
+    return xsd_name_utf8(s, 0, 1);
 }
 static int xsd_digits_only(const char* s) {
     if (!s || !*s) return 0;
@@ -285,18 +339,11 @@ int xsd_builtin_valid(const char* type, const char* v) {
         return 1;
     }
     if (strcmp(type, "xs:Name") == 0) {
-        /* Name: NameStartChar (NameChar)* — NCName is the strict
-         * ASCII/80 subset; libxml2 accepts ':' in Names. */
-        if (!*v || !xsd_ncname_start(*v) && *v != ':') return 0;
-        for (const char* p = v + 1; *p; p++)
-            if (!xsd_ncname_char(*p) && *p != ':') return 0;
-        return 1;
+        /* Name: NameStartChar (NameChar)* — ':' is a NameStartChar. */
+        return xsd_name_utf8(v, 1, 1);
     }
     if (strcmp(type, "xs:NMTOKEN") == 0) {
-        if (!*v) return 0;
-        for (const char* p = v; *p; p++)
-            if (!xsd_ncname_char(*p) && *p != ':') return 0;
-        return 1;
+        return xsd_name_utf8(v, 1, 0);
     }
     if (strcmp(type, "xs:NCName") == 0 || strcmp(type, "xs:ID") == 0 ||
         strcmp(type, "xs:IDREF") == 0 || strcmp(type, "xs:ENTITY") == 0) {
