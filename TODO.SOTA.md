@@ -28,8 +28,8 @@ Everything below is the task board for those four proofs.
 > **Re-verified 2026-12-18 at v1.10.2** (deep audit): the 2026-11-16
 > board carried stale boxes (A6 differential, C1/C3/C4, the C-face
 > performance rows from before the 1.10.0 page loop). **Re-verified
-> 2026-12-30 at v1.10.31** (#2492 Gate B re-baseline + the #2567–#2577,
-> #2591–#2599 waves): every measured number is in
+> 2026-12-31 at v1.10.32** (#2492 Gate B re-baseline + the #2567–#2577,
+> #2591–#2602 waves): every measured number is in
 > `docs/MISSION-PLAN.md`'s scoreboard of record; the packaging recipes
 > are bumped to the current tag.
 
@@ -75,8 +75,10 @@ binding fixes recorded in each release manifest); v1.10.29 SOTA wave
 (#2567–#2575, #2577 closed: DOM/SAX/serialize/C14N/XSLT/mutation/
 traversal/iterparse levers); v1.10.30 emcc function-registry fix
 (#2590); v1.10.31 `xml:space` under DROP_WS_TEXT (#2591), C14N epilog
-LF (#2592), SAX DROP_WS_TEXT parity (#2593), plus the SAX `xml:space`
-follow-up (#2599, merged after the tag).
+LF (#2592), SAX DROP_WS_TEXT parity (#2593); v1.10.32 serializer
+fast-walker NUL-terminator heap-buffer-overflow (#2601 — the Linux
+x86_64 glibc corruption behind leptris-ruby#840) and the SAX
+`xml:space` follow-up (#2599).
 
 ## Gate B — Performance: every published row ≥1.00x
 
@@ -130,10 +132,10 @@ follow-up (#2599, merged after the tag).
       leaks), ThreadSanitizer; ILP32 x86 -m32 and s390x big-endian
       qemu legs all green.
 - [x] **C3 reproducible builds** — `build-manifest.json` attached per
-      release (platform hashes + live binding pins; v1.10.31:
+      release (platform hashes + live binding pins; v1.10.32:
       build-manifest.json + all four PGO tarballs + SHA256SUMS attached;
-      rubygems 1.10.31.0, pypi 1.10.31.0, npm 0.1.138, crates_io
-      1.10.34 — registry-verified). v1.10.30's build-manifest.json was
+      rubygems 1.10.32.0, pypi 1.10.32.0, npm 0.1.139, crates_io
+      1.10.35 — registry-verified). v1.10.30's build-manifest.json was
       not attached (its macos-arm64 manifest leg starved; regenerate
       with `build-manifests.yml -f tag=v1.10.30`).
 - [x] **C4 SECURITY.md** — advisory channel, CVE-response process,
@@ -145,21 +147,21 @@ follow-up (#2599, merged after the tag).
 - [x] **D1 differential CI** — ruby == python == wasm == rust
       byte-identical (30-doc corpus); `differential` green on main
       8ab179a3 (2026-12-17).
-- [x] **D2 rides** — v1.10.31: gem 1.10.31.0, PyPI 1.10.31.0, npm
-      0.1.138 and crates_io 1.10.34 (registry-verified); all four
+- [x] **D2 rides** — v1.10.32: gem 1.10.32.0, PyPI 1.10.32.0, npm
+      0.1.139 and crates_io 1.10.35 (registry-verified); all four
       runtimes ride the engine tag.
 - [x] **D3 descriptor crate** — `leptris-descriptor` live on crates.io.
 - [x] **D4 migration guide** — docs/guide/migrating-from-libxml2.md.
 - [x] **D5 Cargo publish lane** — OIDC-free trusted publishing wired.
 - [ ] **D6 system packaging** — homebrew / conan / debian formulas
-      in-repo (packaging/, recipes bumped to v1.10.31, 2026-12-30);
+      in-repo (packaging/, recipes bumped to v1.10.32, 2026-12-31);
       channel submission is an owner decision; vcpkg consumable at the
       repo root.
 
 ## Gate E — the seal
 
 - [x] **v1.0.0** shipped through the release workflow; current line
-      **v1.10.31** — patch trains only (standing rule: never a new
+      **v1.10.32** — patch trains only (standing rule: never a new
       minor/major).
 - [x] **export-surface gates** — SymbolExportCheck, export_surface_drift,
       ffi_mirror_drift green on every push; platform matrix green
@@ -190,7 +192,7 @@ follow-up (#2599, merged after the tag).
 Every checkbox above carries a dated measurement command and its
 recorded result; docs/MISSION-PLAN.md's scoreboard shows Gate A and
 Gate B at zero reds. Gate A is met; Gate B candidates are all closed
-(2026-12-19, re-baselined 2026-12-30 at v1.10.31) — the two M1 parity
+(2026-12-19, re-baselined 2026-12-30; line v1.10.32, 2026-12-31) — the two M1 parity
 rows (attr-heavy 0.99x, traversal 0.88x) and the structural JS
 walk+read loss are recorded with their tried levers / cause. Gate D's
 D6 channel submission is the one owner-gated item.
