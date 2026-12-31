@@ -19,6 +19,26 @@ is **v1.10.32** (2026-12-31); the v1.10.29–1.10.32 rides, manifests
 and post-baseline binding artifacts are in the scoreboard and Gate B
 table.
 
+**SOTA-2027 wave (2027-01-01, post-v1.10.32 main).** The #2616 roadmap
+landed its first wave on main: QT4 4.0 lane slices 1–3 (qt4tests harness
++ XPath 4.0 otherwise/string templates/GNode comparisons, literals/braced
+if/brace map/mapping arrow `=!>`/focus functions `fn{}`/pipeline `->`,
+17 F&O 4.0 functions + 17 vendored `fn/*` sets — PRs #2618, #2632,
+#2637); the structural index mode + simdxml benchmark harness (PRs
+#2619, #2621); C14N 1.1 + XInclude 1.1 (PR #2631); `LEPTRIS_PARSE_STRICT_WF`
+(PR #2627); the DROP_WS_TEXT areBlanks fix (PR #2628); the XSD 1.1
+23-case disposition ledger (PR #2626); the serializer HTML URI-attribute
+overflow fix (PR #2623); batch subtree/tree construction (PR #2636); and
+the CRA-ready release-evidence set — CycloneDX SBOM workflow, SECURITY/
+SUPPORT/support policy, reproducible-build script, build-provenance +
+SBOM attestations and a gating reproducible-build CI job (PRs #2624,
+#2635, site #309, binding CRA PRs). The binding repos also merged the
+element_children fast lane (leptris-ruby#851), small-document fixed-cost
+fast lanes (leptris-ruby#853), the batch-construction face
+(leptris-ruby#854) and the enforced surface-parity gate
+(leptris-ruby#850 / leptris-py#477 / leptris-rs#199 / leptris-ts#170).
+
+
 ---
 
 ## Gate A — Conformance: no suite red anywhere
@@ -34,10 +54,12 @@ libxml2.
 | A3 | XsltFull | 27/27 + full suite green; XSLT gate (v1.10.0) stays met | **done** — gate MET (#1761) |
 | A4 | QT3 / XQuery 3.1 | 0 unexplained pins; every pin has a recorded disposition | **done** — 1723 pins, 62/62 DUCET + 59/59 no-utf8proc green |
 | A5 | WHATWG/html5lib (#659) | 0 reds on BOTH gates — tree and error-verdict | **closed 2026-10-21** — tree 1555/1555; verdict 1555/1555 (PR #1803) |
-| A6 | XSD conformance | pinned manifest green; full W3C suite measured | **manifest 2211/2211** (test/xsd/xsd11-cases/MANIFEST.tsv, pinned in CI). Full W3C XSD 1.1 via lutaml-xsd: **26248/26271 = 99.91%** — remaining 23 are contested: 22 disputed regex/gMonth readings + 1 suite-metadata copy bug (`sg-abstract-upa2`). 1.0: 24960/24987 |
+| A6 | XSD conformance | pinned manifest green; full W3C suite measured | **manifest 2211/2211** (test/xsd/xsd11-cases/MANIFEST.tsv, pinned in CI). Full W3C XSD 1.1 via lutaml-xsd: **26248/26271 = 99.91%** — remaining 23 contested cases **dispositioned**: 18 conforming regex category escapes (W3C bug 4113), 3 Unicode-version-split harness reads, 1 gMonth intentional divergence (#1936 dual `--MM`/`--MM--`), 1 suite-metadata copy bug (`sg-abstract-upa2`) — ledger `docs/XSD11-DISPOSITIONS.md` + `test/xsd/xsd11-cases/W3C-FULL-DISPOSITIONS.tsv` (#2614, PR #2626); `test_xsd11_conformance` 2211/2211. 1.0: 24960/24987 |
 | A7 | DTD phase 8 (TODO 91) | ENTITY/ENTITIES attribute resolution, parameter entities, choice-model backtracking | **done** — both halves shipped (bd21acc6/9d3b3a0e + group-alternative walker) |
-| A8 | XInclude parse="xml" + xpointer (TODO 92) | spec-complete | **closed 2026-10-22** — parse="xml" splice + depth-guard fallback (PR #1815); xpointer REC-conformant (PR #1820); windows nesting fix (#1822) |
-| A9 | RelaxNG / C14N / SAX | parity maintained, no reds | green (ctest 2946/2946 on 8ab179a3, 2026-12-17) |
+| A8 | XInclude 1.0 + 1.1 (TODO 92) | spec-complete | **closed 2026-10-22** — parse="xml" splice + depth-guard fallback (PR #1815); xpointer REC-conformant (PR #1820); windows nesting fix (#1822). **XInclude 1.1 shipped 2027-01-01** (PR #2631): `fragid` (XPointer; RFC 5147 `line=`/`char=` + `;length` integrity for `parse="text"`), `set-xml-id`, `accept`/`accept-language` validation, §4.3 `xila:` attribute copying, `href` absent/empty resource error |
+| A9 | RelaxNG / C14N / SAX | parity maintained, no reds | green (ctest 2946/2946 on 8ab179a3, 2026-12-17). **C14N 1.1 shipped 2027-01-01** (PR #2631): `xml:lang`/`xml:space` subset-apex inheritance, `xml:base` join-URI fixup (§2.4), `xml:id` non-inheritance, subset-apex in-scope namespace declarations; `test_c14n` 78/78 |
+| A10 | QT4 4.0 (QT4CG drafts, #2612) | qt4tests harness + adopted cases, no red | **in progress**: qt4tests harness pinned (`test/qt4`, #2618); XPath 4.0 `otherwise`, string templates, `is-not`/`precedes`/`follows` (#2618); numeric literals, braced `if`, brace map, mapping arrow `=!>`, focus functions `fn{}`, pipeline `->` (#2632); 17 F&O 4.0 functions (#2637). `test_qt4` 26 sets / 857 vendored cases / 686 adopted / 0 red; `test_xpath40` 42/42. P1 remainder (keyword args, partial apply, EQName, `for member`), P3 types, P4 XQuery 4.0, P5 XSLT 4.0 pending |
+| A11 | Strict XML 1.0 + Namespaces validation (#2607) | C-side well-formedness mode | **slice 1 shipped** (PR #2627): `LEPTRIS_PARSE_STRICT_WF` flag — XML 1.0 Char, Name/QName, Namespaces 1.0 (unbound prefixes, reserved declarations, duplicate expanded-name attrs), undeclared entity refs; `test_strict_ns` 21/21. XML 1.1 ranges + binding flag exposure pending |
 
 **Working rule (proven across A1–A3):** suite-driven fixes only —
 read the failing case, name the root cause, red-first spec, fix,
@@ -92,6 +114,7 @@ via lxml 6.0.2).
 | binding rows (ruby / py / ts) | ahead | 2026-12-30 CI artifacts, all registry-published campaigns: **ruby 1.10.27.0** (run 52695774817, nokogiri 1.20.0, x86_64-linux Ruby 3.4.13): all 9 rows win — parse-small 6.52 vs 14.35 µs (2.20x), parse-medium 14.29 vs 207.4 (14.51x), traverse 288.1 vs 486.97 (1.69x), serialize 13.68 vs 79.24 (5.79x), xpath 3.27–16.69x; **python 1.10.28.0** (site `xml-python-2026-12-30`, ubuntu-latest Python 3.15.3): parse-small 1.43 vs 6.48 lxml (4.53x), parse-medium 13.75 vs 110.05 (8.0x), traversal 2.85 vs 23.23 (8.15x), serialize 7.69 vs 51.40 (6.68x), xpath 2.07–13.75x, c14n 37.69 vs 76.39 (2.03x), html parse 62.12 vs 183.81 (2.96x) — every row win, also ahead of ElementTree/minidom on every row they support; **ts 0.1.137 on libleptris 1.10.30** (run 52789396136, site `xml-ts-2026-12-30`, Node 22.24.0): parse 2.82–171.07 µs vs fast-xml-parser (13.79–19.99x) and libxmljs (1.30–9.99x), serialize 31.95 µs (10.24x / 1.26x), walk+read 58.6 vs 273.73 libxmljs (4.67x) but **0.24x vs fast-xml-parser** (plain JS objects vs DOM wrapper — structural loss recorded in the table and frontier), xpath 16.37x `//book`, 24.32x `@id`, 34.25x union, 1.09x parity `//book[price > 50]` (`count(//book)` 1.36 µs; no comparator) |
 | shape-fair parse (`bench_parse_ab`) vs pugixml | ahead | 2026-12-18 CI record (not re-measured 2026-12-30: wall-clock harness unusable under the 2026-12-30 host load) — attr 713.6/662.7/448.9 vs 388.3/330.6/326.3 MB/s; text 2429.1/2347.3/1488.1 vs 1603.3/1584.1/592.8 MB/s |
 | pipeline shapes vs libxml2 / pugixml | ahead / parity | 2026-12-18 CI record — leptris/libxml2 0.130–0.289; pugixml metanorma 0.667, feed 0.620, extract 0.968 parity, config-validation 0.760 ahead (v1.10.3, #2380) |
+| structural index mode vs simdxml harness (`benchmarks/simdxml`, `index` mode; PRs #2619, #2621) | ≥ 16 B/tag index; beat simdxml targets | **2027-01-01 M1 Max CPU-time medians (loaded host, shared runner)**: index **16.00 B/tag** core (`_Static_assert`), total incl. side tables + input copy 70–931 B/tag by shape (dblp_like 70.2, pubmed_like 132.3, attrheavy_10mb 573.2, textheavy 930.6). Parse: pubmed_like_195mb DOM 354.4 / **index 274.0** (712 MB/s) / pugixml 223.9 ms; dblp_like_256mb DOM 498.5 / **index 405.6** (631 MB/s) / pugixml 458.3 ms; small/attr-heavy still trail (attrheavy_1mb index 1.582 vs DOM 0.922 vs pugixml 0.727 ms). Query e2e: pubmed `//MeshHeading` 238.2 index vs 398.6 DOM vs 279.3 pugixml ms; `count(//MeshHeading)` 431.9 vs 463.5 / 374.9; `contains(string(//MeshHeading[1]),'x')` **272.2** vs 741.0 / 691.2; dblp `//article` **430.0** vs 764.3; textheavy `//p` **0.109** vs 0.329 / 0.337 ms. Targets ≥1.5 GB/s parse, 4-thread parse, query pushdown, DBLP 5.1 GB: pending next slice |
 | zero-copy text (#2053) | adopt if it wins any row | **adopted 2026-11-16** — borrowed beats forced-copy: parse 2.66x, walk+read 2.39x |
 | site standing frontier | ≥ 1.00x | refreshed 2026-12-30 (#2492 + the #2567–#2577 campaigns): the C C14N/DOM/SAX/serialize/mutation/XSLT campaigns have no loss row — every published C row is ahead or parity. The JavaScript campaign carries one structural loss (walk+read 0.24x vs fast-xml-parser: plain JS objects vs the DOM wrapper) and one parity row (`//book[price > 50]` 1.09x vs libxmljs); the 2026-09-12 ruby ledger rows (moxml expanded-name 0.69x, Ox native-loop 0.50x) remain recorded and #722 is closed as dispositioned |
 
@@ -249,9 +272,9 @@ tried levers recorded.
 |---|---|---|
 | C1 | structure-aware fuzzing | **shipped** — libFuzzer harnesses `fuzz_parse`, `fuzz_mutate`, `fuzz_xpath`, `fuzz_xslt`, `fuzz_html` + grammar-seed generators under `test/fuzz/generators`; `fuzz` and `Nightly Fuzzing` are green on main (8ab179a3, 2026-12-18). The Dec-16 nightly `fuzz_xpath` crash (arena-spill `first_attribute_off` truncation) is fixed in v1.10.2 (#2371) with the minimized input pinned as a regression spec |
 | C2 | sanitizer lanes | **green** — ASAN + Leak Check (Linux ASAN, macOS leaks), ThreadSanitizer; ILP32 x86 -m32, s390x big-endian qemu legs green |
-| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.32: build-manifest.json + all four PGO tarballs + SHA256SUMS attached; rubygems 1.10.32.0, pypi 1.10.32.0, npm 0.1.139, crates_io 1.10.35 registry-verified) |
-| C4 | security posture | **shipped 2026-10-21** — SECURITY.md (advisory channel, CVE process, hardening inventory) |
-| C5 | the memory story documented | **shipped** — docs/guide/memory-model.md (arena/pool model, leak gates, borrowed-slice lifetime contract) |
+| C3 | reproducible builds | **shipped** — `build-manifest.json` attached per release (hashes per platform + live binding pins; v1.10.32: build-manifest.json + all four PGO tarballs + SHA256SUMS attached; rubygems 1.10.32.0, pypi 1.10.32.0, npm 0.1.139, crates_io 1.10.35 registry-verified). **CRA wave (PRs #2624, #2635)**: CycloneDX 1.5 `sbom.cdx.json` generator + workflow (release.yml `sbom` job; binding repos too), `scripts/reproduce.sh`, `docs/REPRODUCIBLE-BUILDS.md`, SLSA build-provenance + SBOM attestations (`actions/attest-build-provenance@v2` / `attest-sbom@v2` in release.yml `attest` job), gating `reproducible-build` CI job (build-twice sha256 compare on ubuntu-latest) |
+| C4 | security posture | **shipped 2026-10-21** — SECURITY.md (advisory channel, CVE process, hardening inventory). **CRA wave**: SECURITY.md CRA-aligned response targets (24 h / 72 h / 1 month), SUPPORT.md (≥5-year support window, patch-only cadence, EOL), docs/MEMORY-SAFETY.md, site policy links (leptris.github.io#309), all four binding repos carry SECURITY.md + SUPPORT.md + binding SBOM workflow |
+| C5 | the memory story documented | **shipped** — docs/guide/memory-model.md (arena/pool model, leak gates, borrowed-slice lifetime contract); docs/MEMORY-SAFETY.md (public memory-safety statement) |
 
 ---
 
@@ -264,7 +287,8 @@ tried levers recorded.
 | D3 | cross-runtime differential CI (= A6, wired) | **green** — `differential` workflow on main 8ab179a3: ruby == python == wasm == rust byte-identical (30-doc corpus) |
 | D4 | migration surface documented | **shipped** — docs/guide/migrating-from-libxml2.md + nokogiri-compat surface |
 | D5 | Cargo publish lane | **shipped** — OIDC-free trusted publishing (`crates-io-auth-action@v1`) in `.github/workflows/rust-release.yml`; publishes verified |
-| D6 | system packaging | **in-repo, unsubmitted** (owner): homebrew/conan/debian formulas under `packaging/` (recipes bumped to v1.10.32, 2026-12-31); vcpkg consumable at the repo root; channel submission is an owner decision |
+| D6 | system packaging | **in-repo, unsubmitted** (owner): homebrew/conan/debian formulas under `packaging/` (recipes bumped to v1.10.32, 2026-12-31); vcpkg consumable at the repo root; channel submission is an owner decision; ready-to-file submission drafts + tracker in `packaging/SUBMISSIONS.md` (#2615, PR #2625) |
+| D7 | binding surface-parity gate | **enforced** — `report_only: false` + committed baselines on all four binding repos (leptris-ruby#850, leptris-py#477, leptris-rs#199, leptris-ts#170; leptris/.github#37); parity job green |
 
 Binding-face candidates: leptris-py#424 **closed** (leptris-py#426/#427
 — CI traversal 3.02 µs vs ElementTree 4.52 µs = 1.50x; site
@@ -338,6 +362,8 @@ row vs fast-xml-parser stays visible as the one structural JS loss.
 | Rides v1.10.32 | rubygems / PyPI / npm / crates | 2026-12-31 | **1.10.32.0 / 1.10.32.0 / 0.1.139 / 1.10.35** (registry-verified) |
 | Build manifest | `v1.10.32/build-manifest.json` | 2026-12-31 | **attached** — PGO proof green, all 4 PGO tarballs + SHA256SUMS + all manifests attached |
 | Issues | all repos | 2026-12-31 | every leptris-family issue closed — leptris #2601 fixed in v1.10.32 (PR #2602, serializer fast-walker NUL-terminator heap-buffer-overflow); leptris-ruby#840 closed (root cause + fix), leptris-ruby#841 fixed (PR #842, source-gem iconv build on MSVC mswin); the v1.10.31 follow-up SAX xml:space #2599 shipped in v1.10.32 |
+| SOTA-2027 wave engine PRs | leptris/leptris #2618 #2621 #2623 #2624 #2625 #2626 #2627 #2628 #2631 #2632 #2635 #2636 #2637 | 2027-01-01 | all merged on main — QT4 slices 1–3 + qt4tests harness; structural index mode (16.00 B/tag); html_uri_attr overflow fix; CRA SBOM/attestation/reproducible CI; packaging drafts; XSD 1.1 disposition ledger; `LEPTRIS_PARSE_STRICT_WF`; DROP_WS_TEXT areBlanks; C14N 1.1 + XInclude 1.1; batch subtree/tree construction |
+| SOTA-2027 wave binding PRs | ruby #850 #851 #852 #853 #854 · py #477 #478 · ts #170 #171 · rs #199 #200 · site #309 · leptris/.github #41 | 2027-01-01 | all merged — parity gate enforced on all four bindings; element_children fast lane; small-document fixed-cost fast lanes; batch-construction face; CRA SECURITY/SUPPORT/SBOM in all four bindings; site policy links; mswin gem shim |
 
 ---
 
