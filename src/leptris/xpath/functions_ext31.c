@@ -358,15 +358,19 @@ static char** collect_items_raw(XPathContext* ctx, XPathASTNode** args,
                     items[cnt++] = leptris_strdup(c ? c : "");
                 }
             } else {
-                /* carrier-by-pointer: real ELEMENT members ride
-                 * their NODE POINTER so callback identity (intersect
-                 * dedup, fold-left-009/016) survives the channel.
-                 * ONLY elements: synthetic attribute/namespace nodes
-                 * are heap-owned by this nodeset — a pointer carrier
-                 * would dangle once it is freed (ASAN UAF in
-                 * fn-subsequence); they keep the markup snapshot. */
+                /* carrier-by-pointer: real ELEMENT and DOCUMENT members
+                 * ride their NODE POINTER so callback identity
+                 * (intersect dedup, fold-left-009/016, op("is")
+                 * comparators over parse-xml documents — #2612)
+                 * survives the channel. ONLY real DOM nodes: synthetic
+                 * attribute/namespace nodes are heap-owned by this
+                 * nodeset — a pointer carrier would dangle once it is
+                 * freed (ASAN UAF in fn-subsequence); they keep the
+                 * markup snapshot. */
                 if ((int)XPATH_NODE_TYPE(nd) ==
-                    (int)LEPTRIS_NODE_TYPE_ELEMENT) {
+                        (int)LEPTRIS_NODE_TYPE_ELEMENT ||
+                    (int)XPATH_NODE_TYPE(nd) ==
+                        (int)LEPTRIS_NODE_TYPE_DOCUMENT) {
                     char pc[24];
                     snprintf(pc, sizeof(pc), "\x03P%016llx",
                              (unsigned long long)(uintptr_t)nd);
@@ -8678,16 +8682,30 @@ static int fn40_items_equal(const char* a, const char* b, int coll) {
     return eq;
 }
 
+/* Default collation mode from the static context (#2612): the XQuery
+ * `declare default collation` prolog URI when present, else the
+ * Unicode codepoint collation. Mode 0 = codepoint, 1 = html ascii
+ * case-insensitive. */
+static int fn40_default_coll_mode(const char* default_uri) {
+    if (default_uri &&
+        strcmp(default_uri, "http://www.w3.org/2005/xpath-functions/"
+                            "collation/html-ascii-case-insensitive") == 0)
+        return 1;
+    return 0;
+}
+
 /* Collation argument (all-equal/all-different/highest/lowest):
- * absent or () = codepoint; the two standard URIs; anything else is
- * FOCH0002. */
+ * absent or () = the static default collation; the two standard
+ * URIs; anything else is FOCH0002. */
 static int fn40_collation_arg(XPathContext* ctx, XPathASTNode** args,
                               size_t i, int* mode) {
     struct leptris_xpath_result* r = xpath_evaluate(ctx, args[i]);
     if (!r) return 0;
     int ok = 1;
-    if (!(r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
-          r->value.nodeset_value->count == 0)) {
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+        r->value.nodeset_value->count == 0) {
+        *mode = fn40_default_coll_mode(ctx->xquery_default_collation);
+    } else {
         char* s = NULL;
         if (r->type == XPATH_RESULT_STRING) {
             s = leptris_strdup(r->value.string_value
@@ -8747,7 +8765,7 @@ static struct leptris_xpath_result* fn_all_equal(XPathContext* ctx,
     size_t cnt = 0;
     char** raw = collect_items_raw(ctx, args, n, 0, &cnt);
     if (!raw) return NULL;
-    int coll = 0;
+    int coll = fn40_default_coll_mode(ctx->xquery_default_collation);
     if (n > 1 && !fn40_collation_arg(ctx, args, 1, &coll)) {
         free_items(raw, cnt);
         return NULL;
@@ -8854,7 +8872,7 @@ static struct leptris_xpath_result* fn_duplicate_values(XPathContext* ctx,
     size_t cnt = 0;
     char** items = collect_items_raw(ctx, args, n, 0, &cnt);
     if (!items) return NULL;
-    int coll = 0;
+    int coll = fn40_default_coll_mode(ctx->xquery_default_collation);
     if (n > 1 && !fn40_collation_arg(ctx, args, 1, &coll)) {
         free_items(items, cnt);
         return NULL;
@@ -9128,9 +9146,10 @@ static int fn40_datetime_equal(const char* a, const char* b) {
  * boolean; absent -> deep-equal (exact numeric compare, NaN = NaN,
  * dateTime instants across timezones). */
 static int fn40_subseq_pair_eq(XPathContext* ctx, const char* cc,
-                               const char* a, const char* b, int* failed) {
+                               const char* a, const char* b, int coll,
+                               int* failed) {
     if (!cc) {
-        if (fn40_items_equal(a, b, 0)) return 1;
+        if (fn40_items_equal(a, b, coll)) return 1;
         /* Typed xs:dateTime carriers compare by timezone-normalized
          * instant (the marker lives on the raw sequence member). */
         char* sa = fn40_atom_string(a);
@@ -9159,9 +9178,10 @@ static int fn40_subseq_pair_eq(XPathContext* ctx, const char* cc,
 
 static int fn40_subseq_equal_at(XPathContext* ctx, const char* cc,
                                 char** a, char** b, size_t off, size_t m,
-                                int* failed) {
+                                int coll, int* failed) {
     for (size_t k = 0; k < m; k++) {
-        if (!fn40_subseq_pair_eq(ctx, cc, a[off + k], b[k], failed)) return 0;
+        if (!fn40_subseq_pair_eq(ctx, cc, a[off + k], b[k], coll, failed))
+            return 0;
         if (*failed) return 0;
     }
     return 1;
@@ -9209,6 +9229,7 @@ static struct leptris_xpath_result* fn40_subseq(XPathContext* ctx,
     char* cc = NULL;
     int ok = 1;
     if (n > 2) ok = fn40_subseq_comparator(ctx, args, 2, &cc);
+    int coll = fn40_default_coll_mode(ctx->xquery_default_collation);
     int res = 0, failed = 0;
     if (ok) {
         if (nb == 0) {
@@ -9216,12 +9237,14 @@ static struct leptris_xpath_result* fn40_subseq(XPathContext* ctx,
         } else if (na < nb) {
             res = 0;
         } else if (mode == 1) {
-            res = fn40_subseq_equal_at(ctx, cc, a, b, 0, nb, &failed);
+            res = fn40_subseq_equal_at(ctx, cc, a, b, 0, nb, coll, &failed);
         } else if (mode == 2) {
-            res = fn40_subseq_equal_at(ctx, cc, a, b, na - nb, nb, &failed);
+            res = fn40_subseq_equal_at(ctx, cc, a, b, na - nb, nb, coll,
+                                       &failed);
         } else {
             for (size_t off = 0; off + nb <= na; off++) {
-                if (fn40_subseq_equal_at(ctx, cc, a, b, off, nb, &failed)) {
+                if (fn40_subseq_equal_at(ctx, cc, a, b, off, nb, coll,
+                                         &failed)) {
                     res = 1;
                     break;
                 }
@@ -9424,7 +9447,7 @@ static struct leptris_xpath_result* fn40_highest_lowest(XPathContext* ctx,
     size_t cnt = 0;
     char** raw = collect_items_raw(ctx, args, n, 0, &cnt);
     if (!raw) return NULL;
-    int coll = 0;
+    int coll = fn40_default_coll_mode(ctx->xquery_default_collation);
     if (n > 1 && !fn40_collation_arg(ctx, args, 1, &coll)) {
         free_items(raw, cnt);
         return NULL;
@@ -10085,6 +10108,16 @@ static struct leptris_xpath_result* fn_transitive_closure(
         xpath_result_free(out);
         return NULL;
     }
+    /* $step must be a 1-argument function: a wrong arity raises
+     * XPTY0004 before any call binds an unbound parameter
+     * (trans-closure-911). */
+    if (fn40_item_arity(cc) != 1) {
+        free(cc);
+        xpath_result_free(rn);
+        xpath_result_free(out);
+        return fn40_err(ctx, "XPTY0004",
+                        "transitive-closure(): $step must take one argument");
+    }
     void** frontier = (void**)malloc(sizeof(void*));
     void** seen = NULL;
     size_t fcount = 1, scount = 0, scap = 0;
@@ -10158,6 +10191,45 @@ static struct leptris_xpath_result* fn_transitive_closure(
         xpath_nodeset_add(dst, seen[j]);
     free(seen);
     xpath_nodeset_sort_doc_order(ctx, dst, 0);
+    return out;
+}
+
+/* ---- fn:op (F&O 4.0 §17.3.4): operator function items ---- */
+
+/* Shared with evaluator_operators.c: maps an operator name to the
+ * AST operator enum (returns 0 for an unsupported name). */
+extern int xpath_op_item_enum(const char* name, XPathOperatorType* out);
+
+/* fn:op($operator as xs:string) as fn(item()*, item()*) as item()*:
+ * the result is a 2-argument function item whose carrier name is
+ * "op:<operator>"; dynamic calls evaluate the operator through the
+ * ordinary AST operator node (xpath_eval_op_item). An unsupported
+ * or empty operator name raises XPTY0004. */
+static struct leptris_xpath_result* fn_op(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    char* op = NULL;
+    int is_empty = 0;
+    if (!fn40_single_string(ctx, args[0], &op, &is_empty, 1)) return NULL;
+    if (is_empty || !op || !*op) {
+        free(op);
+        return fn40_err(ctx, "XPTY0004",
+                        "op(): operator argument must be a non-empty string");
+    }
+    XPathOperatorType e;
+    if (!xpath_op_item_enum(op, &e)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "unknown operator: %s", op);
+        free(op);
+        return fn40_err(ctx, "XPTY0004", msg);
+    }
+    struct leptris_xpath_result* out = seq_new();
+    if (out) {
+        char ref[192];
+        snprintf(ref, sizeof(ref), "\x03" "FRop:%s#2", op);
+        seq_push_str(out, ref);
+    }
+    free(op);
     return out;
 }
 
@@ -10418,4 +10490,5 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "char", fn_char, 1, 1);
     xpath_function_registry_register(registry, "highest", fn_highest, 1, 3);
     xpath_function_registry_register(registry, "lowest", fn_lowest, 1, 3);
+    xpath_function_registry_register(registry, "op", fn_op, 1, 1);
 }

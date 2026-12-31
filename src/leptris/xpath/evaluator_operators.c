@@ -16,6 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
+/* F&O 4.0 fn:op() operator function item helpers (defined below,
+ * next to xpath_call_function_item). */
+struct leptris_xpath_result* xpath_eval_op_item(XPathContext* ctx,
+        const char* opname, XPathASTNode** kids, size_t nk);
 /* ---- ISO 8601 dayTimeDuration value model (op:duration batch,
  * lever 6 stage-2). Durations ride the STRING lexicon; these
  * helpers give arithmetic and comparisons a typed view. Strictly
@@ -2345,6 +2349,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             snprintf(name, sizeof(name), "%s", cc + 3);
             char* hash = strchr(name, '#');
             if (hash) *hash = 0;
+            if (strncmp(name, "op:", 3) == 0) {
+                /* F&O 4.0 fn:op() operator function item (#2612):
+                 * evaluate the named binary operator over the
+                 * call's argument ASTs. */
+                struct leptris_xpath_result* opout =
+                    xpath_eval_op_item(ctx, name + 3,
+                                       ast->children + 1,
+                                       (size_t)(ast->child_count - 1));
+                xpath_result_free_ctx(ctx, callee);
+                return opout;
+            }
             XPathASTNode fc;
             memset(&fc, 0, sizeof(fc));
             fc.type = XPATH_AST_FUNCTION_CALL;
@@ -5201,6 +5216,85 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
 extern int xpath_array_members_of(const char* content, char*** out,
                                   size_t* out_n);
 
+/* F&O 4.0 fn:op() operator function items (#2612, §17.3.4): the
+ * function item's carrier name is "op:<operator>" with arity 2 — a
+ * dynamic call evaluates the named binary operator over the two
+ * arguments through the ordinary AST operator node. Returns 1 on
+ * success; *out receives the XPathOperatorType. */
+int xpath_op_item_enum(const char* name, XPathOperatorType* out) {
+    static const struct { const char* n; XPathOperatorType op; } tab[] = {
+        {",", XPATH_OP_SEQUENCE},
+        {"and", XPATH_OP_AND},
+        {"or", XPATH_OP_OR},
+        {"+", XPATH_OP_PLUS},
+        {"-", XPATH_OP_MINUS},
+        {"*", XPATH_OP_MULTIPLY},
+        {"div", XPATH_OP_DIV},
+        {"idiv", XPATH_OP_IDIV},
+        {"mod", XPATH_OP_MOD},
+        {"=", XPATH_OP_EQUAL},
+        {"eq", XPATH_OP_EQUAL},
+        {"!=", XPATH_OP_NOT_EQUAL},
+        {"ne", XPATH_OP_NOT_EQUAL},
+        {"<", XPATH_OP_LESS},
+        {"lt", XPATH_OP_LESS},
+        {"<=", XPATH_OP_LESS_EQUAL},
+        {"le", XPATH_OP_LESS_EQUAL},
+        {">", XPATH_OP_GREATER},
+        {"gt", XPATH_OP_GREATER},
+        {">=", XPATH_OP_GREATER_EQUAL},
+        {"ge", XPATH_OP_GREATER_EQUAL},
+        {"<<", XPATH_OP_NODE_BEFORE},
+        {"precedes", XPATH_OP_NODE_BEFORE},
+        {">>", XPATH_OP_NODE_AFTER},
+        {"follows", XPATH_OP_NODE_AFTER},
+        {"precedes-or-is", XPATH_OP_PRECEDES_OR_IS},
+        {"follows-or-is", XPATH_OP_FOLLOWS_OR_IS},
+        {"is", XPATH_OP_IS},
+        {"is-not", XPATH_OP_IS_NOT},
+        {"||", XPATH_OP_CONCAT},
+        {"|", XPATH_OP_UNION},
+        {"union", XPATH_OP_UNION},
+        {"except", XPATH_OP_EXCEPT},
+        {"intersect", XPATH_OP_INTERSECT},
+        {"to", XPATH_OP_RANGE},
+        {"otherwise", XPATH_OP_OTHERWISE},
+    };
+    if (!name || !out) return 0;
+    for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
+        if (strcmp(name, tab[i].n) == 0) {
+            *out = tab[i].op;
+            return 1;
+        }
+    return 0;
+}
+
+/* Evaluate the fn:op() operator item over two already-built argument
+ * AST nodes. Unknown operator / wrong arity: XPTY0004. */
+struct leptris_xpath_result* xpath_eval_op_item(XPathContext* ctx,
+        const char* opname, XPathASTNode** kids, size_t nk) {
+    XPathOperatorType op;
+    if (!xpath_op_item_enum(opname, &op)) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "unknown operator: %s", opname ? opname : "");
+        return NULL;
+    }
+    if (nk != 2) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "operator function requires exactly two arguments");
+        return NULL;
+    }
+    XPathASTNode opast;
+    memset(&opast, 0, sizeof(opast));
+    opast.type = XPATH_AST_OPERATOR;
+    opast.number_value = (double)op;
+    opast.children = kids;
+    opast.child_count = 2;
+    return evaluate_operator(ctx, &opast);
+}
+
 struct leptris_xpath_result* xpath_call_function_item(
     XPathContext* ctx, const char* cc, char** argv, size_t argc) {
     if (!cc) return NULL;
@@ -5215,11 +5309,15 @@ struct leptris_xpath_result* xpath_call_function_item(
          * must reach the callee as the NODE (transitive-closure's
          * `identity#1` step), not its atomized text. Bind a temporary
          * variable holding the pointer-carried node and pass a
-         * variable reference. */
+         * variable reference. The fn:op("is"/"is-not") comparators
+         * need the same node-identity reach through the callback
+         * path (subsequence comparators over document nodes). */
         int identity_fn = strcmp(name, "identity") == 0;
+        int node_arg_fn = identity_fn || strcmp(name, "op:is") == 0 ||
+                          strcmp(name, "op:is-not") == 0;
         XPathVariableSet* id_scratch = NULL;
-        char id_var[32] = {0};
-        int id_var_bound = 0;
+        char id_vars[16][32] = {{0}};
+        int id_var_n = 0;
 
         /* String-literal argument nodes live on the stack and borrow
          * argv; evaluate() strdups ->value, so nothing outlives the
@@ -5309,26 +5407,26 @@ struct leptris_xpath_result* xpath_call_function_item(
                     argn[i].number_value = strtod(lex, NULL);
                 } else {
                     void* cn = xpath_carrier_node_of(argv[i]);
-                    if (cn && identity_fn && !id_var_bound) {
+                    if (cn && node_arg_fn && id_var_n < 16) {
                         if (!ctx->variable_set) {
                             id_scratch = xpath_variable_set_new();
                             if (id_scratch) ctx->variable_set = id_scratch;
                         }
                         if (ctx->variable_set) {
-                            snprintf(id_var, sizeof(id_var),
+                            snprintf(id_vars[id_var_n], sizeof(id_vars[0]),
                                      "\x01TCID%zu", i);
                             XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
                             if (one) {
                                 xpath_nodeset_add(one, (LeptrisNode*)cn);
                                 XPathVariable* var = xpath_variable_set_add(
-                                    ctx->variable_set, id_var,
+                                    ctx->variable_set, id_vars[id_var_n],
                                     XPATH_VAR_TYPE_NODE_SET);
                                 if (var) {
                                     xpath_variable_set_nodeset(var, one);
                                     argn[i].type =
                                         XPATH_AST_VARIABLE_REFERENCE;
-                                    argn[i].value = id_var;
-                                    id_var_bound = 1;
+                                    argn[i].value = id_vars[id_var_n];
+                                    id_var_n++;
                                 } else {
                                     xpath_nodeset_free_ctx(ctx, one);
                                 }
@@ -5345,15 +5443,23 @@ struct leptris_xpath_result* xpath_call_function_item(
             }
             child_arr[i] = &argn[i];
         }
-        XPathASTNode fc;
-        memset(&fc, 0, sizeof(fc));
-        fc.type = XPATH_AST_FUNCTION_CALL;
-        fc.value = name;
-        fc.children = child_arr;
-        fc.child_count = na;
-        struct leptris_xpath_result* r = evaluate_function_call_inline(ctx, &fc);
-        if (id_var_bound && ctx->variable_set)
-            xpath_variable_set_remove(ctx->variable_set, id_var);
+        struct leptris_xpath_result* r;
+        if (strncmp(name, "op:", 3) == 0) {
+            /* F&O 4.0 fn:op() operator item (#2612): evaluate the
+             * named binary operator over the callback arguments. */
+            r = xpath_eval_op_item(ctx, name + 3, child_arr, na);
+        } else {
+            XPathASTNode fc;
+            memset(&fc, 0, sizeof(fc));
+            fc.type = XPATH_AST_FUNCTION_CALL;
+            fc.value = name;
+            fc.children = child_arr;
+            fc.child_count = na;
+            r = evaluate_function_call_inline(ctx, &fc);
+        }
+        if (id_var_n > 0 && ctx->variable_set)
+            for (int v = 0; v < id_var_n; v++)
+                xpath_variable_set_remove(ctx->variable_set, id_vars[v]);
         if (id_scratch) {
             ctx->variable_set = NULL;
             xpath_variable_set_free(id_scratch);

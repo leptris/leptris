@@ -1101,6 +1101,12 @@ typedef struct xpath_context {
      * Borrowed (query-owned). */
     const char* xquery_base_uri;
 
+    /* XQuery `declare default collation` — the query's default
+     * collation URI (XPath 4.0 §2.1 / F&O 4.0, #2612): the F&O 4.0
+     * collation-aware functions use it when no explicit collation
+     * argument is given. Borrowed (query-owned). */
+    const char* xquery_default_collation;
+
     /* XSD 1.1 §3.13.4.1 cl. 1.3 subtree scoping (#2183): when set,
      * the eval runs in the assert lane — the data model contains
      * only this element and its subtree, so '/' and '//' select
