@@ -307,6 +307,15 @@ static inline const char* vm_test_local_name(const char* name) {
     return colon ? colon + 1 : name;
 }
 
+/* #2604: inline name decode for the name-match hot path — the public
+ * leptris_element_get_name is an out-of-line call + node-type check
+ * per visited element; the walkers here only pass elements. */
+static inline const char* vm_elem_name(LeptrisElement e) {
+    if (!e || ((LeptrisNode*)e)->type != LEPTRIS_NODE_TYPE_ELEMENT)
+        return NULL;
+    return elem_name(e);
+}
+
 static inline int vm_unprefixed_name_matches(XPathContext* ctx,
                                              LeptrisElement e,
                                              const char* name) {
@@ -314,7 +323,7 @@ static inline int vm_unprefixed_name_matches(XPathContext* ctx,
      * namespace URI with the braced URI literally (Q{} = no namespace). */
     const char* eqb = vm_eqname_brace(name);
     if (eqb) {
-        const char* en = leptris_element_get_name(e);
+        const char* en = vm_elem_name(e);
         if (!en || strcmp(en, eqb + 1) != 0) return 0;
         size_t ulen = (size_t)(eqb - (name + 2));
         const char* uri = leptris_element_get_namespace_uri(e);
@@ -331,7 +340,7 @@ static inline int vm_unprefixed_name_matches(XPathContext* ctx,
     if (colon) {
         size_t plen = (size_t)(colon - name);
         const char* local = colon + 1;
-        const char* en = leptris_element_get_name(e);
+        const char* en = vm_elem_name(e);
         if (!en || strcmp(en, local) != 0) return 0;
         const char* test_uri =
             xpath_expr_prefix_uri(ctx, name, plen);
@@ -344,7 +353,7 @@ static inline int vm_unprefixed_name_matches(XPathContext* ctx,
                strlen(node_prefix) == plen &&
                strncmp(node_prefix, name, plen) == 0;
     }
-    const char* en = leptris_element_get_name(e);
+    const char* en = vm_elem_name(e);
     if (!en || strcmp(en, name) != 0) return 0;
     if (!ctx || !ctx->document || !ctx->document->has_namespaces) return 1;
     const char* uri = leptris_element_get_namespace_uri(e);
@@ -1120,6 +1129,20 @@ static inline void descendant_visit(XPathContext* ctx, XPathNodeSet* out,
  * `include_self`: if 1, visit `elem` itself before descending; if 0,
  * skip `elem` (it's been handled by the caller, e.g., vm_apply_absolute
  * adds root separately for descendant-or-self). */
+/* #2604 tiny-doc fixed row: a fresh nodeset's inline buffer holds
+ * XPATH_NODESET_INLINE_CAPACITY members. A document that has at most
+ * that many elements (the parse position journal's count is exact for
+ * an unmutated parsed doc; `> 0` excludes docs without a journal) can
+ * never overflow the inline buffer, so the 32-slot pre-grow malloc in
+ * the descendant walkers below would only add an allocator pair per
+ * walk. Larger docs keep the pre-grow; xpath_nodeset_add_fast still
+ * grows at 17 if a gated doc turns out bigger. */
+static inline int vm_walk_small_doc(const XPathContext* ctx) {
+    const struct leptris_document* d = ctx ? ctx->document : NULL;
+    return d && d->mutation_version == 0 && d->elem_pos_count > 0 &&
+           d->elem_pos_count <= XPATH_NODESET_INLINE_CAPACITY;
+}
+
 static void descendant_walk(XPathContext* ctx, XPathNodeSet* out, LeptrisElement elem,
                               const char* name, int wild, int include_self) {
     if (!elem) return;
@@ -1127,7 +1150,7 @@ static void descendant_walk(XPathContext* ctx, XPathNodeSet* out, LeptrisElement
     /* Pre-grow the output nodeset to skip the inline→heap transition
      * that would otherwise trigger on the 17th add. For typical
      * medium docs (~50 elements) this avoids 1-2 grow operations. */
-    if (out->capacity < 32) {
+    if (out->capacity < 32 && !vm_walk_small_doc(ctx)) {
         void** new_nodes = (void**)malloc(32 * sizeof(void*));
         if (new_nodes) {
             if (out->count > 0) {
@@ -1175,7 +1198,7 @@ static void descendant_walk_two_names(XPathContext* ctx, XPathNodeSet* out,
                                       LeptrisElement elem,
                                       const char* name_a, const char* name_b) {
     if (!elem) return;
-    if (out->capacity < 32) {
+    if (out->capacity < 32 && !vm_walk_small_doc(ctx)) {
         void** new_nodes = (void**)malloc(32 * sizeof(void*));
         if (new_nodes) {
             if (out->count > 0) {
