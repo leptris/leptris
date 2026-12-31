@@ -153,7 +153,12 @@ static void cm_build(CmNfa* n, XsdCm* node, int from, int to) {
             if (!c) {
                 if (node->open_any && node->oc_mode == 2)
                     oc_loop(n, node, from);
-                nfa_trans(n, from, -1, NULL, to);
+                /* XSD 1.1: an empty choice with minOccurs >= 1
+                 * matches no content at all (complex022); the
+                 * optional path of a minOccurs="0" particle is the
+                 * occurrence builder's epsilon. */
+                if (node->min == 0 || node->open_any)
+                    nfa_trans(n, from, -1, NULL, to);
                 if (node->open_any && node->oc_mode)
                     oc_loop(n, node, to);
                 return;
