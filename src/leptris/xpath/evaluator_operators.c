@@ -1600,6 +1600,979 @@ static char* xp40_template_expand(XPathContext* ctx,
     return xpath_to_string(r);
 }
 
+/* ====================================================================
+ * XPath 4.0 P3 item types (#2612): enum("a","b"), record(a as T, b?),
+ * and parenthesised choice types (T1 | T2). The type strings are the
+ * parser's canonical spelling (parse_sequence_type).
+ * ==================================================================== */
+
+/* enum("a","b",...) membership test (parser escapes `"` and `\`). */
+static int xp40_enum_matches(const char* base, const char* value) {
+    if (!base || strncmp(base, "enum(", 5) != 0) return 0;
+    const char* p = base + 5;
+    size_t vlen = value ? strlen(value) : 0;
+    while (*p && *p != ')') {
+        if (*p != '"') return 0;
+        p++;
+        size_t i = 0;
+        int eq = 1;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            if (i >= vlen || !value || value[i] != *p) eq = 0;
+            i++;
+            p++;
+        }
+        if (*p != '"') return 0;
+        p++;
+        if (eq && i == vlen) return 1;
+        if (*p == ',') p++;
+    }
+    return 0;
+}
+
+/* Split `(A|B|...)` (outer parens present) at top-level `|`. */
+static int xp40_split_choice(const char* base, char*** out, size_t* out_n) {
+    *out = NULL;
+    *out_n = 0;
+    size_t bl = base ? strlen(base) : 0;
+    if (bl < 2 || base[0] != '(' || base[bl - 1] != ')') return 0;
+    const char* end = base + bl - 1;
+    char** arr = NULL;
+    size_t n = 0, cap = 0;
+    const char* start = base + 1;
+    int depth = 0, inq = 0;
+    for (const char* q = base + 1; q <= end; q++) {
+        char c = (q < end) ? *q : '|';
+        if (inq) {
+            if (c == '\\' && q + 1 < end) { q++; continue; }
+            if (c == '"') inq = 0;
+            continue;
+        }
+        if (c == '"') { inq = 1; continue; }
+        if (c == '(') { depth++; continue; }
+        if (c == ')') { depth--; continue; }
+        if (c == '|' && depth == 0) {
+            size_t l = (size_t)(q - start);
+            if (l == 0) {
+                for (size_t i = 0; i < n; i++) free(arr[i]);
+                free(arr);
+                return 0;
+            }
+            if (n == cap) {
+                size_t nc = cap ? cap * 2 : 4;
+                char** grown = (char**)realloc(arr, nc * sizeof(char*));
+                if (!grown) {
+                    for (size_t i = 0; i < n; i++) free(arr[i]);
+                    free(arr);
+                    return 0;
+                }
+                arr = grown;
+                cap = nc;
+            }
+            arr[n] = (char*)malloc(l + 1);
+            if (!arr[n]) {
+                for (size_t i = 0; i < n; i++) free(arr[i]);
+                free(arr);
+                return 0;
+            }
+            memcpy(arr[n], start, l);
+            arr[n][l] = '\0';
+            n++;
+            start = q + 1;
+        }
+    }
+    *out = arr;
+    *out_n = n;
+    return n > 0;
+}
+
+/* One item of a result under the 4.0 type tests. */
+typedef struct {
+    int kind;      /* 0 atomic string, 1 number, 2 boolean, 3 node */
+    int node_tag;  /* kind 3: XPATH_NODE_TYPE value */
+    int seq;       /* 1 when the item rode a nodeset (sequence) */
+    int is_int;
+    double num;
+    const char* raw; /* kind 0: borrowed content */
+    void* node;      /* kind 3: the node pointer */
+} Xp40Item;
+
+static void xp40_classify_atomic_raw(Xp40Item* it, const char* raw, int seq) {
+    memset(it, 0, sizeof(*it));
+    it->seq = seq;
+    if (!raw) raw = "";
+    it->raw = raw;
+    if (raw[0] == '\x03') {
+        char c1 = raw[1];
+        if (c1 == 'N' || c1 == 'O' || c1 == 'D' ||
+            (c1 == 'F' &&
+             !((raw[2] == 'N' && raw[3] == '\x02') || raw[2] == 'R' ||
+               raw[2] == 'P'))) {
+            it->kind = 1;
+            it->num = raw[2] ? strtod(raw + 2, NULL) : 0.0;
+            it->is_int = it->num == floor(it->num) && !isnan(it->num);
+            return;
+        }
+        if (c1 == 'B') {
+            it->kind = 2;
+            return;
+        }
+    }
+    it->kind = 0;
+}
+
+static int xp40_collect_items(struct leptris_xpath_result* v, Xp40Item** out,
+                              size_t* out_n) {
+    *out = NULL;
+    *out_n = 0;
+    if (!v) return 0;
+    if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value) {
+        XPathNodeSet* ns = v->value.nodeset_value;
+        Xp40Item* arr = ns->count
+                            ? (Xp40Item*)calloc(ns->count, sizeof(Xp40Item))
+                            : NULL;
+        if (ns->count && !arr) return 0;
+        size_t n = 0;
+        for (size_t i = 0; i < ns->count; i++) {
+            void* nd = ns->nodes[i];
+            int tag = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+            Xp40Item it;
+            memset(&it, 0, sizeof(it));
+            if (tag == (int)LEPTRIS_NODE_TEXT && nd) {
+                const char* mc = ((XPathTextNode*)nd)->content;
+                if (mc && mc[0] == '\x03' && mc[1] == 'E' &&
+                    (mc[2] == '\0' || mc[2] == '\x01' || mc[2] == '\x02'))
+                    continue;   /* empty-sequence marker member */
+                xp40_classify_atomic_raw(&it, mc, 1);
+            } else if (tag >= 0) {
+                it.kind = 3;
+                it.seq = 1;
+                it.node_tag = tag;
+                it.node = nd;
+            } else {
+                continue;
+            }
+            arr[n++] = it;
+        }
+        *out = arr;
+        *out_n = n;
+        return 1;
+    }
+    Xp40Item* arr = (Xp40Item*)calloc(1, sizeof(Xp40Item));
+    if (!arr) return 0;
+    if (v->type == XPATH_RESULT_STRING) {
+        arr[0].kind = 0;
+        arr[0].raw = v->value.string_value ? v->value.string_value : "";
+    } else if (v->type == XPATH_RESULT_NUMBER) {
+        arr[0].kind = 1;
+        arr[0].num = v->value.number_value;
+        arr[0].is_int =
+            arr[0].num == floor(arr[0].num) && !isnan(arr[0].num);
+    } else if (v->type == XPATH_RESULT_BOOLEAN) {
+        arr[0].kind = 2;
+    } else {
+        arr[0].kind = 0;
+        arr[0].raw = "";
+    }
+    *out = arr;
+    *out_n = 1;
+    return 1;
+}
+
+/* Decode a map-field value (raw encoding) into items.  `*out_arena`
+ * owns the item strings (single block, freed by the caller). */
+static int xp40_items_from_raw(const char* raw, Xp40Item** out,
+                               size_t* out_n, char** out_arena) {
+    *out = NULL;
+    *out_n = 0;
+    if (out_arena) *out_arena = NULL;
+    if (!raw) raw = "";
+    if (raw[0] == '\x05') {
+        char** arr = NULL;
+        size_t n = 0;
+        if (!xpath_map_seq_items(raw, &arr, &n)) return 0;
+        size_t total = 1;
+        for (size_t i = 0; i < n; i++) total += strlen(arr[i]) + 1;
+        char* arena = (char*)malloc(total);
+        Xp40Item* items =
+            n ? (Xp40Item*)calloc(n, sizeof(Xp40Item)) : NULL;
+        if (!arena || (n && !items)) {
+            free(arena);
+            free(items);
+            for (size_t i = 0; i < n; i++) free(arr[i]);
+            free(arr);
+            return 0;
+        }
+        size_t o = 0;
+        for (size_t i = 0; i < n; i++) {
+            size_t l = strlen(arr[i]);
+            memcpy(arena + o, arr[i], l + 1);
+            xp40_classify_atomic_raw(&items[i], arena + o, 1);
+            o += l + 1;
+            free(arr[i]);
+        }
+        free(arr);
+        *out = items;
+        *out_n = n;
+        if (out_arena) *out_arena = arena;
+        return 1;
+    }
+    Xp40Item* items = (Xp40Item*)calloc(1, sizeof(Xp40Item));
+    if (!items) return 0;
+    xp40_classify_atomic_raw(&items[0], raw, 1);
+    *out = items;
+    *out_n = 1;
+    return 1;
+}
+
+static int xp40_item_matches_type(const Xp40Item* it, const char* type);
+static int xp40_seqtype_matches_items(const Xp40Item* items, size_t n,
+                                      const char* ty);
+
+typedef struct {
+    char name[96];
+    char type[512];
+    int optional;
+    int seen;
+} Xp40Field;
+
+/* record(...) match against a map carrier ("\x03MAP" + entries). */
+static int xp40_record_matches(const char* base, const char* raw) {
+    size_t bl = strlen(base);
+    if (bl < 8 || strncmp(base, "record(", 7) != 0 || base[bl - 1] != ')')
+        return 0;
+    if (!raw || strncmp(raw, "\x03MAP", 4) != 0) return 0;
+    if (bl == 9 && base[7] == '*') return 1;
+    const char* inner = base + 7;
+    size_t ilen = bl - 8;
+    Xp40Field fields[64];
+    int nf = 0;
+    size_t i = 0;
+    while (i < ilen) {
+        while (i < ilen && inner[i] == ' ') i++;
+        if (i >= ilen) break;
+        if (nf >= 64) return 0;
+        Xp40Field* f = &fields[nf];
+        memset(f, 0, sizeof(*f));
+        size_t nl = 0;
+        while (i < ilen && inner[i] != ' ' && inner[i] != ',' &&
+               inner[i] != '?' && nl + 1 < sizeof(f->name))
+            f->name[nl++] = inner[i++];
+        f->name[nl] = '\0';
+        if (nl == 0) return 0;
+        if (i < ilen && inner[i] == '?') { f->optional = 1; i++; }
+        if (i + 3 < ilen && inner[i] == ' ' && inner[i + 1] == 'a' &&
+            inner[i + 2] == 's' && inner[i + 3] == ' ') {
+            i += 4;
+            size_t ts = i;
+            int depth = 0, inq = 0;
+            while (i < ilen) {
+                char c = inner[i];
+                if (inq) {
+                    if (c == '\\' && i + 1 < ilen) { i += 2; continue; }
+                    if (c == '"') inq = 0;
+                    i++;
+                    continue;
+                }
+                if (c == '"') { inq = 1; i++; continue; }
+                if (c == '(') { depth++; i++; continue; }
+                if (c == ')') { depth--; i++; continue; }
+                if (c == ',' && depth == 0) break;
+                i++;
+            }
+            size_t te = i;
+            while (te > ts && inner[te - 1] == ' ') te--;
+            size_t tl = te - ts;
+            if (tl >= sizeof(f->type)) tl = sizeof(f->type) - 1;
+            memcpy(f->type, inner + ts, tl);
+            f->type[tl] = '\0';
+            if (tl && (f->type[tl - 1] == '?' || f->type[tl - 1] == '*'))
+                f->optional = 1;
+        } else {
+            snprintf(f->type, sizeof(f->type), "item()*");
+        }
+        nf++;
+        if (i < ilen && inner[i] == ',') { i++; continue; }
+        if (i < ilen) return 0;
+    }
+    const char* p = raw + 4;
+    while (*p == '\x02') {
+        const char* ke = strchr(p + 1, '\x01');
+        if (!ke) return 0;
+        size_t klen = (size_t)(ke - (p + 1));
+        const char* ve = ke + 1;
+        const char* en = ve;
+        while (*en && *en != '\x02') en++;
+        int found = -1;
+        for (int f = 0; f < nf; f++) {
+            if (strlen(fields[f].name) == klen &&
+                memcmp(fields[f].name, p + 1, klen) == 0) {
+                found = f;
+                break;
+            }
+        }
+        if (found < 0) return 0;   /* entry for an undeclared field */
+        fields[found].seen = 1;
+        size_t vn = (size_t)(en - ve);
+        char* vcopy = (char*)malloc(vn + 1);
+        if (!vcopy) return 0;
+        memcpy(vcopy, ve, vn);
+        vcopy[vn] = '\0';
+        for (size_t q = 0; q < vn; q++) {
+            if (vcopy[q] == '\x0E') vcopy[q] = '\x02';
+            else if (vcopy[q] == '\x0F') vcopy[q] = '\x01';
+        }
+        Xp40Item* vitems = NULL;
+        size_t vinn = 0;
+        char* varena = NULL;
+        int ok = 0;
+        if (xp40_items_from_raw(vcopy, &vitems, &vinn, &varena)) {
+            ok = xp40_seqtype_matches_items(vitems, vinn,
+                                            fields[found].type);
+            free(vitems);
+            free(varena);
+        }
+        free(vcopy);
+        if (!ok) return 0;
+        p = en;
+    }
+    for (int f = 0; f < nf; f++)
+        if (!fields[f].seen && !fields[f].optional) return 0;
+    return 1;
+}
+
+static int xp40_item_matches_base(const Xp40Item* it, const char* base) {
+    if (base[0] == '(') {
+        char** alts = NULL;
+        size_t na = 0;
+        if (!xp40_split_choice(base, &alts, &na)) return 0;
+        int m = 0;
+        for (size_t i = 0; i < na && !m; i++)
+            m = xp40_item_matches_type(it, alts[i]);
+        for (size_t i = 0; i < na; i++) free(alts[i]);
+        free(alts);
+        return m;
+    }
+    if (strncmp(base, "enum(", 5) == 0)
+        return it->kind == 0 && xp40_enum_matches(base, it->raw);
+    if (strncmp(base, "record(", 7) == 0)
+        return it->kind == 0 && it->raw && xp40_record_matches(base, it->raw);
+    if (strcmp(base, "item()") == 0) return 1;
+    if (strcmp(base, "node()") == 0)
+        return it->kind == 3 && it->node_tag >= 0 && it->node_tag <= 7;
+    if (strcmp(base, "element()") == 0)
+        return it->kind == 3 && it->node_tag == (int)LEPTRIS_NODE_ELEMENT;
+    if (strncmp(base, "element(", 8) == 0) {
+        if (!(it->kind == 3 &&
+              it->node_tag == (int)LEPTRIS_NODE_ELEMENT))
+            return 0;
+        size_t bl = strlen(base);
+        if (bl < 10 || base[bl - 1] != ')') return 0;
+        size_t nl = bl - 9;
+        const char* want = base + 8;
+        if (nl == 1 && want[0] == '*') return 1;
+        if (!it->node) return 0;
+        const char* nm = leptris_element_name((LeptrisElement)it->node);
+        if (!nm) return 0;
+        const char* wc = memchr(want, ':', nl);
+        const char* wlp = wc ? wc + 1 : want;
+        size_t wlen = wc ? (size_t)(want + nl - (wc + 1)) : nl;
+        const char* nlocal = strrchr(nm, ':');
+        nlocal = nlocal ? nlocal + 1 : nm;
+        return strlen(nlocal) == wlen && strncmp(nlocal, wlp, wlen) == 0;
+    }
+    if (strcmp(base, "document-node()") == 0)
+        return it->kind == 3 &&
+               it->node_tag == (int)LEPTRIS_NODE_TYPE_DOCUMENT;
+    if (strncmp(base, "document-node(", 14) == 0) {
+        if (!(it->kind == 3 &&
+              it->node_tag == (int)LEPTRIS_NODE_TYPE_DOCUMENT))
+            return 0;
+        size_t bl = strlen(base);
+        if (bl < 16 || base[bl - 1] != ')') return 0;
+        size_t il = bl - 15;
+        if (il == 0) return 1;
+        char inner[256];
+        if (il >= sizeof(inner)) return 0;
+        memcpy(inner, base + 14, il);
+        inner[il] = '\0';
+        if (strncmp(inner, "element(", 8) != 0) return 0;
+        size_t wl = il - 9;
+        const char* want = inner + 8;
+        if (wl == 1 && want[0] == '*') return 1;
+        if (!it->node) return 0;
+        LeptrisDocument doc = ((LeptrisDocumentNode*)it->node)->doc;
+        if (!doc) return 0;
+        LeptrisElement root = leptris_document_root(doc);
+        if (!root) return 0;
+        const char* nm = leptris_element_name(root);
+        if (!nm) return 0;
+        const char* wc = memchr(want, ':', wl);
+        const char* nlocal = strrchr(nm, ':');
+        wl = wc ? (size_t)(want + wl - (wc + 1)) : wl;
+        const char* wlp = wc ? wc + 1 : want;
+        nlocal = nlocal ? nlocal + 1 : nm;
+        return strlen(nlocal) == wl && strncmp(nlocal, wlp, wl) == 0;
+    }
+    if (strcmp(base, "attribute()") == 0 ||
+        strncmp(base, "attribute(", 10) == 0)
+        return it->kind == 3 && it->node_tag == (int)LEPTRIS_NODE_ATTRIBUTE;
+    if (strcmp(base, "text()") == 0)
+        return it->kind == 3 && (it->node_tag == 1 || it->node_tag == 3);
+    if (strcmp(base, "comment()") == 0)
+        return it->kind == 3 && it->node_tag == 2;
+    if (strcmp(base, "processing-instruction()") == 0)
+        return it->kind == 3 && it->node_tag == 4;
+    if (strncmp(base, "map(", 4) == 0 && strcmp(base, "map(*)") != 0) {
+        /* typed map(K, V) (XPath 4.0 / 3.1 map test) */
+        if (!(it->kind == 0 && it->raw &&
+              strncmp(it->raw, "\x03MAP", 4) == 0))
+            return 0;
+        size_t bl = strlen(base);
+        if (bl < 8 || base[bl - 1] != ')') return 0;
+        const char* inner = base + 4;
+        size_t il = bl - 5;
+        int depth = 0, inq = 0;
+        size_t comma = (size_t)-1;
+        for (size_t i = 0; i < il; i++) {
+            char c = inner[i];
+            if (inq) {
+                if (c == '\\' && i + 1 < il) { i++; continue; }
+                if (c == '"') inq = 0;
+                continue;
+            }
+            if (c == '"') { inq = 1; continue; }
+            if (c == '(') { depth++; continue; }
+            if (c == ')') { depth--; continue; }
+            if (c == ',' && depth == 0) { comma = i; break; }
+        }
+        if (comma == (size_t)-1 || comma >= 256 ||
+            il - comma - 1 >= 256)
+            return 0;
+        char ktype[256], vtype[256];
+        memcpy(ktype, inner, comma);
+        ktype[comma] = '\0';
+        memcpy(vtype, inner + comma + 1, il - comma - 1);
+        vtype[il - comma - 1] = '\0';
+        const char* p = it->raw + 4;
+        while (*p == '\x02') {
+            const char* ke = strchr(p + 1, '\x01');
+            if (!ke) return 0;
+            const char* ve = ke + 1;
+            const char* en = ve;
+            while (*en && *en != '\x02') en++;
+            size_t kl = (size_t)(ke - (p + 1));
+            if (kl >= 256) return 0;
+            char kbuf[256];
+            memcpy(kbuf, p + 1, kl);
+            kbuf[kl] = '\0';
+            Xp40Item kit;
+            xp40_classify_atomic_raw(&kit, kbuf, 1);
+            if (!xp40_item_matches_type(&kit, ktype)) return 0;
+            size_t vn = (size_t)(en - ve);
+            char* vcopy = (char*)malloc(vn + 1);
+            if (!vcopy) return 0;
+            memcpy(vcopy, ve, vn);
+            vcopy[vn] = '\0';
+            Xp40Item* vitems = NULL;
+            size_t vinn = 0;
+            char* varena = NULL;
+            int ok = 0;
+            if (xp40_items_from_raw(vcopy, &vitems, &vinn, &varena)) {
+                ok = xp40_seqtype_matches_items(vitems, vinn, vtype);
+                free(vitems);
+                free(varena);
+            }
+            free(vcopy);
+            if (!ok) return 0;
+            p = en;
+        }
+        return 1;
+    }
+    if (strcmp(base, "array(*)") == 0 || strcmp(base, "map(*)") == 0) {
+        int is_carrier =
+            it->kind == 0 && it->raw && strncmp(it->raw, "\x03MAP", 4) == 0;
+        int dense_nonempty = 0;
+        if (is_carrier) {
+            char** am = NULL;
+            size_t an = 0;
+            if (xpath_array_members_of(it->raw, &am, &an) && an >= 1)
+                dense_nonempty = 1;
+            if (am) {
+                for (size_t q = 0; q < an; q++) free(am[q]);
+                free(am);
+            }
+        }
+        return base[0] == 'a' ? (is_carrier && dense_nonempty)
+                              : (is_carrier && !dense_nonempty);
+    }
+    if (strcmp(base, "xs:numeric") == 0) return it->kind == 1;
+    {
+        /* typed atomics may ride a 2-byte marker ("\x03X…") — strip it
+         * for the lexical validators. A bare "\x03E" (no payload) is
+         * the empty-sequence marker, not an xs:date carrier. */
+        const char* atext = it->raw ? it->raw : "";
+        if (atext[0] == '\x03' && atext[1] && atext[2] &&
+            strncmp(atext, "\x03MAP", 4) != 0 &&
+            strncmp(atext, "\x03SEQ", 4) != 0)
+            atext += 2;
+        int is_string_ty = strcmp(base, "xs:string") == 0 ||
+                           strcmp(base, "xs:anyURI") == 0 ||
+                           strcmp(base, "xs:untypedAtomic") == 0;
+        int is_bool_ty = strcmp(base, "xs:boolean") == 0;
+        int is_int_ty =
+            strcmp(base, "xs:integer") == 0 || strcmp(base, "xs:int") == 0 ||
+            strcmp(base, "xs:long") == 0 || strcmp(base, "xs:short") == 0 ||
+            strcmp(base, "xs:byte") == 0 ||
+            strcmp(base, "xs:nonNegativeInteger") == 0 ||
+            strcmp(base, "xs:nonPositiveInteger") == 0 ||
+            strcmp(base, "xs:positiveInteger") == 0 ||
+            strcmp(base, "xs:negativeInteger") == 0 ||
+            strcmp(base, "xs:unsignedLong") == 0 ||
+            strcmp(base, "xs:unsignedInt") == 0 ||
+            strcmp(base, "xs:unsignedShort") == 0 ||
+            strcmp(base, "xs:unsignedByte") == 0;
+        int is_num_ty = strcmp(base, "xs:decimal") == 0 ||
+                        strcmp(base, "xs:double") == 0 ||
+                        strcmp(base, "xs:float") == 0 || is_int_ty;
+        if (is_string_ty) return it->kind == 0;
+        if (is_bool_ty)
+            return it->kind == 2 ||
+                   (it->kind == 0 &&
+                    (strcmp(atext, "true") == 0 ||
+                     strcmp(atext, "false") == 0));
+        if (strcmp(base, "xs:date") == 0)
+            return it->kind == 0 && xq_valid_date(atext);
+        if (strcmp(base, "xs:dateTime") == 0)
+            return it->kind == 0 && xq_valid_datetime(atext);
+        if (strcmp(base, "xs:time") == 0) {
+            double c;
+            return it->kind == 0 &&
+                   leptris_time_norm_seconds(atext, &c, NULL);
+        }
+        if (strcmp(base, "xs:hexBinary") == 0)
+            return it->kind == 0 && xq_valid_hex(atext);
+        if (strcmp(base, "xs:base64Binary") == 0)
+            return it->kind == 0 && xq_valid_base64(atext);
+        if (strcmp(base, "xs:gYear") == 0)
+            return it->kind == 0 && xq_valid_gyear(atext);
+        if (strcmp(base, "xs:gYearMonth") == 0)
+            return it->kind == 0 && xq_valid_gyearmonth(atext);
+        if (strcmp(base, "xs:gMonthDay") == 0)
+            return it->kind == 0 && xq_valid_gmonthday(atext);
+        if (strcmp(base, "xs:gDay") == 0)
+            return it->kind == 0 && xq_valid_gday(atext);
+        if (strcmp(base, "xs:gMonth") == 0)
+            return it->kind == 0 && xq_valid_gmonth(atext);
+        if (strcmp(base, "xs:yearMonthDuration") == 0) {
+            double m;
+            return it->kind == 0 && leptris_dur_try_months(atext, &m);
+        }
+        if (strcmp(base, "xs:dayTimeDuration") == 0) {
+            double x;
+            return it->kind == 0 && leptris_dur_try_seconds(atext, &x);
+        }
+        if (strcmp(base, "xs:duration") == 0) {
+            double m, x;
+            return it->kind == 0 &&
+                   (leptris_dur_try_months(atext, &m) ||
+                    leptris_dur_try_seconds(atext, &x));
+        }
+        /* Map field values and literal atoms ride plain lexicals (a
+         * scalar `3` in a map is stored as "3"), so a numeric target
+         * accepts a numeric lexical. */
+        if (is_int_ty) {
+            if (it->kind == 1) return it->is_int;
+            if (it->kind == 0 && it->raw && it->raw[0] &&
+                it->raw[0] != '\x03')
+                return xq_numeric_lexical(it->raw) &&
+                       !strchr(it->raw, '.') && !strchr(it->raw, 'e') &&
+                       !strchr(it->raw, 'E');
+            return 0;
+        }
+        if (is_num_ty) {
+            if (it->kind == 1) return 1;
+            if (it->kind == 0 && it->raw && it->raw[0] &&
+                it->raw[0] != '\x03')
+                return xq_numeric_lexical(it->raw);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int xp40_item_matches_type(const Xp40Item* it, const char* type) {
+    if (!type) return 0;
+    size_t tl = strlen(type);
+    while (tl > 0 && (type[tl - 1] == '?' || type[tl - 1] == '*' ||
+                      type[tl - 1] == '+'))
+        tl--;
+    char buf[1024];
+    if (tl >= sizeof(buf)) tl = sizeof(buf) - 1;
+    memcpy(buf, type, tl);
+    buf[tl] = '\0';
+    return xp40_item_matches_base(it, buf);
+}
+
+static int xp40_seqtype_matches_items(const Xp40Item* items, size_t n,
+                                      const char* ty) {
+    if (!ty) return 0;
+    size_t tl = strlen(ty);
+    char occ = 0;
+    if (tl > 0 && (ty[tl - 1] == '?' || ty[tl - 1] == '*' ||
+                   ty[tl - 1] == '+')) {
+        occ = ty[tl - 1];
+        tl--;
+    }
+    int card = occ == 0 ? (n == 1)
+               : occ == '?' ? (n <= 1)
+               : occ == '+' ? (n >= 1) : 1;
+    if (!card) return 0;
+    char buf[1024];
+    if (tl >= sizeof(buf)) tl = sizeof(buf) - 1;
+    memcpy(buf, ty, tl);
+    buf[tl] = '\0';
+    for (size_t i = 0; i < n; i++)
+        if (!xp40_item_matches_base(&items[i], buf)) return 0;
+    return 1;
+}
+
+static int xp40_complex_instance_of(struct leptris_xpath_result* v, char occ,
+                                    const char* base) {
+    Xp40Item* items = NULL;
+    size_t n = 0;
+    if (!xp40_collect_items(v, &items, &n)) return 0;
+    int card = occ == 0 ? (n == 1)
+               : occ == '?' ? (n <= 1)
+               : occ == '+' ? (n >= 1) : 1;
+    int m = card;
+    for (size_t i = 0; i < n && m; i++)
+        if (!xp40_item_matches_base(&items[i], base)) m = 0;
+    free(items);
+    return m;
+}
+
+/* ---- castable / cast for enum(...) and choice (T1|T2|…) ---- */
+
+static int xp40_alt_castable(struct leptris_xpath_result* v,
+                             const char* base) {
+    if (strncmp(base, "enum(", 5) == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xp40_enum_matches(base, s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:string") == 0 || strcmp(base, "xs:anyURI") == 0 ||
+        strcmp(base, "xs:untypedAtomic") == 0)
+        return 1;
+    if (strcmp(base, "xs:boolean") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && (strcmp(s, "true") == 0 || strcmp(s, "false") == 0 ||
+                       strcmp(s, "1") == 0 || strcmp(s, "0") == 0);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:date") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_date(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:dateTime") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_datetime(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:time") == 0) {
+        char* s = xpath_to_string(v);
+        double c;
+        int ok = s && leptris_time_norm_seconds(s, &c, NULL);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:hexBinary") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_hex(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:base64Binary") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_base64(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:gYear") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_gyear(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:gYearMonth") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_gyearmonth(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:gMonthDay") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_gmonthday(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:gDay") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_gday(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:gMonth") == 0) {
+        char* s = xpath_to_string(v);
+        int ok = s && xq_valid_gmonth(s);
+        free(s);
+        return ok;
+    }
+    if (strcmp(base, "xs:integer") == 0 || strcmp(base, "xs:double") == 0 ||
+        strcmp(base, "xs:decimal") == 0 || strcmp(base, "xs:float") == 0 ||
+        strcmp(base, "xs:long") == 0 || strcmp(base, "xs:int") == 0 ||
+        strcmp(base, "xs:short") == 0 || strcmp(base, "xs:byte") == 0 ||
+        strncmp(base, "xs:unsigned", 11) == 0 ||
+        strstr(base, "Integer") != NULL) {
+        int integral_ty = strcmp(base, "xs:double") != 0 &&
+                          strcmp(base, "xs:float") != 0 &&
+                          strcmp(base, "xs:decimal") != 0;
+        char* s = xpath_to_string(v);
+        int ok = 0;
+        if (s) {
+            char* end = NULL;
+            strtod(s, &end);
+            while (end && *end == ' ') end++;
+            ok = end && *end == '\0' && s[0] != '\0';
+            if (ok && integral_ty && v->type == XPATH_RESULT_STRING) {
+                const char* q = s + (s[0] == '-');
+                if (!*q) ok = 0;
+                for (; *q && ok; q++)
+                    if (*q < '0' || *q > '9') ok = 0;
+            }
+            free(s);
+        }
+        return ok;
+    }
+    if (xq_atomic_family_mark(base)) {
+        char* s = xpath_to_string(v);
+        int ok = s != NULL;
+        free(s);
+        return ok;
+    }
+    return 0;
+}
+
+/* Common cast error helper for the 4.0 P3 types. */
+static struct leptris_xpath_result* xp40_cast_error(XPathContext* ctx,
+                                                   const char* base) {
+    snprintf(ctx->error_code, sizeof(ctx->error_code), "FORG0001");
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "Cannot cast to %s",
+             base);
+    return NULL;
+}
+
+/* Cast one value to `base` (consumes v). */
+static struct leptris_xpath_result* xp40_alt_cast(XPathContext* ctx,
+                                                 struct leptris_xpath_result* v,
+                                                 const char* base) {
+    if (strncmp(base, "enum(", 5) == 0) {
+        char* s = xpath_to_string(v);
+        xpath_result_free_ctx(ctx, v);
+        if (!s || !xp40_enum_matches(base, s)) {
+            free(s);
+            return xp40_cast_error(ctx, base);
+        }
+        struct leptris_xpath_result* out =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
+        if (!out) { free(s); return NULL; }
+        out->value.string_value = s;
+        return out;
+    }
+    if (strcmp(base, "xs:string") == 0 || strcmp(base, "xs:anyURI") == 0 ||
+        strcmp(base, "xs:untypedAtomic") == 0) {
+        struct leptris_xpath_result* out =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
+        if (out) out->value.string_value = xpath_to_string(v);
+        xpath_result_free_ctx(ctx, v);
+        return out;
+    }
+    if (xq_atomic_family_mark(base)) {
+        struct leptris_xpath_result* out =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
+        if (out) {
+            out->value.string_value = xpath_to_string(v);
+            out->atomic_type = xq_atomic_type_stable(base);
+        }
+        xpath_result_free_ctx(ctx, v);
+        return out;
+    }
+    if (strcmp(base, "xs:boolean") == 0) {
+        char* bs = xpath_to_string(v);
+        struct leptris_xpath_result* out =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
+        if (out)
+            out->value.boolean_value =
+                bs && (strcmp(bs, "true") == 0 || strcmp(bs, "1") == 0);
+        free(bs);
+        xpath_result_free_ctx(ctx, v);
+        return out;
+    }
+    {
+        char* s = xpath_to_string(v);
+        if (v->type == XPATH_RESULT_STRING &&
+            !xq_numeric_lexical(s ? s : "")) {
+            free(s);
+            xpath_result_free_ctx(ctx, v);
+            return xp40_cast_error(ctx, base);
+        }
+        free(s);
+        double d = xpath_to_number(v);
+        if (strcmp(base, "xs:integer") == 0 || strstr(base, "Integer") ||
+            strcmp(base, "xs:long") == 0 || strcmp(base, "xs:int") == 0 ||
+            strcmp(base, "xs:short") == 0 || strcmp(base, "xs:byte") == 0 ||
+            strncmp(base, "xs:unsigned", 11) == 0)
+            d = (d < 0) ? ceil(d) : floor(d);
+        if (strcmp(base, "xs:float") == 0) d = (double)(float)d;
+        struct leptris_xpath_result* out =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
+        if (out) {
+            out->value.number_value = d;
+            if (strcmp(base, "xs:float") == 0)
+                out->atomic_type = "xs:float";
+            else if (strcmp(base, "xs:decimal") == 0) {
+                out->atomic_type = "xs:decimal";
+                out->decimal_lex = xpath_number_to_string_xq_typed(d, 0);
+            }
+        }
+        xpath_result_free_ctx(ctx, v);
+        return out;
+    }
+}
+
+/* First castable alternative of a choice type (malloc'd base name). */
+static char* xp40_choice_pick(struct leptris_xpath_result* v,
+                              const char* base) {
+    char** alts = NULL;
+    size_t na = 0;
+    if (!xp40_split_choice(base, &alts, &na)) return NULL;
+    char* chosen = NULL;
+    for (size_t i = 0; i < na; i++) {
+        /* strip an alternative's own occurrence indicator */
+        size_t al = strlen(alts[i]);
+        char occ = 0;
+        if (al > 0 && (alts[i][al - 1] == '?' || alts[i][al - 1] == '*' ||
+                       alts[i][al - 1] == '+')) {
+            occ = alts[i][al - 1];
+            alts[i][al - 1] = '\0';
+        }
+        (void)occ;
+        if (alts[i][0] != '(' && xp40_alt_castable(v, alts[i])) {
+            chosen = leptris_strdup(alts[i]);
+            break;
+        }
+    }
+    for (size_t i = 0; i < na; i++) free(alts[i]);
+    free(alts);
+    return chosen;
+}
+
+/* ---- closure parameter/return type annotations (#2612) ----
+ * The inline-fn parser stores a parameter as "name" or "name\x0Btype"
+ * and appends "\x0D" + return type to the params string. Only the P3
+ * types (enum/record/choice) are enforced; builtin annotations stay
+ * advisory (dynamic typing). */
+static void xp40_param_name(const char* param, const char* ne, char* out,
+                            size_t cap) {
+    const char* e = param;
+    while (e < ne && *e != '\x0B' && *e != '\x0D') e++;
+    size_t n = (size_t)(e - param);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, param, n);
+    out[n] = '\0';
+}
+
+static void xp40_param_type(const char* param, const char* ne, char* out,
+                            size_t cap) {
+    out[0] = '\0';
+    const char* ts = NULL;
+    for (const char* q = param; q < ne; q++) {
+        if (*q == '\x0B') { ts = q + 1; break; }
+        if (*q == '\x0D') break;
+    }
+    if (!ts) return;
+    const char* te = ts;
+    while (te < ne && *te != '\x0D') te++;
+    size_t n = (size_t)(te - ts);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, ts, n);
+    out[n] = '\0';
+}
+
+static void xp40_return_type(const char* p, const char* pe, char* out,
+                             size_t cap) {
+    out[0] = '\0';
+    const char* rs = NULL;
+    for (const char* q = p; q < pe; q++) {
+        if (*q == '\x0D') { rs = q + 1; break; }
+    }
+    if (!rs) return;
+    size_t n = (size_t)(pe - rs);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, rs, n);
+    out[n] = '\0';
+}
+
+static int xp40_type_is_enforced(const char* ty) {
+    return ty && ty[0] &&
+           (ty[0] == '(' || strncmp(ty, "enum(", 5) == 0 ||
+            strncmp(ty, "record(", 7) == 0);
+}
+
+static int xp40_result_matches_type(struct leptris_xpath_result* v,
+                                    const char* ty) {
+    Xp40Item* items = NULL;
+    size_t n = 0;
+    if (!xp40_collect_items(v, &items, &n)) return 0;
+    int ok = xp40_seqtype_matches_items(items, n, ty);
+    free(items);
+    return ok;
+}
+
+/* cast/castable target forbidden by the spec (XPST0080): map(*),
+ * array(*), function types — checked recursively over a choice. */
+static int xp40_cast_target_forbidden(const char* base) {
+    if (!base) return 0;
+    if (strcmp(base, "map(*)") == 0 || strcmp(base, "array(*)") == 0)
+        return 1;
+    if (strncmp(base, "map(", 4) == 0 || strncmp(base, "array(", 6) == 0 ||
+        strncmp(base, "function(", 9) == 0)
+        return 1;
+    if (base[0] == '(') {
+        char** alts = NULL;
+        size_t na = 0;
+        if (!xp40_split_choice(base, &alts, &na)) return 0;
+        int f = 0;
+        for (size_t i = 0; i < na && !f; i++) {
+            char* a = alts[i];
+            size_t al = strlen(a);
+            while (al > 0 && (a[al - 1] == '?' || a[al - 1] == '*' ||
+                              a[al - 1] == '+'))
+                a[--al] = '\0';
+            f = xp40_cast_target_forbidden(a);
+        }
+        for (size_t i = 0; i < na; i++) free(alts[i]);
+        free(alts);
+        return f;
+    }
+    return 0;
+}
+
 struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                               XPathASTNode* ast) {
     if (!ast) return NULL;
@@ -2843,10 +3816,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             const char* ne = strchr(param, '\x01');
             if (!ne || ne > pe) ne = pe;
             char pname[128];
-            size_t pn = (size_t)(ne - param);
-            if (pn >= sizeof(pname)) pn = sizeof(pname) - 1;
-            memcpy(pname, param, pn);
-            pname[pn] = 0;
+            xp40_param_name(param, ne, pname, sizeof(pname));
+            char ptype[512];
+            xp40_param_type(param, ne, ptype, sizeof(ptype));
             XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
             if (one) {
                 /* set_remove frees the nodeset: the flag rides ONLY
@@ -2858,6 +3830,21 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 if (ai < (size_t)ast->child_count) {
                     struct leptris_xpath_result* ar =
                         evaluate_expr(ctx, ast->children[ai]);
+                    /* XPath 4.0 P3 param types are enforced (#2612):
+                     * an argument failing the declared enum/record/
+                     * choice type raises XPTY0004. */
+                    if (ar && xp40_type_is_enforced(ptype) &&
+                        !xp40_result_matches_type(ar, ptype)) {
+                        xpath_result_free_ctx(ctx, ar);
+                        xpath_nodeset_free_ctx(ctx, one);
+                        xpath_result_free_ctx(ctx, callee);
+                        snprintf(ctx->error_code, sizeof(ctx->error_code),
+                                 "XPTY0004");
+                        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                                 "argument does not match declared type %s",
+                                 ptype);
+                        return NULL;
+                    }
                     /* Carrier discipline (booleans keep falsiness,
                      * empty sequences bind empty, multi-item
                      * sequences ride the member carrier) — the
@@ -2955,16 +3942,26 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         ctx->context_node = saved_body_node;
         ctx->context_position = saved_body_pos;
         ctx->context_size = saved_body_size;
+        {
+            char rtype[512];
+            xp40_return_type(p, pe, rtype, sizeof(rtype));
+            if (out && xp40_type_is_enforced(rtype) &&
+                !xp40_result_matches_type(out, rtype)) {
+                xpath_result_free_ctx(ctx, out);
+                out = NULL;
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "result does not match declared type %s", rtype);
+            }
+        }
         param = p;
         size_t bi = 0;
         while (bi < bound) {
             const char* ne = strchr(param, '\x01');
             if (!ne || ne > pe) ne = pe;
             char pname[128];
-            size_t pn = (size_t)(ne - param);
-            if (pn >= sizeof(pname)) pn = sizeof(pname) - 1;
-            memcpy(pname, param, pn);
-            pname[pn] = 0;
+            xp40_param_name(param, ne, pname, sizeof(pname));
             if (bi < 16 && saved_prev[bi]) {
                 XPathVariable* v = xpath_variable_set_get(
                     ctx->variable_set, pname);
@@ -3221,7 +4218,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         buf[0] = 0;
         for (size_t i = 0; i < ast->child_count; i++) {
             struct leptris_xpath_result* v = evaluate_expr(ctx, ast->children[i]);
-            if (!v) continue;
+            if (!v) {
+                /* an enclosed expression that raised a spec error must
+                 * propagate it (partition-901: XPTY0004 inside a
+                 * direct constructor's content) */
+                if (ctx->error_code[0]) { free(buf); return NULL; }
+                continue;
+            }
             if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value) {
                 for (size_t m = 0; m < v->value.nodeset_value->count; m++) {
                     void* mnode = v->value.nodeset_value->nodes[m];
@@ -3469,6 +4472,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (ast->child_count >= 1) {
                 struct leptris_xpath_result* v =
                     evaluate_expr(ctx, ast->children[0]);
+                if (!v && ctx->error_code[0]) return NULL;
                 if (v &&
                     leptris_xpath_result_type(v) ==
                         LEPTRIS_XPATH_NODESET &&
@@ -3646,7 +4650,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                          (XPathOperatorType)ci->number_value ==
                              XPATH_OP_TEXT_CTOR;
             struct leptris_xpath_result* v = evaluate_expr(ctx, ci);
-            if (!v) continue;
+            if (!v) {
+                if (ctx->error_code[0]) { free(buf); return NULL; }
+                continue;
+            }
             if (v->type == XPATH_RESULT_NODESET &&
                 v->value.nodeset_value) {
                 /* Sequence: members concatenate with no separator
@@ -4347,7 +5354,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         char occ = tlen ? ty[tlen - 1] : 0;
         if (occ == '?' || occ == '*' || occ == '+') tlen--;
         else occ = 0;   /* exact-one cardinality */
-        char base[80];
+        char base[1024];
         if (tlen >= sizeof(base)) tlen = sizeof(base) - 1;
         memcpy(base, ty, tlen);
         base[tlen] = '\0';
@@ -4370,7 +5377,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
          * (the same qualification the xdn branch delivers); a
          * non-builtin name keeps the permissive path. */
         char xdnq[96];
-        if (!strchr(base, ':') &&
+        if (!strchr(base, ':') && base[0] != '(' &&
+            strncmp(base, "enum(", 5) != 0 &&
+            strncmp(base, "record(", 7) != 0 &&
             ((ctx->xquery_default_ns &&
               strcmp(ctx->xquery_default_ns,
                      "http://www.w3.org/2001/XMLSchema") == 0) ||
@@ -4382,6 +5391,66 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             memcpy(base, xdnq, tlen + 1);
         }
 
+        /* XPath 4.0 P3 item types (#2612): enum / record / choice are
+         * assessed by the dedicated matcher (the builtin chain below
+         * has no notion of them). */
+        if (op == XPATH_OP_INSTANCE_OF &&
+            (base[0] == '(' || strncmp(base, "enum(", 5) == 0 ||
+             strncmp(base, "record(", 7) == 0)) {
+            struct leptris_xpath_result* out =
+                xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
+            if (!out) { xpath_result_free_ctx(ctx, v); return NULL; }
+            out->value.boolean_value = xp40_complex_instance_of(v, occ, base);
+            xpath_result_free_ctx(ctx, v);
+            return out;
+        }
+        if ((op == XPATH_OP_CASTABLE || op == XPATH_OP_CAST) &&
+            (base[0] == '(' || strncmp(base, "enum(", 5) == 0 ||
+             strncmp(base, "record(", 7) == 0)) {
+            if (xp40_cast_target_forbidden(base)) {
+                xpath_result_free_ctx(ctx, v);
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPST0080");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "cast target %s is not permitted", base);
+                return NULL;
+            }
+            if (op == XPATH_OP_CASTABLE) {
+                struct leptris_xpath_result* out =
+                    xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
+                if (!out) { xpath_result_free_ctx(ctx, v); return NULL; }
+                int ok = 0;
+                if (base[0] == '(') {
+                    char* chosen = xp40_choice_pick(v, base);
+                    ok = chosen != NULL;
+                    free(chosen);
+                } else if (strncmp(base, "enum(", 5) == 0) {
+                    char* s = xpath_to_string(v);
+                    ok = s && xp40_enum_matches(base, s);
+                    free(s);
+                }
+                out->value.boolean_value = ok;
+                xpath_result_free_ctx(ctx, v);
+                return out;
+            }
+            {
+                if (base[0] == '(') {
+                    char* chosen = xp40_choice_pick(v, base);
+                    if (!chosen) {
+                        xpath_result_free_ctx(ctx, v);
+                        return xp40_cast_error(ctx, base);
+                    }
+                    struct leptris_xpath_result* out =
+                        xp40_alt_cast(ctx, v, chosen);
+                    free(chosen);
+                    return out;
+                }
+                if (strncmp(base, "enum(", 5) == 0)
+                    return xp40_alt_cast(ctx, v, base);
+                xpath_result_free_ctx(ctx, v);
+                return xp40_cast_error(ctx, base);
+            }
+        }
         if (op == XPATH_OP_INSTANCE_OF) {
             struct leptris_xpath_result* out =
                 xpath_result_new_ctx(ctx, XPATH_RESULT_BOOLEAN);
@@ -6411,10 +7480,7 @@ struct leptris_xpath_result* xpath_call_function_item(
         const char* ne = strchr(param, '\x01');
         if (!ne || ne > pe) ne = pe;
         char pname[128];
-        size_t pn = (size_t)(ne - param);
-        if (pn >= sizeof(pname)) pn = sizeof(pname) - 1;
-        memcpy(pname, param, pn);
-        pname[pn] = 0;
+        xp40_param_name(param, ne, pname, sizeof(pname));
 
         XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
         if (!one) break;

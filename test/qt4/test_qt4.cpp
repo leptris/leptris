@@ -1547,18 +1547,19 @@ TEST(Qt4Subset, FnDuplicateValues) {
                   "duplicate-values-405", "duplicate-values-406"});
 }
 
-/* fn:partition — 25 cases: 23 run/adopt (array-literal assert-deep-eq
+/* fn:partition — 25 cases: 24 run/adopt (array-literal assert-deep-eq
  * compared against the engine's dense-array carrier). partition-021
  * adopts now that element-constructor enclosed expressions flatten
  * arrays with array:flatten() (XQuery 4.0 §4.7.3: the `{ $group }`
- * array members splice into the constructed element).
- * Deferred (named excludes): partition-901 — the callback's
- * non-boolean result error is swallowed by the enclosing direct
- * constructor's enclosed expression; partition-100 — deep-equal over
- * arrays built with `?*` lookup / dynamic function calls. */
+ * array members splice into the constructed element). partition-901
+ * adopts now that a direct constructor's enclosed expression
+ * propagates a spec error from evaluate_expr (XPTY0004) instead of
+ * swallowing it into an empty constructor.
+ * Deferred (named exclude): partition-100 — deep-equal over arrays
+ * built with `?*` lookup / dynamic function calls. */
 TEST(Qt4Subset, FnPartition) {
-    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 23, {},
-                 {"partition-100", "partition-901"});
+    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 24, {},
+                 {"partition-100"});
 }
 
 /* fn:slice — 104 cases: all 104 run/adopt. The predicate-filtered
@@ -1770,4 +1771,82 @@ TEST(Qt4Subset, FnBuildUri) {
 TEST(Qt4Subset, FnPartialApply) {
     run_test_set("fn/partial-apply.xml", kCtxEnvs, kParamEnvs, 19, {},
                  {"fn-partial-apply-12"});
+}
+
+/* prod/EnumerationType — 35 cases: XPath 4.0 enum("a","b",…). 32
+ * adopt. Named exclusions:
+ *   enum-022 — `$f instance of function(enum(...)) as xs:integer`
+ *     needs function-type subtyping on enum parameters (the engine's
+ *     function-type instance-of is permissive);
+ *   enum-023 — function-type coercion in a parameter signature
+ *     (function(enum(...)) as string accepting a string→string fn);
+ *   enum-028 — `let $x as enum(...)* := [(), "d", "a"]` needs let-type
+ *     coercion to atomize/flatten the array (let annotations are
+ *     advisory in the engine's dynamic value model). */
+TEST(Qt4Subset, EnumerationType) {
+    run_test_set("prod/EnumerationType.xml", kCtxEnvs, kParamEnvs, 32, {},
+                 {"enum-022", "enum-023", "enum-028"});
+}
+
+/* prod/RecordType — 23 cases: XPath 4.0 record(a as T, b?). 19 adopt.
+ * Named exclusions:
+ *   RecordType-011 — map:keys() order: expects the constructor's
+ *     insertion order ("c","a","b","d"); the value-level map carrier
+ *     keeps entries in canonical key-sorted order;
+ *   RecordType-018 — function-argument coercion must add the missing
+ *     optional field c so count(map:keys()) = 3 (no record coercion
+ *     into function parameters);
+ *   RecordType-103 / -104 — XQ40 `record(*)` tests expecting false
+ *     for `map instance of record(*)` (suite-metadata semantics of
+ *     PR2979; record(*) is treated as the any-map record test). */
+TEST(Qt4Subset, RecordType) {
+    run_test_set("prod/RecordType.xml", kCtxEnvs, kParamEnvs, 19, {},
+                 {"RecordType-011", "RecordType-018", "RecordType-103",
+                  "RecordType-104"});
+}
+
+/* prod/ChoiceItemType — 50 cases: XPath 4.0 choice (T1 | T2 | …). 18
+ * cases carry the user-defined-types schema environment (skipped,
+ * env-unsupported); of the 32 run, 22 adopt. Named exclusions:
+ *   union-type-004 / -005 / -008 — declared functions with a choice
+ *     parameter typed (xs:dateTime | xs:date | xs:time) dispatched by
+ *     typeswitch (declared-function parameter coercion is advisory);
+ *   union-type-009 — `<elem att="{... instance of (t:hexBinary | …)}"/>`
+ *     with the t: alias bound to the XML Schema namespace (the
+ *     matcher resolves xs: names only);
+ *   choice-type-150 / -151 / -152 — let-type coercion to a choice
+ *     (xs:integer | xs:string): atomize/skip the document node;
+ *   choice-type-164 / -166 / -167 — function-type parameter checks
+ *     on inline functions declared as xs:integer/xs:decimal/double
+ *     (builtin inline-fn annotations stay advisory). */
+TEST(Qt4Subset, ChoiceItemType) {
+    run_test_set("prod/ChoiceItemType.xml", kCtxEnvs, kParamEnvs, 22, {},
+                 {"union-type-004", "union-type-005", "union-type-008",
+                  "union-type-009", "choice-type-150", "choice-type-151",
+                  "choice-type-152", "choice-type-164", "choice-type-166",
+                  "choice-type-167"});
+}
+
+/* fn:generate — 16 cases: bounded eager generation (cap 256 items),
+ * 9 adopt. Named exclusions:
+ *   generate-02 — fn:random-number-generator() (fn: namespace) is not
+ *     implemented in this slice;
+ *   generate-03 — the array-producing focus action `fn{[?2, ?1+?2]}`
+ *     does not receive the array carrier as its context item;
+ *   generate-04 — `generate($node, fn{..}) ! name()`: walking up into
+ *     the document node (the 5th item, name "") is not produced;
+ *   generate-06 — `generate(...)[1 to 10]` relies on a numeric-range
+ *     predicate over a non-sequence value (`(1,12,…)[1 to 2]` keeps
+ *     every item — pre-existing positional-predicate semantics);
+ *   generate-08 — `=> subsequence(10, 20)` over the generated element
+ *     items raises XPTY0004 in the arrow/subsequence argument path;
+ *   generate-12 — map-accumulating action `map:merge(($map, …),
+ *     {'duplicates':'combine'})` (map:merge options form);
+ *   generate-13 — `(generate(…) ! (., .+1)) => subsequence(1, 9)`
+ *     fails to parse (arrow target over a parenthesised `!` body). */
+TEST(Qt4Subset, FnGenerate) {
+    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 9, {},
+                 {"generate-02", "generate-03", "generate-04",
+                  "generate-06", "generate-08", "generate-12",
+                  "generate-13"});
 }
