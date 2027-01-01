@@ -435,14 +435,23 @@ if(LEPTRIS_ENABLE_DUCET)
             "collation URIs will be rejected at runtime.")
     else()
         target_compile_definitions(leptris_objects PUBLIC LEPTRIS_HAS_DUCET=1)
-        target_sources(leptris_objects PRIVATE
-            leptris/xpath/collation.c
-        )
         message(STATUS "DUCET/UCA collation: ENABLED")
     endif()
 else()
     message(STATUS "DUCET/UCA collation: DISABLED")
 endif()
+
+# Collation support (#2705): the URI parser and compare entry points
+# (leptris_collation_from_uri / leptris_collation_compare) are referenced
+# unconditionally by the XPath evaluator and F&O 4.0 functions; the UCA
+# weights inside collation.c stay gated on LEPTRIS_HAS_DUCET /
+# LEPTRIS_HAS_UTF8PROC, with the codepoint / case-insensitive fallbacks
+# always compiled. So the TU is built in every configuration — including
+# -DLEPTRIS_ENABLE_UTF8PROC=OFF, where it previously left the shared
+# library with undefined symbols.
+target_sources(leptris_objects PRIVATE
+    leptris/xpath/collation.c
+)
 
 # iconv for encoding conversion
 if(LEPTRIS_ENABLE_ICONV)
