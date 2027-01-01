@@ -5509,3 +5509,59 @@ TEST(XsltFull, BareApplyTemplatesOnTemporaryDocumentRoot) {
     EXPECT_NE(got.find("<c><R><CM/></R></c>"), std::string::npos)
         << "out=" << got;
 }
+
+/* Match-pattern predicates that reference variables (arrolio t1p: 41
+ * IALA/WMO template match patterns use $iala_* globals such as
+ * mn:bibitem/mn:formattedref[...][$iala_guide_family]) must resolve
+ * them through the exec's variable frame. The compiled step ladder
+ * evaluated predicates with the plain (variable-less) route, so any
+ * variable reference yielded an unbound-variable failure → the
+ * pattern never matched. Oracle xsltproc on the repro: MATCH. */
+TEST(XsltFull, PatternPredicatesResolveVariables) {
+    std::string sheet =
+        std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:mn='urn:t' version='1.0'>"
+        "<xsl:output method='xml'/>"
+        "<xsl:variable name='flag' select='true()'/>"
+        "<xsl:variable name='no' select='false()'/>"
+        "<xsl:variable name='kind' select=\"'ref'\"/>"
+        "<xsl:template match='/'>"
+        "<out>"
+        "<a><xsl:apply-templates select='//item' mode='m'/></a>"
+        "<b><xsl:apply-templates select='//item' mode='n'/></b>"
+        "<c><xsl:apply-templates select='//mn:item' mode='p'/></c>"
+        "<d><xsl:apply-templates select='//item' mode='q'/></d>"
+        "</out></xsl:template>"
+        "<xsl:template match='item' mode='m'>"
+        "<xsl:apply-templates select='formattedref' mode='m'/></xsl:template>"
+        "<xsl:template match='item/formattedref[$flag]' mode='m' "
+        "priority='2'>MATCH</xsl:template>"
+        "<xsl:template match='formattedref' mode='m'>PLAIN</xsl:template>"
+        "<xsl:template match='item/formattedref[$no]' mode='n' "
+        "priority='2'>X</xsl:template>"
+        "<xsl:template match='formattedref' mode='n'>PLAIN</xsl:template>"
+        "<xsl:template match='mn:item/mn:formattedref[@kind = $kind]' "
+        "mode='p' priority='2'>MATCH2</xsl:template>"
+        "<xsl:template match='mn:formattedref' mode='p'>PLAIN2</xsl:template>"
+        "<xsl:template match='item[$flag]/formattedref' mode='q' "
+        "priority='2'>LADDER</xsl:template>"
+        "<xsl:template match='formattedref' mode='q'>PLAIN</xsl:template>"
+        "</xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr);
+    const char* src =
+        "<root xmlns:mn='urn:t'><item><formattedref>Title</formattedref>"
+        "</item><mn:item><mn:formattedref kind='ref'>T2</mn:formattedref>"
+        "</mn:item></root>";
+    LeptrisDocument d = leptris_parse_string(src, strlen(src), nullptr);
+    ASSERT_NE(d, nullptr);
+    char* out = leptris_xslt_apply_string(x, d);
+    std::string got = out ? out : "(null)";
+    leptris_free_string(out);
+    leptris_document_free(d);
+    leptris_xslt_free(x);
+    EXPECT_NE(got.find("<a>MATCH</a>"), std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<b>PLAIN</b>"), std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<c>MATCH2</c>"), std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<d>LADDER</d>"), std::string::npos) << "out=" << got;
+}

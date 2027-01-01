@@ -2254,7 +2254,7 @@ static void xslt_stamp_store(XsltTemplate* t, unsigned long long v) {
 #define XSLT_DISPATCH_NEXT_GEN() (xslt_dispatch_next_gen())
 
 static const XsltTemplate* xslt_select_next_match(
-        const XsltExec* ex, LeptrisElement node, const char* mode) {
+        XsltExec* ex, LeptrisElement node, const char* mode) {
     const XsltTemplate* cur = ex->current_template;
     if (!cur) return NULL;
     const XsltTemplate* best = NULL;
@@ -2324,7 +2324,7 @@ static const XsltTemplate* xslt_select_next_match(
             have = 1;
         } else
         for (const XsltPattern* pa = t->matches; pa; pa = pa->next) {
-            if (!xslt_pattern_matches(pa, node, ex->source, t->ns))
+            if (!xslt_pattern_matches_exec(ex, pa, node, ex->source, t->ns))
                 continue;
             if (!have || pa->priority > pri) { pri = pa->priority; have = 1; }
         }
@@ -2958,15 +2958,15 @@ static int op_for_each_group(XsltExec* ex, const XsltInstr* in,
         } else {
             /* group-starting-with: a match opens a new group; the
              * implicit first group collects leading non-matches. */
-            if (ngroups == 0 || xslt_pattern_matches(
-                    in->group_starting, items[i], ex->source, in->ns))
+            if (ngroups == 0 || xslt_pattern_matches_exec(
+                    ex, in->group_starting, items[i], ex->source, in->ns))
                 g = &groups[ngroups++];
             else
                 g = &groups[ngroups - 1];
         }
         if (feg_group_push(g, items[i])) { rc = -1; break; }
-        if (in->group_ending && xslt_pattern_matches(
-                in->group_ending, items[i], ex->source, in->ns))
+        if (in->group_ending && xslt_pattern_matches_exec(
+                ex, in->group_ending, items[i], ex->source, in->ns))
             cur_group_closed = 1;
     }
 
@@ -4107,7 +4107,7 @@ const XsltTemplate* xslt_select_template(
             have = 1;
         } else
         for (const XsltPattern* pa = t->matches; pa; pa = pa->next) {
-            if (!xslt_pattern_matches(pa, node, ex->source, t->ns))
+            if (!xslt_pattern_matches_exec(ex, pa, node, ex->source, t->ns))
                 continue;
             if (!have || pa->priority > pri) { pri = pa->priority; have = 1; }
         }
@@ -5541,6 +5541,22 @@ static struct leptris_xpath_result* pattern_eval_with_vars(
         LeptrisElement node) {
     (void)doc;
     return xslt_eval((XsltExec*)ud, c, node);
+}
+
+/* Pattern match routed through the exec's variable frame and the
+ * pattern's own namespace context (template dispatch, for-each-group,
+ * xsl:key): predicates that reference variables resolve through
+ * xslt_eval instead of the variable-less plain route (arrolio t1p:
+ * match="item/formattedref[$flag]" never matched). */
+int xslt_pattern_matches_exec(XsltExec* ex, const XsltPattern* p,
+                              LeptrisElement node, LeptrisDocument doc,
+                              LeptrisXPathNsSet ns) {
+    LeptrisXPathNsSet saved = ex->current_ns;
+    ex->current_ns = ns;
+    int m = xslt_pattern_matches_ex(p, node, doc, ns,
+                                    pattern_eval_with_vars, ex);
+    ex->current_ns = saved;
+    return m;
 }
 
 /* §7.7 default count: same node KIND, and where the kind carries an

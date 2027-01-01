@@ -356,6 +356,10 @@ typedef struct xslt_pat_step {
     LeptrisXPathCompiled* preds;  /* optional [pred]... predicates
                                      on this step, in order */
     int n_preds;
+    int preds_have_vars;          /* a predicate references a
+                                     variable: the plain (variable-
+                                     less) eval cannot bind it — the
+                                     exec hook route must run */
 } XsltPatStep;
 
 typedef struct xslt_template {
@@ -1125,6 +1129,15 @@ typedef struct leptris_xpath_result* (*XsltPatternEvalFn)(
 int xslt_pattern_matches_ex(const XsltPattern* p, LeptrisElement node,
                             LeptrisDocument doc, LeptrisXPathNsSet ns,
                             XsltPatternEvalFn hook, void* ud);
+
+/* Pattern match routed through the exec's variable frame and
+ * namespace context: template dispatch, for-each-group and xsl:key
+ * match patterns may reference variables in their predicates
+ * (arrolio t1p: IALA/WMO `item/formattedref[...][$iala_*]`). `doc`
+ * is the tree the node lives in (ex->source for dispatch). */
+int xslt_pattern_matches_exec(XsltExec* ex, const XsltPattern* p,
+                              LeptrisElement node, LeptrisDocument doc,
+                              LeptrisXPathNsSet ns);
 
 /* xslt_exec.c — pattern + execution helpers shared with
  * xslt_functions.c (the document-order walker reused for key-index

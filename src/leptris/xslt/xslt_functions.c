@@ -448,8 +448,8 @@ static int xslt_keys_build(XsltExec* ex, const char* name,
     for (LeptrisNodeRef e = start; e; e = xslt_any_next_doc_order(e)) {
         for (XsltKeyDef* kd = ex->sheet->keys; kd; kd = kd->next) {
             if (!kd->name || strcmp(kd->name, name) != 0) continue;
-            int m = xslt_pattern_matches(&kd->pat, (LeptrisElement)e,
-                                         doc, kd->ns);
+            int m = xslt_pattern_matches_exec(ex, &kd->pat,
+                                              (LeptrisElement)e, doc, kd->ns);
             if (!m) continue;
             /* xslt_eval routes through the exec's CACHED eval
              * environment (registry + varset mirror) — the raw
