@@ -1479,32 +1479,30 @@ static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
         }
         p += 8;
     }
-    /* #2604: short tail (2..7 B) — pack the remaining bytes into a word
-     * with a fallthrough ladder, test all four escapes in one SWAR pass
-     * and store 8 bytes (every caller reserved 5*n+8 ≥ 8 bytes ahead of
-     * out; the extra bytes are overwritten by the following markup).
-     * A single-byte tail stays on the class table: one lookup beats the
-     * SWAR ladder. (SWAR wins from 2 bytes up — threshold 4 was ~10%
-     * slower on medium.xml's 3-byte whitespace runs.) */
+    /* #2604: short tail (2..7 B) — zero-pad the remaining bytes into an
+     * 8-byte buffer in memory order, test all four escapes in one SWAR
+     * pass and store 8 bytes (every caller reserved 5*n+8 ≥ 8 bytes
+     * ahead of out; the extra bytes are overwritten by the following
+     * markup). A single-byte tail stays on the class table: one lookup
+     * beats the SWAR ladder. (SWAR wins from 2 bytes up — threshold 4
+     * was ~10% slower on medium.xml's 3-byte whitespace runs.)
+     * The buffer is filled with memcpy rather than a shift ladder: the
+     * ladder's numeric-byte packing assumed a little-endian store, so
+     * on big-endian hosts (s390x) the output bytes came out reversed /
+     * zero-led. ser_has_byte8 detects a matching byte lane in any word
+     * order, so the SWAR test is host-endian-neutral. */
     size_t rem = (size_t)(end - p);
     if (rem >= 2 && rem < 8) {
-        uint64_t w = 0;
-        switch (rem) {
-            case 7: w |= (uint64_t)(unsigned char)p[6] << 48; /* fallthrough */
-            case 6: w |= (uint64_t)(unsigned char)p[5] << 40; /* fallthrough */
-            case 5: w |= (uint64_t)(unsigned char)p[4] << 32; /* fallthrough */
-            case 4: w |= (uint64_t)(unsigned char)p[3] << 24; /* fallthrough */
-            case 3: w |= (uint64_t)(unsigned char)p[2] << 16; /* fallthrough */
-            case 2: w |= (uint64_t)(unsigned char)p[1] << 8;  /* fallthrough */
-            case 1: w |= (uint64_t)(unsigned char)p[0];       /* fallthrough */
-            default: break;
-        }
+        unsigned char tail[8] = {0};
+        memcpy(tail, p, rem);
+        uint64_t w;
+        memcpy(&w, tail, 8);
         uint64_t m = ser_has_byte8(w, 0x2626262626262626ULL) |
                      ser_has_byte8(w, 0x3C3C3C3C3C3C3C3CULL) |
                      ser_has_byte8(w, 0x3E3E3E3E3E3E3E3EULL) |
                      ser_has_byte8(w, 0x0D0D0D0D0D0D0D0DULL);
         if (m == 0) {
-            memcpy(out, &w, 8);
+            memcpy(out, tail, 8);
             return out + rem;
         }
     }
