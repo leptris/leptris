@@ -6,6 +6,7 @@ add_executable(leptris-cli
     cli.c
     options.c
     output.c
+    index_output.c
     error.c
     commands/version.c
     commands/diff.c

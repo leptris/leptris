@@ -7,7 +7,9 @@
 #include "../options.h"
 #include "../error.h"
 #include "../output.h"
+#include "../index_output.h"
 #include "../src/include/leptris.h"
+#include "leptris/index/index.h"  /* Structural index (public API, #2611) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +30,8 @@ typedef struct {
     bool verbose;
     const char* nsfile;
     output_format_t format;
+    bool use_index;       /* --index: evaluate over the structural index */
+    int index_threads;    /* --index-threads N: parallel index parse */
 } xpath_options_t;
 
 static xpath_options_t* xpath_options_new(void) {
@@ -41,6 +45,8 @@ static xpath_options_t* xpath_options_new(void) {
     opts->verbose = false;
     opts->nsfile = NULL;
     opts->format = OUTPUT_FORMAT_XML;
+    opts->use_index = false;
+    opts->index_threads = 1;
 
     return opts;
 }
@@ -71,6 +77,27 @@ static cli_result_t xpath_options_parse(
         else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--boolean") == 0) {
             opts->boolean_only = true;
             i++;
+            continue;  /* Skip positional argument handling */
+        }
+        else if (strcmp(argv[i], "--index") == 0) {
+            opts->use_index = true;
+            i++;
+            continue;  /* Skip positional argument handling */
+        }
+        else if (strcmp(argv[i], "--index-threads") == 0) {
+            if (i + 1 >= argc) {
+                cli_error("--index-threads requires an argument");
+                return CLI_ERROR_ARGS;
+            }
+            char* endp = NULL;
+            long n = strtol(argv[i + 1], &endp, 10);
+            if (!endp || *endp != '\0' || n < 0 || n > 16) {
+                cli_error("--index-threads expects an integer from 0 to 16");
+                return CLI_ERROR_ARGS;
+            }
+            opts->use_index = true;
+            opts->index_threads = (int)n;
+            i += 2;
             continue;  /* Skip positional argument handling */
         }
         else if (strcmp(argv[i], "--nsfile") == 0) {
@@ -234,6 +261,161 @@ static char* read_file(const char* filename, size_t* out_len) {
 /* XPath Command Implementation                                              */
 /* ------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------- */
+/* Index-mode execution (--index / --index-threads)                          */
+/* ------------------------------------------------------------------------- */
+
+/* XPath effective boolean value over an index result, mirroring
+ * leptris_xpath_result_boolean on DOM results. */
+static int xpath_index_boolean(const LeptrisIndexValue* val) {
+    switch (val->type) {
+        case LEPTRIS_INDEX_VALUE_NODESET: return val->count > 0;
+        case LEPTRIS_INDEX_VALUE_NUMBER:
+            return val->number != 0.0 && val->number == val->number;
+        case LEPTRIS_INDEX_VALUE_STRING:
+            return val->string && val->string[0] != '\0';
+        case LEPTRIS_INDEX_VALUE_BOOLEAN: return val->boolean != 0;
+    }
+    return 0;
+}
+
+static const char* xpath_index_type_name(LeptrisIndexValueType t) {
+    switch (t) {
+        case LEPTRIS_INDEX_VALUE_NODESET: return "nodeset";
+        case LEPTRIS_INDEX_VALUE_NUMBER:  return "number";
+        case LEPTRIS_INDEX_VALUE_STRING:  return "string";
+        case LEPTRIS_INDEX_VALUE_BOOLEAN: return "boolean";
+    }
+    return "unknown";
+}
+
+/* Run the query over the structural index (no DOM): the input buffer is
+ * borrowed by the index (LEPTRIS_INDEX_BORROW_INPUT) and stays owned by
+ * the caller. Prints the same result shapes as the DOM path for the
+ * supported subset (//name, the any-element wildcard, count(//name),
+ * string(//name[N]), contains(...)). */
+static cli_result_t xpath_index_execute(xpath_options_t* opts,
+                                        const char* xml_content,
+                                        size_t xml_len) {
+    cli_result_t result = CLI_SUCCESS;
+    LeptrisIndex* idx = NULL;
+    output_formatter_t* fmt = NULL;
+    uint32_t* tags = NULL;
+    LeptrisIndexValue val;
+    memset(&val, 0, sizeof(val));
+
+    LeptrisStatus status;
+    if (opts->index_threads > 1) {
+        status = leptris_index_parse_parallel(
+            xml_content, xml_len, LEPTRIS_INDEX_BORROW_INPUT,
+            (unsigned)opts->index_threads, &idx);
+    } else {
+        status = leptris_index_parse(xml_content, xml_len,
+                                     LEPTRIS_INDEX_BORROW_INPUT, &idx);
+    }
+    if (!idx || status != LEPTRIS_OK) {
+        /* The index scanner reports the status only (no positioned
+         * message on the engine error channel). */
+        cli_error("index parse failed for %s: %s",
+                  opts->input_file, leptris_status_string(status));
+        if (idx) leptris_index_free(idx);
+        return CLI_ERROR_PARSE;
+    }
+
+    status = leptris_index_eval(idx, opts->expression, NULL, 0, &val);
+    if (status == LEPTRIS_ERROR_NOT_SUPPORTED) {
+        cli_error("expression is outside the --index subset: %s",
+                  opts->expression);
+        cli_error("supported forms: //name, //*, count(//name), "
+                  "string(//name[N]), contains(string(//name[N]), 'lit')");
+        leptris_index_free(idx);
+        return CLI_ERROR_XPATH;
+    }
+    if (status != LEPTRIS_OK) {
+        cli_error("failed to evaluate XPath expression: %s", opts->expression);
+        if (val.string) leptris_free_string(val.string);
+        leptris_index_free(idx);
+        return CLI_ERROR_XPATH;
+    }
+
+    if (val.type == LEPTRIS_INDEX_VALUE_NODESET && val.count > 0) {
+        tags = (uint32_t*)malloc(val.count * sizeof(uint32_t));
+        if (!tags) {
+            cli_error("cannot allocate memory");
+            leptris_index_free(idx);
+            return CLI_ERROR_MEMORY;
+        }
+        LeptrisIndexValue again;
+        memset(&again, 0, sizeof(again));
+        status = leptris_index_eval(idx, opts->expression, tags, val.count,
+                                    &again);
+        if (status != LEPTRIS_OK) {
+            cli_error("failed to evaluate XPath expression: %s",
+                      opts->expression);
+            free(tags);
+            leptris_index_free(idx);
+            return CLI_ERROR_XPATH;
+        }
+        val = again;
+    }
+
+    if (opts->verbose) {
+        fprintf(stderr, "[leptris] Parsed: %s\n", opts->input_file);
+        fprintf(stderr, "[leptris] XPath: %s\n", opts->expression);
+        fprintf(stderr, "[leptris] Result type: %s\n",
+                xpath_index_type_name(val.type));
+        if (val.type == LEPTRIS_INDEX_VALUE_NODESET) {
+            fprintf(stderr, "[leptris] Nodes selected: %zu\n", val.count);
+        }
+        fprintf(stderr, "[leptris] Index: %zu tags, %zu bytes\n",
+                leptris_index_tag_count(idx),
+                leptris_index_memory_bytes(idx));
+        fflush(stderr);
+    }
+
+    fmt = output_formatter_create(opts->format);
+    if (!fmt) {
+        cli_error("cannot create formatter");
+        result = CLI_ERROR_MEMORY;
+        goto cleanup;
+    }
+
+    if (opts->count_only) {
+        /* Mirrors the DOM path: a nodeset prints its node count; any
+         * other result type counts as one value. */
+        if (val.type == LEPTRIS_INDEX_VALUE_NODESET)
+            output_print_count(val.count, stdout, fmt);
+        else
+            output_print_count(1, stdout, fmt);
+    } else if (opts->boolean_only) {
+        fmt->print_boolean(xpath_index_boolean(&val), stdout, fmt->context);
+    } else {
+        switch (val.type) {
+            case LEPTRIS_INDEX_VALUE_NODESET:
+                index_output_print_nodeset(idx, tags, val.written,
+                                           opts->format, stdout);
+                break;
+            case LEPTRIS_INDEX_VALUE_STRING:
+                fmt->print_string(val.string ? val.string : "", stdout,
+                                  fmt->context);
+                break;
+            case LEPTRIS_INDEX_VALUE_NUMBER:
+                fmt->print_number(val.number, stdout, fmt->context);
+                break;
+            case LEPTRIS_INDEX_VALUE_BOOLEAN:
+                fmt->print_boolean(val.boolean, stdout, fmt->context);
+                break;
+        }
+    }
+
+cleanup:
+    if (fmt) output_formatter_free(fmt);
+    if (val.string) leptris_free_string(val.string);
+    free(tags);
+    leptris_index_free(idx);
+    return result;
+}
+
 static cli_result_t xpath_execute(int argc, char** argv) {
     cli_result_t result = CLI_SUCCESS;
     xpath_options_t* opts = NULL;
@@ -262,6 +444,11 @@ static cli_result_t xpath_execute(int argc, char** argv) {
         cli_error("cannot read file: %s: %s",
                   opts->input_file, strerror(errno));
         result = CLI_ERROR_IO;
+        goto cleanup;
+    }
+
+    if (opts->use_index) {
+        result = xpath_index_execute(opts, xml_content, xml_len);
         goto cleanup;
     }
 
@@ -407,6 +594,11 @@ static void xpath_print_help(void) {
     printf("Options:\n");
     printf("  -c, --count         Output count of nodes only\n");
     printf("  -b, --boolean       Output boolean result only\n");
+    printf("  --index             Evaluate over the structural index (no DOM);\n");
+    printf("                      supports //name, //*, count(//name),\n");
+    printf("                      string(//name[N]), contains(string(//name[N]), 'lit')\n");
+    printf("  --index-threads N   With --index: parse the index with N worker threads\n");
+    printf("                      (0 or 1 = single thread, max 16)\n");
     printf("  --nsfile FILE       Namespace bindings file (not yet implemented)\n");
     printf("  -f, --format FORMAT Output format: xml|json|text (default: xml)\n");
     printf("  -v, --verbose       Show verbose output\n");

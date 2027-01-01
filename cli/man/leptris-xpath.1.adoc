@@ -31,8 +31,23 @@ This command provides complete XPath 1.0 implementation with:
     full node-set. Useful for quick statistics.
 
 *--boolean*::
-    Output boolean result only. Returns "true" or "false" based on whether the 
+    Output boolean result only. Returns "true" or "false" based on whether the
     expression matches any nodes or evaluates to true.
+
+*--index*::
+    Evaluate over the structural index instead of a DOM: the document is
+    scanned once into flat tables (16 bytes per element) and the query runs
+    directly on them. Supports the scalar query subset *//name*, the
+    any-element wildcard (two slashes and an asterisk), *count(//name)*,
+    *string(//name[N])* and *contains(string(//name[N]), 'lit')*;
+    expressions outside the subset exit with code 2. Names are matched as
+    written (no namespace resolution), so *//name* matches by qualified
+    name. Output shapes match the DOM path for the supported forms.
+
+*--index-threads* _N_::
+    With *--index*: parse the index with _N_ worker threads (0 or 1 =
+    single thread, maximum 16). Implies *--index*. The result is identical
+    to the single-thread index whatever the thread count.
 
 *--nsfile* _FILE_::
     Namespace bindings file (not yet implemented). Future feature for specifying 
