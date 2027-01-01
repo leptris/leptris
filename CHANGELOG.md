@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+## [1.10.40] - 2027-01-02
+
+Supersedes v1.10.39: restores the complete PGO / build-manifest / attestation publish set and fixes the defects exposed by its release run.
+
+### Added
+
+- **XQuery 4.0 destructuring let bindings and let type checks (#2612, #2745).** `let` bindings accept positional and type-annotated destructuring forms (sequences, maps/records) with static/dynamic let type checking.
+
+### Fixed
+
+- **Amalgamated single-TU build (#2747).** Renamed the internal `utf8_next` (`xslt_exec.c`) and `utf8_cp_len` (`functions_ext31.c`) helpers in the amalgamated source manifest, removing the duplicate-symbol conflicts that failed the single-TU build leg (and skipped the v1.10.39 build-manifest publish).
+- **Map constructor carrier NUL termination (#2612, #2748).** `map { ... }` now NUL-terminates its encoded carrier after the header and every entry, so the duplicate-key scan cannot read past the allocation. Fixes the ASAN heap-buffer-overflow and the GCC PGO false `XQDY0137` duplicate-key failures in the QT4 map/deep-equal tests; regression test `XPath40Maps.CarrierTerminatedAtEntryBoundaries`.
+- **Constructed and parsed document lifetime (#2612, #2750).** `document{...}`, `fn:parse-xml`, `fn:parse-xml-fragment` and `fn:doc` now anchor their parsed documents on the source document tree (`xq_anchor_on_source`, the #691 discipline) instead of the transient evaluation-context `owned_docs` chain that is freed before public results are published. Fixes the ASAN heap-use-after-free on returned document nodes (QT4 `fn:index-where-50`); regression test `XPath40ResultLifetime.ConstructedAndParsedDocumentsOutliveEval`.
+- **Big-endian compact serialization (#2604, #2749).** The 2..7-byte text-tail SWAR fast path now builds its zero-padded 8-byte tail in memory order instead of a little-endian shift-pack ladder. Fixes truncated/reversed text serialization on big-endian s390x (e.g. `<out>text</out>` → `<out>`).
+
+### Performance
+
+- **Structural index phase 12 (#2611, #2746).** Uniform-row attribute fast path (split short-attribute step, parallel quote masks, exact 16-byte NEON row; attrheavy_1mb borrow 0.301 → 0.133 ms), long-value continuation scan, and mmap-backed part tables + batched source-prefix unmap for inputs ≥ 1 GiB (5.1 GB parallel peak RSS 15.87 → 10.48 GiB).
+
 ## [1.10.39] - 2027-01-01
 
 ### Added
