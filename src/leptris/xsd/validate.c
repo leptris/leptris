@@ -483,20 +483,28 @@ static int text_valid(struct xsd_validator* v,
     char* collapsed = NULL;
     const char* value = lexical;
     if (type_collapses_ws(s, type, ns) && lexical) {
-        collapsed = strdup(lexical);
-        if (collapsed) {
-            char* out = collapsed;
-            const char* p = lexical;
-            while (*p && (*p == ' ' || *p == '\t' || *p == '\n' ||
-                          *p == '\r'))
-                p++;
-            int spaced = 0;
-            while (*p) {
-                if (*p == ' ' || *p == '\t' || *p == '\n' ||
-                    *p == '\r') {
-                    spaced = 1;
+        const char* ws = lexical;
+        while (*ws && *ws != ' ' && *ws != '\t' && *ws != '\n' &&
+               *ws != '\r')
+            ws++;
+        if (*ws) {
+            collapsed = strdup(lexical);
+            if (collapsed) {
+                char* out = collapsed;
+                const char* p = lexical;
+                while (*p && (*p == ' ' || *p == '\t' || *p == '\n' ||
+                              *p == '\r'))
                     p++;
-                    continue;
+                int spaced = 0;
+                while (*p) {
+                    if (*p == ' ' || *p == '\t' || *p == '\n' ||
+                        *p == '\r') {
+                        spaced = 1;
+                        p++;
+                        continue;
+                    }
+                    if (spaced) { *out++ = ' '; spaced = 0; }
+                    *out++ = *p++;
                 }
                 *out = 0;
                 value = collapsed;
