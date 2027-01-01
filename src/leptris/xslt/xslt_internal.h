@@ -1048,12 +1048,17 @@ int xslt_validate_attr_type(const XsltStylesheet* sheet,
                             const char* type_name, const char* value,
                             char* err, size_t errsz);
 /* Validate a constructed attribute (local name + namespace uri) against
- * the schema's global attribute declaration (validation="strict"|"lax").
- * When a declaration matches, its assessed type name ("xs:…" spelling,
- * or "xs:anySimpleType") is copied to out_type (out_sz bytes; "" when
+ * the schema's attribute declaration (validation="strict"|"lax").
+ * The declaration is looked up first among the attribute uses of the
+ * owning element's declared complex type (element-type-scoped
+ * attributes — #2685 S5), then among the schema's global attribute
+ * declarations. `owner` may be NULL to consult globals only. When a
+ * declaration matches, its assessed type name ("xs:…" spelling, or
+ * "xs:anySimpleType") is copied to out_type (out_sz bytes; "" when
  * unmatched). Returns 1 valid, 0 invalid, -1 no matching
  * declaration/schema. */
 int xslt_validate_result_attr(const XsltStylesheet* sheet,
+                              LeptrisElement owner,
                               const char* local, const char* ns_uri,
                               const char* value, char* out_type,
                               size_t out_sz, char* err, size_t errsz);

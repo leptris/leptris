@@ -720,6 +720,20 @@ int xsd_validate_annotate_element(struct leptris_xsd_schema* s,
 const XsdElementDecl* xsd_find_element_ns(struct leptris_xsd_schema* s,
                                           const char* name, const char* uri);
 
+/* #2685 S5: complex-type attribute-use rows and complex-type lookup
+ * by (name, namespace URI) / name (compile.c) — the schema-aware
+ * XSLT layer uses them to resolve an element-type-scoped attribute
+ * declaration for constructed xsl:attribute nodes. */
+const XsdTypeAttrs* xsd_find_type_attrs_ns(struct leptris_xsd_schema* s,
+                                           const char* type_name,
+                                           const char* uri);
+const XsdTypeAttrs* xsd_find_type_attrs(struct leptris_xsd_schema* s,
+                                        const char* type_name);
+XsdCm* xsd_find_complex_ns(struct leptris_xsd_schema* s,
+                           const char* type_name, const char* uri);
+XsdCm* xsd_find_complex(struct leptris_xsd_schema* s,
+                        const char* type_name);
+
 /* Schema-defined simple type lookup by local name (+ namespace URI);
  * compile.c owns both. */
 const XsdSimple* xsd_find_simple_ns_pub(struct leptris_xsd_schema* s,

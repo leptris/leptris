@@ -182,6 +182,13 @@ static LeptrisAttributeNode* create_attribute_node(XPathContext* ctx,
 
     {
         const char* src_ns = attr_get_namespace_uri(attr);
+        /* #2685 S5: the ns cache may carry only the prefix; resolve
+         * a prefixed attribute's namespace through the owner
+         * element's in-scope declarations so the synthetic node's
+         * namespace_uri is populated (schema-attribute() kind tests
+         * and instance-of compare the expanded name). */
+        if (!src_ns)
+            src_ns = leptris_attribute_namespace_uri((LeptrisAttribute)attr);
         attr_node->namespace_uri = src_ns ? leptris_strdup(src_ns) : NULL;
     }
     attr_node->owner = owner;

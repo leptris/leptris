@@ -1144,7 +1144,7 @@ static int xslt_apply_attribute_validation(XsltExec* ex,
         }
         char atype[300];
         atype[0] = '\0';
-        int vr = xslt_validate_result_attr(ex->sheet, local, auri,
+        int vr = xslt_validate_result_attr(ex->sheet, parent, local, auri,
                                            value ? value : "", atype,
                                            sizeof(atype), verr,
                                            sizeof(verr));
