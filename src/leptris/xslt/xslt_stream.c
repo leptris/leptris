@@ -93,6 +93,35 @@ typedef struct xslt_sout {
     int failed;
 } XsltSOut;
 
+/* Streaming accumulator state (#2684 S4, XSLT 3.0 §18.2/§19): the event
+ * fold runs as source events pass, keeping the running value and a
+ * before/after snapshot per open depth (0 = document node, 1.. =
+ * elements). accumulator-before/after() on the streamed context node
+ * read these snapshots (xslt_stream_acc_value). */
+typedef struct xslt_sacc_inst {
+    const XsltAccumulator* acc;      /* declaration (borrowed) */
+    struct leptris_xpath_result* cur;/* running value, owned */
+    struct leptris_xpath_result* before[XSTREAM_MAX_DEPTH + 2];
+    struct leptris_xpath_result* after[XSTREAM_MAX_DEPTH + 2];
+} XsltSAccInst;
+
+typedef struct xslt_sacc {
+    XsltSAccInst* insts;             /* one per declared accumulator */
+    size_t n;
+    int enabled;
+    const XsltAccumulator* computing;/* accumulator whose rule is firing
+                                        (XTDE3400 self-reference) */
+    const void* cur_node;            /* context node of the executing
+                                        frame (pointer into its scratch
+                                        path doc) */
+    size_t cur_depth;                /* its depth index (0 = document) */
+    const char* cur_mode;            /* mode of the executing template */
+    unsigned misc_kinds;             /* non-element rule hints:
+                                        1 text(), 2 comment(),
+                                        4 processing-instruction(),
+                                        8 node() */
+} XsltSAcc;
+
 typedef struct xslt_stream {
     const XsltStylesheet* sheet;
     XsltExec* ex;
@@ -112,10 +141,17 @@ typedef struct xslt_stream {
     int text_capture;
     char* vcap;
     size_t vcap_len, vcap_cap;
+    XsltSAcc acc;                  /* streaming accumulator state */
     int failed;
     char err[256];
     LeptrisStatus status;
 } XsltStream;
+
+/* xslt_stream.c: accumulator event hook (S4) — defined after the
+ * scratch-DOM helpers below. */
+static int sacc_event(XsltStream* S, const LeptrisPullEvent* e);
+static int sacc_begin(XsltStream* S);
+static void sacc_cleanup(XsltStream* S);
 
 typedef struct xslt_sframe {
     LeptrisDocument doc;    /* scratch doc owning node */
@@ -350,6 +386,10 @@ static const LeptrisPullEvent* stream_next_event(XsltStream* S) {
             continue;
         }
         if (e->type == LEPTRIS_PULL_END_DOCUMENT) S->at_end = 1;
+        /* #2684 S4: streaming accumulators fold each event as it passes
+         * (before the caller sees the event, so a template dispatched on
+         * the START_ELEMENT already reads the node's before snapshot). */
+        if (S->acc.enabled && sacc_event(S, e) != 0) return NULL;
         return e;
     }
 }
@@ -422,18 +462,10 @@ static int stream_open_push_real(XsltStream* S) {
     return 0;
 }
 
-/* Depth-only open entry (capture / skip internals: descendants inside a
- * captured or skipped subtree are handled from the DOM or dropped). */
-static int stream_open_push_dummy(XsltStream* S) {
-    XsltSOpen* o = open_grow(S);
-    if (!o) return -1;
-    if (S->open_n > XSTREAM_MAX_DEPTH) {
-        sfail(S, "streamed input nesting exceeds %d levels",
-              XSTREAM_MAX_DEPTH);
-        return -1;
-    }
-    return 0;
-}
+/* Every START_ELEMENT is pushed with its name and attributes, including
+ * nodes inside captured/skipped/built-in-forwarded subtrees: the
+ * streaming accumulator fold (S4) matches rules and rebuilds path
+ * windows for every node, not only the dispatched ones. */
 
 static void stream_open_pop(XsltStream* S) {
     if (S->open_n == 0) return;
@@ -534,6 +566,495 @@ static LeptrisDocument stream_doc_push(XsltStream* S, LeptrisDocument doc) {
     S->ex->source = doc;
     stream_doc_bind(S, doc);
     return saved;
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming accumulators (#2684 S4, XSLT 3.0 §18.2/§19)               */
+/*                                                                     */
+/* The event fold mirrors the tree path's acc_fold_node: every node    */
+/* has a start event and an end event; the LAST rule in declaration    */
+/* order matching the node in the right phase fires and its select     */
+/* (or sequence-constructor body) replaces the running value with      */
+/* $value bound to the previous one. before(depth) is snapshotted      */
+/* after the node's start event, after(depth) after its end event.     */
+/* Text/comment/PI nodes have no children: their start and end events  */
+/* both fire at the single pull event. The document node is depth 0.   */
+/* ------------------------------------------------------------------ */
+
+static struct leptris_xpath_result* sacc_empty_ns(void) {
+    struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) return NULL;
+    r->value.nodeset_value = xpath_nodeset_new();
+    if (!r->value.nodeset_value) {
+        xpath_result_free(r);
+        return NULL;
+    }
+    return r;
+}
+
+static void sacc_store_snap(XsltSAccInst* inst, size_t d, int after,
+                            struct leptris_xpath_result* v) {
+    if (d > XSTREAM_MAX_DEPTH + 1) {
+        if (v) leptris_xpath_result_free(v);
+        return;
+    }
+    struct leptris_xpath_result** slot =
+        after ? &inst->after[d] : &inst->before[d];
+    if (*slot) leptris_xpath_result_free(*slot);
+    *slot = v;
+}
+
+/* Copy the current pull event's attributes into a fresh array. */
+static int sacc_pull_attrs(XsltStream* S, XsltSAttr** out, size_t* out_n) {
+    *out = NULL;
+    *out_n = 0;
+    size_t n = leptris_pull_attr_count(S->pull);
+    if (!n) return 0;
+    XsltSAttr* at = (XsltSAttr*)calloc(n, sizeof(XsltSAttr));
+    if (!at) return -1;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char* an = leptris_pull_attr_name(S->pull, i);
+        const char* av = leptris_pull_attr_value(S->pull, i);
+        at[k].name = leptris_strdup(an ? an : "");
+        at[k].value = leptris_strdup(av ? av : "");
+        if (at[k].name && at[k].value) k++;
+    }
+    *out = at;
+    *out_n = k;
+    return 0;
+}
+
+static void sacc_free_attrs(XsltSAttr* at, size_t n) {
+    if (!at) return;
+    for (size_t i = 0; i < n; i++) {
+        free(at[i].name);
+        free(at[i].value);
+    }
+    free(at);
+}
+
+/* Build a scratch document whose root..parent chain is S->open[0, upto)
+ * and, when `ev_name` is non-NULL, one extra element from the current
+ * START_ELEMENT pull event (name + attributes). Returns the top element
+ * (or the open-stack top when ev_name is NULL) and *out_doc, which the
+ * caller frees. NULL on allocation failure. */
+static LeptrisElement sacc_build_path(XsltStream* S, size_t upto,
+                                      const char* ev_name,
+                                      LeptrisDocument* out_doc) {
+    *out_doc = NULL;
+    LeptrisDocument doc = leptris_document_create();
+    if (!doc) return NULL;
+    LeptrisElement parent = NULL;
+    for (size_t i = 0; i < upto; i++) {
+        XsltSOpen* o = &S->open[i];
+        if (!o->name) continue;
+        LeptrisElement e =
+            stream_make_elem(S, doc, o->name, o->attrs, o->nattrs);
+        if (!e) {
+            leptris_document_free(doc);
+            return NULL;
+        }
+        if (!parent) {
+            leptris_document_set_root(doc, e);
+            LeptrisElement r = leptris_document_root(doc);
+            parent = r ? r : e;
+        } else {
+            leptris_element_append_child_internal(parent, (LeptrisNode*)e);
+            parent = e;
+        }
+    }
+    if (ev_name) {
+        XsltSAttr* at = NULL;
+        size_t an = 0;
+        if (sacc_pull_attrs(S, &at, &an) != 0) {
+            leptris_document_free(doc);
+            return NULL;
+        }
+        LeptrisElement e = stream_make_elem(S, doc, ev_name, at, an);
+        sacc_free_attrs(at, an);
+        if (!e) {
+            leptris_document_free(doc);
+            return NULL;
+        }
+        if (!parent) {
+            leptris_document_set_root(doc, e);
+            LeptrisElement r = leptris_document_root(doc);
+            parent = r ? r : e;
+        } else {
+            leptris_element_append_child_internal(parent, (LeptrisNode*)e);
+            parent = e;
+        }
+    }
+    stream_doc_bind(S, doc);
+    *out_doc = doc;
+    return parent;
+}
+
+/* §18.2.2 applicability against the mode declaration in force (the
+ * mode of the template being executed), mirroring the tree path's
+ * acc_applicable(). A named mode declaration with no use-accumulators
+ * makes every accumulator inapplicable. */
+static int sacc_mode_applicable(const XsltStylesheet* s, const char* mode,
+                                const XsltAccumulator* a) {
+    if (!s || !a) return 0;
+    const XsltModeDecl* d = xslt_sheet_mode_decl(s, mode);
+    if (d && (d->use_acc_raw || d->name)) {
+        if (d->use_acc_all) return 1;
+        for (size_t i = 0; i < d->use_acc_count; i++)
+            if (d->use_acc_names[i] && a->name &&
+                strcmp(d->use_acc_names[i], a->name) == 0)
+                return 1;
+        if (d->name || d->use_acc_raw) return 0;
+    }
+    if (s->mode_acc_all) return 1;
+    for (size_t i = 0; i < s->mode_acc_count; i++)
+        if (s->mode_acc_names[i] && a->name &&
+            strcmp(s->mode_acc_names[i], a->name) == 0)
+            return 1;
+    return 0;
+}
+
+/* Evaluate one matched rule against `node` with $value bound to the
+ * running value. Returns the owned new value (NULL + ex->eval_error on
+ * evaluation failure). */
+static struct leptris_xpath_result* sacc_eval_rule(
+        XsltStream* S, XsltSAccInst* inst, const XsltAccRule* r,
+        const void* node, LeptrisDocument doc, size_t depth) {
+    XsltExec* ex = S->ex;
+    LeptrisElement saved_cur = ex->current_node;
+    LeptrisDocument saved_src = ex->source;
+    const XsltAccumulator* saved_comp = S->acc.computing;
+    const void* saved_node = S->acc.cur_node;
+    size_t saved_depth = S->acc.cur_depth;
+    ex->current_node = (LeptrisElement)node;
+    ex->source = doc;
+    S->acc.computing = inst->acc;
+    S->acc.cur_node = node;
+    S->acc.cur_depth = depth;
+    xslt_push_var(ex, "value", xslt_acc_result_copy(inst->cur));
+    struct leptris_xpath_result* v = NULL;
+    if (r->select)
+        v = xslt_eval(ex, r->select, (LeptrisElement)node);
+    else if (r->body)
+        v = xslt_eval_constructor(ex, r->body, (LeptrisElement)node);
+    else
+        v = sacc_empty_ns();   /* no @select and no constructor */
+    xslt_pop_var(ex, "value");
+    S->acc.computing = saved_comp;
+    S->acc.cur_node = saved_node;
+    S->acc.cur_depth = saved_depth;
+    ex->source = saved_src;
+    ex->current_node = saved_cur;
+    return v;
+}
+
+/* Fire, for every applicable-declared accumulator, the LAST rule in
+ * declaration order whose pattern matches `node` in `phase_end`. */
+static int sacc_apply_phase(XsltStream* S, const void* node,
+                            LeptrisDocument doc, size_t depth,
+                            int phase_end) {
+    for (size_t i = 0; i < S->acc.n; i++) {
+        XsltSAccInst* inst = &S->acc.insts[i];
+        const XsltAccRule* fire = NULL;
+        for (const XsltAccRule* q = inst->acc->rules; q; q = q->next) {
+            if (q->phase_end != phase_end || !q->match) continue;
+            XsltPattern pat;
+            memset(&pat, 0, sizeof(pat));
+            pat.expr = q->match;
+            if (xslt_pattern_matches(&pat, (LeptrisElement)node, doc, NULL))
+                fire = q;
+        }
+        if (!fire) continue;
+        struct leptris_xpath_result* v =
+            sacc_eval_rule(S, inst, fire, node, doc, depth);
+        if (!v) {
+            if (!S->failed)
+                sfail(S, "accumulator '%s' rule evaluation failed%s%s",
+                      inst->acc->name ? inst->acc->name : "",
+                      S->ex->error[0] ? ": " : "", S->ex->error);
+            return -1;
+        }
+        if (inst->cur) leptris_xpath_result_free(inst->cur);
+        inst->cur = v;
+    }
+    return 0;
+}
+
+/* One pull event through the accumulator state machine. */
+static int sacc_event(XsltStream* S, const LeptrisPullEvent* e) {
+    if (!S->acc.enabled || S->failed || S->acc.n == 0) return 0;
+    switch (e->type) {
+        case LEPTRIS_PULL_START_ELEMENT: {
+            size_t depth = S->open_n + 1;
+            if (depth > XSTREAM_MAX_DEPTH + 1) return 0;  /* push will fail */
+            LeptrisDocument doc = NULL;
+            LeptrisElement elem = sacc_build_path(
+                S, S->open_n, e->name ? e->name : "element", &doc);
+            if (!elem) {
+                sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+                return -1;
+            }
+            /* snapshots at this depth belonged to the previous sibling */
+            for (size_t i = 0; i < S->acc.n; i++) {
+                sacc_store_snap(&S->acc.insts[i], depth, 0, NULL);
+                sacc_store_snap(&S->acc.insts[i], depth, 1, NULL);
+            }
+            int rc = sacc_apply_phase(S, elem, doc, depth, 0);
+            if (rc == 0)
+                for (size_t i = 0; i < S->acc.n; i++)
+                    sacc_store_snap(&S->acc.insts[i], depth, 0,
+                                    xslt_acc_result_copy(
+                                        S->acc.insts[i].cur));
+            leptris_document_free(doc);
+            return rc;
+        }
+        case LEPTRIS_PULL_END_ELEMENT: {
+            size_t depth = S->open_n;   /* the element is still on top */
+            if (depth == 0 || depth > XSTREAM_MAX_DEPTH + 1) return 0;
+            LeptrisDocument doc = NULL;
+            LeptrisElement elem = sacc_build_path(S, S->open_n, NULL, &doc);
+            if (!elem) {
+                sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+                return -1;
+            }
+            int rc = sacc_apply_phase(S, elem, doc, depth, 1);
+            if (rc == 0)
+                for (size_t i = 0; i < S->acc.n; i++)
+                    sacc_store_snap(&S->acc.insts[i], depth, 1,
+                                    xslt_acc_result_copy(
+                                        S->acc.insts[i].cur));
+            leptris_document_free(doc);
+            return rc;
+        }
+        case LEPTRIS_PULL_TEXT:
+        case LEPTRIS_PULL_CDATA:
+        case LEPTRIS_PULL_COMMENT:
+        case LEPTRIS_PULL_PI: {
+            if (S->open_n == 0 || S->open_n > XSTREAM_MAX_DEPTH) return 0;
+            unsigned need = e->type == LEPTRIS_PULL_COMMENT
+                                ? 2u
+                                : e->type == LEPTRIS_PULL_PI ? 4u : 1u;
+            if (!(S->acc.misc_kinds & need) && !(S->acc.misc_kinds & 8u))
+                return 0;   /* no rule can match this node kind */
+            LeptrisDocument doc = NULL;
+            LeptrisElement parent = sacc_build_path(S, S->open_n, NULL, &doc);
+            if (!parent) {
+                if (doc) leptris_document_free(doc);
+                return 0;
+            }
+            LeptrisNodeRef node = NULL;
+            if (e->type == LEPTRIS_PULL_COMMENT) {
+                node = leptris_comment_node_create(doc,
+                                                   e->text ? e->text : "");
+            } else if (e->type == LEPTRIS_PULL_PI) {
+                node = leptris_pi_node_create(doc, e->name ? e->name : "",
+                                              e->text ? e->text : "");
+            } else {
+                char* txt = s_dup_range(e->text ? e->text : "", e->text_len);
+                if (txt) {
+                    node = leptris_text_node_create(doc, txt);
+                    free(txt);
+                }
+            }
+            if (!node) {
+                leptris_document_free(doc);
+                sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+                return -1;
+            }
+            leptris_element_append_child_internal(parent,
+                                                  (LeptrisNode*)node);
+            size_t depth = S->open_n;
+            int rc = sacc_apply_phase(S, node, doc, depth, 0);
+            if (rc == 0) rc = sacc_apply_phase(S, node, doc, depth, 1);
+            leptris_document_free(doc);
+            return rc;
+        }
+        case LEPTRIS_PULL_END_DOCUMENT: {
+            LeptrisDocument root = S->root_doc;
+            LeptrisElement dn =
+                root ? (LeptrisElement)leptris_document_get_node(root) : NULL;
+            if (!dn) return 0;
+            int rc = sacc_apply_phase(S, dn, root, 0, 1);
+            if (rc == 0)
+                for (size_t i = 0; i < S->acc.n; i++)
+                    sacc_store_snap(&S->acc.insts[i], 0, 1,
+                                    xslt_acc_result_copy(
+                                        S->acc.insts[i].cur));
+            return rc;
+        }
+        default:
+            return 0;
+    }
+}
+
+/* Initialise the streaming accumulator state: evaluate every
+ * accumulator's initial-value with the document node as focus, then
+ * process the document node's start event (§18.2.3). */
+static int sacc_begin(XsltStream* S) {
+    const XsltStylesheet* sheet = S->sheet;
+    size_t n = 0;
+    for (const XsltAccumulator* a = sheet->accs; a; a = a->next) n++;
+    if (n == 0) return 0;
+    S->acc.insts = (XsltSAccInst*)calloc(n, sizeof(XsltSAccInst));
+    if (!S->acc.insts) {
+        sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+        return -1;
+    }
+    S->acc.n = n;
+    S->acc.enabled = 1;
+    unsigned kinds = 0;
+    size_t i = 0;
+    for (const XsltAccumulator* a = sheet->accs; a; a = a->next) {
+        XsltSAccInst* inst = &S->acc.insts[i++];
+        inst->acc = a;
+        for (const XsltAccRule* r = a->rules; r; r = r->next) {
+            const char* pt =
+                r->match ? leptris_xpath_compiled_text(r->match) : NULL;
+            if (!pt) continue;
+            if (strstr(pt, "text(")) kinds |= 1u;
+            if (strstr(pt, "comment(")) kinds |= 2u;
+            if (strstr(pt, "processing-instruction(")) kinds |= 4u;
+            if (strstr(pt, "node(")) kinds |= 8u;
+        }
+    }
+    S->acc.misc_kinds = kinds;
+    /* ex->stream_acc is live while initial-values evaluate so a rule or
+     * initial-value referencing another accumulator sees the state. */
+    S->ex->stream_acc = &S->acc;
+    LeptrisDocument root = S->root_doc;
+    LeptrisElement dn =
+        (LeptrisElement)leptris_document_get_node(root);
+    if (!dn) {
+        sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+        return -1;
+    }
+    LeptrisDocument saved_src = S->ex->source;
+    LeptrisElement saved_cur = S->ex->current_node;
+    S->ex->source = root;
+    S->ex->current_node = dn;
+    for (i = 0; i < n; i++) {
+        XsltSAccInst* inst = &S->acc.insts[i];
+        struct leptris_xpath_result* v = NULL;
+        if (inst->acc->initial)
+            v = xslt_eval(S->ex, inst->acc->initial, dn);
+        else if (inst->acc->initial_body)
+            v = xslt_eval_constructor(S->ex, inst->acc->initial_body, dn);
+        else
+            v = sacc_empty_ns();   /* default: empty sequence */
+        if (!v) {
+            sfail(S, "accumulator '%s' initial-value evaluation failed%s%s",
+                  inst->acc->name ? inst->acc->name : "",
+                  S->ex->error[0] ? ": " : "", S->ex->error);
+            S->ex->source = saved_src;
+            S->ex->current_node = saved_cur;
+            return -1;
+        }
+        inst->cur = v;
+    }
+    S->ex->source = saved_src;
+    S->ex->current_node = saved_cur;
+    /* the document node's start event: rules matching "/" */
+    int rc = sacc_apply_phase(S, dn, root, 0, 0);
+    if (rc == 0)
+        for (i = 0; i < n; i++)
+            sacc_store_snap(&S->acc.insts[i], 0, 0,
+                            xslt_acc_result_copy(S->acc.insts[i].cur));
+    return rc;
+}
+
+static void sacc_cleanup(XsltStream* S) {
+    if (S->ex) S->ex->stream_acc = NULL;
+    if (!S->acc.insts) {
+        S->acc.enabled = 0;
+        return;
+    }
+    for (size_t i = 0; i < S->acc.n; i++) {
+        XsltSAccInst* in = &S->acc.insts[i];
+        if (in->cur) leptris_xpath_result_free(in->cur);
+        for (size_t d = 0; d <= XSTREAM_MAX_DEPTH + 1; d++) {
+            if (in->before[d]) leptris_xpath_result_free(in->before[d]);
+            if (in->after[d]) leptris_xpath_result_free(in->after[d]);
+        }
+    }
+    free(S->acc.insts);
+    S->acc.insts = NULL;
+    S->acc.n = 0;
+    S->acc.enabled = 0;
+}
+
+/* accumulator-before/after() on a streamed context node (#2684 S4):
+ * called by xslt_functions.c when ex->stream_acc is set. Returns an
+ * owned snapshot, or NULL with ex->eval_error set / ex->error carrying
+ * the diagnostic. */
+struct leptris_xpath_result* xslt_stream_acc_value(XsltExec* ex,
+                                                   const XsltAccumulator* a,
+                                                   const void* ctx_node,
+                                                   int after) {
+    /* ex->stream_acc points at the XsltSAcc embedded in the XsltStream
+     * (the walker's pointer is not reachable outside that TU). */
+    XsltSAcc* A = ex ? (XsltSAcc*)ex->stream_acc : NULL;
+    if (!A || !A->enabled) return NULL;
+    const char* an = a && a->name ? a->name : "";
+    const char* fn = after ? "accumulator-after" : "accumulator-before";
+    if (A->computing == a) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTDE3400: accumulator '%s' refers to itself", an);
+        return NULL;
+    }
+    if (!ctx_node || ctx_node != A->cur_node) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTSE3430: %s('%s') is only available on the streamed "
+                 "context node (a materialized node is not streamable)",
+                 fn, an);
+        return NULL;
+    }
+    if (!sacc_mode_applicable(ex->sheet, A->cur_mode, a)) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTDE3362: accumulator '%s' is not applicable to the "
+                 "current document (use-accumulators)", an);
+        return NULL;
+    }
+    XsltSAccInst* inst = NULL;
+    for (size_t i = 0; i < A->n; i++)
+        if (A->insts[i].acc == a) {
+            inst = &A->insts[i];
+            break;
+        }
+    if (!inst) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTDE3340: accumulator '%s' is not declared", an);
+        return NULL;
+    }
+    size_t d = A->cur_depth;
+    if (d > XSTREAM_MAX_DEPTH + 1) d = XSTREAM_MAX_DEPTH + 1;
+    struct leptris_xpath_result* v = after ? inst->after[d] : inst->before[d];
+    if (!v) {
+        if (A->computing) {
+            /* Another accumulator's rule is firing on this event: the
+             * node's snapshots are mid-flight — use the running value. */
+            v = inst->cur;
+        } else if (!after) {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTSE3430: accumulator-before('%s') on a node whose "
+                     "streamed window has been recycled", an);
+            return NULL;
+        } else {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTSE3430: accumulator-after('%s') on the streamed "
+                     "context node is requested before its end event "
+                     "(place it after the child-consuming instruction)",
+                     an);
+            return NULL;
+        }
+    }
+    return xslt_acc_result_copy(v);
 }
 
 /* ------------------------------------------------------------------ */
@@ -959,7 +1480,7 @@ static int stream_consume_until(XsltStream* S, size_t depth_after) {
         const LeptrisPullEvent* e = stream_next_event(S);
         if (!e) return -1;
         if (e->type == LEPTRIS_PULL_START_ELEMENT) {
-            if (stream_open_push_dummy(S) != 0) return -1;
+            if (stream_open_push_real(S) != 0) return -1;
         } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
             stream_open_pop(S);
         } else if (e->type == LEPTRIS_PULL_END_DOCUMENT) {
@@ -1055,7 +1576,7 @@ static int stream_forward_subtree(XsltStream* S, const char* qname,
                 } else {
                     sout_raw_start_tag(S, e->name, NULL, 0);
                 }
-                if (stream_open_push_dummy(S) != 0) { free(names); return -1; }
+                if (stream_open_push_real(S) != 0) { free(names); return -1; }
                 if (nn == ncap) {
                     ncap *= 2;
                     char** g = (char**)realloc(names, sizeof(char*) * ncap);
@@ -1628,7 +2149,7 @@ static int stream_capture_frame(XsltStream* S, XsltSFrame* f) {
                 dstack = g;
             }
             dstack[dn++] = e2;
-            if (stream_open_push_dummy(S) != 0) { rc = -1; break; }
+            if (stream_open_push_real(S) != 0) { rc = -1; break; }
         } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
             if (dn > 0) dn--;
             stream_open_pop(S);
@@ -1732,6 +2253,12 @@ static int stream_process_live(XsltStream* S, const char* mode,
     fr.depth = d;
     S->ex->apply_depth++;
     LeptrisDocument saved = stream_doc_push(S, doc);
+    /* #2684 S4: the live frame's context node + depth for accumulator-
+     * before/after() lookups. */
+    const void* saved_anode = S->acc.cur_node;
+    size_t saved_adepth = S->acc.cur_depth;
+    S->acc.cur_node = elem;
+    S->acc.cur_depth = d;
     int rc;
     if (fe) {
         rc = stream_exec_instrs(S, fe->child, &fr, mode, tmpl);
@@ -1743,6 +2270,8 @@ static int stream_process_live(XsltStream* S, const char* mode,
             rc = stream_builtin_live_element(S, &fr, mode);
         }
     }
+    S->acc.cur_node = saved_anode;
+    S->acc.cur_depth = saved_adepth;
     S->ex->source = saved;
     S->ex->apply_depth--;
     if (rc == 0 && S->open_n >= d)
@@ -2364,6 +2893,10 @@ static int stream_exec_instrs(XsltStream* S, const XsltInstr* list,
                               const XsltTemplate* tmpl) {
     if (S->failed || S->out.failed) return -1;
     XsltVar* scope_mark = S->ex->vars;
+    /* #2684 S4: the mode in force for accumulator applicability
+     * (§18.2.2 use-accumulators of the current mode). */
+    const char* saved_acc_mode = S->acc.cur_mode;
+    S->acc.cur_mode = mode;
     int rc = 0;
     for (const XsltInstr* in = list; in && rc == 0; in = in->next) {
         if (S->failed || S->out.failed || S->ex->eval_error ||
@@ -2376,6 +2909,7 @@ static int stream_exec_instrs(XsltStream* S, const XsltInstr* list,
         rc = stream_exec_one(S, in, f, mode, tmpl);
         S->ex->current_ns = saved_ns;
     }
+    S->acc.cur_mode = saved_acc_mode;
     xslt_pop_vars_to(S->ex, scope_mark);
     return rc;
 }
@@ -2400,6 +2934,10 @@ static int stream_run_document(XsltStream* S) {
     f.is_doc = 1;
     f.depth = 0;
     LeptrisDocument saved = stream_doc_push(S, root_doc);
+    const void* saved_anode = S->acc.cur_node;
+    size_t saved_adepth = S->acc.cur_depth;
+    S->acc.cur_node = doc_node;
+    S->acc.cur_depth = 0;
     const XsltTemplate* t = xslt_select_template(S->ex, doc_node, NULL, 0);
     int rc;
     if (t) {
@@ -2415,7 +2953,7 @@ static int stream_run_document(XsltStream* S) {
                 const LeptrisPullEvent* e = stream_next_event(S);
                 if (!e) break;
                 if (e->type == LEPTRIS_PULL_START_ELEMENT) {
-                    if (stream_open_push_dummy(S) != 0) break;
+                    if (stream_open_push_real(S) != 0) break;
                 } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
                     stream_open_pop(S);
                 }
@@ -2437,13 +2975,15 @@ static int stream_run_document(XsltStream* S) {
             const LeptrisPullEvent* e = stream_next_event(S);
             if (!e) break;
             if (e->type == LEPTRIS_PULL_START_ELEMENT) {
-                if (stream_open_push_dummy(S) != 0) break;
+                if (stream_open_push_real(S) != 0) break;
             } else if (e->type == LEPTRIS_PULL_END_ELEMENT) {
                 stream_open_pop(S);
             }
         }
         if (S->failed) rc = -1;
     }
+    S->acc.cur_node = saved_anode;
+    S->acc.cur_depth = saved_adepth;
     return rc;
 }
 
@@ -2527,6 +3067,22 @@ LEPTRIS_API LeptrisStatus xslt_stream_apply(
         leptris_pull_free(pull);
         return LEPTRIS_ERROR_XPATH;
     }
+    /* #2684 S4: streaming accumulators — initial values + the document
+     * node's start event, before any source event is pulled. */
+    if (sacc_begin(&S) != 0) {
+        LeptrisStatus ast = S.status;
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "%s",
+                     S.err[0] ? S.err
+                              : (S.ex->error[0] ? S.ex->error
+                                                : "accumulator initialisation failed"));
+        sacc_cleanup(&S);
+        xslt_exec_free(S.ex);
+        leptris_document_free(S.root_doc);
+        buffer_free(S.out.buf);
+        leptris_pull_free(pull);
+        return ast != LEPTRIS_OK ? ast : LEPTRIS_ERROR_XPATH;
+    }
     /* Output declaration: the same prefix the tree path's serializer
      * prepends (XML output, not omitted). */
     if (!sheet->out_method_text && !sheet->out_method_html &&
@@ -2555,6 +3111,7 @@ LEPTRIS_API LeptrisStatus xslt_stream_apply(
     }
     free(S.ns);
     free(S.vcap);
+    sacc_cleanup(&S);
     buffer_free(S.out.buf);
     xslt_exec_free(S.ex);
     leptris_document_free(S.root_doc);
