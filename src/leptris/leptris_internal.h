@@ -789,6 +789,11 @@ typedef struct xpath_ast_node {
     char* prefix;                /* Namespace prefix (NULL if no prefix) */
     char* local_name;            /* Local name part (NULL if not applicable) */
 
+    /* Exact lexical of an xs:decimal number literal (XPath 4.0
+     * transitivity: decimal literals compare exactly against
+     * double/float operands). NULL for other literals. */
+    char* number_lex;
+
     /* Axis enum (TODO 113 Phase 1): populated on XPATH_AST_STEP nodes
      * to skip the strcmp dispatch chain in apply_axis. Defaults to
      * XPATH_AXIS_CHILD (the default axis per XPath spec). */
@@ -1087,6 +1092,13 @@ typedef struct xpath_context {
      * 1e-18, INF/-INF) instead of the libxml2-parity XPath 1.0
      * printer. Set by the XQuery eval entry. */
     int xquery_spelling;
+
+    /* XPath/XQuery 4.0 evaluation mode (LEPTRIS_XQUERY_XPATH40):
+     * value comparisons are transitive — a double/float operand is
+     * converted to a decimal without loss of precision (§3.4,
+     * §4.11.1), so 3.1 = 3.1e0 is false. Off by default: the 3.1
+     * promotion rules stay for the XQuery 3.1 / QT3 lanes. */
+    int xpath40;
 
     /* F&O 14.5-14.7 stability: current-date/-time/-dateTime return
      * the same instant for the whole evaluation. First caller

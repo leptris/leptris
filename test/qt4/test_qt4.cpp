@@ -113,6 +113,26 @@ std::string result_string(LeptrisXPathResult r) {
     return out;
 }
 
+/* XPath 4.0 evaluation mode (#2612): transitive numeric comparisons —
+ * a double/float operand converts to a decimal without loss of
+ * precision (§3.4, §4.11.1), so `3.1 = 3.1e0` is false. Every qt4
+ * evaluation runs with the flag on. */
+static const unsigned kQt4EvalFlags = (unsigned)LEPTRIS_XQUERY_XPATH40;
+static LeptrisXPathResult qt4_eval(LeptrisXQuery xq, LeptrisDocument doc) {
+    return leptris_xquery_eval_params_ex(
+        xq, doc, (LeptrisElement)leptris_document_node(doc), NULL, NULL, 0,
+        kQt4EvalFlags);
+}
+static LeptrisXPathResult qt4_eval_params(LeptrisXQuery xq,
+                                          LeptrisDocument doc,
+                                          const char* const* names,
+                                          const char* const* selects,
+                                          size_t n) {
+    return leptris_xquery_eval_params_ex(
+        xq, doc, (LeptrisElement)leptris_document_node(doc), names, selects, n,
+        kQt4EvalFlags);
+}
+
 /* QT4 spec dependency: a token satisfies the engine when it names a
  * 4.0 spec or an open-ended "+" range (XP40+, XQ40+, XP30+).
  * Exact-version tokens (XP30 XP31 XQ30 XQ31) describe tests pinned to
@@ -737,12 +757,10 @@ bool eval_wrapped_assert(
             pnames.push_back(pr.first.c_str());
             pselects.push_back(pr.second.c_str());
         }
-        r = leptris_xquery_eval_params(
-            xq, doc, (LeptrisElement)leptris_document_node(doc),
-            pnames.data(), pselects.data(), pnames.size());
+        r = qt4_eval_params(xq, doc, pnames.data(), pselects.data(),
+                            pnames.size());
     } else {
-        r = leptris_xquery_eval(xq, doc,
-                                (LeptrisElement)leptris_document_node(doc));
+        r = qt4_eval(xq, doc);
     }
     bool ok = r && leptris_xpath_result_boolean(r);
     if (r) leptris_xpath_result_free(r);
@@ -776,12 +794,10 @@ bool deep_eq_engine(
             pnames.push_back(pr.first.c_str());
             pselects.push_back(pr.second.c_str());
         }
-        r = leptris_xquery_eval_params(
-            xq, doc, (LeptrisElement)leptris_document_node(doc),
-            pnames.data(), pselects.data(), pnames.size());
+        r = qt4_eval_params(xq, doc, pnames.data(), pselects.data(),
+                            pnames.size());
     } else {
-        r = leptris_xquery_eval(xq, doc,
-                                (LeptrisElement)leptris_document_node(doc));
+        r = qt4_eval(xq, doc);
     }
     bool ok = r && leptris_xpath_result_boolean(r);
     if (r) leptris_xpath_result_free(r);
@@ -1188,12 +1204,10 @@ static void run_test_set(
                 pnames.push_back(pr.first.c_str());
                 pselects.push_back(pr.second.c_str());
             }
-            r = leptris_xquery_eval_params(
-                xq, doc, (LeptrisElement)leptris_document_node(doc),
-                pnames.data(), pselects.data(), pnames.size());
+            r = qt4_eval_params(xq, doc, pnames.data(), pselects.data(),
+                                pnames.size());
         } else if (xq) {
-            r = leptris_xquery_eval(
-                xq, doc, (LeptrisElement)leptris_document_node(doc));
+            r = qt4_eval(xq, doc);
         }
         std::string got = r ? result_string(r)
                             : std::string("(no result)");
@@ -1493,18 +1507,16 @@ TEST(Qt4Subset, FnTakeWhile) {
                  {"take-while-903", "take-while-006"});
 }
 
-/* fn:index-where — 22 cases: 20 run/adopt (range-shorthand
- * assert-deep-eq supported; 03/05/07/08 adopt).
- * Deferred: index-where-50 — the worked example wraps its result in
- * a document{} constructor inside an inline function
- * (`function($x){document{$x}}`); the function-item call carrier
- * returns a synthetic text carrier, not the document node, so the
- * assert-xml over the returned document sees nothing; index-where-110
- * — focus-function closure `fn{…}` invoked through a higher-order
- * callback without a bound focus. */
+/* fn:index-where — 22 cases: all 22 run/adopt. index-where-50 (the
+ * worked example: document{} result wrapped around element ctors
+ * built by for-each-pair) adopts now that callback element results
+ * keep their markup through the for-each-pair carrier; index-where-110
+ * (numeric comparison) adopts under the XPath 4.0 evaluation mode
+ * (LEPTRIS_XQUERY_XPATH40): a double/float operand converts to an
+ * exact decimal, so 3.1 = 3.1e0 is false and only the xs:double
+ * 3.1e0 matches at position 7. */
 TEST(Qt4Subset, FnIndexWhere) {
-    run_test_set("fn/index-where.xml", kCtxEnvs, kParamEnvs, 20, {},
-                 {"index-where-50", "index-where-110"});
+    run_test_set("fn/index-where.xml", kCtxEnvs, kParamEnvs, 22, {}, {});
 }
 
 /* fn:all-equal — 35 cases: all 35 run/adopt (keyword `collation :=`
@@ -1535,18 +1547,18 @@ TEST(Qt4Subset, FnDuplicateValues) {
                   "duplicate-values-405", "duplicate-values-406"});
 }
 
-/* fn:partition — 25 cases: 22 run/adopt (array-literal assert-deep-eq
- * compared against the engine's dense-array carrier).
- * Deferred: partition-021 — direct element constructors around the
- * partition loop whose enclosed content is an array carrier `$group`
- * (the ctor content model does not expand dense-array node members);
- * partition-901 — the callback's non-boolean result error is
- * swallowed by the enclosing direct constructor's enclosed
- * expression; partition-100 — deep-equal over arrays built with `?*`
- * lookup / dynamic function calls. */
+/* fn:partition — 25 cases: 23 run/adopt (array-literal assert-deep-eq
+ * compared against the engine's dense-array carrier). partition-021
+ * adopts now that element-constructor enclosed expressions flatten
+ * arrays with array:flatten() (XQuery 4.0 §4.7.3: the `{ $group }`
+ * array members splice into the constructed element).
+ * Deferred (named excludes): partition-901 — the callback's
+ * non-boolean result error is swallowed by the enclosing direct
+ * constructor's enclosed expression; partition-100 — deep-equal over
+ * arrays built with `?*` lookup / dynamic function calls. */
 TEST(Qt4Subset, FnPartition) {
-    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 22, {},
-                 {"partition-021", "partition-100", "partition-901"});
+    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 23, {},
+                 {"partition-100", "partition-901"});
 }
 
 /* fn:slice — 104 cases: all 104 run/adopt. The predicate-filtered

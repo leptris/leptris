@@ -3137,6 +3137,11 @@ static LeptrisXPathResult xq_eval_impl(
      * fn:root answers it rather than the scratch document's node. */
     if (flags & (unsigned)LEPTRIS_XQUERY_CONTEXT_IS_ROOT)
         ctx->xquery_context_is_root = 1;
+    /* #2612: XPath/XQuery 4.0 evaluation mode — transitive numeric
+     * value comparisons (a double/float operand converts to a decimal
+     * without loss of precision). */
+    if (flags & (unsigned)LEPTRIS_XQUERY_XPATH40)
+        ctx->xpath40 = 1;
 
     /* local: functions: merged registry over the standard library.
      * Closure contents live for the eval; the registry itself is
@@ -3714,8 +3719,20 @@ static LeptrisXPathResult xq_eval_impl(
                                     for (size_t mi = 0; mi < rn->count;
                                          mi++) {
                                         void* nd = rn->nodes[mi];
-                                        if (nd && XPATH_NODE_TYPE(nd) ==
-                                                     LEPTRIS_NODE_ELEMENT) {
+                                        int kty =
+                                            nd ? (int)XPATH_NODE_TYPE(nd)
+                                               : -1;
+                                        /* element and document node
+                                         * results keep their NODE
+                                         * identity — the ctor wrap and
+                                         * assert-xml serialize them
+                                         * (index-where-50 returns a
+                                         * document{} result from a
+                                         * FLWOR return); text stays a
+                                         * synthetic member */
+                                        if (kty == (int)LEPTRIS_NODE_ELEMENT ||
+                                            kty ==
+                                                (int)LEPTRIS_NODE_TYPE_DOCUMENT) {
                                             xpath_nodeset_add(out, nd);
                                             kept = 1;
                                         }

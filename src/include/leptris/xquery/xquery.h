@@ -93,7 +93,15 @@ typedef enum {
      * a parent) instead of the document node of the document that
      * carries it. The caller supplies the parentless, childless copy
      * of E as the context node. */
-    LEPTRIS_XQUERY_CONTEXT_IS_ROOT = 8
+    LEPTRIS_XQUERY_CONTEXT_IS_ROOT = 8,
+    /* XPath/XQuery 4.0 evaluation mode (#2612): value comparisons are
+     * transitive — a double/float operand is converted to a decimal
+     * without loss of precision instead of the decimal being converted
+     * to xs:double (XPath 4.0 §3.4, §4.11.1), so `3.1 = 3.1e0` is
+     * false and an untyped node value compared with a decimal casts to
+     * xs:decimal (§4.11.2). Off by default: XQuery 3.1 promotion rules
+     * stay for the QT3 lane. */
+    LEPTRIS_XQUERY_XPATH40 = 16
 } LeptrisXQueryEvalFlag;
 
 /* leptris_xquery_eval_params with evaluation-context flags (XSD

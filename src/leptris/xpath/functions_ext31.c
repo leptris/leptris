@@ -6017,7 +6017,23 @@ static void seq_push_result(struct leptris_xpath_result* out,
     if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
         XPathNodeSet* ns = r->value.nodeset_value;
         for (size_t j = 0; j < ns->count; j++) {
-            char* t = get_node_text(ns->nodes[j]);
+            void* nd = ns->nodes[j];
+            int ty = (int)XPATH_NODE_TYPE(nd);
+            if (ty == (int)LEPTRIS_NODE_TYPE_ELEMENT ||
+                ty == (int)LEPTRIS_NODE_TYPE_DOCUMENT) {
+                /* Element / document members keep their markup: a
+                 * pointer carrier decodes in seq_push_str to the
+                 * node's serialized form, so a callback returning a
+                 * constructed element contributes its markup to an
+                 * enclosing constructor (index-where-50) instead of
+                 * collapsing to the element's text content. */
+                char pc[24];
+                snprintf(pc, sizeof(pc), "\x03P%016llx",
+                         (unsigned long long)(uintptr_t)nd);
+                seq_push_str(out, pc);
+                continue;
+            }
+            char* t = get_node_text(nd);
             seq_push_str(out, t ? t : "");
             if (t) free(t);
         }
@@ -10992,6 +11008,32 @@ static int fn40_num_order(const Fn40Num* a, const Fn40Num* b) {
         else if (a->nd != b->nd) c = a->nd < b->nd ? -1 : 1;
     }
     return a->sign < 0 ? -c : c;
+}
+
+/* Exact XPath 4.0 numeric comparison across decimal/integer ('D') and
+ * double ('O') / float ('F') operands: the floating operand is
+ * converted to a decimal without loss of precision (§3.4 coercion
+ * rules / §4.11.1 value comparisons). Exported for the evaluator's
+ * numeric comparison path (declared in evaluator_internal.h).
+ * Returns -2 when either operand is NaN (unordered), else -1/0/1. */
+int xpath_num40_cmp(double a, const char* alex, char akind,
+                    double b, const char* blex, char bkind) {
+    Fn40Num na, nb;
+    memset(&na, 0, sizeof na);
+    memset(&nb, 0, sizeof nb);
+    int oa, ob;
+    if (akind == 'D' && alex) oa = fn40_num_from_lex(&na, alex, 'I');
+    else if (akind == 'F') oa = fn40_num_from_double(&na, (double)(float)a);
+    else oa = fn40_num_from_double(&na, a);
+    if (bkind == 'D' && blex) ob = fn40_num_from_lex(&nb, blex, 'I');
+    else if (bkind == 'F') ob = fn40_num_from_double(&nb, (double)(float)b);
+    else ob = fn40_num_from_double(&nb, b);
+    int r;
+    if (!oa || !ob || na.special == 1 || nb.special == 1) r = -2;
+    else r = fn40_num_order(&na, &nb);
+    fn40_num_clear(&na);
+    fn40_num_clear(&nb);
+    return r;
 }
 
 /* Compare two key items; *errcode names the error code on failure. */
