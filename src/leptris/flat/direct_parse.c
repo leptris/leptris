@@ -1697,6 +1697,7 @@ typedef struct {
     char* end;
     char* err_pos;
     const char* err_msg;
+    int xml11;
 } DpDtdSyn;
 
 static int dp_dtd_fail(DpDtdSyn* s, char* at, const char* msg) {
@@ -1748,6 +1749,9 @@ static int dp_dtd_xml_char(unsigned long v) {
            (v >= 0x10000u && v <= 0x10FFFFu);
 }
 
+/* XML 1.1 §2.2 Char (defined with the text-reference checks below). */
+static int dp_is_xml11_char(unsigned long cp);
+
 /* Reference ::= EntityRef | CharRef (XML 1.0 [67]/[66]). */
 static int dp_dtd_reference(DpDtdSyn* s, const char* msg) {
     char* start = s->pos; /* '&' */
@@ -1779,7 +1783,8 @@ static int dp_dtd_reference(DpDtdSyn* s, const char* msg) {
         }
         if (digits == 0 || q >= s->end || *q != ';')
             return dp_dtd_fail(s, start, msg);
-        if (v > 0x10FFFFu || !dp_dtd_xml_char(v))
+        if (v > 0x10FFFFu ||
+            !(s->xml11 ? dp_is_xml11_char(v) : dp_dtd_xml_char(v)))
             return dp_dtd_fail(s, start,
                 "character reference out of bounds");
         s->pos = q + 1;
@@ -2360,13 +2365,14 @@ static int dp_dtd_int_subset(DpDtdSyn* s, char** subset_end_out) {
 /* doctypedecl ::= '<!DOCTYPE' S Name (S ExternalID)? S?
  *                 ('[' intSubset ']' S?)? '>' */
 static int dp_dtd_validate_doctype(char* start, char* end, DpDtdInfo* info,
-                                   char** err_pos_out,
+                                   int xml11, char** err_pos_out,
                                    const char** err_msg_out) {
     DpDtdSyn s;
     s.pos = start;
     s.end = end;
     s.err_pos = start;
     s.err_msg = "malformed DOCTYPE";
+    s.xml11 = xml11;
     memset(info, 0, sizeof(*info));
     /* The caller's text-run flusher NUL-terminated the '<' at
      * start[0] before dispatch (#1285), so match "!DOCTYPE" from
@@ -2512,6 +2518,7 @@ static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
                                              struct leptris_document* doc,
                                              LeptrisDTD** dtd_io,
                                              int strict,
+                                             int xml11,
                                              char** fail_pos,
                                              const char** fail_msg) {
     char* pos = *pos_io;
@@ -2520,7 +2527,7 @@ static LEPTRIS_NOINLINE int dp_parse_doctype(char** pos_io, char* end,
         DpDtdInfo info;
         char* epos = NULL;
         const char* emsg = NULL;
-        if (!dp_dtd_validate_doctype(pos, end, &info, &epos, &emsg)) {
+        if (!dp_dtd_validate_doctype(pos, end, &info, xml11, &epos, &emsg)) {
             if (fail_pos) *fail_pos = epos;
             if (fail_msg) *fail_msg = emsg;
             return -1;
@@ -7079,7 +7086,7 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 char* dfail_pos = NULL;
                 const char* dfail_msg = NULL;
                 if (dp_parse_doctype(&dpos, p.end, p.pool, p.doc,
-                                     &ddtd, !p.recover,
+                                     &ddtd, !p.recover, p.xml11,
                                      &dfail_pos, &dfail_msg) != 0) {
                     if (dfail_pos) p.pos = dfail_pos;
                     if (dfail_msg)

@@ -74,7 +74,7 @@ Everything below is the task board for those four proofs.
       4.0 (e.g. `prod/TernaryConditionalExpr`), P5 XSLT 4.0; remaining
       gaps `fn:jtree`/`fn:jvalue`, `fn:matching-segments`,
       `fn:function-annotations`, `map:build`.
-- [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–4:
+- [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–5:
       `LEPTRIS_PARSE_STRICT_WF` (PR #2627), XML 1.1 char rules + AVN
       normalization (PR #2644), XML 1.1 prefix undeclaration + NEL/LS
       normalization; ruby/py `strict_wf`, leptris-ts `strictWf`,
@@ -82,7 +82,17 @@ Everything below is the task board for those four proofs.
       (unparsed entities, external entity refs in attrs/defaults, No `<`
       in attr replacement text, Entity Declared completeness, PE
       declaration precedence, recursive entity rejection, predefined
-      redeclaration forms, DOCTYPE placement); `test_strict_ns` 46/46.
+      redeclaration forms, DOCTYPE placement); slice 5 entity replacement
+      text + DTD literals: namespace/QName/duplicate-expanded-name
+      validation of internal entity content in the reference-point scope
+      (nested and char-ref-composed markup, attr WFCs in replacement
+      markup), WFC Legal Character for char-refs in decoded replacement
+      text and DTD EntityValue/ATTLIST-default literals (general/PE/
+      duplicate), malformed and uppercase-X reference rejection, recursive
+      §3.3.3 namespace-value normalization through replacement text,
+      XML 1.1 restricted char-ref acceptance in DTD literals (parser DTD
+      syntax reference checks version-aware); `test_strict_ns` 62/62,
+      `test_parser` 128/128, `test_dom` 152/152, `test_dtd` 57/57.
       Pending: moxml StrictWF retirement.
 
 Recent engine fixes riding the line: XSLT pattern ladder (#719 →
