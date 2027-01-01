@@ -1490,14 +1490,47 @@ static struct leptris_xpath_result* evaluate_function_call_impl(XPathContext* ct
 
     XPathFunctionRegistry* registry = (XPathFunctionRegistry*)ctx->function_registry;
 
+    /* XSLT-scoped extension functions (#2686): while a transform is in
+     * flight (doc->xslt_state), a function registered on the compiled
+     * stylesheet resolves by namespace URI + local name — consulted
+     * BEFORE the built-in / document-scoped registry. A prefixed call
+     * resolves its prefix through the in-scope stylesheet bindings
+     * (ctx->ns_set) and the pre-bound fn/xs/math/map/array/err table;
+     * an unprefixed call matches a no-namespace registration. */
+    XPathFunctionDef host_def;
+    int have_host = 0;
+    if (ctx->document && ctx->document->xslt_state) {
+        const char* colon = strchr(func_name, ':');
+        if (colon && colon != func_name && colon[1]) {
+            size_t plen = (size_t)(colon - func_name);
+            char pfx[128];
+            if (plen < sizeof(pfx)) {
+                memcpy(pfx, func_name, plen);
+                pfx[plen] = '\0';
+                const char* uri = leptris_xpath_ns_lookup(
+                    (const struct leptris_xpath_ns_map*)ctx->ns_set,
+                    func_name, plen);
+                if (!uri) uri = xpath_function_ns_for_prefix(pfx);
+                if (uri && uri[0])
+                    have_host = xslt_host_function_lookup(
+                        ctx->document->xslt_state, uri, colon + 1,
+                        &host_def);
+            }
+        } else if (!colon) {
+            have_host = xslt_host_function_lookup(
+                ctx->document->xslt_state, "", func_name, &host_def);
+        }
+    }
+
     /* Look up function. Extension functions register under their
      * canonical prefix (exslt:node-set); a stylesheet may bind the
      * same namespace under ANY prefix. The local-name fallback runs
      * ONLY when the prefix resolves to a known extension namespace
      * (EXSLT/XSLT) — otherwise a user my:count would silently hit
      * the built-in count(). */
-    XPathFunctionDef* func_def =
-        xpath_function_registry_get(registry, func_name);
+    XPathFunctionDef* func_def = have_host
+        ? &host_def
+        : xpath_function_registry_get(registry, func_name);
     if (!func_def) {
         const char* colon = strchr(func_name, ':');
         if (colon && colon[1]) {

@@ -467,6 +467,8 @@ leptris_add_test(test_attr_borrowed_strings xpath/test_attr_borrowed_strings.cpp
 # earlier same-name element fails the predicate.
 leptris_add_test(test_nodeset_document_order xpath/test_nodeset_document_order.cpp)
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
+# #2686: XSLT-scoped extension function registration.
+leptris_add_test(test_xslt_ext_functions xslt/test_xslt_ext_functions.cpp)
 if(LEPTRIS_ENABLE_DUCET)
     target_compile_definitions(test_xslt PRIVATE LEPTRIS_HAS_DUCET=1)
     if(TARGET test_qt3)

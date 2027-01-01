@@ -106,6 +106,14 @@ typedef struct {
     void* user_data;
 } XPathFunctionDef;
 
+/* XSLT-scoped extension functions (leptris#2686): resolve (ns_uri,
+ * local_name) in the registry of the stylesheet of the transform
+ * installed on the document (xslt_state). Fills `out` (handler,
+ * arity, user_data) and returns 1 when found, 0 otherwise. */
+int xslt_host_function_lookup(void* xslt_state, const char* ns_uri,
+                              const char* local_name,
+                              XPathFunctionDef* out);
+
 /* ============================================================================
  * Function Registry Structure
  * ============================================================================ */
