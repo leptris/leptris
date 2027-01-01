@@ -144,7 +144,10 @@ static char* xsd_dup_str(const char* s);
  * Fold the high pointer bits down, multiply, then xor-shift the
  * product so every bucket sees the full pointer. */
 static size_t xsd_type_rec_bucket(LeptrisElement e) {
-    uintptr_t q = (uintptr_t)e;
+    /* 64-bit type so the >> 36 fold is well-defined on 32-bit targets
+     * (wasm32 / ILP32: shifting a uintptr_t by 36 is a
+     * -Wshift-count-overflow warning; the high half is simply zero). */
+    uint64_t q = (uint64_t)(uintptr_t)e;
     uint32_t h = (uint32_t)((q >> 4) ^ (q >> 36));
     h *= 2654435761u;
     h ^= h >> 16;
