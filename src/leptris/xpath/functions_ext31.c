@@ -7205,6 +7205,67 @@ int xpath_array_members_of(const char* content, char*** out, size_t* out_n) {
     return 1;
 }
 
+/* XSLT value-of / string conversion of an array carrier: members
+ * flattened into one space-separated string (array:for-each([10,20],
+ * function($n){$n+1}) displays "11 21"). Typed 2-byte marks strip;
+ * node pointer carriers contribute their string value; nested
+ * sequence-valued entries expand. Returns a malloc'd string, or NULL
+ * when content is not an array carrier. */
+static void array_str_append(char** out, size_t* len, size_t* cap,
+                             const char* item) {
+    if (!item) return;
+    const char* s = item;
+    char* owned = NULL;
+    if (s[0] == '\x03' && s[1] == 'P') {
+        void* nd = xpath_carrier_node_of(s);
+        owned = nd ? get_node_text(nd) : NULL;
+        s = owned;
+    } else if (s[0] == '\x05') {
+        char** its = NULL;
+        size_t n = 0;
+        if (xpath_map_seq_items(s, &its, &n)) {
+            for (size_t i = 0; i < n; i++)
+                array_str_append(out, len, cap, its[i]);
+            for (size_t i = 0; i < n; i++) free(its[i]);
+            free(its);
+            return;
+        }
+    } else if (s[0] == '\x03' && s[1] && !xpath_carrier_is_agg(s) &&
+               strncmp(s, "\x03SEQ", 4) != 0 && s[1] != 'P') {
+        s += 2;
+    }
+    if (s) {
+        size_t sl = strlen(s);
+        if (*len + sl + 2 > *cap) {
+            size_t nc = *cap ? *cap : 64;
+            while (nc < *len + sl + 2) nc *= 2;
+            char* g = (char*)realloc(*out, nc);
+            if (!g) { free(owned); return; }
+            *out = g;
+            *cap = nc;
+        }
+        if (*len) (*out)[(*len)++] = ' ';
+        memcpy(*out + *len, s, sl);
+        *len += sl;
+        (*out)[*len] = '\0';
+    }
+    free(owned);
+}
+
+char* xpath_array_string_value(const char* content) {
+    char** mem = NULL;
+    size_t mn = 0;
+    if (!content || !xpath_carrier_is_array(content)) return NULL;
+    if (!xpath_array_members_of(content, &mem, &mn)) return NULL;
+    char* out = NULL;
+    size_t len = 0, cap = 0;
+    for (size_t i = 0; i < mn; i++)
+        array_str_append(&out, &len, &cap, mem[i]);
+    for (size_t i = 0; i < mn; i++) free(mem[i]);
+    free(mem);
+    return out ? out : leptris_strdup("");
+}
+
 /* Members of a SEQUENCE carrier ("\x03SEQ" + the same "\x02"k"\x01"v
  * entries as the map encoding, keys 1..n) — the closure-call argument
  * encoding xpath_seq_carrier_of produces for multi-item sequences

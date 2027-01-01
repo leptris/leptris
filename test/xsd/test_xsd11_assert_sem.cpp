@@ -85,10 +85,14 @@ TEST(Xsd11AssertSem, ValueOnlyAssertionStillHolds) {
     EXPECT_NE(verdict_of("absent_ok.xsd", "absent_ok_n.xml"), 1);
 }
 
-/* fn:doc in a test: the relative URI resolves against the schema's
- * base URI; the loaded document's nodes take part in the test. */
-TEST(Xsd11AssertSem, DocResolvesAgainstSchemaBaseUri) {
-    EXPECT_EQ(verdict_of("doc_assert.xsd", "doc_assert_v.xml"), 1);
+/* fn:doc in a test: XSD 1.1 §3.13.4.1 restricts the assertion XPath
+ * subset — external-document accessors such as fn:doc are disallowed,
+ * so an assertion that uses doc() does not hold (W3C saxonData
+ * assert011: both the valid- and invalid-shaped instances are invalid;
+ * Saxon 9.2 agrees: "doc() in an assertion is disallowed both in the
+ * spec and in Saxon"). */
+TEST(Xsd11AssertSem, DocInAssertionIsDisallowed) {
+    EXPECT_NE(verdict_of("doc_assert.xsd", "doc_assert_v.xml"), 1);
     EXPECT_NE(verdict_of("doc_assert.xsd", "doc_assert_n.xml"), 1);
 }
 
