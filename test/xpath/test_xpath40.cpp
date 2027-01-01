@@ -2156,4 +2156,18 @@ TEST(XPath40Functions, SerializeJsonNodesAndAggregates) {
     leptris_document_free(doc);
 }
 
+/* XQuery prolog `declare ordering ordered|unordered;` (XQ10+; qt4tests
+ * fn/reverse.xml K2-SeqReverseFunc-6): accepted as an order-preserving
+ * no-op; any other ordering value is rejected when the prolog parses. */
+TEST(XPath40Prolog, DeclareOrdering) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc, "declare ordering unordered; "
+        "string-join(reverse((1, 2)) ! string(), ',')"), "2,1");
+    EXPECT_EQ(eval_xq40(doc, "declare ordering ordered; "
+        "string-join(reverse((1, 2)) ! string(), ',')"), "2,1");
+    EXPECT_EQ(eval_xq40(doc, "declare ordering bogus; 1"), "(parse-null)");
+    leptris_document_free(doc);
+}
+
 }  // namespace

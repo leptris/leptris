@@ -1054,6 +1054,22 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         }
         return 0;
     }
+    if (word_is(w, wl, "ordering")) {
+        /* `declare ordering ordered;|unordered;` (XQ10+ prolog):
+         * accepted as a no-op — evaluation is order-preserving over
+         * the document-order model either way (fn/reverse
+         * K2-SeqReverseFunc-6). */
+        scan_ws(s);
+        wl = scan_word(s, &w);
+        s->p = w + wl;
+        if (!wl || !(word_is(w, wl, "ordered") ||
+                     word_is(w, wl, "unordered")))
+            return 0;
+        scan_ws(s);
+        if (s->p < s->end && *s->p == ';') s->p++;
+        out->kind = XQ_DECL_SKIP;
+        return 1;
+    }
     if (word_is(w, wl, "namespace")) {
         scan_ws(s);
         wl = scan_word(s, &w);

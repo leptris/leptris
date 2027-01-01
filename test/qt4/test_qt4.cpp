@@ -1271,6 +1271,7 @@ const std::vector<std::pair<const char*, const char*>> kCtxEnvs = {
     {"xq311A", "docs/xq311A.xml"},
     {"compass", "prod/AxisStep/TreeCompass.xml"},
     {"trans-A", "fn/transitive-closure/xpath-grammar.xml"},
+    {"auction", "docs/auction.xml"},
 };
 const std::vector<std::pair<
     const char*,
@@ -1995,4 +1996,13 @@ TEST(Qt4Subset, FnDoUntil) {
  * argument, always the empty sequence); all 5 adopt. */
 TEST(Qt4Subset, FnVoid) {
     run_test_set("fn/void.xml", kCtxEnvs, kParamEnvs, 5);
+}
+
+/* fn:reverse — 70 cases: F&O reverse() across the numeric type
+ * constructors, node sequences, predicates over the reversed result,
+ * error arity, and the XQuery ordered/unordered + declare-ordering
+ * shapes (the `declare ordering unordered;` prolog now parses as an
+ * order-preserving no-op). All 70 adopt. */
+TEST(Qt4Subset, FnReverse) {
+    run_test_set("fn/reverse.xml", kCtxEnvs, kParamEnvs, 70);
 }
