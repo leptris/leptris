@@ -14,6 +14,7 @@
  * it. Variables have a per-parse name table for duplicate marking.
  */
 #include "xslt_internal.h"
+#include "../xsd/xsd_internal.h"
 #include "../dom/text.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -274,6 +275,36 @@ static void schema_bind_inherited_prefixes(LeptrisElement schema) {
     }
 }
 
+/* #2692: directory part of a path/URI ("" when there is none). */
+static void schema_dirname(const char* p, char* out, size_t outsz) {
+    const char* slash = p ? strrchr(p, '/') : NULL;
+    if (!slash) {
+        out[0] = '\0';
+        return;
+    }
+    size_t n = (size_t)(slash - p);
+    if (n == 0) n = 1;   /* "/x" roots at "/" */
+    if (n >= outsz) n = outsz - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+}
+
+/* Resolve a schemaLocation (or schema document location) against a
+ * base URI: an absolute location (leading '/', URI scheme) stands
+ * alone; a relative one joins the base's directory. */
+static void schema_resolve_location(const char* base, const char* loc,
+                                    char* out, size_t outsz) {
+    if (!loc) loc = "";
+    if (!base || !*base || loc[0] == '/' || strstr(loc, "://")) {
+        snprintf(out, outsz, "%s", loc);
+        return;
+    }
+    char dir[2048];
+    schema_dirname(base, dir, sizeof(dir));
+    if (!dir[0]) snprintf(out, outsz, "%s", loc);
+    else snprintf(out, outsz, "%s/%s", dir, loc);
+}
+
 static void parse_import_schema(SheetParser* sp, LeptrisElement e) {
     const char* ns = leptris_element_attribute(e, "namespace");
     const char* loc = leptris_element_attribute(e, "schema-location");
@@ -325,7 +356,47 @@ static void parse_import_schema(SheetParser* sp, LeptrisElement e) {
         return;
     }
     LeptrisStatus xst = LEPTRIS_OK;
-    LeptrisXsdSchema schema = leptris_xsd_compile(text, text_len, &xst);
+    /* #2692: nested xs:include/xs:import/redefine locations inside
+     * the imported schema (chameleon includes included) resolve
+     * through the same compile options resolver / base URI, or —
+     * without a resolver — against the schema document's directory
+     * on disk. */
+    const LeptrisXsltCompileOptions* opts = sp ? sp->opts : NULL;
+    const char* base_uri = opts ? opts->base_uri : NULL;
+    LeptrisSchemaResolver resolver = opts ? opts->resolve_schema : NULL;
+    void* resolver_ud = opts ? opts->schema_user_data : NULL;
+    char doc_buf[2048];
+    char dir_buf[2048];
+    dir_buf[0] = '\0';
+    const char* compile_base = NULL;
+    const char* self_path = NULL;
+    if (loc) {
+        schema_resolve_location(base_uri, loc, doc_buf, sizeof(doc_buf));
+        if (resolver) {
+            self_path = doc_buf;      /* schema document URI */
+            compile_base = doc_buf;
+        } else {
+            const char* fp = doc_buf;
+            if (strncmp(fp, "file://", 7) == 0) fp += 7;
+            self_path = fp;
+            schema_dirname(fp, dir_buf, sizeof(dir_buf));
+            compile_base = dir_buf[0] ? dir_buf : NULL;
+        }
+    } else if (base_uri && base_uri[0]) {
+        /* inline xs:schema: include/import locations resolve against
+         * the stylesheet base URI (resolver mode) or its directory */
+        if (resolver) {
+            compile_base = base_uri;
+        } else {
+            const char* b = base_uri;
+            if (strncmp(b, "file://", 7) == 0) b += 7;
+            schema_dirname(b, dir_buf, sizeof(dir_buf));
+            compile_base = dir_buf[0] ? dir_buf : NULL;
+        }
+    }
+    LeptrisXsdSchema schema = xsd_compile_with_resolver(
+        text, text_len, compile_base, self_path, resolver, resolver_ud,
+        &xst);
     /* Inline serialization returns a leptris_free_string buffer? Both
      * element_serialize and load_file allocate with malloc; release
      * through free(). */
@@ -606,6 +677,14 @@ static int parse_validation_attrs(SheetParser* sp, LeptrisElement e,
             sp_error(sp, "XTSE0020: @type: out of memory");
             return 0;
         }
+    }
+    /* #2692: XSLT 3.0 §25.4 XTSE1505 — [xsl:]validation and [xsl:]type
+     * are mutually exclusive on any construction instruction. */
+    if (vv && *vv && tv && *tv) {
+        sp_error(sp,
+                 "XTSE1505: validation and type attributes are mutually "
+                 "exclusive");
+        return 0;
     }
     if (in->validation == XSLT_VALID_STRICT ||
         in->validation == XSLT_VALID_LAX || in->type_name)
@@ -1313,6 +1392,27 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         in->name = leptris_strdup(leptris_element_attribute(e, "mode"));
         in->sorts = parse_sorts(sp, e);
         in->child = parse_content(sp, e);   /* with-params */
+        return in;
+    }
+    if (strcmp(local, "validate") == 0) {
+        /* #2692: xsl:validate — validate element/attribute operands
+         * against the stylesheet's imported schema set (the XSLT 3.0
+         * §25.4 validation model, exposed as an instruction; no W3C
+         * XSLT 3.0/4.0 element of this name exists). @validation
+         * (strict | lax | preserve | strip) and @type are mutually
+         * exclusive (XTSE1505); with neither given the mode defaults
+         * to strict (the XQuery 3.1 §3.21 validate-expression
+         * default). Operand: @select expression, else the sequence
+         * constructor content. */
+        XsltInstr* in = instr_new(XSLT_INSTR_VALIDATE);
+        if (!in) return NULL;
+        if (!parse_validation_attrs(sp, e, in, 0)) return in;
+        if (!in->validation && !in->type_name) {
+            in->validation = XSLT_VALID_STRICT;
+            sp->uses_schema_validation = 1;
+        }
+        in->select = compile_attr_sp(sp, e, "select");
+        in->child = parse_content(sp, e);
         return in;
     }
     if (strcmp(local, "copy-of") == 0) {

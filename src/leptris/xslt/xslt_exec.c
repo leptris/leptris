@@ -3066,13 +3066,22 @@ static void copy_of_leaf_node(XsltExec* ex, LeptrisNodeRef cn, int cty) {
     }
 }
 
-static int op_copy_of(XsltExec* ex, const XsltInstr* in,
-                      LeptrisElement node) {
-    struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
-    if (!r) return 0;
+/* #2685 S3 / #2692: copy the items of an evaluated result into the
+ * current output position, applying the instruction's validation /
+ * type attributes (XSLT 3.0 §25.4.1) to copied elements and
+ * attributes. Shared by xsl:copy-of and xsl:validate. Returns 0 on
+ * success, 1 when validation failed (ex->eval_error + ex->error set
+ * by xslt_apply_result_validation). */
+static int xslt_copy_validated_result(XsltExec* ex, const XsltInstr* in,
+                                      struct leptris_xpath_result* r) {
     int vrc = 0;
     int saved_preserve = ex->copy_preserve;
-    ex->copy_preserve = in->validation != XSLT_VALID_STRIP;
+    /* strict/lax re-assess the copy from scratch (the validation walk
+     * annotates every resolved node); preserve keeps the source
+     * annotations; strip drops them. */
+    ex->copy_preserve = in->validation != XSLT_VALID_STRIP &&
+                        in->validation != XSLT_VALID_STRICT &&
+                        in->validation != XSLT_VALID_LAX;
     if (leptris_xpath_result_count(r) > 0) {
         size_t n = leptris_xpath_result_count(r);
         for (size_t i = 0; i < n; i++) {
@@ -3181,8 +3190,44 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
         if (sv) { out_append_text(ex, ex->pending_parent, sv); free(sv); }
     }
     ex->copy_preserve = saved_preserve;
+    return vrc;
+}
+
+static int op_copy_of(XsltExec* ex, const XsltInstr* in,
+                      LeptrisElement node) {
+    struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
+    if (!r) return 0;
+    int vrc = xslt_copy_validated_result(ex, in, r);
     leptris_xpath_result_free(r);
     return vrc;
+}
+
+/* #2692: xsl:validate — validate element/attribute operands against
+ * the stylesheet's imported schema set (the XSLT 3.0 §25.4
+ * validation model as an instruction). The operand is @select or the
+ * sequence constructor content; the result is validated, annotated
+ * copies emitted exactly like xsl:copy-of's items. Strict/lax
+ * failures raise the §25.4.1.1/§25.4.1.2 dynamic errors XTTE1510 /
+ * XTTE1540 through the shared result-validation helper; preserve
+ * keeps source annotations, strip drops them. */
+static int op_validate(XsltExec* ex, const XsltInstr* in,
+                       LeptrisElement node) {
+    if (in->select) {
+        struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
+        if (!r) return 0;
+        int vrc = xslt_copy_validated_result(ex, in, r);
+        leptris_xpath_result_free(r);
+        return vrc;
+    }
+    if (in->child) {
+        struct leptris_xpath_result* r =
+            xslt_capture_content(ex, in->child, node);
+        if (!r) return 0;
+        int vrc = xslt_copy_validated_result(ex, in, r);
+        leptris_xpath_result_free(r);
+        return vrc;
+    }
+    return 0;
 }
 
 static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
@@ -6173,6 +6218,7 @@ static void register_ops(void) {
     g_ops[XSLT_INSTR_APPLY_TEMPLATES] = op_apply_templates;
     g_ops[XSLT_INSTR_CALL_TEMPLATE] = op_call_template;
     g_ops[XSLT_INSTR_COPY_OF] = op_copy_of;
+    g_ops[XSLT_INSTR_VALIDATE] = op_validate;
     g_ops[XSLT_INSTR_COPY] = op_copy;
     g_ops[XSLT_INSTR_ELEMENT] = op_element;
     g_ops[XSLT_INSTR_ATTRIBUTE] = op_attribute;

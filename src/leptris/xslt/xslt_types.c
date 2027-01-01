@@ -142,12 +142,21 @@ const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
     if (!sheet || !doc || !sheet->schemas) return NULL;
     LeptrisElement root = leptris_document_root(doc);
     if (!root) return NULL;
+    const char* rl = NULL;
     const char* ruri = NULL;
-    leptris_element_expanded_name(root, NULL, NULL, &ruri);
+    leptris_element_expanded_name(root, &rl, NULL, &ruri);
     const char* ru = ruri ? ruri : "";
     for (const XsltImportedSchema* is = sheet->schemas; is; is = is->next) {
         const char* tns = is->target_ns ? is->target_ns : "";
         if (strcmp(tns, ru) == 0) return is;
+    }
+    /* #2692: an xs:import inside an imported schema makes a foreign
+     * namespace's components available through the same handle — pick
+     * the schema that declares the root element. */
+    if (rl && rl[0]) {
+        for (const XsltImportedSchema* is = sheet->schemas; is;
+             is = is->next)
+            if (xsd_find_element_ns(is->schema, rl, ru)) return is;
     }
     return NULL;
 }
@@ -222,6 +231,18 @@ int xslt_validate_result_element(const XsltStylesheet* sheet,
     const char* uri = NULL;
     leptris_element_expanded_name(elem, &local, NULL, &uri);
     struct leptris_xsd_schema* s = schema_for_ns(sheet, uri);
+    if (!s && local) {
+        /* #2692: foreign-namespace components reached through an
+         * xs:import inside an imported schema — select the handle
+         * that declares the element. */
+        for (const XsltImportedSchema* is = sheet->schemas; is;
+             is = is->next) {
+            if (xsd_find_element_ns(is->schema, local, uri)) {
+                s = is->schema;
+                break;
+            }
+        }
+    }
     if (!s) {
         if (err && errsz)
             snprintf(err, errsz,

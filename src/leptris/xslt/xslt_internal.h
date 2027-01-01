@@ -101,6 +101,10 @@ typedef enum {
                                      by the enclosing result element —
                                      content runs only when the
                                      element's content came back empty */
+    XSLT_INSTR_VALIDATE,          /* xsl:validate (#2692): validate
+                                     element/attribute operands against
+                                     the imported schema set and emit
+                                     annotated copies */
     XSLT_INSTR_UNKNOWN_XSL        /* forwards-compat container: executes
                                       its xsl:fallback children (§15) */
 } XsltInstrKind;
