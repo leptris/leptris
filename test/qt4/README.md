@@ -60,6 +60,8 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/void.xml` | 5 | `fn:void` (F&O 4.0) |
 | `fn/reverse.xml` | 70 | `fn:reverse` (XQuery ordered/unordered, `declare ordering` prolog) |
 | `prod/MethodCall.xml` | 29 | method-call arrow `=?>` (method receivers, `×`, function values in maps) |
+| `prod/CountClause.xml` | 13 | FLWOR `count $v` clause (XQuery 3.0) |
+| `prod/TraceClause.xml` | 6 | FLWOR `trace ExprSingle` clause (XQuery 4.0) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
@@ -176,9 +178,11 @@ widening the adopted set.
 | `void` | 5 | 5 | 0 | — |
 | `reverse` | 70 | 70 | 0 | — |
 | `MethodCall` | 29 | 28 | 1 | — |
-| **total** | **2139** | **1923** | **144** | **72** |
+| `CountClause` | 13 | 13 | 0 | — |
+| `TraceClause` | 6 | 6 | 0 | — |
+| **total** | **2158** | **1942** | **144** | **72** |
 
-The 2139 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2158 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -545,6 +549,43 @@ aggregate/function carriers through the callback channel.
 the surface. Remaining gaps: `fn:jtree`/`fn:jvalue` (method-016) and
 the FLWOR `count`/`trace` clauses (`prod/CountClause`,
 `prod/TraceClause`).
+
+Slice 24 additions (totals 2158 vendored / 1942 adopted / 144
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 58/58,
+`test_xpath40` 90/90): the two FLWOR clause productions —
+**prod/CountClause** 13/13 and **prod/TraceClause** 6/6.
+Engine work in `src/leptris/xquery/xquery.c`:
+(1) the XQuery 3.0 `count $v` clause binds the 1-based tuple ordinal
+in the stream produced by the preceding clauses; one running counter
+per count clause is shared across the whole FLWOR execution, so nested
+`for` loops number continuously across outer iterations (including
+`allowing empty`, CountClause-003/004); `count` after `order by` is
+bound in the output phase over the SORTED tuple stream
+(CountClause-009); a nested FLWOR restarts at 1 per execution
+(CountClause-010); rebinding an existing variable name is allowed
+(CountClause-007/008). (2) `where` before `group by` is now an
+in-position filter clause (previously a leaf filter), so later clauses
+— `count` numbering, `for`/`let` domains — see only surviving tuples,
+and repeated `where` clauses AND together (CountClause-005/006). (3)
+the XPath/XQuery 4.0 `trace ExprSingle` clause evaluates its message
+per tuple for its effect without changing the stream; `trace` is
+rejected as the initial clause (XPST0003) and its operand is a single
+ExprSingle — a top-level comma is XPST0003 (TraceClause-003/005). The
+clause-word scanner keeps `count(...)` calls and `trace`/`count` name
+tests as expression text (dollar lookahead + previous-character
+context). Direct-constructor-wrapped FLWORs carrying a count clause
+are hoisted to the native FLWOR evaluator; a nested FLWOR `for ... count`
+inside a return/function body routes through the XPath engine, whose
+`for` expression accepts `count $v` as an extra positional variable
+(header `\x06` segment). `XPath40FlworClauses.CountClause` and
+`.TraceClause` gtest specs cover the surface. Remaining known limits:
+inside the XPath-engine `for` expression path (a FLWOR nested in a
+return/function body, or embedded in an expression without the
+constructor hoist) a `count` clause is accepted only directly before
+`return`, numbers by domain position (no `where`/`order by`
+interleaving, no continuous numbering across chained `for` clauses),
+and a `count` after `group by` in the native FLWOR evaluator numbers
+the pre-group stream.
 
 ### P4 (XQuery 4.0) scoping note
 

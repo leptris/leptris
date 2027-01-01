@@ -311,6 +311,30 @@ XPathTextNode* xpath_synth_text(const char* content, size_t len) {
 }
 #define synth_text xpath_synth_text
 
+/* Bind a FLWOR `count $c` clause variable (#2612 slice 24): the
+ * 1-based position as a numeric-marked synthetic item (the same
+ * carrier as the `at` positional variable). */
+static void xp40_bind_count_var(XPathContext* ctx, const char* name,
+                                size_t pos) {
+    char nb[24];
+    int nl = snprintf(nb, sizeof(nb), "\x03N%zu", pos);
+    XPathNodeSet* pone = xpath_nodeset_new_ctx(ctx);
+    if (!pone) return;
+    pone->owns_synthetic_text = 1;
+    XPathTextNode* ptn = synth_text(nb, (size_t)nl);
+    if (ptn) xpath_nodeset_add(pone, ptn);
+    XPathVariable* cvar = xpath_variable_set_add(
+        ctx->variable_set, name, XPATH_VAR_TYPE_NODE_SET);
+    if (cvar) xpath_variable_set_nodeset(cvar, pone);
+    else xpath_nodeset_free_ctx(ctx, pone);
+}
+
+static void xp40_unbind_count_vars(XPathContext* ctx,
+                                   const char* const* names, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        xpath_variable_set_remove(ctx->variable_set, names[i]);
+}
+
 /* #2475: append one owned synthetic-text member to the sequence
  * under construction. When `out` is a copy-on-write tail (a shared
  * block that already owns synthetic text — the xsl:iterate carried
@@ -3183,18 +3207,44 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             (domain->type == XPATH_RESULT_NODESET)
                 ? domain->value.nodeset_value : NULL;
         size_t n = ns ? ns->count : 1;
-        /* ->value may carry "var\x01pos" (XQuery `for $x at $p`). */
-        const char* pos_sep = strchr(for_hdr, '\x01');
+        /* ->value may carry "var\x01pos" (XQuery `for $x at $p`) and
+         * "\x06count..." segments (XQuery 3.0 `count $c` clauses,
+         * #2612 slice 24): each count variable binds like the
+         * positional variable (1-based domain index). */
         char var_buf[128];
-        if (pos_sep) {
-            size_t vl = (size_t)(pos_sep - for_hdr);
+        const char* hdr_end = for_hdr;
+        while (*hdr_end && *hdr_end != '\x01' && *hdr_end != '\x06')
+            hdr_end++;
+        {
+            size_t vl = (size_t)(hdr_end - for_hdr);
             if (vl >= sizeof(var_buf)) vl = sizeof(var_buf) - 1;
             memcpy(var_buf, for_hdr, vl);
             var_buf[vl] = 0;
         }
-        const char* loop_var =
-            pos_sep ? var_buf : for_hdr;
-        const char* pos_var = pos_sep ? pos_sep + 1 : NULL;
+        const char* loop_var = var_buf;
+        char pos_buf[128];
+        const char* pos_var = NULL;
+        char cnt_buf[4][128];
+        const char* cnt_vars[4];
+        size_t n_cnt = 0;
+        for (const char* seg = hdr_end; *seg;) {
+            char kind = *seg++;
+            const char* ss = seg;
+            while (*ss && *ss != '\x01' && *ss != '\x06') ss++;
+            size_t sl = (size_t)(ss - seg);
+            if (sl >= sizeof(pos_buf)) sl = sizeof(pos_buf) - 1;
+            if (kind == '\x01') {
+                memcpy(pos_buf, seg, sl);
+                pos_buf[sl] = 0;
+                pos_var = pos_buf;
+            } else if (kind == '\x06' && n_cnt < 4) {
+                memcpy(cnt_buf[n_cnt], seg, sl);
+                cnt_buf[n_cnt][sl] = 0;
+                cnt_vars[n_cnt] = cnt_buf[n_cnt];
+                n_cnt++;
+            }
+            seg = ss;
+        }
         /* Shadowed bindings (XQuery scoping): the loop var may
          * already be bound by an outer for/let or a function
          * parameter. Rebinding over the existing entry would
@@ -3362,6 +3412,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     else xpath_nodeset_free_ctx(ctx,pone);
                 }
             }
+            for (size_t ci = 0; ci < n_cnt; ci++)
+                xp40_bind_count_var(ctx, cnt_vars[ci], i + 1);
 
             struct leptris_xpath_result* item =
                 evaluate_expr(ctx, ast->children[1]);
@@ -3377,6 +3429,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
+                    xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
                     xpath_variable_set_remove(
                         ctx->variable_set, loop_var);
                     continue;
@@ -3448,6 +3501,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
+                    xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
                     xpath_variable_set_remove(
                         ctx->variable_set, loop_var);
                     continue;
@@ -3469,6 +3523,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (pos_var)
                         xpath_variable_set_remove(
                             ctx->variable_set, pos_var);
+                    xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
                     xpath_variable_set_remove(
                         ctx->variable_set, loop_var);
                     continue;
@@ -3530,6 +3585,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
              * remove frees it; do not double-free. */
             if (pos_var)
                 xpath_variable_set_remove(ctx->variable_set, pos_var);
+            xp40_unbind_count_vars(ctx, cnt_vars, n_cnt);
             xpath_variable_set_remove(ctx->variable_set, loop_var);
         }
         /* order-by: stable insertion sort over the collected
