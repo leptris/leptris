@@ -2092,4 +2092,68 @@ TEST(XPath40Functions, DropWhileWhileDoDoUntilVoid) {
     leptris_document_free(doc);
 }
 
+/* XQuery evaluation helper: the JSON serialize tests need XQuery-only
+ * syntax (let, node constructors, maps) through the shared parser. */
+std::string eval_xq40(LeptrisDocument doc, const char* q) {
+    LeptrisXQuery xq = leptris_xquery_parse(q, std::strlen(q));
+    if (!xq) return "(parse-null)";
+    LeptrisXPathResult r = leptris_xquery_eval(xq, doc, nullptr);
+    leptris_xquery_free(xq);
+    if (!r) return "(error)";
+    char* s = leptris_xpath_result_string(r);
+    std::string out = s ? s : "";
+    leptris_free_string(s);
+    leptris_xpath_result_free(r);
+    return out;
+}
+
+/* fn:serialize with method "json" (qt4tests fn/serialize.xml
+ * serialize-json-*): the JSON output method must not cast a real DOM
+ * node to XPathTextNode* (write/read of a garbage `content` pointer
+ * segfaulted on serialize(comment{...}, map{"method":"json"})), and
+ * maps/arrays/empty sequences/nodes serialize per F&O 3.1 §14.3.3. */
+TEST(XPath40Functions, SerializeJsonNodesAndAggregates) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* the crash: a real comment node as the JSON serialization item */
+    EXPECT_EQ(eval_xq40(doc,
+        "serialize(comment { ' hi ' }, map { 'method': 'json' })"),
+        "\"<!-- hi -->\"");
+    EXPECT_EQ(eval_xq40(doc,
+        "serialize(comment { ' hello world ' }, "
+        "map { 'method': 'json', 'json-node-output-method': 'xml' })"),
+        "\"<!-- hello world -->\"");
+    EXPECT_EQ(eval_xq40(doc,
+        "serialize(processing-instruction a { 'b' }, "
+        "map { 'method': 'json' })"),
+        "\"<?a b?>\"");
+    EXPECT_EQ(eval_xq40(doc,
+        "serialize(element { 'a' } { 'b' }, map { 'method': 'json' })"),
+        "\"<a>b<\\/a>\"");
+    /* a comment node reached through a path (pointer carrier) */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $e := <doc><!-- hello world --></doc> "
+        "return serialize($e/comment(), map { 'method': 'json' })"),
+        "\"<!-- hello world -->\"");
+    /* aggregates: empty sequence -> null; maps and arrays recurse */
+    EXPECT_EQ(eval_xq40(doc, "serialize((), map { 'method': 'json' })"),
+              "null");
+    EXPECT_EQ(eval_xq40(doc,
+        "serialize(map { 'a': 1, 'b': true(), 'c': 'x' }, "
+        "map { 'method': 'json' })"),
+        "{\"a\":1,\"b\":true,\"c\":\"x\"}");
+    EXPECT_EQ(eval_xq40(doc,
+        "serialize([1, 2, [3, 4, 5], 6], map { 'method': 'json' })"),
+        "[1,2,[3,4,5],6]");
+    EXPECT_EQ(eval_xq40(doc, "serialize([], map { 'method': 'json' })"),
+              "[]");
+    /* solidus is escaped in JSON strings */
+    EXPECT_EQ(eval_xq40(doc, "serialize('a/b', map { 'method': 'json' })"),
+              "\"a\\/b\"");
+    /* a sequence of more than one item is SERE0023 */
+    EXPECT_EQ(eval_xq40(doc, "serialize(1 to 3, map { 'method': 'json' })"),
+              "(error)");
+    leptris_document_free(doc);
+}
+
 }  // namespace
