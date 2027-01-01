@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<test-set name="tree-stream-parity">
+  <description>Tree-path vs streamed-walker byte equality on the streamable
+  subset (serialization normalized: omit-xml-declaration='yes' or identical
+  streamable output configuration). Every case runs both engines and asserts
+  they agree byte-for-byte and match the expected result.</description>
+
+  <test-case name="parity-basic-records" feature="walker" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='records/record'/></out></xsl:template><xsl:template match='record'><rec id='{@id}'><name><xsl:value-of select='name'/></name><xsl:if test="price &gt; 10"><hi/></xsl:if></rec></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<records><record id='1'><name>Alpha</name><price>5</price></record><record id='2'><name>Beta</name><price>20</price></record></records>]]></source>
+    <result><![CDATA[<out><rec id="1"><name>Alpha</name></rec><rec id="2"><name>Beta</name><hi/></rec></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-for-each-choose-comment-pi" feature="walker" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='root/item'/></out></xsl:template><xsl:template match='item'><xsl:variable name='id' select='@id'/><xsl:variable name='label' select="concat('item-', $id)"/><e id='{$label}'><xsl:choose><xsl:when test="@kind = 'a'"><a><xsl:value-of select='name'/></a></xsl:when><xsl:otherwise><b><xsl:value-of select='name'/></b></xsl:otherwise></xsl:choose><xsl:text>!</xsl:text><xsl:comment>c <xsl:value-of select='@id'/></xsl:comment><xsl:processing-instruction name='pi'>data</xsl:processing-instruction></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<root><item id='1' kind='a'><name>N1</name></item><item id='2' kind='b'><name>N2</name></item></root>]]></source>
+    <result><![CDATA[<out><e id="item-1"><a>N1</a>!<!--c 1--><?pi data?></e><e id="item-2"><b>N2</b>!<!--c 2--><?pi data?></e></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-deep-copy-builtin" feature="on-no-match" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='deep-copy'/><xsl:template match='/'><out><xsl:apply-templates select='doc'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc a='1'><x>t&amp;t</x><!--c--><y/></doc>]]></source>
+    <result><![CDATA[<out><doc a="1"><x>t&amp;t</x><!--c--><y/></doc></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-attribute-escaping" feature="escaping" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><i v='{@v}'><xsl:value-of select='.'/></i></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item v='a&amp;b&lt;c&quot;d&gt;e'/>]]></source>
+    <result><![CDATA[<out><i v="a&amp;b&lt;c&quot;d&gt;e"/></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-copy-of-subtree" feature="copy" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='items/item'/></out></xsl:template><xsl:template match='item'><copy><xsl:copy-of select='.'/></copy></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<items><item id='7'><b>bold</b><c>text</c></item></items>]]></source>
+    <result><![CDATA[<out><copy><item id="7"><b>bold</b><c>text</c></item></copy></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-accumulator-before-after" feature="accumulator" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip' use-accumulators='n'/><xsl:accumulator name='n' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/><xsl:accumulator-rule match='note' select='$value + 10'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><pix><b><xsl:value-of select="accumulator-before('n')"/></b><xsl:apply-templates/><a><xsl:value-of select="accumulator-after('n')"/></a></pix></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='a'><note>n1</note><note>n2</note></fig><fig id='b'/></doc>]]></source>
+    <result><![CDATA[<out><pix><b>1</b><a>21</a></pix><pix><b>22</b><a>22</a></pix></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-accumulator-text-rules" feature="accumulator" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip' use-accumulators='item-cost'/><xsl:accumulator name='item-cost' initial-value='0'><xsl:accumulator-rule match='cost/text()' select='$value + xs:integer(.)'/></xsl:accumulator><xsl:template match='purchase-order'><Total><xsl:for-each select='cost'/><v><xsl:value-of select="accumulator-after('item-cost')"/></v></Total></xsl:template><xsl:template match='/'><out><xsl:apply-templates select='purchase-order'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<purchase-order><cost>3</cost><cost>4</cost></purchase-order>]]></source>
+    <result><![CDATA[<out><Total><v>7</v></Total></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-xml-indent" feature="serializer" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output indent='yes'/><xsl:template match='/'><out><a/><b><c>x</c></b><d>text<e/>tail</d></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0"?>
+<out>
+  <a/>
+  <b>
+    <c>x</c>
+  </b>
+  <d>text<e/>tail</d>
+</out>
+]]></result>
+  </test-case>
+  <test-case name="parity-text-method" feature="serializer" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output method='text'/><xsl:template match='/'><xsl:text>Hello </xsl:text><xsl:apply-templates select='doc/item'/><xsl:text>&#10;</xsl:text></xsl:template><xsl:template match='item'><xsl:value-of select='.'/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><item>one</item></doc>]]></source>
+    <result><![CDATA[Hello one
+]]></result>
+  </test-case>
+
+  <test-case name="parity-value-of-content-body" feature="value-of" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><e><xsl:value-of>Hello <xsl:value-of select='@id'/>!</xsl:value-of></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='7'/>]]></source>
+    <result><![CDATA[<out><e>Hello 7!</e></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-text-template-dispatch" feature="text-template" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><i><xsl:apply-templates select='text()'/></i></xsl:template><xsl:template match='text()'><xsl:value-of select='translate(., "h", "H")'/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item>hello</item></r>]]></source>
+    <result><![CDATA[<out><i>Hello</i></out>]]></result>
+  </test-case>
+
+  <test-case name="parity-attribute-template" feature="attributes" apply="parity">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><e><xsl:apply-templates select='@*'/></e></xsl:template><xsl:template match='@*'><a n='{local-name()}'><xsl:value-of select='.'/></a></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='7' k='v'/></r>]]></source>
+    <result><![CDATA[<out><e><a n="id">7</a><a n="k">v</a></e></out>]]></result>
+  </test-case>
+</test-set>

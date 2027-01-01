@@ -2519,7 +2519,7 @@ static int stream_dom_dispatch(XsltStream* S, LeptrisDocument doc, void* node,
 
 static int stream_mode_on_no_match(XsltStream* S, const char* mode) {
     int v = xslt_sheet_on_no_match(S->sheet, mode);
-    if (!v) v = S->sheet && S->sheet->version_major >= 3 ? 3 : 6;
+    if (!v) v = 6;   /* default on-no-match: text-only-copy */
     return v;
 }
 
@@ -3020,7 +3020,7 @@ static const char* stream_source_uri(XsltStream* S, const char* qname) {
 static int stream_step_matches_name(XsltStream* S, const XsltSPathStep* st,
                                     const char* qname) {
     if (!qname) return 0;
-    if (st->kind == XSTEP_STAR) return 1;
+    if (st->kind == XSTEP_STAR || st->kind == XSTEP_NODE) return 1;
     if (st->kind != XSTEP_NAME) return 0;
     const char* elocal = strchr(qname, ':');
     elocal = elocal ? elocal + 1 : qname;
@@ -3049,6 +3049,71 @@ static const char* stream_apply_mode(const char* in_name,
     return in_name;
 }
 
+/* Build a scratch DOM window for the current streamed text / comment /
+ * PI event (the open ancestor chain plus the node itself) and dispatch
+ * it to the matching template rule in `target_mode` (or to the
+ * for-each body `fe`); with no matching rule the mode's built-in rule
+ * runs. Keeps the walker's template dispatch complete for non-element
+ * children of the axis. */
+static int stream_dispatch_misc_event(XsltStream* S,
+                                      const LeptrisPullEvent* e,
+                                      const char* cur_mode,
+                                      const char* target_mode,
+                                      const XsltInstr* fe,
+                                      const XsltTemplate* tmpl) {
+    LeptrisDocument doc = NULL;
+    LeptrisElement parent = NULL;
+    if (stream_build_path_doc(S, &doc, &parent) != 0) return -1;
+    LeptrisNodeRef node = NULL;
+    if (e->type == LEPTRIS_PULL_TEXT || e->type == LEPTRIS_PULL_CDATA) {
+        char* txt = s_dup_range(e->text ? e->text : "", e->text_len);
+        if (!txt) {
+            leptris_document_free(doc);
+            sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+            return -1;
+        }
+        node = leptris_text_node_create(doc, txt);
+        free(txt);
+    } else if (e->type == LEPTRIS_PULL_COMMENT) {
+        node = leptris_comment_node_create(doc, e->text ? e->text : "");
+    } else {
+        node = leptris_pi_node_create(doc, e->name ? e->name : "",
+                                      e->text ? e->text : "");
+    }
+    if (!node) {
+        leptris_document_free(doc);
+        sfail_status(S, LEPTRIS_ERROR_MEMORY, "out of memory");
+        return -1;
+    }
+    leptris_element_append_child_internal(parent, (LeptrisNode*)node);
+    LeptrisDocument saved = stream_doc_push(S, doc);
+    XsltSFrame cf;
+    cf.doc = doc;
+    cf.node = (LeptrisElement)node;
+    cf.captured = 1;
+    cf.live = 0;
+    cf.is_doc = 0;
+    cf.depth = 0;
+    int rc = 0;
+    if (fe) {
+        rc = stream_exec_instrs(S, fe->child, &cf, cur_mode, tmpl);
+    } else {
+        const XsltTemplate* t = xslt_select_template(S->ex, cf.node,
+                                                      target_mode, 0);
+        if (t) {
+            rc = stream_exec_instrs(S, t->body, &cf, target_mode, t);
+        } else if (e->type == LEPTRIS_PULL_TEXT ||
+                   e->type == LEPTRIS_PULL_CDATA) {
+            rc = stream_builtin_text(S, e->text, e->text_len, target_mode);
+        } else {
+            rc = stream_builtin_misc(S, e, target_mode);
+        }
+    }
+    S->ex->source = saved;
+    leptris_document_free(doc);
+    return rc;
+}
+
 /* Walk the children of the currently open element (or, when `is_doc`,
  * the top-level nodes of the document) selecting the streamed nodes
  * matching steps[idx..n-1]. At the last step each matching element is
@@ -3061,7 +3126,6 @@ static int stream_walk_path(XsltStream* S, const XsltSPathStep* steps,
                             const char* target_mode, const XsltInstr* fe,
                             const XsltTemplate* tmpl, int is_doc,
                             size_t base_open) {
-    (void)cur_mode;
     while (is_doc ? !S->at_end : (S->open_n > base_open)) {
         const LeptrisPullEvent* e = stream_next_event(S);
         if (!e) return -1;
@@ -3094,9 +3158,8 @@ static int stream_walk_path(XsltStream* S, const XsltSPathStep* steps,
             if (e->type == LEPTRIS_PULL_TEXT ||
                 e->type == LEPTRIS_PULL_CDATA) {
                 if (kind == XSTEP_NODE || kind == XSTEP_TEXT) {
-                    if (fe) continue;   /* for-each over text unsupported */
-                    if (stream_builtin_text(S, e->text, e->text_len,
-                                            target_mode) != 0)
+                    if (stream_dispatch_misc_event(
+                            S, e, cur_mode, target_mode, fe, tmpl) != 0)
                         return -1;
                 }
             } else if (e->type == LEPTRIS_PULL_COMMENT ||
@@ -3104,9 +3167,9 @@ static int stream_walk_path(XsltStream* S, const XsltSPathStep* steps,
                 int want = e->type == LEPTRIS_PULL_COMMENT
                                ? (kind == XSTEP_COMMENT)
                                : (kind == XSTEP_PI);
-                if (fe) continue;
                 if (kind == XSTEP_NODE || want) {
-                    if (stream_builtin_misc(S, e, target_mode) != 0)
+                    if (stream_dispatch_misc_event(
+                            S, e, cur_mode, target_mode, fe, tmpl) != 0)
                         return -1;
                 }
             }
@@ -3824,7 +3887,8 @@ static int stream_exec_pi(XsltStream* S, const XsltInstr* in, XsltSFrame* f,
 }
 
 static int stream_exec_message(XsltStream* S, const XsltInstr* in,
-                               XsltSFrame* f) {
+                               XsltSFrame* f, const char* mode,
+                               const XsltTemplate* tmpl) {
     if (!in->terminate) return 0;
     char* txt = NULL;
     if (in->select) {
@@ -3832,6 +3896,9 @@ static int stream_exec_message(XsltStream* S, const XsltInstr* in,
         if (!r) return -1;
         txt = stream_result_string(S, r);
         leptris_xpath_result_free(r);
+    } else if (in->child) {
+        if (stream_capture_text(S, in->child, f, mode, tmpl, &txt) != 0)
+            return -1;
     } else {
         txt = leptris_strdup(in->text ? in->text : "");
     }
@@ -3926,7 +3993,7 @@ static int stream_exec_one(XsltStream* S, const XsltInstr* in, XsltSFrame* f,
             return stream_exec_instrs(S, t->body, f, mode, t);
         }
         case XSLT_INSTR_MESSAGE:
-            return stream_exec_message(S, in, f);
+            return stream_exec_message(S, in, f, mode, tmpl);
         case XSLT_INSTR_UNKNOWN_XSL:
             if (in->child)
                 return stream_exec_instrs(S, in->child, f, mode, tmpl);
@@ -4120,7 +4187,7 @@ LEPTRIS_API LeptrisStatus xslt_stream_apply(
         if (errbuf && errcap) snprintf(errbuf, errcap, "out of memory");
         return LEPTRIS_ERROR_MEMORY;
     }
-    S.ex = xslt_transform_doc(sheet, sheet_doc, S.root_doc);
+    S.ex = xslt_transform_doc_stream_init(sheet, sheet_doc, S.root_doc);
     if (!S.ex) {
         leptris_document_free(S.root_doc);
         buffer_free(S.out.buf);

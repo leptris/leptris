@@ -1073,6 +1073,9 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         }
         const char* doe = leptris_element_attribute(e, "disable-output-escaping");
         in->doe = doe && strcmp(doe, "yes") == 0;
+        /* §11.2: without @select the value is the string value of the
+         * sequence constructor content. */
+        in->child = parse_content(sp, e);
         return in;
     }
     if (strcmp(local, "for-each") == 0) {

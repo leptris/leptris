@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<test-set name="stream-walker">
+  <description>The streamed walker: template dispatch, modes and on-no-match,
+  child-axis apply-templates/for-each, grounded value-of/sequence, conditionals,
+  literal result elements and AVTs, copy/copy-of, comment/PI, named templates,
+  deep copy, attribute templates and chunked output.</description>
+
+  <test-case name="walker-root-apply-templates" feature="dispatch" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='records/record'/></out></xsl:template><xsl:template match='record'><rec id='{@id}'><name><xsl:value-of select='name'/></name><xsl:if test="price &gt; 10"><hi/></xsl:if></rec></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<records><record id='1'><name>Alpha</name><price>5</price></record><record id='2'><name>Beta</name><price>20</price></record></records>]]></source>
+    <result><![CDATA[<out><rec id="1"><name>Alpha</name></rec><rec id="2"><name>Beta</name><hi/></rec></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-default-select-node" feature="dispatch" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates/></out></xsl:template><xsl:template match='item'><i><xsl:value-of select='.'/></i></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item>one</item><item>two</item></r>]]></source>
+    <result><![CDATA[<out><i>one</i><i>two</i></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-for-each-child-path" feature="for-each" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:for-each select='items/item'><i k='{@k}'><xsl:value-of select='v'/></i></xsl:for-each></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<items><item k='a'><v>1</v></item><item k='b'><v>2</v></item></items>]]></source>
+    <result><![CDATA[<out><i k="a">1</i><i k="b">2</i></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-for-each-multistep" feature="for-each" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:for-each select='doc/records/record'><r><xsl:value-of select='@id'/></r></xsl:for-each></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><records><record id='1'/><record id='2'/></records></doc>]]></source>
+    <result><![CDATA[<out><r>1</r><r>2</r></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-multistep-pattern-and-select" feature="pattern" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='doc/records'/></out></xsl:template><xsl:template match='records/record'><r><xsl:value-of select='@id'/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><records><record id='1'/><record id='2'/></records></doc>]]></source>
+    <result><![CDATA[<out><r>1</r><r>2</r></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-named-template-nested" feature="named-template" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><xsl:call-template name='outer'/></xsl:template><xsl:template name='outer'><o><xsl:call-template name='inner'/></o></xsl:template><xsl:template name='inner'><n><xsl:value-of select='@id'/></n></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='7'/></r>]]></source>
+    <result><![CDATA[<out><o><n>7</n></o></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-mode-current-default" feature="modes" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:mode name='m' streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='doc' mode='m'/></out></xsl:template><xsl:template match='doc' mode='m'><d><xsl:apply-templates select='a'/></d></xsl:template><xsl:template match='a' mode='m'><A/></xsl:template><xsl:template match='a'><B/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><a/></doc>]]></source>
+    <result><![CDATA[<out><d><A/></d></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-mode-default-target" feature="modes" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:mode name='m' streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='doc' mode='m'/></out></xsl:template><xsl:template match='doc' mode='m'><d><xsl:apply-templates select='a' mode='#default'/></d></xsl:template><xsl:template match='a' mode='m'><A/></xsl:template><xsl:template match='a'><D/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><a/></doc>]]></source>
+    <result><![CDATA[<out><d><D/></d></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-on-no-match-deep-copy" feature="on-no-match" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='deep-copy'/><xsl:template match='/'><out><xsl:apply-templates select='doc'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc a='1'><x>t&amp;t</x><!--c--><y/></doc>]]></source>
+    <result><![CDATA[<out><doc a="1"><x>t&amp;t</x><!--c--><y/></doc></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-on-no-match-shallow-copy" feature="on-no-match" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-copy'/><xsl:template match='/'><out><xsl:apply-templates select='box'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<box><p>hi</p>tail</box>]]></source>
+    <result><![CDATA[<out><box><p>hi</p>tail</box></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-on-no-match-shallow-skip" feature="on-no-match" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip'/><xsl:template match='/'><out><xsl:apply-templates select='r'/></out></xsl:template><xsl:template match='a'><A/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><a/><b>text</b></r>]]></source>
+    <result><![CDATA[<out><A/></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-on-no-match-deep-skip" feature="on-no-match" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='deep-skip'/><xsl:template match='/'><out><xsl:apply-templates select='r'/></out></xsl:template><xsl:template match='a'><A/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><a/></r>]]></source>
+    <result><![CDATA[<out/>]]></result>
+  </test-case>
+
+  <test-case name="walker-on-no-match-fail" feature="on-no-match" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='fail'/><xsl:template match='/'><out><xsl:apply-templates select='a'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<a><b/></a>]]></source>
+    <error status="xpath" code="XTDE0500"/>
+  </test-case>
+
+  <test-case name="walker-choose-when-otherwise" feature="conditionals" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><e><xsl:choose><xsl:when test="@kind = 'a'"><a><xsl:value-of select='name'/></a></xsl:when><xsl:otherwise><b><xsl:value-of select='name'/></b></xsl:otherwise></xsl:choose></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='1' kind='a'><name>N1</name></item><item id='2' kind='b'><name>N2</name></item></r>]]></source>
+    <result><![CDATA[<out><e><a>N1</a></e><e><b>N2</b></e></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-if-true-false" feature="conditionals" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><e><xsl:if test='@on = "yes"'><on/></xsl:if><xsl:if test='false()'><never/></xsl:if></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item on='yes'/>]]></source>
+    <result><![CDATA[<out><e><on/></e></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-comment-and-pi" feature="comment-pi" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><e><xsl:comment>c <xsl:value-of select='@id'/></xsl:comment><xsl:processing-instruction name='pi'>data</xsl:processing-instruction><xsl:text>!</xsl:text></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='1'/>]]></source>
+    <result><![CDATA[<out><e><!--c 1--><?pi data?>!</e></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-value-of-content-body" feature="value-of" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><e><xsl:value-of>Hello <xsl:value-of select='@id'/>!</xsl:value-of></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='7'/>]]></source>
+    <result><![CDATA[<out><e>Hello 7!</e></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-sequence-select" feature="sequence" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><e><xsl:sequence select="concat('id=', @id)"/></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='7'/>]]></source>
+    <result><![CDATA[<out><e>id=7</e></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-text-and-doe" feature="text" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:text>a &amp; b</xsl:text><xsl:text disable-output-escaping='yes'>&lt;raw&gt;</xsl:text></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<out>a &amp; b<raw></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-lre-avt-and-escaping" feature="lre-avt" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><row id='{@id}' title='a{{b}}' data-x='{concat(@id, "-", name)}'><xsl:value-of select='name'/></row></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='1'><name>Alpha</name></item>]]></source>
+    <result><![CDATA[<out><row id="1" title="a{b}" data-x="1-Alpha">Alpha</row></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-copy-of-captured-subtree" feature="copy-of" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='items/item'/></out></xsl:template><xsl:template match='item'><copy><xsl:copy-of select='.'/></copy></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<items><item id='7'><b>bold</b><c>text</c></item></items>]]></source>
+    <result><![CDATA[<out><copy><item id="7"><b>bold</b><c>text</c></item></copy></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-copy-shallow-with-body" feature="copy" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><xsl:copy><xsl:value-of select='@id'/></xsl:copy></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='7'><child/></item>]]></source>
+    <result><![CDATA[<out><item id="7">7</item></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-attribute-template-dispatch" feature="attributes" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><e><xsl:apply-templates select='@*'/></e></xsl:template><xsl:template match='@*'><a n='{local-name()}'><xsl:value-of select='.'/></a></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='7' k='v'/></r>]]></source>
+    <result><![CDATA[<out><e><a n="id">7</a><a n="k">v</a></e></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-attribute-for-each" feature="attributes" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><e><xsl:for-each select='@*'><a n='{local-name()}'><xsl:value-of select='.'/></a></xsl:for-each></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='7' k='v'/>]]></source>
+    <result><![CDATA[<out><e><a n="id">7</a><a n="k">v</a></e></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-message-terminate" feature="message" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:message terminate='yes'>stop</xsl:message></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <error status="xpath" code="XTMM9000"/>
+  </test-case>
+
+  <test-case name="walker-chunked-output-equals" feature="chunked" apply="stream" chunk="1">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='records/record'/></out></xsl:template><xsl:template match='record'><rec id='{@id}'><name><xsl:value-of select='name'/></name></rec></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<records><record id='1'><name>Alpha</name></record><record id='2'><name>Beta</name></record></records>]]></source>
+    <result><![CDATA[<out><rec id="1"><name>Alpha</name></rec><rec id="2"><name>Beta</name></rec></out>]]></result>
+  </test-case>
+
+  <test-case name="walker-capture-limit-exceeded" feature="capture" apply="stream" capture-limit="200">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><i><xsl:value-of select='blob'/></i></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item><blob>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</blob></item>]]></source>
+    <error status="not-supported" code="capture limit"/>
+  </test-case>
+  <test-case name="walker-deep-copy-text-template" feature="text-template" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><i><xsl:apply-templates select='text()'/></i></xsl:template><xsl:template match='text()'><xsl:value-of select='translate(., "h", "H")'/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item>hello</item></r>]]></source>
+    <result><![CDATA[<out><i>Hello</i></out>]]></result>
+  </test-case>
+  <test-case name="walker-default-on-no-match-text-only-copy" feature="on-no-match" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r>text<item>in</item><!--c--></r>]]></source>
+    <result><![CDATA[<out>textin</out>]]></result>
+  </test-case>
+</test-set>

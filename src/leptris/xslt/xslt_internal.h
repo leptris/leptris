@@ -991,6 +991,14 @@ XsltExec* xslt_transform_doc_params(const XsltStylesheet* sheet,
 XsltExec* xslt_transform_doc(const XsltStylesheet* sheet,
                              LeptrisDocument sheet_doc,
                              LeptrisDocument source);
+/* Streaming walker initialisation (#2684): evaluate the global
+ * variables/params and set up the exec WITHOUT running the root
+ * template against the placeholder document and without enabling the
+ * result-side stream emitters. The streamed walker dispatches the root
+ * template itself from the event stream. */
+XsltExec* xslt_transform_doc_stream_init(const XsltStylesheet* sheet,
+                                         LeptrisDocument sheet_doc,
+                                         LeptrisDocument source);
 #define xslt_transform(sheet, source) \
     xslt_transform_doc((sheet), NULL, (source))
 void xslt_exec_free(XsltExec* ex);

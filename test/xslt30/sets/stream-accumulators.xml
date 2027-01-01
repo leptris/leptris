@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<test-set name="stream-accumulators">
+  <description>XSLT 3.0 streaming accumulators: before/after snapshots over
+  start/end events, text/comment rules, phase=end, initial-value and rule
+  content bodies, per-mode use-accumulators, and the accumulator error codes
+  (XTDE3340/XTDE3362/XTDE3400/XTSE3430).</description>
+
+  <test-case name="acc-before-start-rules" feature="before" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip' use-accumulators='figNr'/><xsl:accumulator name='figNr' initial-value='0'><xsl:accumulator-rule match='chap' select='0'/><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><figures><xsl:apply-templates select='book/chap'/></figures></xsl:template><xsl:template match='chap'><c><xsl:apply-templates select='fig'/></c></xsl:template><xsl:template match='fig'><f><xsl:value-of select="accumulator-before('figNr')"/>:<xsl:value-of select='@alt'/></f></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<book><chap><fig alt='A'/><fig alt='B'/></chap><chap><fig alt='C'/></chap></book>]]></source>
+    <result><![CDATA[<figures><c><f>1:A</f><f>2:B</f></c><c><f>1:C</f></c></figures>]]></result>
+  </test-case>
+
+  <test-case name="acc-after-post-descent" feature="after" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip' use-accumulators='n'/><xsl:accumulator name='n' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/><xsl:accumulator-rule match='note' select='$value + 10'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><pix><b><xsl:value-of select="accumulator-before('n')"/></b><xsl:apply-templates/><a><xsl:value-of select="accumulator-after('n')"/></a></pix></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='a'><note>n1</note><note>n2</note></fig><fig id='b'/></doc>]]></source>
+    <result><![CDATA[<out><pix><b>1</b><a>21</a></pix><pix><b>22</b><a>22</a></pix></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-text-node-rules" feature="text" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip' use-accumulators='item-cost'/><xsl:accumulator name='item-cost' initial-value='0'><xsl:accumulator-rule match='cost/text()' select='$value + xs:integer(.)'/></xsl:accumulator><xsl:template match='purchase-order'><Total><xsl:for-each select='cost'/><v><xsl:value-of select="accumulator-after('item-cost')"/></v></Total></xsl:template><xsl:template match='/'><out><xsl:apply-templates select='purchase-order'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<purchase-order><cost>3</cost><cost>4</cost></purchase-order>]]></source>
+    <result><![CDATA[<out><Total><v>7</v></Total></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-document-node-start-end" feature="document" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='total'/><xsl:accumulator name='total' initial-value='0'><xsl:accumulator-rule match='/' select='100'/><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><b><xsl:value-of select="accumulator-before('total')"/></b><xsl:apply-templates select='book/fig'/><a><xsl:value-of select="accumulator-after('total')"/></a></out></xsl:template><xsl:template match='fig'><f id='{@id}'><xsl:value-of select='@id'/></f></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<book id='b'><fig id='1'/><fig id='2'/></book>]]></source>
+    <result><![CDATA[<out><b>100</b><f id="1">1</f><f id="2">2</f><a>102</a></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-document-node-end-phase" feature="document" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='t'/><xsl:accumulator name='t' initial-value='0'><xsl:accumulator-rule match='/' phase='end' select='$value + 10'/><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><b><xsl:value-of select="accumulator-before('t')"/></b><xsl:apply-templates select='doc/item'/><a><xsl:value-of select="accumulator-after('t')"/></a></out></xsl:template><xsl:template match='item'><i/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><item/><item/></doc>]]></source>
+    <result><![CDATA[<out><b>0</b><i/><i/><a>12</a></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-phase-end-rule" feature="phase-end" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip' use-accumulators='c'/><xsl:accumulator name='c' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/><xsl:accumulator-rule match='fig' phase='end' select='$value + number(@n)'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><r><b><xsl:value-of select="accumulator-before('c')"/></b><xsl:apply-templates/><a><xsl:value-of select="accumulator-after('c')"/></a></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig n='2'><sub/></fig></doc>]]></source>
+    <result><![CDATA[<out><r><b>1</b><a>3</a></r></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-rule-sequence-constructor" feature="rule-body" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='cnt'/><xsl:accumulator name='cnt' initial-value='0'><xsl:accumulator-rule match='fig'><xsl:sequence select='$value + 1'/></xsl:accumulator-rule></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><r><xsl:value-of select="accumulator-before('cnt')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig/><fig/></doc>]]></source>
+    <result><![CDATA[<out><r>1</r><r>2</r></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-initial-value-constructor" feature="initial-value" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='cnt'/><xsl:accumulator name='cnt'><xsl:sequence select='10'/><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><r><xsl:value-of select="accumulator-before('cnt')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig/><fig/></doc>]]></source>
+    <result><![CDATA[<out><r>11</r><r>12</r></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-rule-last-wins" feature="precedence" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='c'/><xsl:accumulator name='c' initial-value='0'><xsl:accumulator-rule match='item' select='$value + 1'/><xsl:accumulator-rule match='item' select='$value + 10'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/item'/></out></xsl:template><xsl:template match='item'><r><xsl:value-of select="accumulator-before('c')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><item/><item/></doc>]]></source>
+    <result><![CDATA[<out><r>10</r><r>20</r></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-named-mode-listed-applicable" feature="named-mode" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:mode name='m' streamable='yes' use-accumulators='a'/><xsl:accumulator name='a' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:accumulator name='b' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 5'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig' mode='m'/></out></xsl:template><xsl:template match='fig' mode='m'><r><xsl:value-of select="accumulator-before('a')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='1'/><fig id='2'/></doc>]]></source>
+    <result><![CDATA[<out><r>1</r><r>2</r></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-named-mode-unlisted-xtde3362" feature="named-mode" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:mode name='m' streamable='yes' use-accumulators='a'/><xsl:accumulator name='a' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:accumulator name='b' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 5'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig' mode='m'/></out></xsl:template><xsl:template match='fig' mode='m'><r><xsl:value-of select="accumulator-before('b')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='1'/></doc>]]></source>
+    <error status="xpath" code="XTDE3362"/>
+  </test-case>
+
+  <test-case name="acc-unnamed-mode-without-use-xtde3362" feature="use-accumulators" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:accumulator name='a' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><r><xsl:value-of select="accumulator-before('a')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='1'/></doc>]]></source>
+    <error status="xpath" code="XTDE3362"/>
+  </test-case>
+  <test-case name="acc-undeclared-xtde3340" feature="errors" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='#all'/><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><r><xsl:value-of select="accumulator-before('nope')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='1'/></doc>]]></source>
+    <error status="xpath" code="XTDE3340"/>
+  </test-case>
+
+  <test-case name="acc-self-reference-xtde3400" feature="errors" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='a'/><xsl:accumulator name='a' initial-value='0'><xsl:accumulator-rule match='fig' select="$value + accumulator-before('a')"/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><r><xsl:value-of select="accumulator-before('a')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='1'/></doc>]]></source>
+    <error status="xpath" code="XTDE3400"/>
+  </test-case>
+
+  <test-case name="acc-after-before-end-xtse3430" feature="errors" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='a'/><xsl:accumulator name='a' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/fig'/></out></xsl:template><xsl:template match='fig'><r><xsl:value-of select="accumulator-after('a')"/></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='1'/></doc>]]></source>
+    <error status="xpath" code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="acc-before-in-for-each" feature="for-each" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' on-no-match='shallow-skip' use-accumulators='n'/><xsl:accumulator name='n' initial-value='0'><xsl:accumulator-rule match='fig' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><xsl:for-each select='doc/fig'><f><xsl:value-of select="accumulator-before('n')"/></f></xsl:for-each></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><fig id='1'/><fig id='2'/><fig id='3'/></doc>]]></source>
+    <result><![CDATA[<out><f>1</f><f>2</f><f>3</f></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-multiple-accumulators" feature="multiple" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='cnt sum'/><xsl:accumulator name='cnt' initial-value='0'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator><xsl:accumulator name='sum' initial-value='0'><xsl:accumulator-rule match='item' select='$value + number(@n)'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/item'/></out></xsl:template><xsl:template match='item'><r><b><xsl:value-of select="accumulator-before('cnt')"/>:<xsl:value-of select="accumulator-before('sum')"/></b><xsl:apply-templates/><a><xsl:value-of select="accumulator-after('cnt')"/>:<xsl:value-of select="accumulator-after('sum')"/></a></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><item n='2'/><item n='3'/></doc>]]></source>
+    <result><![CDATA[<out><r><b>1:2</b><a>1:2</a></r><r><b>2:5</b><a>2:5</a></r></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-comment-rule" feature="misc-node" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='cc'/><xsl:accumulator name='cc' initial-value='0'><xsl:accumulator-rule match='comment()' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc'/><n><xsl:value-of select="accumulator-after('cc')"/></n></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><!--a--><x/><!--b--></doc>]]></source>
+    <result><![CDATA[<out><n>2</n></out>]]></result>
+  </test-case>
+
+  <test-case name="acc-initial-value-nonzero" feature="initial-value" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='s'/><xsl:accumulator name='s' initial-value='5'><xsl:accumulator-rule match='item' phase='end' select='$value + @n'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='doc/item'/></out></xsl:template><xsl:template match='item'><r><b><xsl:value-of select="accumulator-before('s')"/></b><xsl:apply-templates/><a><xsl:value-of select="accumulator-after('s')"/></a></r></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><item n='2'/><item n='3'/></doc>]]></source>
+    <result><![CDATA[<out><r><b>5</b><a>7</a></r><r><b>7</b><a>10</a></r></out>]]></result>
+  </test-case>
+</test-set>

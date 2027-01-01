@@ -3496,7 +3496,7 @@ TEST(Xslt30, TryCatchErrorVariants) {
 }
 
 /* #682 streaming gate: an UNSPECIFIED on-no-match (no xsl:mode
- * element — every plain 1.0/2.0 sheet) executes the same legacy
+ * element — every plain 1.0/2.0/3.0 sheet) executes the same legacy
  * text built-ins as the explicit 'text-only-copy' value; both
  * output shapes must stay byte-identical so the stream gate can
  * admit the default alongside the explicit value (builtin_no_match:
@@ -3513,12 +3513,16 @@ TEST(Xslt30, UnspecifiedNoMatchMatchesTextOnlyCopy) {
         (std::string("<xsl:mode on-no-match='text-only-copy'/>") +
          body30).c_str(), doc));
     EXPECT_EQ(unspecified, textonly);
+    /* XSLT 3.0 sheets without xsl:mode use the same default. */
+    std::string unspecified30 = body(run30(body30, doc));
+    EXPECT_EQ(unspecified30, textonly);
 }
 
 /* xsl:mode on-no-match (3.0 §6.7) — Saxon-HE 12.7 ground truth on
  * <r><g n="1"><i>x</i></g>tail</r> with match="g/@n" -> <hit/>.
- * The 3.0 DEFAULT is shallow-copy (copy the node, process its
- * children); 1.0 sheets keep the text-only-copy built-in. */
+ * The 3.0 DEFAULT is text-only-copy (the 2.0 built-in rules: the
+ * element is not copied, its children are processed); 1.0 sheets keep
+ * the same classic built-ins. */
 TEST(Xslt30, ModeOnNoMatch) {
     const char* b30 =
         "<xsl:template match='g/@n'><hit/></xsl:template>"
@@ -3529,10 +3533,11 @@ TEST(Xslt30, ModeOnNoMatch) {
     EXPECT_EQ(body(run30(
         (std::string("<xsl:mode on-no-match='deep-copy'/>") + b30).c_str(), doc)),
         "<out><r><g n=\"1\"><i>x</i></g>tail</r></out>");
-    /* 3.0 default (no xsl:mode at all) = shallow-copy. */
+    /* XSLT 3.0 default (no xsl:mode at all) = text-only-copy (the
+     * XSLT 2.0 built-in rules). */
     EXPECT_EQ(body(run30(
         (std::string(b30) + "<xsl:template match='never[x]'/>").c_str(), doc)),
-        "<out><r><g><hit/><i>x</i></g>tail</r></out>");
+        "<out>xtail</out>");
     /* Explicit shallow-copy: copy the node, children dispatch. */
     EXPECT_EQ(body(run30(
         (std::string("<xsl:mode on-no-match='shallow-copy'/>") + b30).c_str(),
@@ -3689,7 +3694,7 @@ TEST(Xslt30, TunnelParams) {
         "<xsl:param name='mode' tunnel='yes'/>"
         "<u><xsl:value-of select='$mode'/></u></xsl:template>",
         "<r><g><i/></g></r>")),
-        "<r><t>[X]</t><u>X</u></r>");
+        "<t>[X]</t><u>X</u>");
 }
 
 TEST(Xslt30, ModeOnNoMatchDescentRegression) {

@@ -575,7 +575,7 @@ release, each feature verified against Saxon-HE 12.7 before landing:
 |`xsl:result-document` serializes its content to the `@href` file (parent directories created as needed); `xsl:character-map` with `xsl:output/@use-character-maps` substitutes characters in text and attribute values at serialization
 
 |Modes
-|`xsl:mode` with `use-accumulators` and all six `on-no-match` dispositions (`deep-copy`, `shallow-copy` — the 3.0 default, `shallow-skip`, `deep-skip`, `text-only-copy`, `fail`); 1.0 sheets keep the classic built-in rules
+|`xsl:mode` with `use-accumulators` and all six `on-no-match` dispositions (`text-only-copy` — the 3.0 default, `deep-copy`, `shallow-copy`, `shallow-skip`, `deep-skip`, `fail`); 1.0 sheets keep the classic built-in rules
 
 |Accumulators (§18.2)
 |`xsl:accumulator` with `phase="start|end"` rules, `accumulator-before()`/`accumulator-after()`, applicability gating and the XTDE33xx error family

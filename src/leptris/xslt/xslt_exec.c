@@ -1762,6 +1762,16 @@ static int op_value_of(XsltExec* ex, const XsltInstr* in,
             }
         }
         sv = leptris_strdup(v ? v : "");
+    } else if (in->child) {
+        /* §11.2 content-valued xsl:value-of: the string value of the
+         * sequence constructor. */
+        sv = xslt_capture_children_text(ex, in->child, node);
+        if (!sv) return 0;
+        op_text(ex, &(XsltInstr){ .kind = XSLT_INSTR_TEXT, .text = sv,
+                                  .doe = in->doe },
+                node);
+        free(sv);
+        return 0;
     } else {
         struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
         if (!r) return 0;
@@ -4691,10 +4701,7 @@ static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
 static int builtin_no_match(XsltExec* ex, const char* mode,
                             LeptrisElement node) {
     int v = xslt_sheet_on_no_match(ex->sheet, mode);
-    if (!v) {
-        if (ex->sheet->version_major >= 3) v = 3;   /* shallow-copy */
-        else return -1;   /* 1.0: the text built-ins */
-    }
+    if (!v) return -1;   /* default on-no-match: text-only-copy (legacy) */
     if (v == 6) return -1;                 /* text-only-copy: legacy */
     if (v == 5) return 0;                  /* deep-skip: nothing */
     if (v == 7) {                          /* fail: XTDE0500 */
@@ -6253,7 +6260,8 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
                                   LeptrisDocument source,
                                   int allow_stream,
                                   const char* const* pairs,
-                                  size_t pair_count) {    if (!sheet || !source) return NULL;
+                                  size_t pair_count,
+                                  int run_root) {    if (!sheet || !source) return NULL;
     register_ops();
 
     XsltExec* ex = (XsltExec*)calloc(1, sizeof(*ex));
@@ -6438,7 +6446,7 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
         free(gr);
     }
     ex->global_vars = ex->vars;   /* §11: the call-template reset point */
-    if (!ex->terminated) {
+    if (!ex->terminated && run_root) {
 
     /* Root invocation (§5.1): the context is the DOCUMENT node —
      * patterns match it via "/" only; other patterns never match
@@ -6480,12 +6488,21 @@ XsltExec* xslt_transform_doc_params(const XsltStylesheet* sheet,
                                     const char* const* pairs,
                                     size_t count) {
     XsltExec* ex = transform_doc_ex(sheet, sheet_doc, source, 1,
-                                    pairs, count);
+                                    pairs, count, 1);
     if (ex && ex->streaming && ex->stream_bail_html) {
         xslt_exec_free(ex);
         ex = transform_doc_ex(sheet, sheet_doc, source, 0,
-                              pairs, count);
+                              pairs, count, 1);
     }
     return ex;
+}
+
+/* #2684: streaming walker initialisation — globals only, no root
+ * template invocation on a placeholder document, no result-side
+ * streaming emitters (the walker owns the output sink). */
+XsltExec* xslt_transform_doc_stream_init(const XsltStylesheet* sheet,
+                                         LeptrisDocument sheet_doc,
+                                         LeptrisDocument source) {
+    return transform_doc_ex(sheet, sheet_doc, source, 0, NULL, 0, 0);
 }
 

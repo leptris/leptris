@@ -304,8 +304,10 @@ TEST(XsltStream, MultiStepMatchPatternUsesAncestorPath) {
     StreamResult r = run_stream(
         sheet, "<doc><records><record id='1'/><record id='2'/></records></doc>");
     ASSERT_EQ(r.st, LEPTRIS_OK) << r.err;
-    EXPECT_EQ(r.out,
-              "<out><records><r>1</r><r>2</r></records></out>");
+    /* The unmatched <records> wrapper is handled by the 3.0 default
+     * built-in rule (text-only-copy): its children are processed but
+     * the element itself is not copied. */
+    EXPECT_EQ(r.out, "<out><r>1</r><r>2</r></out>");
 }
 
 TEST(XsltStream, CaptureLimitExceededIsAnError) {

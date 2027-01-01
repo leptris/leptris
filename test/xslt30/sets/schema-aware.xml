@@ -1,0 +1,250 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<test-set name="schema-aware">
+  <description>XSLT 3.0 schema-aware processing: xsl:import-schema (inline,
+  filesystem location, resolver), typed data atomization, schema-element() /
+  schema-attribute() node tests and patterns, substitution groups, validation
+  modes on result construction (strict/lax/preserve/strip), typed attributes,
+  instance-of kind tests and validate-source.</description>
+
+  <test-case name="schema-inline-compiles" feature="import-schema" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r>7</r>]]></source>
+    <result><![CDATA[<out/>]]></result>
+  </test-case>
+
+  <test-case name="schema-location-via-resolver" feature="import-schema" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema namespace='urn:t' schema-location='s/core.xsd'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <compile-option name="base-uri" value="file:///bundled/styles/main.xsl"/>
+    <schema-resource location="s/core.xsd" file="files/schema-urn-t.xsd" expect-base-uri="file:///bundled/styles/main.xsl"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:t'>hi</t:doc>]]></source>
+    <result><![CDATA[<out/>]]></result>
+  </test-case>
+
+  <test-case name="schema-location-relative-filesystem" feature="import-schema" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema namespace='urn:rel' schema-location='urn-rel.xsd'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <compile-option name="base-uri" value="{dir}/files/sheet.xsl"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:rel'>hi</t:doc>]]></source>
+    <result><![CDATA[<out/>]]></result>
+  </test-case>
+
+  <test-case name="schema-resolver-unmatched-static-error" feature="import-schema" apply="compile-error">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:import-schema namespace='urn:t' schema-location='s/core.xsd'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="s/other.xsd" file="files/schema-urn-t.xsd"/>
+    <error code="XTSE0215"/>
+  </test-case>
+
+  <test-case name="schema-both-location-and-inline" feature="import-schema" apply="compile-error">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' version='3.0'><xsl:import-schema schema-location='x.xsd'><xs:schema><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE0215"/>
+  </test-case>
+
+  <test-case name="schema-neither-location-nor-inline" feature="import-schema" apply="compile-error">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:import-schema/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE0215"/>
+  </test-case>
+  <test-case name="schema-typed-data-atomization" feature="typed-data" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/><xs:element name='d' type='xs:date'/><xs:element name='b' type='xs:boolean'/><xs:element name='s' type='xs:string'/></xs:sequence></xs:complexType></xs:element></xs:schema></xsl:import-schema><xsl:template match='/'><out><int><xsl:value-of select="data(/doc/n) instance of xs:integer"/></int><date><xsl:value-of select="data(/doc/d) instance of xs:date"/></date><bool><xsl:value-of select="data(/doc/b) instance of xs:boolean"/></bool><str><xsl:value-of select="data(/doc/s) instance of xs:string"/></str><plus><xsl:value-of select="data(/doc/n) + 1"/></plus><eq><xsl:value-of select="data(/doc/n) = 7"/></eq></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><n>7</n><d>2020-01-02</d><b>true</b><s>hi</s></doc>]]></source>
+    <result><![CDATA[<out><int>true</int><date>true</date><bool>true</bool><str>true</str><plus>8</plus><eq>true</eq></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-typed-attribute-atomization" feature="typed-data" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' minOccurs='0'/></xs:sequence><xs:attribute name='a' type='xs:integer'/><xs:attribute name='b' type='xs:boolean'/><xs:attribute name='d' type='xs:date'/><xs:attribute name='s' type='xs:string'/></xs:complexType></xs:element><xs:attribute name='ga' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><int><xsl:value-of select="data(/doc/@a) instance of xs:integer"/></int><plus><xsl:value-of select="data(/doc/@a) + 1"/></plus><eq><xsl:value-of select="data(/doc/@a) = 7"/></eq><bool><xsl:value-of select="data(/doc/@b) instance of xs:boolean"/></bool><date><xsl:value-of select="data(/doc/@d) instance of xs:date"/></date></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc a='7' b='1' d='2020-01-02' s='hi'/>]]></source>
+    <result><![CDATA[<out><int>true</int><plus>8</plus><eq>true</eq><bool>true</bool><date>true</date></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-untyped-contrast" feature="typed-data" apply="tree">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:template match='/'><out><a><xsl:value-of select="data(/doc/n) instance of xs:integer"/></a></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><n>7</n></doc>]]></source>
+    <result><![CDATA[<out><a>false</a></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-typeswitch-kind-test" feature="kind-test" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='head' type='xs:integer' abstract='true'/><xs:element name='sub' type='xs:integer' substitutionGroup='head'/><xs:element name='doc'><xs:complexType><xs:sequence><xs:element ref='head' maxOccurs='unbounded'/></xs:sequence></xs:complexType></xs:element></xs:schema></xsl:import-schema><xsl:template match='/'><out><a><xsl:value-of select="typeswitch (/doc/sub) case schema-element(head) return 'head' case schema-element(sub) return 'sub' default return 'other'"/></a><b><xsl:value-of select="typeswitch (/doc) case schema-element(doc) return 'doc' default return 'other'"/></b><c><xsl:value-of select="typeswitch (/doc/zzz) case schema-element(sub) return 'sub' default return 'other'"/></c><d><xsl:value-of select="typeswitch (/doc/sub) case schema-element(doc) return 'doc' default return 'other'"/></d></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><sub>7</sub></doc>]]></source>
+    <result><![CDATA[<out><a>head</a><b>doc</b><c>other</c><d>other</d></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-element-node-test" feature="kind-test" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element></xs:schema></xsl:import-schema><xsl:template match='/'><out><a><xsl:value-of select="count(/schema-element(doc))"/></a><b><xsl:value-of select="count(/schema-element(zzz))"/></b><c><xsl:value-of select="count(/doc/schema-element(n))"/></c></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><n>7</n></doc>]]></source>
+    <result><![CDATA[<out><a>1</a><b>0</b><c>1</c></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-element-pattern" feature="kind-test" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element></xs:schema></xsl:import-schema><xsl:template match='/'><res><xsl:apply-templates select='/doc'/></res></xsl:template><xsl:template match='schema-element(doc)'><matched/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><n>7</n></doc>]]></source>
+    <result><![CDATA[<res><matched/></res>]]></result>
+  </test-case>
+
+  <test-case name="schema-element-substitution-group" feature="kind-test" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='head' type='xs:integer' abstract='true'/><xs:element name='sub' type='xs:integer' substitutionGroup='head'/><xs:element name='doc'><xs:complexType><xs:sequence><xs:element ref='head' maxOccurs='unbounded'/></xs:sequence></xs:complexType></xs:element></xs:schema></xsl:import-schema><xsl:template match='/'><out><h><xsl:value-of select="count(/doc/schema-element(head))"/></h><s><xsl:value-of select="count(/doc/schema-element(sub))"/></s><z><xsl:value-of select="count(/doc/schema-element(zzz))"/></z></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><sub>7</sub></doc>]]></source>
+    <result><![CDATA[<out><h>1</h><s>1</s><z>0</z></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-element-instance-of" feature="instance-of" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='head' type='xs:integer' abstract='true'/><xs:element name='sub' type='xs:integer' substitutionGroup='head'/><xs:element name='doc'><xs:complexType><xs:sequence><xs:element ref='head' maxOccurs='unbounded'/></xs:sequence></xs:complexType></xs:element></xs:schema></xsl:import-schema><xsl:template match='/'><out><a><xsl:value-of select="/doc/sub instance of schema-element(sub)"/></a><b><xsl:value-of select="/doc/sub instance of schema-element(head)"/></b><c><xsl:value-of select="/doc/zzz instance of schema-element(sub)"/></c><d><xsl:value-of select="/doc/sub instance of schema-element(zzz)"/></d><e><xsl:value-of select="/doc/sub instance of schema-element(doc)"/></e><f><xsl:value-of select="/doc instance of schema-element(doc)"/></f><g><xsl:value-of select="/doc/* instance of schema-element(head)+"/></g><h><xsl:value-of select="/doc/sub instance of schema-element(sub)?"/></h><i><xsl:value-of select="/doc/* instance of schema-element(sub)*"/></i><j><xsl:value-of select="(/doc | /doc/sub) instance of schema-element(sub)*"/></j><k><xsl:value-of select="/doc/zzz instance of schema-element(sub)*"/></k></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><sub>7</sub></doc>]]></source>
+    <result><![CDATA[<out><a>true</a><b>true</b><c>false</c><d>false</d><e>false</e><f>true</f><g>true</g><h>true</h><i>true</i><j>false</j><k>true</k></out>]]></result>
+  </test-case>
+  <test-case name="schema-attribute-node-test" feature="kind-test" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' minOccurs='0'/></xs:sequence><xs:attribute name='a' type='xs:integer'/><xs:attribute name='b' type='xs:boolean'/><xs:attribute name='d' type='xs:date'/><xs:attribute name='s' type='xs:string'/></xs:complexType></xs:element><xs:attribute name='ga' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><a><xsl:value-of select="count(/doc/@schema-attribute(a))"/></a><b><xsl:value-of select="count(/doc/@schema-attribute(zzz))"/></b><c><xsl:value-of select="count(/doc/@schema-attribute(n))"/></c><d><xsl:value-of select="count(/doc/attribute::schema-attribute(a))"/></d><e><xsl:value-of select="count(/doc/@*[self::schema-attribute(a)])"/></e><f><xsl:value-of select="count(/doc/schema-attribute(a))"/></f></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc a='7' b='1' d='2020-01-02' s='hi'/>]]></source>
+    <result><![CDATA[<out><a>1</a><b>0</b><c>0</c><d>1</d><e>1</e><f>0</f></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-attribute-pattern" feature="kind-test" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' minOccurs='0'/></xs:sequence><xs:attribute name='a' type='xs:integer'/><xs:attribute name='b' type='xs:boolean'/><xs:attribute name='d' type='xs:date'/><xs:attribute name='s' type='xs:string'/></xs:complexType></xs:element><xs:attribute name='ga' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><res><xsl:apply-templates select='/doc/@a | /doc/@s'/></res></xsl:template><xsl:template match='@schema-attribute(a)'><hit/></xsl:template><xsl:template match='@schema-attribute(s)'><miss/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc a='7' b='1' d='2020-01-02' s='hi'/>]]></source>
+    <result><![CDATA[<res><hit/><miss/></res>]]></result>
+  </test-case>
+
+  <test-case name="schema-attribute-instance-of" feature="instance-of" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' minOccurs='0'/></xs:sequence><xs:attribute name='a' type='xs:integer'/><xs:attribute name='b' type='xs:boolean'/><xs:attribute name='d' type='xs:date'/><xs:attribute name='s' type='xs:string'/></xs:complexType></xs:element><xs:attribute name='ga' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><a><xsl:value-of select="/doc/@a instance of schema-attribute(a)"/></a><b><xsl:value-of select="/doc/@a instance of schema-attribute(b)"/></b><c><xsl:value-of select="/doc/@b instance of schema-attribute(b)"/></c><d><xsl:value-of select="/doc/@a instance of schema-attribute(n)"/></d><e><xsl:value-of select="/doc/@d instance of schema-attribute(d)"/></e><f><xsl:value-of select="/doc/@* instance of schema-attribute(a)*"/></f><g><xsl:value-of select="/doc/@a instance of schema-attribute(a)?"/></g><h><xsl:value-of select="/doc/@zz instance of schema-attribute(a)"/></h><i><xsl:value-of select="/doc/@b instance of schema-attribute(a)*"/></i></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc a='7' b='1' d='2020-01-02' s='hi'/>]]></source>
+    <result><![CDATA[<out><a>true</a><b>false</b><c>true</c><d>false</d><e>true</e><f>false</f><g>true</g><h>false</h><i>false</i></out>]]></result>
+  </test-case>
+  <test-case name="schema-kind-instance-of-namespaced" feature="instance-of" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:t='urn:a' exclude-result-prefixes='xs t' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema namespace='urn:a' schema-location='a.xsd'/><xsl:template match='/'><out><e><xsl:value-of select="/t:doc instance of schema-element(t:doc)"/></e><u><xsl:value-of select="/t:doc instance of schema-element(doc)"/></u><a><xsl:value-of select="/t:doc/@* instance of schema-attribute(t:a)"/></a><b><xsl:value-of select="/t:doc/@* instance of schema-attribute(a)"/></b><c><xsl:value-of select="/t:doc/@* instance of schema-attribute(t:zzz)"/></c></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="a.xsd" file="files/schema-urn-a.xsd"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:a' t:a='7'/>]]></source>
+    <result><![CDATA[<out><e>true</e><u>false</u><a>true</a><b>false</b><c>false</c></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-mode-typed-no-untyped" feature="mode-typed" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode typed='no'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><a><xsl:value-of select="data(/doc/n) instance of xs:integer"/></a></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><n>7</n></doc>]]></source>
+    <result><![CDATA[<out><a>false</a></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-mode-typed-yes-annotates" feature="mode-typed" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode typed='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><a><xsl:value-of select="data(/doc/n) instance of xs:integer"/></a></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><n>7</n></doc>]]></source>
+    <result><![CDATA[<out><a>true</a></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-mode-typed-strict-invalid-source" feature="mode-typed" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode typed='strict'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><n>oops</n></doc>]]></source>
+    <error code="XTTE0590"/>
+  </test-case>
+
+  <test-case name="schema-result-element-strict-valid" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><xsl:element name='r' validation='strict'>7</xsl:element></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <result><![CDATA[<out><r>7</r></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-result-element-strict-invalid" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><xsl:element name='r' validation='strict'>oops</xsl:element></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <error code="XTTE1510"/>
+  </test-case>
+
+  <test-case name="schema-result-element-lax-unknown" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><xsl:element name='zzz' validation='lax'>q</xsl:element></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <result><![CDATA[<out><zzz>q</zzz></out>]]></result>
+  </test-case>
+  <test-case name="schema-result-element-annotates-tree" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><xsl:variable name='v'><xsl:element name='r' validation='strict'>7</xsl:element></xsl:variable><out><a><xsl:value-of select="data($v/r) instance of xs:integer"/></a></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <result><![CDATA[<out><a>true</a></out>]]></result>
+  </test-case>
+  <test-case name="schema-literal-result-xsl-type-valid" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><xsl:variable name='v'><z xsl:type='xs:integer'>12</z></xsl:variable><out><ok><xsl:value-of select="data($v/z) instance of xs:integer"/></ok></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <result><![CDATA[<out><ok>true</ok></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-literal-result-xsl-type-invalid" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><z xsl:type='xs:integer'>1.5</z></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <error code="XTTE1540"/>
+  </test-case>
+
+  <test-case name="schema-attribute-type-valid" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><xsl:attribute name='a' type='xs:integer'>42</xsl:attribute></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <result><![CDATA[<out a="42"/>]]></result>
+  </test-case>
+
+  <test-case name="schema-attribute-type-invalid" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer'/></xs:sequence></xs:complexType></xs:element><xs:element name='r' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><out><xsl:attribute name='a' type='xs:integer'>fred</xsl:attribute></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <error code="XTTE1540"/>
+  </test-case>
+
+  <test-case name="schema-result-attribute-strict-annotates" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' minOccurs='0'/></xs:sequence><xs:attribute name='a' type='xs:integer'/></xs:complexType></xs:element><xs:attribute name='ga' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><xsl:variable name='v'><xsl:element name='doc' validation='strict'><xsl:attribute name='a'>7</xsl:attribute></xsl:element></xsl:variable><out><int><xsl:value-of select="data($v/doc/@a) instance of xs:integer"/></int><plus><xsl:value-of select="data($v/doc/@a) + 1"/></plus><sa><xsl:value-of select="count($v/doc/@schema-attribute(a))"/></sa></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <result><![CDATA[<out><int>true</int><plus>8</plus><sa>1</sa></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-result-attribute-strict-invalid" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' minOccurs='0'/></xs:sequence><xs:attribute name='a' type='xs:integer'/></xs:complexType></xs:element><xs:attribute name='ga' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><xsl:variable name='w'><xsl:element name='wrap'><xsl:attribute name='ga' validation='strict'>oops</xsl:attribute></xsl:element></xsl:variable><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <error code="XTTE1510"/>
+  </test-case>
+
+  <test-case name="schema-element-scoped-attribute-validation" feature="result-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' exclude-result-prefixes='xs' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema><xs:schema><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' minOccurs='0'/></xs:sequence><xs:attribute name='a' type='xs:integer'/></xs:complexType></xs:element><xs:attribute name='ga' type='xs:integer'/></xs:schema></xsl:import-schema><xsl:template match='/'><xsl:variable name='v'><xsl:element name='doc'><xsl:attribute name='a' validation='strict'>7</xsl:attribute></xsl:element></xsl:variable><out><int><xsl:value-of select="data($v/doc/@a) instance of xs:integer"/></int><plus><xsl:value-of select="data($v/doc/@a) + 1"/></plus><sa><xsl:value-of select="$v/doc/@a instance of schema-attribute(a)"/></sa></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<in/>]]></source>
+    <result><![CDATA[<out><int>true</int><plus>8</plus><sa>true</sa></out>]]></result>
+  </test-case>
+  <test-case name="schema-copy-of-preserve" feature="copy-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:t='urn:c' exclude-result-prefixes='xs t' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema namespace='urn:c' schema-location='c.xsd'/><xsl:template match='/'><xsl:variable name='v'><xsl:copy-of select='/t:doc/t:n' validation='preserve'/></xsl:variable><out><a><xsl:value-of select="data($v/t:n) instance of xs:integer"/></a></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="c.xsd" file="files/schema-urn-c.xsd"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:c'><t:n>5</t:n></t:doc>]]></source>
+    <result><![CDATA[<out><a>true</a></out>]]></result>
+  </test-case>
+  <test-case name="schema-copy-of-strict-invalid" feature="copy-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:t='urn:c' exclude-result-prefixes='xs t' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema namespace='urn:c' schema-location='c.xsd'/><xsl:template match='/'><out><xsl:copy-of select='/t:doc/t:n' validation='strict'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="c.xsd" file="files/schema-urn-c.xsd"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:c'><t:n>oops</t:n></t:doc>]]></source>
+    <error code="XTTE1510"/>
+  </test-case>
+
+  <test-case name="schema-copy-preserve" feature="copy-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:t='urn:c' exclude-result-prefixes='xs t' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema namespace='urn:c' schema-location='c.xsd'/><xsl:template match='/'><xsl:variable name='v'><xsl:for-each select='/t:doc/t:n'><xsl:copy validation='preserve'><xsl:value-of select='.'/></xsl:copy></xsl:for-each></xsl:variable><out><a><xsl:value-of select="data($v/t:n) instance of xs:integer"/></a></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="c.xsd" file="files/schema-urn-c.xsd"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:c'><t:n>5</t:n></t:doc>]]></source>
+    <result><![CDATA[<out><a>true</a></out>]]></result>
+  </test-case>
+
+  <test-case name="schema-copy-strip" feature="copy-validation" apply="schema">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:t='urn:c' exclude-result-prefixes='xs t' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:import-schema namespace='urn:c' schema-location='c.xsd'/><xsl:template match='/'><xsl:variable name='v'><xsl:for-each select='/t:doc/t:n'><xsl:copy validation='strip'><xsl:value-of select='.'/></xsl:copy></xsl:for-each></xsl:variable><out><a><xsl:value-of select="data($v/t:n) instance of xs:integer"/></a></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="c.xsd" file="files/schema-urn-c.xsd"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:c'><t:n>5</t:n></t:doc>]]></source>
+    <result><![CDATA[<out><a>false</a></out>]]></result>
+  </test-case>
+  <test-case name="schema-validate-source-strict-valid" feature="validate-source" apply="validate-source">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:import-schema namespace='urn:v' schema-location='v.xsd'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="v.xsd" file="files/schema-urn-v.xsd"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:v'><t:n>5</t:n><t:n>6</t:n></t:doc>]]></source>
+    <result>OK</result>
+  </test-case>
+
+  <test-case name="schema-validate-source-strict-invalid" feature="validate-source" apply="validate-source">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:import-schema namespace='urn:v' schema-location='v.xsd'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="v.xsd" file="files/schema-urn-v.xsd"/>
+    <source><![CDATA[<t:doc xmlns:t='urn:v'><t:n>not-int</t:n></t:doc>]]></source>
+    <error status="parse"/>
+  </test-case>
+
+  <test-case name="schema-validate-source-strict-unmatched" feature="validate-source" apply="validate-source">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:import-schema namespace='urn:v' schema-location='v.xsd'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="v.xsd" file="files/schema-urn-v.xsd"/>
+    <source><![CDATA[<other><x/></other>]]></source>
+    <error status="not-found"/>
+  </test-case>
+
+  <test-case name="schema-validate-source-lax-unmatched" feature="validate-source" apply="validate-source" validation-mode="lax">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:import-schema namespace='urn:v' schema-location='v.xsd'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <schema-resource location="v.xsd" file="files/schema-urn-v.xsd"/>
+    <source><![CDATA[<other><x/></other>]]></source>
+    <result>OK</result>
+  </test-case>
+</test-set>

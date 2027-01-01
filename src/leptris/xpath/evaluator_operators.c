@@ -4750,7 +4750,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (tlen >= sizeof(base)) tlen = sizeof(base) - 1;
             memcpy(base, tstart, tlen);
             base[tlen] = 0;
-            if (xpath_result_matches_type(ctx, v, base)) {
+            int type_match = xpath_result_matches_type(ctx, v, base);
+            /* XQuery 3.0 §3.16: `case T` without an occurrence
+             * indicator matches exactly one item — an empty or
+             * multi-item sequence falls through to later arms (and
+             * the default). The parser keeps no occurrence modifier,
+             * so every case arm is exact-one here. */
+            if (type_match && v->type == XPATH_RESULT_NODESET &&
+                v->value.nodeset_value &&
+                v->value.nodeset_value->count != 1)
+                type_match = 0;
+            if (type_match) {
                 if (vlen && vlen < 96) {
                     char vn[96];
                     memcpy(vn, p, vlen);
