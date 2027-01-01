@@ -5868,6 +5868,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                strncmp(base, "xs:date", 7) == 0 ||
                                strcmp(base, "xs:time") == 0 ||
                                strcmp(base, "xs:duration") == 0;
+            /* xs:untypedAtomic: fn:data's atomized node values (the
+             * assertion-root elements carry the \x03U mark; plain
+             * atomized text carriers are untypedAtomic-class too —
+             * QT3 CondExpr017's `data($file/FileName) instance of
+             * xs:untypedAtomic`). A marked untypedAtomic value is NOT
+             * an xs:string / xs:date / … (xsd11 saxonData Assert014:
+             * `not(data(.) instance of xs:date)` on the assertion
+             * root). */
+            int is_untyped_ty = strcmp(base, "xs:untypedAtomic") == 0;
             int is_bool_ty = strcmp(base, "xs:boolean") == 0;
             /* The integer family admits only integral values
              * (1.1 instance of xs:integer is false; the byte <:
@@ -5886,6 +5895,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             strcmp(base, "xs:unsignedShort") == 0 ||
                             strcmp(base, "xs:unsignedByte") == 0;
             int is_num_ty = !is_string_ty && !is_bool_ty &&
+                            !is_untyped_ty &&
                             strcmp(base, "node()") != 0 &&
                             strcmp(base, "item()") != 0 &&
                             strcmp(base, "element()") != 0 &&
@@ -5945,8 +5955,25 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                          * decides (#2612 slice 17). */
                         m = base[0] == 'a' ? xpath_carrier_is_array(mc)
                                            : xpath_carrier_is_map(mc);
+                    } else if (is_untyped_ty) {
+                        /* untypedAtomic members: the \x03U-marked
+                         * atomized assertion root (fn:data in the
+                         * XSD assertion data model) and the plain
+                         * tag-8 text carriers (fn:data's untyped
+                         * node atoms elsewhere, string-literal
+                         * carriers). Numeric and typed-family marks
+                         * are not untypedAtomic. */
+                        m = tag == (int)LEPTRIS_NODE_TEXT &&
+                            !is_num_member &&
+                            (!mc || mc[0] != '\x03' || mc[1] == 'U');
                     } else if (is_string_ty) {
-                        m = tag == (int)LEPTRIS_NODE_TEXT && !is_num_member;
+                        /* untypedAtomic is its own primitive type —
+                         * never an xs:string / xs:date / xs:time */
+                        if (mc && mc[0] == '\x03' && mc[1] == 'U')
+                            m = 0;
+                        else
+                            m = tag == (int)LEPTRIS_NODE_TEXT &&
+                                !is_num_member;
                     } else if (is_bool_ty) {
                         m = 0;
                     } else if (strcmp(base, "xs:yearMonthDuration") == 0 ||
@@ -5980,7 +6007,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             } else {
                 /* Scalar result: exactly one item — every
                  * occurrence indicator admits it. */
-                if (is_string_ty) m = v->type == XPATH_RESULT_STRING;
+                if (is_untyped_ty)
+                    m = v->type == XPATH_RESULT_STRING && v->atomic_type &&
+                        strcmp(v->atomic_type, "xs:untypedAtomic") == 0;
+                else if (is_string_ty) m = v->type == XPATH_RESULT_STRING;
                 else if (is_bool_ty) m = v->type == XPATH_RESULT_BOOLEAN;
                 else if (strcmp(base, "xs:yearMonthDuration") == 0 ||
                          strcmp(base, "xs:dayTimeDuration") == 0) {
@@ -6861,11 +6891,21 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                 int a_marked = (a[0] == '\x03');
                                 int b_marked = (b[0] == '\x03');
                                 if (ctx->xquery_spelling &&
+                                    !ctx->assert_data_model &&
                                     !a_marked && !b_marked) {
                                     /* XQuery general comparison: two
                                      * untypedAtomic node values are
                                      * cast to xs:string and compared
-                                     * as strings (codepoint). */
+                                     * as strings (codepoint). XSD 1.1
+                                     * assertion evaluation keeps the
+                                     * numeric relational coercion: the
+                                     * suite's typed values are numbers
+                                     * (ns2's xs:positiveInteger chain
+                                     * 2 < 4 < 6 < 8 < 10 — the string
+                                     * cast would read "8" < "10" as
+                                     * false) and the assertion data
+                                     * model has no untypedAtomic cast
+                                     * rule of its own. */
                                     int cmp = strcmp(a, b);
                                     matches = op == XPATH_OP_LESS
                                                   ? cmp < 0
@@ -7007,6 +7047,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (scalar) LEPTRIS_FREE(scalar);
                     result->value.boolean_value = matches;
                 } else if (!is_equality_op && ctx->xquery_spelling &&
+                           !ctx->assert_data_model &&
                            other->type == XPATH_RESULT_STRING &&
                            (!other->atomic_type ||
                             strcmp(other->atomic_type, "xs:string") == 0 ||
