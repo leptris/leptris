@@ -5356,3 +5356,60 @@ TEST(XsltFull, KeyMatchPrefixedQName) {
      * element's text content rather than a bare <o> spelling. */
     EXPECT_NE(got2.find(">2</o>"), std::string::npos) << "out=" << got2;
 }
+
+/* key() indexes the document containing the CONTEXT NODE (§12.2,
+ * arrolio t1p report): when a template applies to nodes in a
+ * temporary document (exsl:node-set of an xsl:variable RTF), key()
+ * must index the temp tree, not the principal source document —
+ * key()[1] must be the temp node (generate-id equal), and unions with
+ * the context node must count temp nodes. Oracle: xsltproc
+ * /tmp/leptris-keydoc.xsl /tmp/leptris-keydoc.xml ->
+ *   <src>2</src> then per temp fn: tmp1=2 tmp2=1;
+ *   eq true/false/false; doc 2/2/3. */
+TEST(XsltFull, KeyIndexesContextDocumentAcrossTempTrees) {
+    std::string sheet = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:mn='https://www.metanorma.org/ns/standoc'"
+        " xmlns:exsl='http://exslt.org/common' version='1.0'>"
+        "<xsl:key name='k' match='mn:fn' use='@reference'/>"
+        "<xsl:output method='xml'/>"
+        "<xsl:template match='/'>"
+        "<xsl:variable name='v'><xsl:apply-templates select='//mn:fn' mode='cp'/>"
+        "</xsl:variable>"
+        "<out><src><xsl:value-of select=\"count(key('k','1'))\"/></src>"
+        "<xsl:for-each select='exsl:node-set($v)/*'>"
+        "<tmp1><xsl:value-of select=\"count(key('k','1'))\"/></tmp1>"
+        "<tmp2><xsl:value-of select=\"count(key('k','2'))\"/></tmp2>"
+        "<eq><xsl:value-of select=\"generate-id(.) = generate-id(key('k','1')[1])\"/></eq>"
+        "<doc><xsl:value-of select=\"count(key('k','1') | .)\"/></doc>"
+        "</xsl:for-each></out></xsl:template>"
+        "<xsl:template match='mn:fn' mode='cp'><xsl:copy>"
+        "<xsl:apply-templates select='@*|node()' mode='cp'/></xsl:copy></xsl:template>"
+        "<xsl:template match='@*|node()' mode='cp'><xsl:copy>"
+        "<xsl:apply-templates select='@*|node()' mode='cp'/></xsl:copy></xsl:template>"
+        "</xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << "stylesheet failed to compile";
+    const char* src =
+        "<metanorma xmlns='https://www.metanorma.org/ns/standoc'>"
+        "<sections><clause><fn reference='1'>a</fn><fn reference='1'>b</fn>"
+        "<fn reference='2'>c</fn></clause></sections></metanorma>";
+    LeptrisDocument d = leptris_parse_string(src, strlen(src), nullptr);
+    ASSERT_NE(d, nullptr);
+    char* out = leptris_xslt_apply_string(x, d);
+    std::string got = out ? out : "(null)";
+    leptris_free_string(out);
+    leptris_document_free(d);
+    leptris_xslt_free(x);
+    EXPECT_NE(got.find("<src>2</src>"), std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<eq>true</eq>"), std::string::npos)
+        << "key()[1] is not the temp-document node: out=" << got;
+    EXPECT_NE(got.find("<eq>false</eq>"), std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<doc>2</doc>"), std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<doc>3</doc>"), std::string::npos) << "out=" << got;
+    /* Three temp fn elements, each yielding tmp1=2. */
+    size_t cnt = 0, pos = 0;
+    while ((pos = got.find("<tmp1>2</tmp1>", pos)) != std::string::npos) {
+        cnt++; pos += 14;
+    }
+    EXPECT_EQ(cnt, (size_t)3) << "out=" << got;
+}
