@@ -4603,20 +4603,26 @@ static void map_seq_append_raw(char** buf, size_t* len, size_t* cap,
     (*buf)[*len] = '\0';
 }
 
-/* Nested map/array carrier escaping: only the outer separators. */
+/* Nested map/array carrier escaping: byte-stuffing with ESC \x0E
+ * (see xpath_carrier.h — bijective at any nesting depth). */
 static void map_seq_append_escaped(char** buf, size_t* len, size_t* cap,
                                    const char* s, size_t n) {
-    while (*len + n + 1 > *cap) {
+    while (*len + 2 * n + 1 > *cap) {
         size_t nc = *cap ? *cap * 2 : 32;
-        while (nc < *len + n + 1) nc *= 2;
+        while (nc < *len + 2 * n + 1) nc *= 2;
         char* nb = (char*)realloc(*buf, nc);
         if (!nb) return;
         *buf = nb;
         *cap = nc;
     }
     for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        (*buf)[(*len)++] = c == '\x02' ? '\x0E' : c == '\x01' ? '\x0F' : c;
+        unsigned char c = (unsigned char)s[i];
+        if (xpath_agg_is_special(c)) {
+            (*buf)[(*len)++] = XPATH_AGG_ESC;
+            (*buf)[(*len)++] = xpath_agg_esc_code(c);
+        } else {
+            (*buf)[(*len)++] = (char)c;
+        }
     }
     (*buf)[*len] = '\0';
 }
@@ -4821,12 +4827,8 @@ struct leptris_xpath_result* xpath_text_item_result(const char* raw) {
     out->owns_synthetic_text = 1;
     out->is_sequence = 1;
     char* content = leptris_strdup(r);
-    if (xpath_carrier_is_agg(r) && content) {
-        for (char* q = content; *q; q++) {
-            if (*q == '\x0E') *q = '\x02';
-            else if (*q == '\x0F') *q = '\x01';
-        }
-    }
+    if (xpath_carrier_is_agg(r) && content)
+        xpath_agg_unescape_inplace(content);
     XPathTextNode* tn =
         content ? xpath_synth_text(content, strlen(content)) : NULL;
     free(content);
@@ -4909,10 +4911,7 @@ static struct leptris_xpath_result* fn_map_get(XPathContext* ctx,
      * member (same as the `?` lookup operator) so chained map:get /
      * lookup calls decode the inner map (#692, #2612 slice 13). */
     if (val && xpath_carrier_is_agg(val)) {
-        for (char* q = val; *q; q++) {
-            if (*q == '\x0E') *q = '\x02';
-            else if (*q == '\x0F') *q = '\x01';
-        }
+        xpath_agg_unescape_inplace(val);
         XPathNodeSet* ns = xpath_nodeset_new();
         if (ns) {
             ns->owns_synthetic_text = 1;
@@ -6264,6 +6263,28 @@ static struct leptris_xpath_result* fold_result_of(char* acc) {
     struct leptris_xpath_result* out = NULL;
     if (acc && acc[0] == '\x03') {
         char mk = acc[1];
+        if (xpath_carrier_is_agg(acc)) {
+            /* Aggregate carrier (map / array): the fold result IS the
+             * aggregate item — return its carrier as one synthetic node
+             * (never expand or strip it; partition's spec-equivalent
+             * fold-left accumulates arrays). */
+            out = xpath_result_new(XPATH_RESULT_NODESET);
+            XPathNodeSet* ans = out ? xpath_nodeset_new() : NULL;
+            XPathTextNode* atn =
+                ans ? xpath_synth_text(acc, strlen(acc)) : NULL;
+            if (out && ans && atn) {
+                ans->owns_synthetic_text = 1;
+                ans->is_sequence = 1;
+                xpath_nodeset_add(ans, atn);
+                out->value.nodeset_value = ans;
+            } else {
+                xpath_result_free(out);
+                out = NULL;
+                if (ans) xpath_nodeset_free(ans);
+            }
+            free(acc);
+            return out;
+        }
         if (mk == 'B') {
             out = xpath_result_new(XPATH_RESULT_BOOLEAN);
             if (out) out->value.boolean_value = acc[2] == 't';
@@ -6328,7 +6349,12 @@ static struct leptris_xpath_result* fold_result_of(char* acc) {
                         }
                         const char* body = mem[j];
                         size_t bl = strlen(body);
-                        if (body[0] == '\x03' && bl >= 2) {
+                        /* Aggregate carriers (map / array) are items —
+                         * keep the carrier verbatim (never strip the
+                         * \x03 magic: an array in a fold accumulator
+                         * must stay an array). Scalar marks strip. */
+                        if (!xpath_carrier_is_agg(body) &&
+                            body[0] == '\x03' && bl >= 2) {
                             body += 2;
                             bl -= 2;
                         }
@@ -6703,17 +6729,21 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr) {
              * separators (\x02/\x01) — escape them so a sequence of
              * maps/arrays survives the sequence carrier (#2612:
              * record tests pass map sequences to declared functions). */
-            if (raw_mc && (strchr(raw_mc, '\x02') ||
-                           strchr(raw_mc, '\x01'))) {
+            if (raw_mc && xpath_agg_needs_escape(raw_mc)) {
                 size_t rl = strlen(raw_mc);
-                mc = (char*)malloc(rl + 1);
+                mc = (char*)malloc(2 * rl + 1);
                 if (mc) {
+                    size_t w = 0;
                     for (size_t q = 0; q < rl; q++) {
-                        char c = raw_mc[q];
-                        mc[q] = c == '\x02' ? '\x0E'
-                              : c == '\x01' ? '\x0F' : c;
+                        unsigned char c = (unsigned char)raw_mc[q];
+                        if (xpath_agg_is_special(c)) {
+                            mc[w++] = XPATH_AGG_ESC;
+                            mc[w++] = xpath_agg_esc_code(c);
+                        } else {
+                            mc[w++] = (char)c;
+                        }
                     }
-                    mc[rl] = '\0';
+                    mc[w] = '\0';
                 }
             } else {
                 mc = leptris_strdup(raw_mc);
@@ -7016,14 +7046,9 @@ int xpath_seq_members_of(const char* content, char*** out, size_t* out_n) {
             return 0;
         }
         slots[idx - 1] = leptris_strdup(e.v[j] ? e.v[j] : "");
-        /* Unescape nested map/array carriers (\x0E→\x02, \x0F→\x01)
-         * written by xpath_seq_carrier_of (#2612). */
-        if (slots[idx - 1]) {
-            for (char* q = slots[idx - 1]; *q; q++) {
-                if (*q == '\x0E') *q = '\x02';
-                else if (*q == '\x0F') *q = '\x01';
-            }
-        }
+        /* Unescape nested map/array carriers (one level; bijective
+         * escape — see xpath_carrier.h) written by xpath_seq_carrier_of. */
+        if (slots[idx - 1]) xpath_agg_unescape_inplace(slots[idx - 1]);
     }
     map_entries_free(&e);
     *out = slots;
@@ -9079,16 +9104,22 @@ static char* uri_seq_value(char** items, size_t n) {
 }
 
 /* Escape a nested map carrier for storage as a map entry value
- * (\x02 -> \x0E, \x01 -> \x0F — the nested-map wrap escapes). */
+ * (byte-stuffing ESC \x0E — see xpath_carrier.h). */
 static char* uri_nested_escape(const char* carrier) {
     size_t n = strlen(carrier);
-    char* out = (char*)malloc(n + 1);
+    char* out = (char*)malloc(2 * n + 1);
     if (!out) return NULL;
+    size_t w = 0;
     for (size_t i = 0; i < n; i++) {
-        char c = carrier[i];
-        out[i] = c == '\x02' ? '\x0E' : c == '\x01' ? '\x0F' : c;
+        unsigned char c = (unsigned char)carrier[i];
+        if (xpath_agg_is_special(c)) {
+            out[w++] = XPATH_AGG_ESC;
+            out[w++] = xpath_agg_esc_code(c);
+        } else {
+            out[w++] = (char)c;
+        }
     }
-    out[n] = '\0';
+    out[w] = '\0';
     return out;
 }
 
@@ -9621,11 +9652,8 @@ static char* uri_unescape_nested(const char* raw) {
     size_t n = strlen(raw);
     char* out = (char*)malloc(n + 1);
     if (!out) return NULL;
-    for (size_t i = 0; i < n; i++) {
-        char c = raw[i];
-        out[i] = c == '\x0E' ? '\x02' : c == '\x0F' ? '\x01' : c;
-    }
-    out[n] = '\0';
+    memcpy(out, raw, n + 1);
+    xpath_agg_unescape_inplace(out);
     return out;
 }
 
@@ -10668,29 +10696,35 @@ static int etm_rec_field_name(const char* k) {
            strcmp(k, "type") == 0;
 }
 
-/* Validate + load the conversion plan (14.6.5). The options carrier
- * stores the plan as the ESCAPED form of its map carrier: separators
- * are \x0E (entry start) / \x0F (key|value), and a nested record map
- * keeps its own escaped separators — record fields are scalars only,
- * so a record parse stops at the first \x0E whose key is not a record
- * field (or whose value is itself an aggregate carrier). Every defect
- * is a type error XPTY0004, whether or not the entry is used. */
+/* Validate + load the conversion plan (14.6.5). The options entry
+ * holds the plan map carrier in nested-aggregate escaped form (one
+ * escape level — see xpath_carrier.h). Unescape once to obtain the
+ * plan's raw carrier, then parse its raw entries (\x02 key \x01 value);
+ * a record value is itself an escaped map carrier — unescape one more
+ * level to get the record's raw carrier, whose fields are scalars.
+ * Every defect is a type error XPTY0004, whether or not the entry is
+ * used. */
 static int etm_read_plan(EtmOpts* o, XPathContext* ctx, const char* raw) {
     if (!raw) return 1;
     if (raw[0] == '\x05') return 1;   /* () = empty plan */
     if (strncmp(raw, "\x03MAP", 4) != 0)
         return etm_fail(ctx, "XPTY0004",
                         "element-to-map: $options plan must be a map");
-    const char* p = raw + 4;
+    size_t rl = strlen(raw);
+    char* plan = (char*)malloc(rl + 1);
+    if (!plan) return 0;
+    memcpy(plan, raw, rl + 1);
+    xpath_agg_unescape_inplace(plan);
+    const char* p = plan + 4;
     int rc = 1;
     while (rc && *p) {
-        if (*p != '\x0E') {
+        if (*p != '\x02') {
             rc = etm_fail(ctx, "XPTY0004",
                           "element-to-map: invalid conversion plan");
             break;
         }
         p++;
-        const char* ke = strchr(p, '\x0F');
+        const char* ke = strchr(p, '\x01');
         if (!ke) {
             rc = etm_fail(ctx, "XPTY0004",
                           "element-to-map: invalid conversion plan");
@@ -10701,35 +10735,44 @@ static int etm_read_plan(EtmOpts* o, XPathContext* ctx, const char* raw) {
         memcpy(key, p, (size_t)(ke - p));
         key[ke - p] = '\0';
         p = ke + 1;
+        const char* ve = p;
+        while (*ve && *ve != '\x02') ve++;
+        size_t vlen = (size_t)(ve - p);
         int kind = etm_plan_key_kind(key);
 
-        if (strncmp(p, "\x03MAP", 4) == 0) {
-            p += 4;
+        if (vlen >= 4 && memcmp(p, "\x03MAP", 4) == 0) {
+            char* rec = (char*)malloc(vlen + 1);
             char* layout_s = NULL, *child_s = NULL, *type_s = NULL;
             int bad = 0;
-            while (*p == '\x0E') {
-                const char* fk0 = p + 1;
-                const char* fke = strchr(fk0, '\x0F');
+            if (!rec) { free(key); rc = 0; break; }
+            memcpy(rec, p, vlen);
+            rec[vlen] = '\0';
+            xpath_agg_unescape_inplace(rec);
+            const char* rp = rec + 4;
+            while (*rp == '\x02') {
+                const char* fk0 = rp + 1;
+                const char* fke = strchr(fk0, '\x01');
                 if (!fke) { bad = 1; break; }
                 char* fk = (char*)malloc((size_t)(fke - fk0) + 1);
                 if (!fk) { bad = 1; break; }
                 memcpy(fk, fk0, (size_t)(fke - fk0));
                 fk[fke - fk0] = '\0';
-                if (!etm_rec_field_name(fk)) { free(fk); break; }
+                if (!etm_rec_field_name(fk)) { free(fk); bad = 1; break; }
                 const char* vp = fke + 1;
-                if (strncmp(vp, "\x03MAP", 4) == 0 ||
-                    strncmp(vp, "\x03LST", 4) == 0) {
+                const char* fve = vp;
+                while (*fve && *fve != '\x02') fve++;
+                if ((size_t)(fve - vp) >= 4 &&
+                    (memcmp(vp, "\x03MAP", 4) == 0 ||
+                     memcmp(vp, "\x03LST", 4) == 0)) {
                     free(fk);
                     bad = 1;
                     break;
                 }
-                const char* ve = vp;
-                while (*ve && *ve != '\x0E') ve++;
-                char* fv = (char*)malloc((size_t)(ve - vp) + 1);
+                char* fv = (char*)malloc((size_t)(fve - vp) + 1);
                 if (!fv) { free(fk); bad = 1; break; }
-                memcpy(fv, vp, (size_t)(ve - vp));
-                fv[ve - vp] = '\0';
-                p = ve;
+                memcpy(fv, vp, (size_t)(fve - vp));
+                fv[fve - vp] = '\0';
+                rp = fve;
                 size_t fvl = strlen(fv);
                 int empty = (fvl == 1 && fv[0] == '\x05');
                 if (empty) fv[0] = '\0';
@@ -10746,6 +10789,8 @@ static int etm_read_plan(EtmOpts* o, XPathContext* ctx, const char* raw) {
                 free(fv);
                 if (bad) break;
             }
+            if (*rp) bad = 1;
+            free(rec);
             if (kind != 0) {
                 EtmPlanEntry ent;
                 memset(&ent, 0, sizeof(ent));
@@ -10814,19 +10859,17 @@ static int etm_read_plan(EtmOpts* o, XPathContext* ctx, const char* raw) {
             free(child_s);
             free(type_s);
         } else {
-            /* non-map value: consume a scalar run; an aggregate array
-             * value cannot be a plan record either */
-            if (strncmp(p, "\x03LST", 4) == 0) p += 4;
-            const char* ve = p;
-            while (*ve && *ve != '\x0E') ve++;
-            p = ve;
+            /* non-map value: scalar run or array carrier; a plan record
+             * must be a map */
             if (kind != 0) {
                 rc = etm_fail(ctx, "XPTY0004",
                               "element-to-map: a plan entry must be a map");
             }
         }
+        p = ve;
         free(key);
     }
+    free(plan);
     return rc;
 }
 

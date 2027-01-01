@@ -1560,19 +1560,19 @@ TEST(Qt4Subset, FnDuplicateValues) {
                   "duplicate-values-405", "duplicate-values-406"});
 }
 
-/* fn:partition — 25 cases: 24 run/adopt (array-literal assert-deep-eq
- * compared against the engine's dense-array carrier). partition-021
+/* fn:partition — 25 cases: all 25 run/adopt. array-literal assert-deep-eq
+ * compared against the engine's dense-array carrier. partition-021
  * adopts now that element-constructor enclosed expressions flatten
  * arrays with array:flatten() (XQuery 4.0 §4.7.3: the `{ $group }`
  * array members splice into the constructed element). partition-901
  * adopts now that a direct constructor's enclosed expression
  * propagates a spec error from evaluate_expr (XPTY0004) instead of
- * swallowing it into an empty constructor.
- * Deferred (named exclude): partition-100 — deep-equal over arrays
- * built with `?*` lookup / dynamic function calls. */
+ * swallowing it into an empty constructor. partition-100 adopts now
+ * that a fold-left accumulator holding arrays keeps them as array
+ * items (carrier nodes) instead of expanding them, and deep-equal
+ * compares map/array entry values across marked/plain encodings. */
 TEST(Qt4Subset, FnPartition) {
-    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 24, {},
-                 {"partition-100"});
+    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 25, {}, {});
 }
 
 /* fn:slice — 104 cases: all 104 run/adopt. The predicate-filtered
@@ -1889,17 +1889,15 @@ TEST(Qt4Subset, ForClauseMember) {
 
 /* prod/ForClause.map — 65 cases: XPath 4.0 `for key $k in E`,
  * `for value $v in E` and `for key $k value $v in E` over maps.
- * 2 env/schema-skipped; 60 adopt. Named exclusions:
+ * 2 env/schema-skipped; 61 adopt (for-map-complex-002 adopts since
+ * nested-aggregate escaping is byte-stuffing, bijective at any depth,
+ * so four-level nested map values round-trip). Named exclusions:
  *   for-map-key-019 / -value-019 — `as node()` must reject the
  *     atomic key/value (FLWOR `as` declarations are accepted and
- *     ignored in the value model);
- *   for-map-complex-002 — 4-level nested map values: the single-level
- *     escape of nested aggregate carriers cannot nest three deep
- *     (the inner escape bytes are unescaped prematurely on decode). */
+ *     ignored in the value model). */
 TEST(Qt4Subset, ForClauseMap) {
-    run_test_set("prod/ForClause.map.xml", kCtxEnvs, kParamEnvs, 60, {},
-                 {"for-map-key-019", "for-map-value-019",
-                  "for-map-complex-002"});
+    run_test_set("prod/ForClause.map.xml", kCtxEnvs, kParamEnvs, 61, {},
+                 {"for-map-key-019", "for-map-value-019"});
 }
 
 /* fn/element-to-map — 233 cases: XPath 4.0 element-to-map layouts
