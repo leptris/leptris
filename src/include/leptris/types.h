@@ -615,6 +615,11 @@ enum {
      * leptris_build_subtree / _packed and leptris_document_build /
      * _packed — flat preorder row table in one call. */
     LEPTRIS_CAP_BATCH_BUILD = 1ULL << 25,
+    /* Streaming XSLT 3.0 (leptris#2684): xsl:mode streamable="yes",
+     * the grounded-expression checker (leptris_xslt_check_streamable)
+     * and the streamed event walker with chunked output
+     * (leptris_xslt_apply_stream / leptris_xslt_apply_stream_file). */
+    LEPTRIS_CAP_XSLT_STREAMING = 1ULL << 26,
     /* Schema-aware XSLT (leptris#2685): xsl:import-schema compiled
      * with the XSD engine, leptris_xslt_parse_ex compile options
      * (base URI + schema resolver), leptris_xslt_is_schema_aware and

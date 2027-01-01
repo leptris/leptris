@@ -1071,4 +1071,27 @@ void xslt_apply_attr_sets(XsltExec* ex, const XsltInstr* in,
 int xslt_grounded_check(const XsltStylesheet* sheet, LeptrisDocument doc,
                         LeptrisElement root, char* errbuf, size_t errcap);
 
+/* xslt_exec.c hooks shared with xslt_stream.c (#2684). */
+const XsltTemplate* xslt_select_template(XsltExec* ex, LeptrisElement node,
+                                         const char* mode, int min_rank);
+char* xslt_eval_avt(XsltExec* ex, const char* tmpl, LeptrisElement node);
+void xslt_stream_emit_text(struct SerializeBuffer* b, const char* t);
+void xslt_stream_emit_attr_value(struct SerializeBuffer* b, const char* t);
+
+/* xslt_stream.c — streaming XSLT 3.0 execution (#2684, §19).
+ * Applies `sheet` in streamed mode over an XML source given either as
+ * memory (xml/len) or as a file path, writing the serialized result
+ * to `sink` in chunks. Returns LEPTRIS_OK or an error status with a
+ * diagnostic in errbuf (XTSE3430 for streamability violations,
+ * XTDE0500 for on-no-match="fail", the parser message for malformed
+ * source XML). */
+typedef size_t (*XsltStreamSink)(void* user_data, const char* data,
+                                 size_t len);
+LEPTRIS_API LeptrisStatus xslt_stream_apply(
+    const XsltStylesheet* sheet, LeptrisDocument sheet_doc,
+    const char* xml, size_t len, const char* path,
+    XsltStreamSink sink, void* sink_ud,
+    size_t output_chunk, size_t capture_limit, int require_streamable,
+    char* errbuf, size_t errcap);
+
 #endif /* LEPTRIS_XSLT_INTERNAL_H */

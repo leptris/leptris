@@ -144,6 +144,62 @@ LEPTRIS_API LeptrisStatus leptris_xslt_check_streamable(
     return LEPTRIS_OK;
 }
 
+/* #2684: streaming XSLT 3.0 — the streamed walker (xslt_stream.c)
+ * runs over the pull-parser event stream and writes chunks to the
+ * caller's sink. */
+static void stream_opts_copy(LeptrisXsltStreamOptions* dst,
+                             const LeptrisXsltStreamOptions* src) {
+    memset(dst, 0, sizeof(*dst));
+    if (!src) return;
+    size_t n = src->struct_size ? src->struct_size : sizeof(*dst);
+    if (n > sizeof(*dst)) n = sizeof(*dst);
+    memcpy(dst, src, n);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_apply_stream(
+    LeptrisXslt xslt, const char* xml, size_t len,
+    const LeptrisXsltOutputStream* out,
+    const LeptrisXsltStreamOptions* opts,
+    char* errbuf, size_t errcap) {
+    if (errbuf && errcap) errbuf[0] = 0;
+    if (!xslt || !xslt->compiled || !xslt->sheet_doc || !xml)
+        return LEPTRIS_ERROR_NULL_ARG;
+    if (!out || !out->write) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "an output sink write callback is "
+                                     "required");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    LeptrisXsltStreamOptions o;
+    stream_opts_copy(&o, opts);
+    return xslt_stream_apply(xslt->compiled, xslt->sheet_doc, xml, len, NULL,
+                             out->write, out->user_data, o.output_chunk,
+                             o.capture_limit, (o.flags & 1u) != 0, errbuf,
+                             errcap);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_apply_stream_file(
+    LeptrisXslt xslt, const char* path,
+    const LeptrisXsltOutputStream* out,
+    const LeptrisXsltStreamOptions* opts,
+    char* errbuf, size_t errcap) {
+    if (errbuf && errcap) errbuf[0] = 0;
+    if (!xslt || !xslt->compiled || !xslt->sheet_doc || !path)
+        return LEPTRIS_ERROR_NULL_ARG;
+    if (!out || !out->write) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "an output sink write callback is "
+                                     "required");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    LeptrisXsltStreamOptions o;
+    stream_opts_copy(&o, opts);
+    return xslt_stream_apply(xslt->compiled, xslt->sheet_doc, NULL, 0, path,
+                             out->write, out->user_data, o.output_chunk,
+                             o.capture_limit, (o.flags & 1u) != 0, errbuf,
+                             errcap);
+}
+
 LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
                                             size_t length) {
     return leptris_xslt_parse_ex(stylesheet_xml, length, NULL);
