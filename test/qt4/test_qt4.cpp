@@ -1841,64 +1841,62 @@ TEST(Qt4Subset, ChoiceItemType) {
 }
 
 /* fn:generate — 16 cases: bounded eager generation (cap 256 items),
- * 11 adopt. generate-06 adopts now that a predicate whose value is
+ * 14 adopt. generate-06 adopts now that a predicate whose value is
  * xs:numeric+ selects the positions equal to any of its values
- * (`[1 to 10]`, XPath 4.0 §4.2.2 predicate truth value). generate-12
- * adopts now that map:merge takes the 4.0 options form
- * ({'duplicates':'combine'} concatenates values as sequences).
+ * (`[1 to 10]`, XPath 4.0 §4.2.2 predicate truth value); generate-12
+ * adopts now that map:merge takes the 4.0 options form. Slice 20:
+ * generate-03 (the array carrier is the focus action's context item),
+ * generate-04 (`..` on the root element yields the DOCUMENT node, so
+ * the walk-up reaches name ""), generate-13 (a mixed owned/borrowed
+ * synthetic sequence keeps its `.` items: `(., .+1)`).
  * Named exclusions:
  *   generate-02 — fn:random-number-generator() carries only 'number';
- *     its 'next'/'permute' function-item closures are not modelled;
- *   generate-03 — the array-producing focus action `fn{[?2, ?1+?2]}`
- *     does not receive the array carrier as its context item;
- *   generate-04 — `generate($node, fn{..}) ! name()`: walking up into
- *     the document node (the 5th item, name "") is not produced;
- *   generate-08 — `=> subsequence(10, 20)` over the generated element
- *     items raises XPTY0004 in the arrow/subsequence argument path;
- *   generate-13 — `(generate(…) ! (., .+1)) => subsequence(1, 9)`: the
- *     bare `.` inside the parenthesised map body yields an empty item
- *     (mapping-focus edge: `(1,2) ! (., 9)` gives an empty first item
- *     while `(1,2) ! (.+0, 9)` works). */
+ *     its 'next'/'permute' function-item closures and the typed
+ *     xs:double map value the assert-type checks are not modelled;
+ *   generate-08 — `=> subsequence(10, 20) => distinct-ordered-nodes()`:
+ *     subsequence stringifies element items (seq_push_str decodes
+ *     pointer carriers to markup) and the ctor cache reuses one
+ *     anchored element node, so distinct-ordered-nodes sees markup
+ *     text (XPTY0004) / one node — needs fresh ctor instances. */
 TEST(Qt4Subset, FnGenerate) {
-    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 11, {},
-                 {"generate-02", "generate-03", "generate-04",
-                  "generate-08", "generate-13"});
+    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 14, {},
+                 {"generate-02", "generate-08"});
 }
 
 /* prod/ForClause.member — 48 cases: XPath 4.0 `for member $m in E`
  * over arrays (array members in positional order, `at $p` positional
  * binding, `as` annotations accepted-and-ignored in the value model).
- * 42 adopt. Named exclusions:
+ * 43 adopt. Slice 20: for-member-010 adopts now that arithmetic on an
+ * array item (`$b + 1` with $b bound to an array) raises XPTY0004
+ * instead of NaN. Named exclusions:
  *   for-member-005 / -021 — comma-separated for bindings inside a
  *     direct element constructor `<e>{ for …, member … }</e>` (the
  *     XPath-parsed ctor context folds comma bindings to an empty
  *     result — pre-existing, same for regular `for` bindings);
- *   for-member-010 — `$b + 1` with $b bound to an array must raise
- *     FOTY0013; the engine's numeric coercion returns NaN;
  *   for-member-023 — `order by` on a member binding inside an
  *     XPath-parsed direct constructor is not applied (order-by sort
  *     rides only the XQuery clause path);
  *   for-member-029 / -030 — `as array(xs:integer)` must reject a
- *     string member '8' (string/integer members share one lexical in
- *     the value-level carrier) and `array(xs:integer+)` cardinality
- *     (FLWOR `as` declarations are accepted and ignored). */
+ *     string member '8' (string/integer members share one untyped
+ *     lexical in the value-level carrier) and `array(xs:integer+)`
+ *     cardinality (`()` member; typed array members are a carrier
+ *     limitation, same as element-to-map-507). */
 TEST(Qt4Subset, ForClauseMember) {
-    run_test_set("prod/ForClause.member.xml", kCtxEnvs, kParamEnvs, 42, {},
-                 {"for-member-005", "for-member-010", "for-member-021",
-                  "for-member-023", "for-member-029", "for-member-030"});
+    run_test_set("prod/ForClause.member.xml", kCtxEnvs, kParamEnvs, 43, {},
+                 {"for-member-005", "for-member-021", "for-member-023",
+                  "for-member-029", "for-member-030"});
 }
 
 /* prod/ForClause.map — 65 cases: XPath 4.0 `for key $k in E`,
  * `for value $v in E` and `for key $k value $v in E` over maps.
- * 2 env/schema-skipped; 61 adopt (for-map-complex-002 adopts since
+ * 2 env/schema-skipped; 63 adopt (for-map-complex-002 adopts since
  * nested-aggregate escaping is byte-stuffing, bijective at any depth,
- * so four-level nested map values round-trip). Named exclusions:
- *   for-map-key-019 / -value-019 — `as node()` must reject the
- *     atomic key/value (FLWOR `as` declarations are accepted and
- *     ignored in the value model). */
+ * so four-level nested map values round-trip; for-map-key-019 /
+ * -value-019 adopt in slice 20: the FLWOR `as` node-kind test rejects
+ * the atomic key/value binding with XPTY0004). */
 TEST(Qt4Subset, ForClauseMap) {
-    run_test_set("prod/ForClause.map.xml", kCtxEnvs, kParamEnvs, 61, {},
-                 {"for-map-key-019", "for-map-value-019"});
+    run_test_set("prod/ForClause.map.xml", kCtxEnvs, kParamEnvs, 63, {},
+                 {});
 }
 
 /* fn/element-to-map — 233 cases: XPath 4.0 element-to-map layouts

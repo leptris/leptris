@@ -1895,4 +1895,58 @@ TEST(XPath40Carriers, Slice19Fixes) {
     leptris_document_free(doc);
 }
 
+/* Slice 20: parent axis of the root element yields the document node;
+ * mixed owned/borrowed synthetic sequence members keep their values
+ * (`(., 9)` in a simple map or FLWOR return); arithmetic on arrays/
+ * maps raises XPTY0004; FLWOR `as node()` rejects an atomic binding. */
+TEST(XPath40FlworAndSeq, Slice20Fixes) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* ".." on the root element is parent::node() — the DOCUMENT node:
+     * one parent, whose child axis is the root again; the element
+     * wildcard parent::* does not match it. */
+    EXPECT_EQ(xq40_string(doc,
+        "let $d := parse-xml('<a><b><c/></b></a>') return ("
+        "count($d/*/..) = 1 and "
+        "count(($d/*/..)/*) = 1 and "
+        "count($d/*/parent::*) = 0 and "
+        "count($d/*/parent::node()) = 1 and "
+        "count($d/*/.. ! (. instance of node())) = 1)"), "true");
+    /* the document node's string value concatenates descendant text */
+    EXPECT_EQ(xq40_string(doc,
+        "let $d := parse-xml('<a><b>x</b>y</a>') return string($d/*/..)"),
+        "xy");
+    /* mixed owned + borrowed synthetic members: the `.` items (numbers
+     * in the simple-map input) survive next to the synthesized scalar */
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(((1,2,3) ! (., 9)) ! string(.) ! (if (. = 9) then 'n' "
+        "else .), ',')"), "1,n,2,n,3,n");
+    EXPECT_EQ(xq40_string(doc, "count((1,2,3) ! (., 9))"), "6");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join((((generate(0, fn{.+2}) ! (., .+1)) => subsequence(1, 9)) "
+        "! string(.)), ',')"), "0,1,2,3,4,5,6,7,8");
+    /* FLWOR return: a kept document node does not drop its atomic
+     * siblings (`. , 9` -> a document node + "9" per tuple) */
+    EXPECT_EQ(xq40_string(doc,
+        "count((for $x in (1,2,3) return (., 9)))"), "6");
+    EXPECT_EQ(xq40_string(doc,
+        "count((for $x in (1,2,3) return (., 9))[. = 9])"), "3");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join((for $x in (1,2,3) return (., 9)) ! "
+        "(if (. = 9) then 'n' else 'd'), ',')"), "d,n,d,n,d,n");
+    /* arithmetic on arrays/maps is a type error, not NaN */
+    EXPECT_EQ(xq40_string(doc, "string([1,2,3] + 1)"), "(null)");
+    EXPECT_EQ(xq40_string(doc, "string(map{'a':1} * 2)"), "(null)");
+    /* FLWOR `as node()` rejects an atomic binding (the map key/value
+     * carriers are atomics — map values hold markup, not nodes) */
+    EXPECT_EQ(xq40_string(doc,
+        "for key $k as node() in map{1:'a', 2:'b'} return $k"), "(null)");
+    EXPECT_EQ(xq40_string(doc,
+        "for value $v as node() in map{'a':1,'b':2} return $v"), "(null)");
+    EXPECT_EQ(xq40_string(doc,
+        "for value $v as node() in map{'a': <e/>, 'b': <f/>} "
+        "return local-name($v)"), "(null)");
+    leptris_document_free(doc);
+}
+
 }  // namespace

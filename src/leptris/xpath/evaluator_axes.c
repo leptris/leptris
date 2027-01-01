@@ -259,7 +259,28 @@ static XPathNodeSet* axis_parent(XPathContext* ctx, LeptrisElement node,
     LeptrisElement parent = leptris_node_parent_inline(
         (LeptrisNodeRef)node);
 
-    if (!parent) return result;
+    if (!parent) {
+        /* XPath Data Model: the root element's parent IS the document
+         * node (generate-04 walks up past the root element). Resolve
+         * the node's OWN document — a parse-xml()/fragment tree is not
+         * ctx->document. Under the XSD 1.1 CTA data model
+         * (xquery_context_is_root) the context element IS the root
+         * node and has no parent (XPath20Ledger.RootFunction pins
+         * `empty(..)`). */
+        struct leptris_document* ndoc =
+            (ctx && !ctx->xquery_context_is_root && node)
+                ? leptris_element_get_document(node)
+                : NULL;
+        if (!ndoc && ctx && !ctx->xquery_context_is_root)
+            ndoc = ctx->document;
+        if (ndoc && ((LeptrisElement)ndoc->new_dom_root == node ||
+                     (LeptrisElement)ndoc->root == node)) {
+            LeptrisNode* dn = leptris_document_get_node(ndoc);
+            if (dn && matches_node_test(ctx, dn, test))
+                xpath_nodeset_add(result, dn);
+        }
+        return result;
+    }
 
     if (matches_node_test(ctx, (LeptrisNode*)parent, test)) {
         xpath_nodeset_add(result, parent);

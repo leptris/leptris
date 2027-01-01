@@ -155,11 +155,11 @@ widening the adopted set.
 | `EnumerationType` | 35 | 32 | 3 | — |
 | `RecordType` | 23 | 19 | 4 | — |
 | `ChoiceItemType` | 50 | 22 | 10 | 18 |
-| `FnGenerate` (`fn/generate`) | 16 | 11 | 5 | — |
-| `ForClause.member` | 48 | 42 | 6 | — |
-| `ForClause.map` | 65 | 61 | 2 | 2 |
+| `FnGenerate` (`fn/generate`) | 16 | 14 | 2 | — |
+| `ForClause.member` | 48 | 43 | 5 | — |
+| `ForClause.map` | 65 | 63 | 0 | 2 |
 | `element-to-map` (`fn/element-to-map`) | 233 | 167 | 17 | 49 (37 specimen schema env + 12 assert-wrap) |
-| **total** | **1904** | **1691** | **141** | **72** |
+| **total** | **1904** | **1697** | **135** | **72** |
 
 The 1904 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
@@ -431,6 +431,77 @@ selects the positions equal to any of its values — `[1 to 10]`
 `use-first` (default) / `use-last` / `combine` (concatenates values as
 sequences) / `reject` (FOJS0003) / `use-any`; an unknown value is
 FOJS0005 (`generate-12` adopts).
+
+Slice 20 additions (totals 1904 vendored / 1697 adopted / 135
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 48/48,
+`test_xpath40` 81/81):
+(1) **Parent axis of the root element yields the DOCUMENT node** —
+`..` is now parsed as `parent::node()` (a kind test, not the element
+wildcard `*`), and `axis_parent` resolves the node's OWN document
+(parse-xml()/fragment trees too) unless the XSD CTA data-model flag
+(`LEPTRIS_XQUERY_CONTEXT_IS_ROOT`) marks the context element as the
+root node (which keeps `empty(..)` — `XPath20Ledger.RootFunction`).
+`parent::*` still does not match the document node. `generate-04`
+adopts (the walk-up reaches the document node, `name()` = "").
+(2) **Mixed owned/borrowed synthetic sequence members** — the
+`owns_synthetic_text` flag asserts every kind-8 member is owned, so
+the sequence evaluator clones borrowed members before an owned scalar
+joins (`seq_out_claim_synthetics`), and the FLWOR return assembly
+keeps atomic members beside kept element/document nodes. `(., 9)` in
+a simple map or a return keeps both items (`generate-13` adopts).
+(3) **generate-03 adopts** — the `\x03LST` array carrier already
+reaches the focus action as its context item; `generate-02` stays
+excluded (typed xs:double map values + `next()`/`permute()` function-
+item closures) and `generate-08` (subsequence stringifies element
+items via `seq_push_str`, and the ctor cache reuses one anchored
+element node — needs fresh per-evaluation ctor instances).
+(4) **Arithmetic on arrays/maps raises XPTY0004** (function items are
+not numeric) instead of NaN — `for-member-010` adopts.
+(5) **FLWOR `as` node-kind enforcement** — the for/member/key/value
+clause parser captures the `as SequenceType` text; at binding time
+`node()` / `element(...)` / `text()` / `comment()` /
+`processing-instruction(...)` / `document-node(...)` reject an atomic
+(kind-8 synthetic text, including array/map carriers) binding with
+XPTY0004 (`for-map-key-019`, `for-map-value-019` adopt). Every other
+annotation stays advisory (array members keep an untyped lexical:
+`for-member-029`/`-030` remain excluded with the element-to-map-507
+carrier limitation).
+
+### P4 (XQuery 4.0) scoping note
+
+The runner already evaluates every case through the XQuery entry
+(`leptris_xquery_parse` + `leptris_xquery_eval_params_ex` with
+`LEPTRIS_XQUERY_XPATH40`), so XQuery-syntax cases run as soon as they
+are vendored (`prod/ForClause.*`, `prod/EnumerationType`, … are XQuery
+FLWOR bodies). A P4 slice needs: (a) vendoring the `xquery-4.0/` sets
+from the pinned qt4tests commit (plus any `xqur`/module fixture dirs),
+(b) runner support for the XQuery-only prologs those bodies carry
+(`xquery version "4.0"`, `module namespace`, `import module` — the
+prolog splitter currently knows `declare …;` only) and any assertion
+kinds they add, (c) engine gaps the cases expose on top of what
+slices 1–20 already landed (XPath 4.0 expressions share the same
+parser; `declare function` clause chains, direct constructors,
+`for member/key-value`, record/enum types and the `fn:` 4.0 function
+family are in place). Start with the smallest set at the pin and grow.
+
+### P5 (XSLT 4.0) scoping note
+
+There is no XSLT-4.0 corpus in `test/qt4` and no stylesheet runner
+there: `test/xslt` carries the libxslt/XSLT 1.0 lanes only. A P5 slice
+needs: (a) a new harness driver (a `qt4`-style `QT4_REPORT` runner or
+an extension of the xslt suite runner) that compiles each test's
+stylesheet with `leptris_xslt_compile`, applies it to the case's
+source document, and compares the serialized result against
+`assert-xml` / `assert-string-value` / `assert-eqv` / `<error>`;
+(b) vendoring `xslt40-test` (qt4tests `xslt-4.0/` or the xslt40-test
+repo) and its `docs/` fixtures + dependency gates; (c) the engine
+features the 4.0 drafts add on top of XSLT 3.0 — first establish
+coverage of the XSLT 3.0 constructs the 4.0 cases reuse
+(`xsl:iterate`/`xsl:break`, `xsl:merge`/`current-merge-group`,
+`xsl:map`/`xsl:array`, higher-order `xsl:function` items, variadic
+`xsl:next-match` args, `xsl:accept`), then the 4.0-only extensions.
+Recommendation: begin with a small XSLT 3.0/4.0 subset at the pin
+before the full `xslt40-test` corpus.
 
 ## Widening
 

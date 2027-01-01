@@ -5373,7 +5373,12 @@ static XPathASTNode* parse_step(XPathParser* parser) {
         if (node) {
             node->value = leptris_strdup("parent");
             node->axis_id = XPATH_AXIS_PARENT;
-            XPathASTNode* test = ast_node_new(XPATH_AST_NODE_TEST_ALL);
+            /* ".." is parent::node() — a KIND test matching any node
+             * kind (the root element's parent is the DOCUMENT node),
+             * not the element wildcard `*` (generate-04 walks up past
+             * the root element). */
+            XPathASTNode* test = ast_node_new(XPATH_AST_NODE_TEST_TYPE);
+            if (test) test->value = leptris_strdup("node");
             ast_node_add_child(node, test);
         }
         return node;
