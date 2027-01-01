@@ -381,4 +381,396 @@ TEST(XsltSchemaAware, SchemaElementPattern) {
     leptris_xslt_free(x);
 }
 
+// ---- S3: validation modes on result construction ------------------
+
+namespace {
+// Schema (no target namespace): <doc> holds <n> as xs:integer;
+// <r> itself is an xs:integer (simple content).
+std::string typed_mode_sheet(const char* mode_attrs,
+                             const char* template_body) {
+    std::string s = std::string("<xsl:stylesheet ") + KXSL3 +
+        " exclude-result-prefixes='xs' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>";
+    if (mode_attrs && *mode_attrs) {
+        s += "<xsl:mode ";
+        s += mode_attrs;
+        s += "/>";
+    }
+    s +=
+        "<xsl:import-schema><xs:schema>"
+        "<xs:element name='doc'><xs:complexType><xs:sequence>"
+        "<xs:element name='n' type='xs:integer'/>"
+        "</xs:sequence></xs:complexType></xs:element>"
+        "<xs:element name='r' type='xs:integer'/>"
+        "</xs:schema></xsl:import-schema>";
+    s += "<xsl:template match='/'>";
+    s += template_body;
+    s += "</xsl:template></xsl:stylesheet>";
+    return s;
+}
+
+std::string compile_error_of(const std::string& sheet) {
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    if (x) leptris_xslt_free(x);
+    return x ? "" : (leptris_last_error() ? leptris_last_error() : "");
+}
+
+// Inline schema for urn:c: <doc> holds <n> (xs:integer)*.
+const char* kUrnCSchema =
+    "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+    "targetNamespace='urn:c' xmlns:t='urn:c' elementFormDefault='qualified'>"
+    "<xs:element name='doc'><xs:complexType><xs:sequence>"
+    "<xs:element name='n' type='xs:integer' maxOccurs='unbounded'/>"
+    "</xs:sequence></xs:complexType></xs:element></xs:schema>";
+}  // namespace
+
+TEST(XsltSchemaAware, ModeTypedNoKeepsSourceUntyped) {
+    // xsl:mode typed="no": the imported schema is ignored for source
+    // annotation — nodes atomize as untypedAtomic, not xs:integer.
+    std::string s = typed_mode_sheet(
+        "typed='no'",
+        "<out><a><xsl:value-of select=\"data(/doc/n) instance of "
+        "xs:integer\"/></a></out>");
+    LeptrisXslt x = leptris_xslt_parse(s.c_str(), s.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<doc><n>7</n></doc>"),
+              "<out><a>false</a></out>");
+    leptris_xslt_free(x);
+    // The same stylesheet with typed="yes" annotates the source.
+    std::string y = typed_mode_sheet(
+        "typed='yes'",
+        "<out><a><xsl:value-of select=\"data(/doc/n) instance of "
+        "xs:integer\"/></a></out>");
+    LeptrisXslt xy = leptris_xslt_parse(y.c_str(), y.size());
+    ASSERT_NE(xy, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(xy, "<doc><n>7</n></doc>"),
+              "<out><a>true</a></out>");
+    leptris_xslt_free(xy);
+}
+
+TEST(XsltSchemaAware, ModeTypedStrictFailsOnInvalidSource) {
+    std::string s = typed_mode_sheet("typed='strict'", "<out/>");
+    LeptrisXslt x = leptris_xslt_parse(s.c_str(), s.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<doc><n>7</n></doc>"), "<out/>");
+    EXPECT_EQ(apply_sheet(x, "<doc><n>oops</n></doc>"), "(null)");
+    std::string err = leptris_last_error() ? leptris_last_error() : "";
+    EXPECT_NE(err.find("XTTE0590"), std::string::npos) << err;
+    leptris_xslt_free(x);
+}
+
+TEST(XsltSchemaAware, ValidateSourceLaxMode) {
+    std::string sheet =
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "
+        "version='3.0'>"
+        "<xsl:import-schema namespace='urn:v' schema-location='v.xsd'/>"
+        "<xsl:template match='/'><out/></xsl:template></xsl:stylesheet>";
+    ResolverState st;
+    st.schema =
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+        "targetNamespace='urn:v' xmlns:t='urn:v' elementFormDefault='qualified'>"
+        "<xs:element name='doc'><xs:complexType><xs:sequence>"
+        "<xs:element name='n' type='xs:integer' maxOccurs='unbounded'/>"
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>";
+    LeptrisXsltCompileOptions opts = {};
+    opts.struct_size = sizeof(opts);
+    opts.resolve_schema = test_resolver;
+    opts.schema_user_data = &st;
+    LeptrisXslt x = leptris_xslt_parse_ex(sheet.c_str(), sheet.size(), &opts);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    char err[256] = "";
+    const char* valid_doc = "<t:doc xmlns:t='urn:v'><t:n>5</t:n></t:doc>";
+    const char* bad_doc = "<t:doc xmlns:t='urn:v'><t:n>x</t:n></t:doc>";
+    const char* other_doc = "<other><x/></other>";
+    for (const char* xml : {valid_doc, bad_doc, other_doc}) {
+        LeptrisDocument d = leptris_parse_string(xml, strlen(xml), nullptr);
+        ASSERT_NE(d, nullptr);
+        err[0] = '\0';
+        LeptrisStatus s0 =
+            leptris_xslt_validate_source(x, d, 0, err, sizeof(err));
+        err[0] = '\0';
+        LeptrisStatus s1 =
+            leptris_xslt_validate_source(x, d, 1, err, sizeof(err));
+        if (xml == valid_doc) {
+            EXPECT_EQ(s0, LEPTRIS_OK);
+            EXPECT_EQ(s1, LEPTRIS_OK);
+        } else if (xml == bad_doc) {
+            EXPECT_NE(s0, LEPTRIS_OK);
+            EXPECT_NE(s1, LEPTRIS_OK);
+        } else {
+            // strict rejects an unmatched root; lax accepts it untyped
+            EXPECT_EQ(s0, LEPTRIS_ERROR_NOT_FOUND);
+            EXPECT_EQ(s1, LEPTRIS_OK);
+        }
+        leptris_document_free(d);
+    }
+    {
+        LeptrisDocument d =
+            leptris_parse_string(valid_doc, strlen(valid_doc), nullptr);
+        ASSERT_NE(d, nullptr);
+        EXPECT_EQ(leptris_xslt_validate_source(x, d, 2, err, sizeof(err)),
+                  LEPTRIS_ERROR_INVALID_ARG);
+        leptris_document_free(d);
+    }
+    leptris_xslt_free(x);
+}
+
+TEST(XsltSchemaAware, ResultValidationStaticErrors) {
+    const char* head =
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "
+        "xmlns:xs='http://www.w3.org/2001/XMLSchema' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>";
+    auto fails_with = [head](const char* tmpl, const char* needle) {
+        std::string s = std::string(head) + "<xsl:template match='/'>" +
+                        tmpl + "</xsl:template></xsl:stylesheet>";
+        std::string e = compile_error_of(s);
+        EXPECT_NE(e.find(needle), std::string::npos) << e;
+    };
+    // Bad @validation value -> XTSE0020.
+    fails_with("<xsl:element name='a' validation='bogus'/>", "XTSE0020");
+    // validation=strict without an imported schema -> XTSE1660.
+    fails_with("<xsl:element name='a' validation='strict'>x</xsl:element>",
+               "XTSE1660");
+    // xsl:validation on a literal result element without a schema.
+    fails_with("<a xsl:validation='strict'>x</a>", "XTSE1660");
+    // @type without an imported schema -> XTSE1660.
+    fails_with("<a xsl:type='xs:integer'>1</a>", "XTSE1660");
+    // Unbound type prefix -> XTSE0020.
+    fails_with("<xsl:element name='a' type='nope:T'/>", "XTSE0020");
+    // validation="strip" alone needs no schema.
+    std::string ok = std::string(head) +
+        "<xsl:template match='/'><xsl:element name='a' validation='strip'>"
+        "x</xsl:element></xsl:template></xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(ok.c_str(), ok.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<in/>"), "<a>x</a>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltSchemaAware, ResultElementValidationStrictLax) {
+    // strict + valid content
+    std::string good = typed_mode_sheet(
+        NULL,
+        "<out><xsl:element name='r' validation='strict'>7</xsl:element>"
+        "</out>");
+    LeptrisXslt x = leptris_xslt_parse(good.c_str(), good.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<in/>"), "<out><r>7</r></out>");
+    leptris_xslt_free(x);
+
+    // strict + invalid content -> XTTE1510
+    std::string bad = typed_mode_sheet(
+        NULL,
+        "<out><xsl:element name='r' validation='strict'>oops</xsl:element>"
+        "</out>");
+    LeptrisXslt y = leptris_xslt_parse(bad.c_str(), bad.size());
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, "<in/>"), "(null)");
+    std::string err = leptris_last_error() ? leptris_last_error() : "";
+    EXPECT_NE(err.find("XTTE1510"), std::string::npos) << err;
+    leptris_xslt_free(y);
+
+    // lax: an undeclared element stays untyped and is accepted
+    std::string lax = typed_mode_sheet(
+        NULL,
+        "<out><xsl:element name='zzz' validation='lax'>q</xsl:element>"
+        "</out>");
+    LeptrisXslt z = leptris_xslt_parse(lax.c_str(), lax.size());
+    ASSERT_NE(z, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(z, "<in/>"), "<out><zzz>q</zzz></out>");
+    leptris_xslt_free(z);
+
+    // strict: the same undeclared element is rejected
+    std::string strict = typed_mode_sheet(
+        NULL,
+        "<out><xsl:element name='zzz' validation='strict'>q</xsl:element>"
+        "</out>");
+    LeptrisXslt w = leptris_xslt_parse(strict.c_str(), strict.size());
+    ASSERT_NE(w, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(w, "<in/>"), "(null)");
+    leptris_xslt_free(w);
+}
+
+TEST(XsltSchemaAware, ResultValidationAnnotatesTypedResultTree) {
+    std::string s = typed_mode_sheet(
+        NULL,
+        "<xsl:variable name='v'>"
+        "<xsl:element name='r' validation='strict'>7</xsl:element>"
+        "</xsl:variable>"
+        "<out><a><xsl:value-of select=\"data($v/r) instance of "
+        "xs:integer\"/></a></out>");
+    LeptrisXslt x = leptris_xslt_parse(s.c_str(), s.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<in/>"), "<out><a>true</a></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltSchemaAware, LiteralResultXslValidationAndType) {
+    // xsl:validation="strict" on a literal result element; the
+    // directive attribute never reaches the output.
+    std::string s = typed_mode_sheet(
+        NULL,
+        "<out><r xsl:validation='strict'>7</r></out>");
+    LeptrisXslt x = leptris_xslt_parse(s.c_str(), s.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<in/>"), "<out><r>7</r></out>");
+    leptris_xslt_free(x);
+
+    std::string bad = typed_mode_sheet(
+        NULL,
+        "<out><r xsl:validation='strict'>zz</r></out>");
+    LeptrisXslt y = leptris_xslt_parse(bad.c_str(), bad.size());
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, "<in/>"), "(null)");
+    leptris_xslt_free(y);
+
+    // xsl:type: valid content is annotated (typed result tree),
+    // invalid content fails XTTE1540.
+    std::string typed = typed_mode_sheet(
+        NULL,
+        "<xsl:variable name='v'><z xsl:type='xs:integer'>12</z>"
+        "</xsl:variable>"
+        "<out><ok><xsl:value-of select=\"data($v/z) instance of "
+        "xs:integer\"/></ok></out>");
+    LeptrisXslt z = leptris_xslt_parse(typed.c_str(), typed.size());
+    ASSERT_NE(z, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(z, "<in/>"), "<out><ok>true</ok></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(z);
+
+    std::string badint = typed_mode_sheet(
+        NULL, "<out><z xsl:type='xs:integer'>1.5</z></out>");
+    LeptrisXslt b = leptris_xslt_parse(badint.c_str(), badint.size());
+    ASSERT_NE(b, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(b, "<in/>"), "(null)");
+    std::string err = leptris_last_error() ? leptris_last_error() : "";
+    EXPECT_NE(err.find("XTTE1540"), std::string::npos) << err;
+    leptris_xslt_free(b);
+
+    // xs:untypedAtomic on an element with element children -> XTTE1540
+    std::string untyped_atomic = typed_mode_sheet(
+        NULL, "<out><z xsl:type='xs:untypedAtomic'>ab<a/>cd</z></out>");
+    LeptrisXslt ua = leptris_xslt_parse(untyped_atomic.c_str(),
+                                        untyped_atomic.size());
+    ASSERT_NE(ua, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(ua, "<in/>"), "(null)");
+    leptris_xslt_free(ua);
+
+    // xs:untyped allows mixed content and adds no type
+    std::string untyped = typed_mode_sheet(
+        NULL, "<out><z xsl:type='xs:untyped'>ab<a/>cd</z></out>");
+    LeptrisXslt u = leptris_xslt_parse(untyped.c_str(), untyped.size());
+    ASSERT_NE(u, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(u, "<in/>"), "<out><z>ab<a/>cd</z></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(u);
+}
+
+TEST(XsltSchemaAware, AttributeTypeValidation) {
+    std::string good = typed_mode_sheet(
+        NULL,
+        "<out><xsl:attribute name='a' type='xs:integer'>42</xsl:attribute>"
+        "</out>");
+    LeptrisXslt x = leptris_xslt_parse(good.c_str(), good.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<in/>"), "<out a=\"42\"/>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(x);
+
+    std::string bad = typed_mode_sheet(
+        NULL,
+        "<out><xsl:attribute name='a' type='xs:integer'>fred</xsl:attribute>"
+        "</out>");
+    LeptrisXslt y = leptris_xslt_parse(bad.c_str(), bad.size());
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, "<in/>"), "(null)");
+    std::string err = leptris_last_error() ? leptris_last_error() : "";
+    EXPECT_NE(err.find("XTTE1540"), std::string::npos) << err;
+    leptris_xslt_free(y);
+}
+
+namespace {
+std::string urn_c_sheet(const char* template_body) {
+    return std::string("<xsl:stylesheet ") + KXSL3 +
+        " xmlns:t='urn:c' exclude-result-prefixes='xs t' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema namespace='urn:c' schema-location='c.xsd'/>"
+        "<xsl:template match='/'>" + template_body +
+        "</xsl:template></xsl:stylesheet>";
+}
+LeptrisXslt compile_urn_c(const std::string& sheet) {
+    ResolverState st;
+    st.schema = kUrnCSchema;
+    LeptrisXsltCompileOptions opts = {};
+    opts.struct_size = sizeof(opts);
+    opts.resolve_schema = test_resolver;
+    opts.schema_user_data = &st;
+    return leptris_xslt_parse_ex(sheet.c_str(), sheet.size(), &opts);
+}
+}  // namespace
+
+TEST(XsltSchemaAware, CopyOfValidationPreserveStripStrict) {
+    const char* xml = "<t:doc xmlns:t='urn:c'><t:n>5</t:n></t:doc>";
+    // preserve (also the xsl:copy-of default): the copied node keeps
+    // its schema type — data() atomizes as xs:integer.
+    std::string pres = urn_c_sheet(
+        "<xsl:variable name='v'>"
+        "<xsl:copy-of select='/t:doc/t:n' validation='preserve'/>"
+        "</xsl:variable>"
+        "<out><a><xsl:value-of select=\"data($v/t:n) instance of "
+        "xs:integer\"/></a></out>");
+    LeptrisXslt x = compile_urn_c(pres);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, xml), "<out><a>true</a></out>");
+    leptris_xslt_free(x);
+
+    // strip: the copied node is untyped.
+    std::string strip = urn_c_sheet(
+        "<xsl:variable name='v'>"
+        "<xsl:copy-of select='/t:doc/t:n' validation='strip'/>"
+        "</xsl:variable>"
+        "<out><a><xsl:value-of select=\"data($v/t:n) instance of "
+        "xs:integer\"/></a></out>");
+    LeptrisXslt y = compile_urn_c(strip);
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, xml), "<out><a>false</a></out>");
+    leptris_xslt_free(y);
+
+    // strict over an invalid source node -> XTTE1510
+    const char* bad_xml = "<t:doc xmlns:t='urn:c'><t:n>oops</t:n></t:doc>";
+    std::string strict = urn_c_sheet(
+        "<out><xsl:copy-of select='/t:doc/t:n' validation='strict'/></out>");
+    LeptrisXslt z = compile_urn_c(strict);
+    ASSERT_NE(z, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(z, bad_xml), "(null)");
+    std::string err = leptris_last_error() ? leptris_last_error() : "";
+    EXPECT_NE(err.find("XTTE1510"), std::string::npos) << err;
+    leptris_xslt_free(z);
+}
+
+TEST(XsltSchemaAware, CopyValidationPreserveStrip) {
+    const char* xml = "<t:doc xmlns:t='urn:c'><t:n>5</t:n></t:doc>";
+    std::string pres = urn_c_sheet(
+        "<xsl:variable name='v'><xsl:for-each select='/t:doc/t:n'>"
+        "<xsl:copy validation='preserve'><xsl:value-of select='.'/>"
+        "</xsl:copy></xsl:for-each></xsl:variable>"
+        "<out><a><xsl:value-of select=\"data($v/t:n) instance of "
+        "xs:integer\"/></a></out>");
+    LeptrisXslt x = compile_urn_c(pres);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, xml), "<out><a>true</a></out>");
+    leptris_xslt_free(x);
+
+    std::string strip = urn_c_sheet(
+        "<xsl:variable name='v'><xsl:for-each select='/t:doc/t:n'>"
+        "<xsl:copy validation='strip'><xsl:value-of select='.'/>"
+        "</xsl:copy></xsl:for-each></xsl:variable>"
+        "<out><a><xsl:value-of select=\"data($v/t:n) instance of "
+        "xs:integer\"/></a></out>");
+    LeptrisXslt y = compile_urn_c(strip);
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, xml), "<out><a>false</a></out>");
+    leptris_xslt_free(y);
+}
+
 

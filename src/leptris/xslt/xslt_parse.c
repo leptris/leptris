@@ -83,6 +83,10 @@ typedef struct {
     XsltImportChain chain;  /* paths seen so far for cycle detection */
     /* #2685: compile options (xsl:import-schema base URI/resolver). */
     const LeptrisXsltCompileOptions* opts;
+    /* #2685 S3: an instruction asked for schema validation
+     * (validation="strict|lax" or @type) — requires xsl:import-schema
+     * in the stylesheet (XTSE1660 otherwise). */
+    int uses_schema_validation;
     /* First static error message (XTSE code + detail) — surfaced via
      * leptris_last_error() when the compile returns NULL. */
     char err[512];
@@ -528,6 +532,95 @@ static char* resolve_set_uri(LeptrisElement e, const char* qname) {
     return r;
 }
 
+/* #2685 S3: @validation / @type on a result-construction instruction
+ * (XSLT 3.0 §3.12) — LRE (xsl:validation / xsl:type, XSLT-namespace
+ * attrs), xsl:element, xsl:attribute, xsl:copy, xsl:copy-of. Sets
+ * in->validation (XSLT_VALID_*) and in->type_name (canonical
+ * "xs:local" / "Q{uri}local" / bare local). Bad values are static
+ * XTSE0020 errors. Returns 1 ok, 0 after recording the error. */
+static int parse_validation_attrs(SheetParser* sp, LeptrisElement e,
+                                  XsltInstr* in, int xsl_ns) {
+    const char* vv = xsl_ns
+        ? leptris_element_attribute_ns(e, XSLT_NS, "validation")
+        : leptris_element_attribute(e, "validation");
+    if (vv && *vv) {
+        if (strcmp(vv, "strict") == 0)
+            in->validation = XSLT_VALID_STRICT;
+        else if (strcmp(vv, "lax") == 0)
+            in->validation = XSLT_VALID_LAX;
+        else if (strcmp(vv, "preserve") == 0)
+            in->validation = XSLT_VALID_PRESERVE;
+        else if (strcmp(vv, "strip") == 0)
+            in->validation = XSLT_VALID_STRIP;
+        else if (strcmp(vv, "unspecified") == 0)
+            in->validation = 0;
+        else {
+            char msg[220];
+            snprintf(msg, sizeof(msg),
+                     "XTSE0020: invalid validation attribute value '%s'", vv);
+            sp_error(sp, msg);
+            return 0;
+        }
+    }
+    const char* tv = xsl_ns
+        ? leptris_element_attribute_ns(e, XSLT_NS, "type")
+        : leptris_element_attribute(e, "type");
+    if (tv && *tv) {
+        char canon[512];
+        const char* colon = strchr(tv, ':');
+        if (colon && colon != tv) {
+            size_t plen = (size_t)(colon - tv);
+            char pfx[128];
+            if (plen >= sizeof(pfx)) {
+                sp_error(sp, "XTSE0020: @type: prefix too long");
+                return 0;
+            }
+            memcpy(pfx, tv, plen);
+            pfx[plen] = '\0';
+            LeptrisXPathNsSet ns = build_ns_context(e);
+            const char* uri = ns ? leptris_xpath_ns_lookup(
+                (const struct leptris_xpath_ns_map*)ns, pfx, plen) : NULL;
+            char uri_buf[256];
+            uri_buf[0] = '\0';
+            if (uri) snprintf(uri_buf, sizeof(uri_buf), "%s", uri);
+            if (ns) leptris_xpath_ns_set_free(ns);
+            if (!uri_buf[0]) {
+                char msg[220];
+                snprintf(msg, sizeof(msg),
+                         "XTSE0020: @type prefix '%s' is not bound", pfx);
+                sp_error(sp, msg);
+                return 0;
+            }
+            if (strcmp(uri_buf, XSD_NS) == 0)
+                snprintf(canon, sizeof(canon), "xs:%s", colon + 1);
+            else
+                snprintf(canon, sizeof(canon), "Q{%s}%s", uri_buf,
+                         colon + 1);
+        } else {
+            snprintf(canon, sizeof(canon), "%s", tv);
+        }
+        in->type_name = leptris_strdup(canon);
+        if (!in->type_name) {
+            sp_error(sp, "XTSE0020: @type: out of memory");
+            return 0;
+        }
+    }
+    if (in->validation == XSLT_VALID_STRICT ||
+        in->validation == XSLT_VALID_LAX || in->type_name)
+        sp->uses_schema_validation = 1;
+    return 1;
+}
+
+/* #2685 S3: an attribute is in the XSLT namespace (whatever prefix
+ * spells it) — such attributes on a literal result element are
+ * directives, never literal output (xsl:validation / xsl:type and
+ * the XSLT 1.0 directives alike). */
+static int attr_is_xslt_ns(LeptrisElement e, const char* qname) {
+    const char* colon = qname ? strchr(qname, ':') : NULL;
+    if (!colon) return 0;
+    return leptris_element_attribute_ns(e, XSLT_NS, colon + 1) != NULL;
+}
+
 
 /* §7.1.1: the namespace declarations a literal result element
  * copies into the result — its in-scope bindings minus the XSLT
@@ -711,6 +804,9 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         in->name = leptris_strdup(full);
         const char* ns_uri = leptris_element_get_namespace_uri(e);
         in->ns_uri = leptris_strdup(ns_uri ? ns_uri : "");
+        /* #2685 S3: xsl:validation / xsl:type on the literal result
+         * element (XSLT-namespace attributes). */
+        parse_validation_attrs(sp, e, in, 1);
         XsltLAttr** atail = &in->attrs;
         size_t na = leptris_element_attribute_count(e);
         for (size_t i = 0; i < na; i++) {
@@ -721,11 +817,13 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
                 strncmp(an, "xmlns:", 6) == 0) continue;
             /* Attributes in the XSLT namespace are directives
              * (xsl:use-attribute-sets, xsl:version, xsl:exclude-,
-             * xsl:extension-element-prefixes) — never literal
-             * output. The unprefixed spelling is tolerated too
-             * (read by collect_attr_sets). */
+             * xsl:extension-element-prefixes, xsl:validation,
+             * xsl:type) — never literal output, whatever prefix
+             * spells the namespace. The unprefixed spelling is
+             * tolerated too (read by collect_attr_sets). */
             if (strncmp(an, "xsl:", 4) == 0 ||
-                strcmp(an, "use-attribute-sets") == 0) continue;
+                strcmp(an, "use-attribute-sets") == 0 ||
+                attr_is_xslt_ns(e, an)) continue;
             XsltLAttr* la = (XsltLAttr*)calloc(1, sizeof(*la));
             if (!la) continue;
             la->name = leptris_strdup(an);
@@ -1127,6 +1225,7 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         XsltInstr* in = instr_new(XSLT_INSTR_COPY_OF);
         if (!in) return NULL;
         in->select = compile_attr_sp(sp, e, "select");
+        parse_validation_attrs(sp, e, in, 0);
         return in;
     }
     if (strcmp(local, "copy") == 0) {
@@ -1140,6 +1239,7 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         /* 3.0 §9.9: copy/@select deep-copies the selected nodes
          * (the node-kind copy semantics apply per item). */
         in->select = compile_attr_sp(sp, e, "select");
+        parse_validation_attrs(sp, e, in, 0);
         in->child = parse_content(sp, e);
         return in;
     }
@@ -1169,6 +1269,7 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         build_ns_copy(sp, e, &in->ns_out_pfx, &in->ns_out_uri,
                       &in->ns_out_count, &in->ns_out_default,
                       &in->ns_out_default_pos);
+        parse_validation_attrs(sp, e, in, 0);
         in->child = parse_content(sp, e);
         return in;
     }
@@ -1179,6 +1280,7 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         /* §7.1.3: the namespace attribute (an AVT at exec time). */
         in->ns_uri = leptris_strdup(
             leptris_element_attribute(e, "namespace"));
+        parse_validation_attrs(sp, e, in, 0);
         in->child = parse_content(sp, e);
         return in;
     }
@@ -2364,6 +2466,7 @@ static void free_instr(XsltInstr* in) {
     free((void*)in->text);
     free((void*)in->num_format);
     free((void*)in->letter_value);
+    free(in->type_name);
     free((void*)in->regex);
     free((void*)in->regex_flags);
     while (in->sorts) {
@@ -2885,7 +2988,7 @@ static int stream_instrs_ok(const XsltInstr* in) {
             case XSLT_INSTR_RESULT_ELEM:
                 if ((in->ns_uri && in->ns_uri[0]) ||
                     in->ns_out_count || in->ns_out_default ||
-                    in->attr_set_count)
+                    in->attr_set_count || in->validation || in->type_name)
                     return 0;
                 for (XsltLAttr* a = in->attrs; a; a = a->next)
                     if (strchr(a->name, ':')) return 0;
@@ -3035,6 +3138,12 @@ XsltStylesheet* xslt_stylesheet_parse_root_ex(
     parse_top_level(&sp, root);
     while (sp.chain.len) chain_pop(&sp.chain);
     free(sp.chain.paths);
+    /* #2685 S3: validation=strict|lax and @type need a schema-aware
+     * stylesheet — XTSE1660 without an xsl:import-schema. */
+    if (sp.uses_schema_validation && !sheet->schemas)
+        sp_error(&sp,
+                 "XTSE1660: schema validation (validation=strict|lax or "
+                 "@type) requires an xsl:import-schema declaration");
     if (sp.errors) {
         if (sp.err[0])
             leptris_set_error(LEPTRIS_ERROR_PARSE_FAILED, sp.err);
