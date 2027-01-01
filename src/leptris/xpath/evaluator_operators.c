@@ -1034,6 +1034,47 @@ static char xq_atomic_family_mark(const char* t) {
     return 0;
 }
 
+/* #2685: the \x03 typed-atom mark for a builtin XSD type name — the
+ * same letters the cast/constructor carriers use (numbers N/D/O/F,
+ * boolean B, untypedAtomic U, and the family table's date/time/
+ * binary/QName/duration marks). xs:string family names carry no mark
+ * (plain string atoms); 0 means unmarked. */
+char xpath_atomic_mark_for_type(const char* type) {
+    if (!type || !type[0]) return 0;
+    const char* b = type;
+    if (strncmp(b, "xs:", 3) == 0) b += 3;
+    else if (strncmp(b, "Q{http://www.w3.org/2001/XMLSchema}", 36) == 0)
+        b += 36;
+    if (strcmp(b, "integer") == 0 || strcmp(b, "int") == 0 ||
+        strcmp(b, "long") == 0 || strcmp(b, "short") == 0 ||
+        strcmp(b, "byte") == 0 ||
+        strcmp(b, "nonPositiveInteger") == 0 ||
+        strcmp(b, "negativeInteger") == 0 ||
+        strcmp(b, "nonNegativeInteger") == 0 ||
+        strcmp(b, "positiveInteger") == 0 ||
+        strcmp(b, "unsignedLong") == 0 ||
+        strcmp(b, "unsignedInt") == 0 ||
+        strcmp(b, "unsignedShort") == 0 ||
+        strcmp(b, "unsignedByte") == 0)
+        return 'N';
+    if (strcmp(b, "decimal") == 0) return 'D';
+    if (strcmp(b, "double") == 0) return 'O';
+    if (strcmp(b, "float") == 0) return 'F';
+    if (strcmp(b, "boolean") == 0) return 'B';
+    /* date/time/binary/QName/duration families: the family table. */
+    static const struct { const char* local; char mark; } k_fam[] = {
+        {"dateTime", 'T'}, {"date", 'E'}, {"time", 't'},
+        {"gYear", 'Y'}, {"gYearMonth", 'J'}, {"gMonthDay", 'K'},
+        {"gDay", 'Q'}, {"gMonth", 'H'},
+        {"hexBinary", 'X'}, {"base64Binary", 'W'}, {"QName", 'Z'},
+        {"duration", 'd'}, {"yearMonthDuration", 'd'},
+        {"dayTimeDuration", 'd'}, {"untypedAtomic", 'U'},
+    };
+    for (size_t i = 0; i < sizeof k_fam / sizeof k_fam[0]; i++)
+        if (strcmp(k_fam[i].local, b) == 0) return k_fam[i].mark;
+    return 0;
+}
+
 /* One-item atomic carrier (XPath 4.0 filter expressions over atomic
  * sequences: `1[. = 1]`, `'a'[. = 'a']`). Mirrors the synthetic
  * \x03-marked text node the sequence folds materialize for an atomic
@@ -6021,7 +6062,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             m = tag == (int)LEPTRIS_NODE_TEXT &&
                                 !is_num_member;
                     } else if (is_bool_ty) {
-                        m = 0;
+                        /* #2685: a \x03B-marked member is an
+                         * xs:boolean atom (typed data()); plain
+                         * text members are not. */
+                        m = mc && mc[0] == '\x03' && mc[1] == 'B';
                     } else if (strcmp(base, "xs:yearMonthDuration") == 0 ||
                                strcmp(base, "xs:dayTimeDuration") == 0) {
                         /* duration members ride the 'd' marker; a

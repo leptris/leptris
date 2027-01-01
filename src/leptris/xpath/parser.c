@@ -1355,6 +1355,16 @@ static int token_starts_path(XPathToken* t) {
     }
 }
 
+/* #2685: XSLT 3.0 schema-aware kind tests — schema-element(QName) /
+ * schema-attribute(QName) are node tests, never function calls. */
+static int tok_is_schema_kind_test(XPathToken* t) {
+    return t && t->type == TOK_NCNAME && t->value &&
+           ((t->value_len == 14 &&
+             memcmp(t->value, "schema-element", 14) == 0) ||
+            (t->value_len == 16 &&
+             memcmp(t->value, "schema-attribute", 16) == 0));
+}
+
 static XPathASTNode* parse_intersect_except_expr(XPathParser* parser) {
     XPathASTNode* left = parse_simple_map_expr(parser);
     if (!left) return NULL;
@@ -2850,6 +2860,13 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
             advance_token(parser);
             return parse_postfix_ops(parser, ctor);
         }
+        /* XSLT 3.0 schema-aware kind tests (#2685):
+         * schema-element(QName) / schema-attribute(QName) are node
+         * tests, not function calls. */
+        else if (tok_is_schema_kind_test(current_token(parser)) &&
+                 next && next->type == TOK_LPAREN) {
+            return parse_location_path(parser);
+        }
         /* If followed by '(', it's a function call - fall through to filter expression */
         else if (next && next->type == TOK_LPAREN) {
             /* Fall through to filter expression */
@@ -2886,7 +2903,8 @@ static XPathASTNode* parse_path_continuation(XPathParser* parser,
             (current_token_is(parser, TOK_NCNAME) ||
              current_token_is(parser, TOK_QNAME)) &&
             peek_token(parser, 1) &&
-            peek_token(parser, 1)->type == TOK_LPAREN) {
+            peek_token(parser, 1)->type == TOK_LPAREN &&
+            !tok_is_schema_kind_test(current_token(parser))) {
             XPathToken nt = *current_token(parser);
             advance_token(parser);
             XPathASTNode* fc =
@@ -5214,7 +5232,8 @@ static XPathASTNode* parse_relative_location_path(XPathParser* parser) {
             (current_token_is(parser, TOK_NCNAME) ||
              current_token_is(parser, TOK_QNAME)) &&
             peek_token(parser, 1) &&
-            peek_token(parser, 1)->type == TOK_LPAREN) {
+            peek_token(parser, 1)->type == TOK_LPAREN &&
+            !tok_is_schema_kind_test(current_token(parser))) {
             XPathToken nt = *current_token(parser);
             advance_token(parser);
             XPathASTNode* fc =
@@ -5637,6 +5656,60 @@ static XPathASTNode* parse_node_test(XPathParser* parser) {
             node->local_hash_set = 1;
             node->value = token_to_string(tok);
             advance_token(parser);
+            return node;
+        }
+    }
+
+    /* XSLT 3.0 schema-aware kind tests (#2685):
+     * schema-element(QName) / schema-attribute(QName). The QName names
+     * the schema declaration; matches_node_test resolves the node's
+     * assessed type annotation (schema-aware type map). */
+    if (tok->type == TOK_NCNAME && tok->value &&
+        ((tok->value_len == 14 &&
+          memcmp(tok->value, "schema-element", 14) == 0) ||
+         (tok->value_len == 16 &&
+          memcmp(tok->value, "schema-attribute", 16) == 0))) {
+        XPathToken* next = peek_token(parser, 1);
+        if (next && next->type == TOK_LPAREN) {
+            int is_attr = tok->value_len == 16;
+            advance_token(parser);   /* keyword */
+            advance_token(parser);   /* '(' */
+            XPathToken* qt = current_token(parser);
+            if (!qt || (qt->type != TOK_NCNAME && qt->type != TOK_QNAME)) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected QName in %s()",
+                         is_attr ? "schema-attribute" : "schema-element");
+                return NULL;
+            }
+            XPathASTNode* node = ast_node_new(XPATH_AST_NODE_TEST_TYPE);
+            if (!node) return NULL;
+            node->value = leptris_strdup(is_attr ? "schema-attribute"
+                                                 : "schema-element");
+            char full[256];
+            size_t fl = qt->value_len < sizeof(full) - 1
+                            ? qt->value_len : sizeof(full) - 1;
+            memcpy(full, qt->value, fl);
+            full[fl] = '\0';
+            char* colon = strchr(full, ':');
+            if (colon && colon != full) {
+                size_t pl = (size_t)(colon - full);
+                node->prefix = LEPTRIS_ALLOC_N(char, pl + 1);
+                if (!node->prefix) { ast_node_free(node); return NULL; }
+                memcpy(node->prefix, full, pl);
+                node->prefix[pl] = '\0';
+                node->local_name = leptris_strdup(colon + 1);
+            } else {
+                node->local_name = leptris_strdup(full);
+            }
+            if (!node->local_name) { ast_node_free(node); return NULL; }
+            node->local_hash = leptris_name_hash_compute(node->local_name);
+            node->local_hash_set = 1;
+            advance_token(parser);   /* QName */
+            if (!consume_token(parser, TOK_RPAREN,
+                               "Expected ')' after schema kind test")) {
+                ast_node_free(node);
+                return NULL;
+            }
             return node;
         }
     }

@@ -5218,6 +5218,7 @@ void xslt_exec_free(XsltExec* ex) {
     xslt_gids_free(ex);
     xslt_avt_free(ex);
     xslt_compiled_cache_free(ex);
+    if (ex->types) { xslt_type_map_free(ex->types); ex->types = NULL; }
     if (ex->fn_result) leptris_xpath_result_free(ex->fn_result);
     while (ex->vars) xslt_pop_var(ex, NULL);
     if (ex->caller_param_names) {
@@ -5300,6 +5301,15 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
     leptris_dtd_apply_attribute_defaults((struct leptris_document*)source);
 
     strip_source_whitespace(ex);
+
+    /* #2685: schema-aware processing — validate the source against
+     * the imported schema and record element-type annotations for
+     * typed atomization (fn:data / instance of). Annotations live on
+     * the exec; untyped nodes stay untyped when validation misses. */
+    if (sheet->schemas) {
+        ex->types = xslt_type_map_new();
+        if (ex->types) xslt_annotate_source(sheet, source, ex->types);
+    }
 
     /* Globals — each with its DECLARING element's namespace
      * context (included sheets bind their own prefixes, bug-36-).

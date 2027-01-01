@@ -123,6 +123,10 @@ struct xsd_validator {
      * scan). */
     struct ic_type_rec* type_buckets[XSD_TYPE_REC_BUCKETS];
     size_t type_rec_n;
+    /* #2685: schema-aware XSLT annotation hook — called with each
+     * element's assessed type name (validate_local_uri chokepoint). */
+    XsdAnnotateFn annotate_fn;
+    void* annotate_ud;
 };
 
 struct ic_type_rec {
@@ -3923,6 +3927,8 @@ static void validate_local_uri(struct xsd_validator* v,
                                XsdTypeRes** tcache) {
     if (!type) return;
     static const XsdTypeAttrs k_no_attrs;
+    /* #2685: schema-aware XSLT annotation hook (external consumer). */
+    if (v->annotate_fn) v->annotate_fn(v->annotate_ud, elem, type, 0);
     /* #2184 §3.11.4: the assessed type rides the element for the
      * identity-constraint value-space comparison (the keyref field
      * terminal looks it up). #2604: only identity constraints read
@@ -4794,6 +4800,21 @@ int xsd_validator_run(struct xsd_validator* v, LeptrisDocument doc) {
     xsd_idrefs_resolve(v);
 
     return v->count == 0 ? 1 : 0;
+}
+
+/* #2685: schema-aware XSLT — the same validate walk with an
+ * annotation callback for every resolved element type; the validator
+ * is freed at return (errors stay in the return value only). */
+int xsd_validate_annotate(struct leptris_xsd_schema* s, LeptrisDocument doc,
+                          XsdAnnotateFn fn, void* ud) {
+    if (!s || !doc) return -1;
+    struct xsd_validator* v = xsd_validator_new(s);
+    if (!v) return -1;
+    v->annotate_fn = fn;
+    v->annotate_ud = ud;
+    int r = xsd_validator_run(v, doc);
+    xsd_validator_free(v);
+    return r;
 }
 
 size_t xsd_validator_error_count(struct xsd_validator* v) {

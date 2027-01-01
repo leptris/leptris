@@ -489,6 +489,15 @@ typedef struct {
     size_t count;
 } XsltCharMap;
 
+/* xsl:import-schema (3.0 §3.11, leptris#2685): one imported schema
+ * compiled with the XSD engine at stylesheet compile time. */
+typedef struct xslt_imported_schema {
+    char* target_ns;            /* @namespace, NULL = no namespace */
+    char* location;             /* @schema-location, NULL = inline */
+    LeptrisXsdSchema schema;    /* compiled by the XSD engine */
+    struct xslt_imported_schema* next;
+} XsltImportedSchema;
+
 struct xslt_styles {
     /* Templates in source order; selection sorts by (import_rank,
      * priority, order) at apply time per §5.4/5.5. */
@@ -518,6 +527,15 @@ struct xslt_styles {
 
     /* xsl:accumulator declarations (3.0 §18.2). */
     XsltAccumulator* accs;
+
+    /* xsl:import-schema declarations (3.0 §3.11, #2685): schemas
+     * compiled with the XSD engine at stylesheet compile time. */
+    XsltImportedSchema* schemas;
+    size_t schema_count;
+
+    /* xsl:mode typed="yes" (§10, #2685): the source document is
+     * validated against the imported schema set at transform start. */
+    int mode_typed;
 
     /* xsl:mode use-accumulators of the UNNAMED mode (3.0 §18.2.2
      * applicability gate): accumulator names applicable to the
@@ -885,6 +903,9 @@ typedef struct xslt_exec {
      * registration's user_data. */
     void** host_states;
     size_t host_state_count;
+    /* #2685: schema-aware type annotations of the source document
+     * (xslt_types.c); NULL outside schema-aware transforms. */
+    struct xslt_type_map* types;
 } XsltExec;
 
 /* xslt_exec.c — public transform entry. xslt_transform_doc_params
@@ -931,7 +952,23 @@ const struct xslt_pkey* xslt_bucket_pred_key(const XsltModeBucket* b,
                                              const char* val);
 XsltStylesheet* xslt_stylesheet_parse_root(LeptrisDocument doc,
                                            LeptrisElement root);
+/* #2685: compile with options (xsl:import-schema resolution). opts may
+ * be NULL (identical to xslt_stylesheet_parse_root). */
+XsltStylesheet* xslt_stylesheet_parse_root_ex(
+    LeptrisDocument doc, LeptrisElement root,
+    const LeptrisXsltCompileOptions* opts);
 void xslt_stylesheet_free(XsltStylesheet* sheet);
+
+/* xslt_types.c — schema-aware type annotations (#2685). */
+typedef struct xslt_type_map XsltTypeMap;
+XsltTypeMap* xslt_type_map_new(void);
+void xslt_type_map_free(XsltTypeMap* m);
+void xslt_type_map_set(XsltTypeMap* m, const void* node,
+                       const char* type_name);
+const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
+                                              LeptrisDocument doc);
+int xslt_annotate_source(const XsltStylesheet* sheet, LeptrisDocument doc,
+                         XsltTypeMap* map);
 
 /* xslt_pattern.c — pattern matching (§5.2). ns carries the owning
  * template's in-scope bindings so prefixed name tests resolve by

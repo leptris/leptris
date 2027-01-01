@@ -190,6 +190,38 @@ static unsigned char avg_kind_of(const char* content, int is_text) {
     return AVG_KIND_NON;
 }
 
+/* #2685: annotate an atomized node value with its schema type mark
+ * (schema-aware XSLT): a typed element's data() item rides the same
+ * \x03<mark> carrier the constructors use, so `instance of` / casts /
+ * comparisons see the assessed type. Unannotated nodes and non-
+ * schema-aware transforms are unchanged (doc_types NULL). */
+static char* typed_node_atom(XPathContext* ctx, void* nd, char* plain) {
+    if (!ctx || !ctx->doc_types || !nd || !plain) return plain;
+    const char* ty = xslt_type_map_lookup(ctx->doc_types, nd);
+    if (!ty) return plain;
+    char mark = xpath_atomic_mark_for_type(ty);
+    if (!mark) return plain;
+    if (mark == 'B') {
+        /* xs:boolean lexical 1/0 → the canonical true/false the
+         * \x03B carrier spells. */
+        if (strcmp(plain, "1") == 0) {
+            free(plain);
+            plain = leptris_strdup("true");
+        } else if (strcmp(plain, "0") == 0) {
+            free(plain);
+            plain = leptris_strdup("false");
+        }
+    }
+    size_t n = strlen(plain);
+    char* out = (char*)malloc(n + 3);
+    if (!out) return plain;
+    out[0] = '\x03';
+    out[1] = mark;
+    memcpy(out + 2, plain, n + 1);
+    free(plain);
+    return out;
+}
+
 static char** collect_items(XPathContext* ctx, XPathASTNode** args,
                             size_t n, size_t i, size_t* out_n,
                             int* out_all_float, int atomize,
@@ -275,6 +307,8 @@ static char** collect_items(XPathContext* ctx, XPathASTNode** args,
                 ? avg_kind_of(mc, 1)
                 : AVG_KIND_NON;
             char* t = get_node_text(nd);
+            if (atomize)
+                t = typed_node_atom(ctx, nd, t ? t : leptris_strdup(""));
             items[cnt++] = t ? t : leptris_strdup("");
         }
     } else {
