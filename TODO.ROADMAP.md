@@ -83,7 +83,7 @@ Everything below is the task board for those four proofs.
       in attr replacement text, Entity Declared completeness, PE
       declaration precedence, recursive entity rejection, predefined
       redeclaration forms, DOCTYPE placement); slice 5 entity replacement
-      text + DTD literals: namespace/QName/duplicate-expanded-name
+      text + DTD literals (PR #2735): namespace/QName/duplicate-expanded-name
       validation of internal entity content in the reference-point scope
       (nested and char-ref-composed markup, attr WFCs in replacement
       markup), WFC Legal Character for char-refs in decoded replacement
