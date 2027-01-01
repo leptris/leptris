@@ -6177,12 +6177,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         /* Node materialization: single-root markup parses into a
          * real document and the ctor yields its document NODE, so
          * path steps resolve over the ctor result
-         * (fn-subsequence-mix-args-025). The document is ANCHORED
-         * in the context (the fn:doc pattern — owned_docs, freed
-         * at eval end); results borrow the node handle, so no
-         * ownership rides the nodesets. Multi-root / non-markup
-         * content keeps the string spelling — hoisting multiple
-         * roots needs document-child surgery (deferred). */
+         * (fn-subsequence-mix-args-025). The document is anchored on
+         * the SOURCE document (the #691 discipline used by the
+         * element/PI constructors): the ctx owned_docs chain dies at
+         * context cleanup, BEFORE the public eval returns its result,
+         * so a result node borrowed from it was a heap-use-after-free
+         * (ASAN in xpath_result_publish; Qt4 fn:index-where-50 returns
+         * document{...}). Multi-root / non-markup content keeps the
+         * string spelling — hoisting multiple roots needs document-
+         * child surgery (deferred). */
         {
             size_t blen = strlen(buf);
             LeptrisStatus pst = LEPTRIS_OK;
@@ -6199,35 +6202,28 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         (LeptrisDocumentNode*)dn;
                     if (dnode->doc->doc_children_head == (void*)dn)
                         dnode->doc->doc_children_head = NULL;
-                    if (ctx->n_owned_docs == ctx->cap_owned_docs) {
-                        size_t ncap = ctx->cap_owned_docs
-                                          ? ctx->cap_owned_docs * 2 : 4;
-                        struct leptris_document** nd =
-                            (struct leptris_document**)realloc(
-                                ctx->owned_docs,
-                                ncap * sizeof(struct leptris_document*));
-                        if (!nd) {
-                            leptris_document_free(pdoc);
+                    int anchored = xq_anchor_on_source(ctx, pdoc);
+                    if (anchored == 0) {
+                        XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
+                        struct leptris_xpath_result* docres =
+                            ns ? xpath_result_new_ctx(
+                                     ctx, XPATH_RESULT_NODESET)
+                               : NULL;
+                        if (docres) {
+                            docres->value.nodeset_value = ns;
+                            xpath_nodeset_add(ns, dn);
                             free(buf);
-                            return NULL;
+                            return docres;
                         }
-                        ctx->owned_docs = nd;
-                        ctx->cap_owned_docs = ncap;
+                        if (ns) xpath_nodeset_free_ctx(ctx,ns);
+                        return NULL;
                     }
-                    ctx->owned_docs[ctx->n_owned_docs++] = pdoc;
-                    XPathNodeSet* ns = xpath_nodeset_new_ctx(ctx);
-                    struct leptris_xpath_result* docres =
-                        ns ? xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET)
-                           : NULL;
-                    if (docres) {
-                        docres->value.nodeset_value = ns;
-                        xpath_nodeset_add(ns, dn);
-                        free(buf);
-                        return docres;
-                    }
-                    if (ns) xpath_nodeset_free_ctx(ctx,ns);
-                    return NULL;
+                    /* anchor failed: the helper already freed pdoc;
+                     * fall through to the string spelling. */
+                } else {
+                    leptris_document_free(pdoc);
                 }
+            } else if (pdoc) {
                 leptris_document_free(pdoc);
             }
         }

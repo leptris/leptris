@@ -3025,6 +3025,8 @@ static struct leptris_xpath_result* fn_node_name(XPathContext* ctx,
  * (XPathContext.owned_docs): the nodeset borrows the root element,
  * so the doc must outlive the result — cleanup frees the anchors. */
 #include "../dom/document_node.h"
+int xq_anchor_on_source(XPathContext* ctx,
+                        struct leptris_document* anchored);
 static struct leptris_xpath_result* xq_anchor_owned_doc(
     XPathContext* ctx, struct leptris_document* doc, int fragment);
 /* Does s carry a URI scheme (RFC 3986: ALPHA *( ALPHA / DIGIT /
@@ -3079,20 +3081,24 @@ static struct leptris_xpath_result* fn_doc(XPathContext* ctx,
         leptris_document_free(doc);
         return NULL;
     }
-    struct leptris_xpath_result* out =
-        xq_anchor_owned_doc(ctx, doc, 0);
-    if (!out) leptris_document_free(doc);
-    return out;
+    return xq_anchor_owned_doc(ctx, doc, 0);
 }
 
-/* Anchor a caller-parsed document on the context's owned chain and
- * return its DOCUMENT NODE (XQuery: parse-xml and
- * parse-xml-fragment yield a document node, so /root and
- * absolute paths step from the document level, #692). fragment==1 additionally SPLICES
- * the wrapper's children to the document level (root = first
- * element, doc-children = the fragment chain) so absolute
- * paths hit the fragment nodes. The nodeset borrows; cleanup frees the document
- * with the context. */
+/* Anchor a caller-parsed document and return its DOCUMENT NODE
+ * (XQuery: parse-xml and parse-xml-fragment yield a document node, so
+ * /root and absolute paths step from the document level, #692).
+ * fragment==1 additionally SPLICES the wrapper's children to the
+ * document level (root = first element, doc-children = the fragment
+ * chain) so absolute paths hit the fragment nodes.
+ *
+ * When the evaluation has a source document, anchor the parsed
+ * document on it (#691) so a returned node stays valid after the
+ * evaluation context is cleaned up (public XPath/XQuery results are
+ * published/read AFTER cleanup; the ctx owned_docs chain is freed
+ * there, which was an ASAN heap-use-after-free). With no source
+ * document the ctx owned_docs chain remains the fallback. Ownership
+ * of `doc` is taken on every path; NULL means the document was
+ * already released. */
 static struct leptris_xpath_result* xq_anchor_owned_doc(
     XPathContext* ctx, struct leptris_document* doc, int fragment) {
     if (fragment) {
@@ -3116,15 +3122,26 @@ static struct leptris_xpath_result* xq_anchor_owned_doc(
             doc->new_dom_root = first_elem;
         }
     }
-    if (ctx->n_owned_docs == ctx->cap_owned_docs) {
-        ctx->cap_owned_docs = ctx->cap_owned_docs
-                                  ? ctx->cap_owned_docs * 2 : 4;
-        ctx->owned_docs = (struct leptris_document**)realloc(
-            ctx->owned_docs,
-            ctx->cap_owned_docs * sizeof(struct leptris_document*));
-        if (!ctx->owned_docs) return NULL;
+    if (ctx->document) {
+        if (xq_anchor_on_source(ctx, doc) != 0)
+            return NULL; /* helper already freed doc */
+    } else {
+        if (ctx->n_owned_docs == ctx->cap_owned_docs) {
+            size_t ncap = ctx->cap_owned_docs
+                              ? ctx->cap_owned_docs * 2 : 4;
+            struct leptris_document** grown =
+                (struct leptris_document**)realloc(
+                    ctx->owned_docs,
+                    ncap * sizeof(struct leptris_document*));
+            if (!grown) {
+                leptris_document_free(doc);
+                return NULL;
+            }
+            ctx->owned_docs = grown;
+            ctx->cap_owned_docs = ncap;
+        }
+        ctx->owned_docs[ctx->n_owned_docs++] = doc;
     }
-    ctx->owned_docs[ctx->n_owned_docs++] = doc;
     LeptrisNode* dn = leptris_document_get_node(doc);
     if (!dn) return NULL;
     struct leptris_xpath_result* out =
