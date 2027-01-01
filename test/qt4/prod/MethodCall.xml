@@ -1,0 +1,352 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<test-set xmlns="http://www.w3.org/2010/09/qt-fots-catalog" name="prod-MethodCall" covers-40="PR2147">
+   <description>Tests for the MethodCall production: 4.0 proposal</description>
+             
+   <dependency type="spec" value="XP40+ XQ40+"/>
+   
+   <test-case name="method-001">
+      <description>simple case</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $rectangle := {'length':3, 'width':2, 'area':fn{?length × ?width}}
+         return $rectangle =?> area()
+      </test>
+      <result>
+         <assert-eq>6</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="method-002">
+      <description>more complex case with params and chaining</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $rectangle := {'length': 3, 
+                            'width': 2, 
+                            'area': fn{?length × ?width}, 
+                            'resize': fn($rect, $scale){$rect 
+                                           => map:put('length', $rect?length × $scale)
+                                           => map:put('width', $rect?width × $scale)
+                                      }
+                           }
+         return $rectangle =?> resize(2) =?> area()
+      </test>
+      <result>
+         <assert-eq>24</assert-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="method-003">
+      <description>empty sequence</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $rectangle := {'length':3, 'width':2, 'area':fn{?length × ?width}}
+         return $rectangle[2] =?> area()
+      </test>
+      <result>
+         <assert-empty/>
+      </result>
+   </test-case>
+   
+   <test-case name="method-004">
+      <description>multiple maps</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $rectangles := ({'length':3, 'width':2, 'area':fn{?length × ?width}},
+                             {'length':4, 'width':5, 'area':fn{?length × ?width}})
+         return $rectangles =?> area()
+      </test>
+      <result>
+         <assert-deep-eq>6, 20</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="method-005">
+      <description>chaining</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $proto := {'add': map:put#3}
+         return $proto =?> add('x', 3) =?> add('y', 4) => map:remove('add')
+      </test>
+      <result>
+         <assert-deep-eq>{'x':3, 'y':4}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="method-006">
+      <description>mutual recursion</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $proto := {'odd':  fn($map, $n) {$map =?> even($n - 1)},
+                        'even': fn($map, $n) {$n = 0 or $map =?> odd($n - 1)}
+                       }
+         return $proto =?> odd(3)
+      </test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="method-901">
+      <description>LHS is not a map</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $rectangle := [3, 2]
+         return $rectangle =?> area()
+      </test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="method-902">
+      <description>method does not exist</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <modified by="Michael Kay" on="2025-09-23" change="new error code, see issue 2204"/>
+      <modified by="Christian Gruen" on="2026-07-21" change="PR2714"/>
+      <test>
+         let $rectangle := {'length':3, 'width':2, 'area':fn{?length × ?width}}
+         return $rectangle =?> perimeter()
+      </test>
+      <result>
+         <assert-empty/>
+      </result>
+   </test-case>
+   
+   <test-case name="method-903">
+      <description>method is not a function</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <modified by="Michael Kay" on="2025-09-23" change="new error code, see issue 2204"/>
+      <test>
+         let $rectangle := {'length':3, 'width':2, 'area':fn{?length × ?width}}
+         return $rectangle =?> length()
+      </test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="method-904">
+      <description>method is not a single function</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <modified by="Michael Kay" on="2025-09-23" change="new error code, see issue 2204"/>
+      <modified by="Christian Gruen" on="2026-07-21" change="PR2714"/>
+      <test>
+         let $rectangle := {'length':3, 'width':2, 'area':(fn{?length × ?width}, fn{?length})}
+         return $rectangle =?> area()
+      </test>
+      <result>
+         <assert-deep-eq>6, 3</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="method-905">
+      <description>method does not expect a map as first argument</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $rectangle := {'length':3, 'width':2, 'area':fn:contains#2}
+         return $rectangle =?> area()
+      </test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="method-906">
+      <description>method has arity zero</description>
+      <created by="Michael Kay" on="2025-08-13"/>
+      <modified by="Gunther Rademacher" on="2025-09-20" change="replace ?> operator by =?>"/>
+      <test>
+         let $rectangle := {'length':3, 'width':2, 'area':math:pi#0}
+         return $rectangle =?> area()
+      </test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+
+   <test-case name="method-907" covers-40="PR1926">
+      <description>wildcard is not allowed as method name</description>
+      <created by="Christian Gruen" on="2026-10-20"/>
+      <test>
+         let $rectangle := { 'length': 3, 'width': 2, 'area': fn() { 6 } }
+         return $rectangle =?> *()
+      </test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+
+   <test-case name="method-908" covers-40="PR2273">
+      <description>method call applied to a sequence of maps</description>
+      <created by="Christian Gruen" on="2026-10-20"/>
+      <test>
+         let $rectangle := {
+           'height': 3,
+           'width': 4,
+           'area': fn($rect) { $rect?height × $rect?width },
+           'resize': fn($rect, $factor) {
+             $rect => map:put('height', $rect?height × $factor)
+                   => map:put('width', $rect?width × $factor)
+           }
+         }
+         return ((1 to 2) ! $rectangle =?> resize(.)) =?> area()
+      </test>
+      <result>
+         <assert-deep-eq>12, 48</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-909" covers-40="PR2273">
+      <description>method call applied to an empty sequence</description>
+      <created by="Christian Gruen" on="2026-10-20"/>
+      <test>() =?> area()</test>
+      <result>
+         <assert-empty/>
+      </result>
+   </test-case>
+
+   <test-case name="method-910" covers-40="PR2273">
+      <description>map entry with a sequence of methods</description>
+      <created by="Christian Gruen" on="2026-10-20"/>
+      <test>
+         let $rectangle := {
+           'height': 3,
+           'width': 4,
+           'size': (fn($rect) { $rect?height }, fn($rect) { $rect?width })
+         }
+         return $rectangle =?> size()
+      </test>
+      <result>
+         <assert-deep-eq>3, 4</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-010">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ xs:untypedAtomic('f'): fn($map) { 1 } } =?> f()]]></test>
+      <result>
+         <assert-eq>1</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-011">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ xs:anyURI('f'): fn($map) { 2 } } =?> f()]]></test>
+      <result>
+         <assert-eq>2</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-012">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map, $a, $b) { $a - $b } } =?> f(5, 3)]]></test>
+      <result>
+         <assert-eq>2</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-013">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map) { [10, 20] } } =?> f()(2)]]></test>
+      <result>
+         <assert-eq>20</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-014">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map) { [10, 20] } } =?> f()?2]]></test>
+      <result>
+         <assert-eq>20</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-015">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map) { (10, 20) } } =?> f()[2]]]></test>
+      <result>
+         <assert-eq>20</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-016">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[jtree({ 'x': 5, 'f': fn($map) { $map?x } }) =?> f()]]></test>
+      <result>
+         <assert-eq>5</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="method-920">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map, $x) { $x } } =?> f(?)]]></test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+
+   <test-case name="method-921">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map) { 1 } } =?> 'f'()]]></test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+
+   <test-case name="method-922">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map) { 1 } } =?> Q{}f()]]></test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+
+   <test-case name="method-923">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[{ 'f': fn($map) { 1 } } =?> fn:f()]]></test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+
+   <test-case name="method-924">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[let $f := 'f' return { 'f': fn($map) { 1 } } =?> $f()]]></test>
+      <result>
+         <error code="XPST0003"/>
+      </result>
+   </test-case>
+
+   <test-case name="method-925">
+      <description>Method call.</description>
+      <created by="Christian Gruen" on="2026-11-17"/>
+      <test><![CDATA[({ 'f': fn($map) { 1 } }, 1) =?> f()]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+
+</test-set>

@@ -2991,7 +2991,51 @@ static XPathASTNode* parse_postfix_ops(XPathParser* parser,
                                        XPathASTNode* expr) {
     while (current_token_is(parser, TOK_LBRACKET) ||
            current_token_is(parser, TOK_QUESTION) ||
-           current_token_is(parser, TOK_LPAREN)) {
+           current_token_is(parser, TOK_LPAREN) ||
+           current_token_is(parser, TOK_METHOD_ARROW)) {
+        if (current_token_is(parser, TOK_METHOD_ARROW)) {
+            /* XPath 4.0 method call `E =?> name(args)`: a postfix
+             * operator (binds tighter than `!` and arrows, so
+             * `(1 to 2) ! $r =?> f(.)` maps the call). The target
+             * must be a plain NCName — QName, EQName, string
+             * literal, variable or wildcard is XPST0003. */
+            advance_token(parser);
+            XPathToken* mt = current_token(parser);
+            if (!mt || mt->type != TOK_NCNAME) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected method name after '=?>'");
+                ast_node_free(expr);
+                return NULL;
+            }
+            char* mname = token_to_string(mt);
+            if (!mname) { ast_node_free(expr); return NULL; }
+            advance_token(parser);
+            if (!consume_token(parser, TOK_LPAREN,
+                               "Expected '(' after method name")) {
+                free(mname);
+                ast_node_free(expr);
+                return NULL;
+            }
+            XPathASTNode* mc = ast_node_new(XPATH_AST_OPERATOR);
+            if (!mc) { free(mname); ast_node_free(expr); return NULL; }
+            mc->number_value = (double)XPATH_OP_METHOD_CALL;
+            mc->value = mname;
+            ast_node_add_child(mc, expr);
+            if (!current_token_is(parser, TOK_RPAREN)) {
+                do {
+                    XPathASTNode* arg = parse_expr(parser);
+                    if (!arg) { ast_node_free(mc); return NULL; }
+                    ast_node_add_child(mc, arg);
+                } while (match_token(parser, TOK_COMMA));
+            }
+            if (!consume_token(parser, TOK_RPAREN,
+                               "Expected ')' after method arguments")) {
+                ast_node_free(mc);
+                return NULL;
+            }
+            expr = mc;
+            continue;
+        }
         /* 3.0 dynamic call: primary '(' args ')' — a '(' after a
          * complete primary can only be this (1.0 function calls
          * are primaries themselves). */

@@ -2170,4 +2170,106 @@ TEST(XPath40Prolog, DeclareOrdering) {
     leptris_document_free(doc);
 }
 
+/* XPath 4.0 method call `E =?> name(args)` (qt4tests prod/MethodCall):
+ * each map item of E looks up `name` and invokes the function item
+ * with the receiver map as implicit first argument; `×` is the
+ * multiplication alias for `*`; postfix calls / lookups / predicates
+ * bind to the result; function-item entries survive the map encoding. */
+TEST(XPath40MethodCall, InvocationChainingAndPostfix) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* basic focus-function method with the `×` multiply alias */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $r := {'length': 3, 'width': 2, "
+        "'area': fn{ ?length × ?width }} return $r =?> area()"), "6");
+    /* chained method calls through a named function reference */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $p := {'add': map:put#3}, "
+        "$m := $p =?> add('x', 3) =?> add('y', 4) => map:remove('add') "
+        "return string($m?x) || ',' || string($m?y)"), "3,4");
+    /* a sequence of maps maps over every item */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $rs := ({'a': 3, 'f': fn{ ?a × ?a }}, "
+        "{'a': 4, 'f': fn{ ?a × ?a }}) "
+        "return string-join(($rs =?> f()) ! string(.), ',')"), "9,16");
+    /* a sequence of function values in one entry */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $r := {'a': 3, 'f': (fn{ ?a }, fn{ ?a × 2 })} "
+        "return string-join(($r =?> f()) ! string(.), ',')"), "3,6");
+    /* recursion through method calls on a map protocol */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $p := {"
+        "'odd': fn($m, $n) { $m =?> even($n - 1) }, "
+        "'even': fn($m, $n) { $n = 0 or $m =?> odd($n - 1) }} "
+        "return string($p =?> odd(3))"), "true");
+    /* the argument expression sees the caller's context item */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $r := {'h': 3, 'w': 4, 'area': fn($m) { $m?h × $m?w }, "
+        "'resize': fn($m, $f) { "
+        "$m => map:put('h', $m?h × $f) => map:put('w', $m?w × $f) }} "
+        "return string-join((((1 to 2) ! $r =?> resize(.)) =?> area()) "
+        "! string(.), ',')"), "12,48");
+    /* keys constructed as xs:untypedAtomic / xs:anyURI match */
+    EXPECT_EQ(eval_xq40(doc,
+        "{ xs:untypedAtomic('f'): fn($m) { 1 } } =?> f()"), "1");
+    EXPECT_EQ(eval_xq40(doc,
+        "{ xs:anyURI('f'): fn($m) { 2 } } =?> f()"), "2");
+    /* postfix call, lookup and predicate on the method result */
+    EXPECT_EQ(eval_xq40(doc,
+        "{ 'f': fn($m) { [10, 20] } } =?> f()(2)"), "20");
+    EXPECT_EQ(eval_xq40(doc,
+        "{ 'f': fn($m) { [10, 20] } } =?> f()?2"), "20");
+    EXPECT_EQ(eval_xq40(doc,
+        "{ 'f': fn($m) { (10, 20) } } =?> f()[2]"), "20");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40MethodCall, EmptyErrorsAndParseErrors) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* absent entry and empty receiver yield the empty sequence */
+    EXPECT_EQ(eval_xq40(doc, "empty({'a': 1} =?> missing())"), "true");
+    EXPECT_EQ(eval_xq40(doc, "empty(() =?> area())"), "true");
+    /* non-map receiver item, non-function entry, arity mismatch */
+    EXPECT_EQ(eval_xq40(doc, "[1, 2] =?> area()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc, "{'length': 3} =?> length()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "{'area': fn:contains#2} =?> area()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "({'f': fn($m) { 1 }}, 1) =?> f()"), "(error)");
+    /* the method name must be a plain NCName (XPST0003) */
+    EXPECT_EQ(eval_xq40(doc,
+        "{ 'f': fn($m) { 1 } } =?> *()"), "(parse-null)");
+    EXPECT_EQ(eval_xq40(doc,
+        "{ 'f': fn($m) { 1 } } =?> 'f'()"), "(parse-null)");
+    EXPECT_EQ(eval_xq40(doc,
+        "{ 'f': fn($m) { 1 } } =?> fn:f()"), "(parse-null)");
+    EXPECT_EQ(eval_xq40(doc,
+        "let $f := 'f' return { 'f': fn($m) { 1 } } =?> $f()"),
+        "(parse-null)");
+    EXPECT_EQ(eval_xq40(doc,
+        "{ 'f': fn($m, $x) { $x } } =?> f(?)"), "(parse-null)");
+    leptris_document_free(doc);
+}
+
+/* Map entries holding function items round-trip: the map encoding
+ * escapes closure carriers (they embed \x02/\x01 separators) so
+ * map:size counts one entry and lookups return a callable item. */
+TEST(XPath40MethodCall, FunctionValuesInMaps) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc,
+        "let $m := {'f': fn($x) { $x + 1 }} return map:size($m)"), "1");
+    EXPECT_EQ(eval_xq40(doc,
+        "let $m := {'a': 1, 'f': fn($x) { $x + 1 }} "
+        "return map:size($m)"), "2");
+    EXPECT_EQ(eval_xq40(doc,
+        "let $m := {'f': fn($x) { $x + 1 }} return $m?f(2)"), "3");
+    EXPECT_EQ(eval_xq40(doc,
+        "let $m := {'f': fn:contains#2} return function-name($m?f)"),
+        "fn:contains");
+    EXPECT_EQ(eval_xq40(doc, "string(4 × 5)"), "20");
+    leptris_document_free(doc);
+}
+
 }  // namespace

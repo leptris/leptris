@@ -59,6 +59,7 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/do-until.xml` | 25 | `fn:do-until` (F&O 4.0, HOF loop) |
 | `fn/void.xml` | 5 | `fn:void` (F&O 4.0) |
 | `fn/reverse.xml` | 70 | `fn:reverse` (XQuery ordered/unordered, `declare ordering` prolog) |
+| `prod/MethodCall.xml` | 29 | method-call arrow `=?>` (method receivers, `×`, function values in maps) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
@@ -174,9 +175,10 @@ widening the adopted set.
 | `do-until` | 25 | 22 | 3 | — |
 | `void` | 5 | 5 | 0 | — |
 | `reverse` | 70 | 70 | 0 | — |
-| **total** | **2110** | **1895** | **143** | **72** |
+| `MethodCall` | 29 | 28 | 1 | — |
+| **total** | **2139** | **1923** | **144** | **72** |
 
-The 2110 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2139 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -518,6 +520,31 @@ environment (now vendored as `docs/auction.xml`), XQuery
 the `declare ordering ordered|unordered;` prolog (accepted as an
 order-preserving no-op — new XQuery prolog declaration; invalid
 ordering values remain parse errors).
+
+Slice 23 additions (totals 2139 vendored / 1923 adopted / 144
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 56/56,
+`test_xpath40` 88/88): the **prod/MethodCall** set — 28/29 adopt
+(`method-016` named-excluded: its receiver is `jtree({...})` and
+fn:jtree/fn:jvalue are not implemented yet). Engine work: the XPath
+4.0 method-call arrow `E =?> name(args)` as a postfix operator (so
+`(1 to 2) ! $r =?> resize(.)` maps the call; each map item of the
+receiver looks up `name` and invokes the function item — a function
+sequence yields one result per function item — with the receiver map
+as the implicit first argument; missing entry → empty, non-map
+receiver item / non-function entry / arity mismatch → XPTY0004; the
+method name must be a plain NCName, so QName/EQName/string/variable/
+wildcard targets are XPST0003); the `×` (U+00D7) multiplication
+alias; function-item carrier values in map entries now ride the
+escaped carrier encoding (a closure carrier embeds `\x02`/`\x01`
+separators that previously corrupted the entry scan — map:size and
+lookups of function-valued entries work), decoded on `?`, `map:get`
+and method-call lookup; arrays as function items in dynamic calls
+(`=?>` result postfix `(2)`); named function references called with
+aggregate/function carriers through the callback channel.
+`FunctionValuesInMaps` and `XPath40MethodCall.*` gtest specs cover
+the surface. Remaining gaps: `fn:jtree`/`fn:jvalue` (method-016) and
+the FLWOR `count`/`trace` clauses (`prod/CountClause`,
+`prod/TraceClause`).
 
 ### P4 (XQuery 4.0) scoping note
 
