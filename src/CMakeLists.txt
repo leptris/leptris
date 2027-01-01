@@ -195,6 +195,8 @@ if(LEPTRIS_AMALGAMATED)
         "leptris/sax/iterparse.c:set_error=iterparse_set_error"
         "leptris/xpath/vm.c:xpath_context_document=vm_xpath_context_document"
         "leptris/xslt/xslt_exec.c:utf8_encode=xslt_utf8_encode"
+        "leptris/xslt/xslt_exec.c:utf8_next=xslt_utf8_next"
+        "leptris/xpath/functions_ext31.c:utf8_cp_len=ext31_utf8_cp_len"
         "leptris/xslt/xslt_exec.c:ws_only=xslt_ws_only"
         "leptris/rng/validate.c:match_seq=rng_match_seq"
         "leptris/sax/pull.c:cb_start_document=pull_cb_start_document"
