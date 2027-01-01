@@ -55,6 +55,20 @@ static int ncname_char(char c) {
            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
 }
 
+/* Does a compiled predicate reference any variable? Stops at the
+ * first hit. */
+static int pat_pred_var_visit(void* ud, const char* name) {
+    (void)name;
+    *(int*)ud = 1;
+    return 1;
+}
+
+static int pat_pred_has_var(LeptrisXPathCompiled c) {
+    int hit = 0;
+    xpath_compiled_walk_vars(c, pat_pred_var_visit, &hit);
+    return hit;
+}
+
 /* Parse one step at *pp (advancing past it). Returns 0 on a shape
  * the fast path does not model — the caller falls back to the
  * general ladder. Whitespace between tokens is tolerated. */
@@ -165,6 +179,8 @@ static int parse_pat_step(const char** pp, const char* end,
         c = leptris_xpath_compile(dup);
         free(dup);
         if (!c) { pat_step_free(s); return 0; }
+        if (!s->preds_have_vars && pat_pred_has_var(c))
+            s->preds_have_vars = 1;
         {
             LeptrisXPathCompiled* np = (LeptrisXPathCompiled*)
                 realloc(s->preds,
@@ -322,20 +338,30 @@ static int step_position_matches(const XsltPatStep* s, LeptrisNodeRef n,
 /* One ladder step against one node: node test + predicate. 1 match,
  * 0 no match, -1 undetermined (the general ladder decides). */
 static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
-                           LeptrisDocument doc, LeptrisXPathNsSet ns) {
+                           LeptrisDocument doc, LeptrisXPathNsSet ns,
+                           XsltPatternEvalFn hook, void* ud) {
     int nt = step_nodetest_at(s, n, ns);
     if (nt != 1) return nt;
     for (int pi = 0; pi < s->n_preds; pi++) {
         LeptrisXPathCompiled pred = s->preds[pi];
-        /* #2486: the pattern predicate result is consumed (boolean
-         * test) and freed right here — the unpublished eval skips the
-         * publish pass (owned-member listing) the public entry pays.
-         * The ns route keeps its published entry. */
-        struct leptris_xpath_result* r =
-            ns ? leptris_xpath_compiled_eval_ns(pred, doc,
-                                                (LeptrisElement)n, ns)
-               : leptris_xpath_compiled_eval_plain(pred, doc,
-                                                   (LeptrisElement)n);
+        struct leptris_xpath_result* r;
+        if (s->preds_have_vars) {
+            if (!hook) return -1;   /* no variable route here */
+            /* Variables resolve through the exec hook (template
+             * dispatch / key / group patterns): the plain route has
+             * no variable frame and unbound $var fails the match. */
+            r = hook(ud, pred, doc, (LeptrisElement)n);
+        } else {
+            /* #2486: the pattern predicate result is consumed
+             * (boolean test) and freed right here — the unpublished
+             * eval skips the publish pass (owned-member listing) the
+             * public entry pays. The ns route keeps its published
+             * entry. */
+            r = ns ? leptris_xpath_compiled_eval_ns(pred, doc,
+                                                    (LeptrisElement)n, ns)
+                   : leptris_xpath_compiled_eval_plain(pred, doc,
+                                                       (LeptrisElement)n);
+        }
         int m;
         if (!r) return 0;
         if (r->type == XPATH_RESULT_NUMBER) {
@@ -366,7 +392,7 @@ static int step_matches_at(const XsltPatStep* s, LeptrisNodeRef n,
  * undetermined. */
 static int pat_ladder_up(const XsltPattern* p, int i, LeptrisNodeRef n,
                          LeptrisDocument doc, LeptrisXPathNsSet ns,
-                         int* budget) {
+                         int* budget, XsltPatternEvalFn hook, void* ud) {
     if (*budget <= 0) return -1;   /* pathological '//' chain: ladder */
     (*budget)--;
     if (i == 0) {
@@ -405,9 +431,10 @@ static int pat_ladder_up(const XsltPattern* p, int i, LeptrisNodeRef n,
                 /* The document rung (doc-children patterns) belongs
                  * to the general matcher. */
                 return -1;
-            m = step_matches_at(prev, up, doc, ns);
+            m = step_matches_at(prev, up, doc, ns, hook, ud);
             if (m != 1) return m;
-            return pat_ladder_up(p, i - 1, up, doc, ns, budget);
+            return pat_ladder_up(p, i - 1, up, doc, ns,
+                                 budget, hook, ud);
         }
         /* '//': any strict ancestor may serve as the step. */
         for (LeptrisNodeRef a = up; a;
@@ -415,10 +442,11 @@ static int pat_ladder_up(const XsltPattern* p, int i, LeptrisNodeRef n,
             int m;
             if (leptris_node_get_type(a) == LEPTRIS_NODE_TYPE_DOCUMENT)
                 break;
-            m = step_matches_at(prev, a, doc, ns);
+            m = step_matches_at(prev, a, doc, ns, hook, ud);
             if (m == -1) return -1;
             if (m == 1) {
-                int r = pat_ladder_up(p, i - 1, a, doc, ns, budget);
+                int r = pat_ladder_up(p, i - 1, a, doc, ns,
+                                      budget, hook, ud);
                 if (r != 0) return r;   /* 1, or -1 undetermined */
             }
         }
@@ -429,15 +457,16 @@ static int pat_ladder_up(const XsltPattern* p, int i, LeptrisNodeRef n,
 /* Fast-path answer for one alternative: 1 match, 0 no match,
  * -1 undetermined (fall back to the general ladder). */
 static int steps_fast_match(const XsltPattern* p, LeptrisElement node,
-                            LeptrisDocument doc, LeptrisXPathNsSet ns) {
+                            LeptrisDocument doc, LeptrisXPathNsSet ns,
+                            XsltPatternEvalFn hook, void* ud) {
     int m;
     int budget = 4096;
     if (!p->steps_valid || p->n_steps == 0) return -1;
     m = step_matches_at(&p->steps[p->n_steps - 1], (LeptrisNodeRef)node,
-                        doc, ns);
+                        doc, ns, hook, ud);
     if (m != 1) return m;
     return pat_ladder_up(p, p->n_steps - 1, (LeptrisNodeRef)node, doc, ns,
-                         &budget);
+                         &budget, hook, ud);
 }
 
 
@@ -572,7 +601,7 @@ int xslt_pattern_matches_ex(const XsltPattern* p, LeptrisElement node,
         /* Compiled ladder first: one predicate eval plus a parent
          * walk, no downward scans. -1 = shape it does not model
          * (or an undetermined edge) — the general ladder decides. */
-        int fm = steps_fast_match(alt, node, doc, ns);
+        int fm = steps_fast_match(alt, node, doc, ns, hook, ud);
         if (fm == 1) return 1;
         if (fm == 0) continue;
 
