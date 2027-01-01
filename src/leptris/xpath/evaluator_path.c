@@ -348,6 +348,28 @@ struct leptris_xpath_result* leptris_pred_scalar_convert(
     return out;
 }
 
+/* XPath 4.0 §4.2.2 predicate truth value: a predicate result that is
+ * xs:numeric+ selects the positions equal to any of its values
+ * (`[1 to 10]`).  Numeric sequence members ride the "\x03N/\x03D/
+ * \x03O/\x03F" carrier marks (see avg_kind_of, functions_ext31.c). */
+static int pred_num_item(void* nd, double* out) {
+    if (!nd || XPATH_NODE_TYPE(nd) != LEPTRIS_NODE_TEXT) return 0;
+    const char* c = ((XPathTextNode*)nd)->content;
+    if (!c || c[0] != '\x03') return 0;
+    char mk = c[1];
+    if (mk == 'F' && (c[2] == 'R' || (c[2] == 'N' && c[3] == '\x02')))
+        return 0;   /* \x03FR / \x03FN closures, not floats */
+    if (mk != 'N' && mk != 'D' && mk != 'O' && mk != 'F') return 0;
+    const char* t = c + 2;
+    if (*t == '\x02') t++;
+    char* end = NULL;
+    double v = strtod(t, &end);
+    if (end == t) return 0;
+    if (*end != '\0') return 0;
+    if (out) *out = v;
+    return 1;
+}
+
 int xpath_eval_predicate_for_node(XPathContext* ctx,
                                   void* node,
                                   XPathASTNode* predicate,
@@ -409,6 +431,39 @@ int xpath_eval_predicate_for_node(XPathContext* ctx,
         /* Numeric predicate: matches position */
         if (pred_result->type == XPATH_RESULT_NUMBER) {
             if ((size_t)pred_result->value.number_value == proximity_position) {
+                matches = 1;
+            }
+        }
+        /* XPath 4.0 §4.2.2 predicate truth value: V instance of
+         * xs:numeric+ → true iff V = position() ([1 to 10] selects the
+         * first ten items); a numeric-first mixed sequence is the
+         * FORG0006 type error. */
+        else if (ctx->xpath40 && pred_result->type == XPATH_RESULT_NODESET &&
+                 pred_result->value.nodeset_value &&
+                 pred_result->value.nodeset_value->count > 1) {
+            XPathNodeSet* pns = pred_result->value.nodeset_value;
+            double first = 0.0;
+            if (pred_num_item(pns->nodes[0], &first)) {
+                int allnum = 1;
+                int hit = ((double)proximity_position == first);
+                for (size_t i = 1; i < pns->count; i++) {
+                    double vi = 0.0;
+                    if (!pred_num_item(pns->nodes[i], &vi)) {
+                        allnum = 0;
+                        break;
+                    }
+                    if ((double)proximity_position == vi) hit = 1;
+                }
+                if (!allnum) {
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "FORG0006");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "predicate mixes numeric and non-numeric items");
+                    matches = 0;
+                } else if (hit) {
+                    matches = 1;
+                }
+            } else if (xpath_to_boolean(pred_result)) {
                 matches = 1;
             }
         }

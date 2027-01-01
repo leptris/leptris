@@ -1560,19 +1560,19 @@ TEST(Qt4Subset, FnDuplicateValues) {
                   "duplicate-values-405", "duplicate-values-406"});
 }
 
-/* fn:partition — 25 cases: 24 run/adopt (array-literal assert-deep-eq
- * compared against the engine's dense-array carrier). partition-021
+/* fn:partition — 25 cases: all 25 run/adopt. array-literal assert-deep-eq
+ * compared against the engine's dense-array carrier. partition-021
  * adopts now that element-constructor enclosed expressions flatten
  * arrays with array:flatten() (XQuery 4.0 §4.7.3: the `{ $group }`
  * array members splice into the constructed element). partition-901
  * adopts now that a direct constructor's enclosed expression
  * propagates a spec error from evaluate_expr (XPTY0004) instead of
- * swallowing it into an empty constructor.
- * Deferred (named exclude): partition-100 — deep-equal over arrays
- * built with `?*` lookup / dynamic function calls. */
+ * swallowing it into an empty constructor. partition-100 adopts now
+ * that a fold-left accumulator holding arrays keeps them as array
+ * items (carrier nodes) instead of expanding them, and deep-equal
+ * compares map/array entry values across marked/plain encodings. */
 TEST(Qt4Subset, FnPartition) {
-    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 24, {},
-                 {"partition-100"});
+    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 25, {}, {});
 }
 
 /* fn:slice — 104 cases: all 104 run/adopt. The predicate-filtered
@@ -1841,27 +1841,28 @@ TEST(Qt4Subset, ChoiceItemType) {
 }
 
 /* fn:generate — 16 cases: bounded eager generation (cap 256 items),
- * 9 adopt. Named exclusions:
- *   generate-02 — fn:random-number-generator() (fn: namespace) is not
- *     implemented in this slice;
+ * 11 adopt. generate-06 adopts now that a predicate whose value is
+ * xs:numeric+ selects the positions equal to any of its values
+ * (`[1 to 10]`, XPath 4.0 §4.2.2 predicate truth value). generate-12
+ * adopts now that map:merge takes the 4.0 options form
+ * ({'duplicates':'combine'} concatenates values as sequences).
+ * Named exclusions:
+ *   generate-02 — fn:random-number-generator() carries only 'number';
+ *     its 'next'/'permute' function-item closures are not modelled;
  *   generate-03 — the array-producing focus action `fn{[?2, ?1+?2]}`
  *     does not receive the array carrier as its context item;
  *   generate-04 — `generate($node, fn{..}) ! name()`: walking up into
  *     the document node (the 5th item, name "") is not produced;
- *   generate-06 — `generate(...)[1 to 10]` relies on a numeric-range
- *     predicate over a non-sequence value (`(1,12,…)[1 to 2]` keeps
- *     every item — pre-existing positional-predicate semantics);
  *   generate-08 — `=> subsequence(10, 20)` over the generated element
  *     items raises XPTY0004 in the arrow/subsequence argument path;
- *   generate-12 — map-accumulating action `map:merge(($map, …),
- *     {'duplicates':'combine'})` (map:merge options form);
- *   generate-13 — `(generate(…) ! (., .+1)) => subsequence(1, 9)`
- *     fails to parse (arrow target over a parenthesised `!` body). */
+ *   generate-13 — `(generate(…) ! (., .+1)) => subsequence(1, 9)`: the
+ *     bare `.` inside the parenthesised map body yields an empty item
+ *     (mapping-focus edge: `(1,2) ! (., 9)` gives an empty first item
+ *     while `(1,2) ! (.+0, 9)` works). */
 TEST(Qt4Subset, FnGenerate) {
-    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 9, {},
+    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 11, {},
                  {"generate-02", "generate-03", "generate-04",
-                  "generate-06", "generate-08", "generate-12",
-                  "generate-13"});
+                  "generate-08", "generate-13"});
 }
 
 /* prod/ForClause.member — 48 cases: XPath 4.0 `for member $m in E`
@@ -1889,17 +1890,15 @@ TEST(Qt4Subset, ForClauseMember) {
 
 /* prod/ForClause.map — 65 cases: XPath 4.0 `for key $k in E`,
  * `for value $v in E` and `for key $k value $v in E` over maps.
- * 2 env/schema-skipped; 60 adopt. Named exclusions:
+ * 2 env/schema-skipped; 61 adopt (for-map-complex-002 adopts since
+ * nested-aggregate escaping is byte-stuffing, bijective at any depth,
+ * so four-level nested map values round-trip). Named exclusions:
  *   for-map-key-019 / -value-019 — `as node()` must reject the
  *     atomic key/value (FLWOR `as` declarations are accepted and
- *     ignored in the value model);
- *   for-map-complex-002 — 4-level nested map values: the single-level
- *     escape of nested aggregate carriers cannot nest three deep
- *     (the inner escape bytes are unescaped prematurely on decode). */
+ *     ignored in the value model). */
 TEST(Qt4Subset, ForClauseMap) {
-    run_test_set("prod/ForClause.map.xml", kCtxEnvs, kParamEnvs, 60, {},
-                 {"for-map-key-019", "for-map-value-019",
-                  "for-map-complex-002"});
+    run_test_set("prod/ForClause.map.xml", kCtxEnvs, kParamEnvs, 61, {},
+                 {"for-map-key-019", "for-map-value-019"});
 }
 
 /* fn/element-to-map — 233 cases: XPath 4.0 element-to-map layouts
@@ -1909,9 +1908,11 @@ TEST(Qt4Subset, ForClauseMap) {
  * name-format / escape-names / liberal options and the 14.6.3 type
  * inference. 37 cases carry the specimen schema environment (skipped,
  * env-unsupported); of the 184 run, 167 adopt. Named exclusions:
- *   element-to-map-101 — `?chap?section?*?para` needs XPath 4.0
- *     lookup across a sequence of maps (`?k` applied to every member);
- *     the engine's postfix lookup sees only the first item;
+ *   element-to-map-101 — the lookup chain `?chap?section?*?para` now
+ *     evaluates correctly (sequence lookup is implemented), but the
+ *     case's `<assert>` body uses a bare unary lookup (`?chap`) whose
+ *     context item is expected to be `$result` — the runner's wrapped
+ *     assertion evaluates with the document node as context item;
  *   element-to-map-507 — `?a?1?1 instance of xs:integer`: decoded map
  *     values are synthetic text (xs:string) in the scalar carrier —
  *     the XDM type of a map value is not preserved;

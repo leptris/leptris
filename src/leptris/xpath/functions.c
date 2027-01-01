@@ -1093,6 +1093,142 @@ static int de_markup_equal_n(const char* a, size_t al,
     return eq;
 }
 
+/* Strip one synthetic atom mark ("\x03N1" -> "1", "\x03Dt" ...): the
+ * same atomic value rides marked when it comes from a sequence item
+ * and plain when it came from a literal, and deep-equal compares the
+ * VALUES. Mirrors get_node_text's strip rules (evaluator_types.c). */
+static void de_atom_unmark(const char** s, size_t* n) {
+    const char* c = *s;
+    size_t l = *n;
+    if (l < 2 || c[0] != '\x03') return;
+    if (c[1] == 'N' || c[1] == 'D' || c[1] == 'O' ||
+        (c[1] == 'F' && !(l >= 3 && c[2] == 'R') &&
+         !(l >= 4 && c[2] == 'N' && c[3] == '\x02') &&
+         !(l >= 3 && c[2] == 'P')) ||
+        (c[1] && strchr("ETtYJKQHXWZdOU", c[1]))) {
+        *s = c + 2;
+        *n = l - 2;
+    }
+}
+
+static int de_map_equal(const char* a, const char* b,
+                        const leptris_collation* coll);
+static int de_entry_value_eq(const char* va, size_t la,
+                             const char* vb, size_t lb,
+                             const leptris_collation* coll);
+
+/* Sequence-valued map entries ("\x05"-framed item lists, or a plain
+ * single value) compare as sequences: same item count and each item
+ * equal under the atom rules (marked vs plain, numeric spellings). */
+static int de_seq_items_eq(const char* va, size_t la,
+                           const char* vb, size_t lb,
+                           const leptris_collation* coll) {
+    char* ca = (char*)malloc(la + 1);
+    char* cb = (char*)malloc(lb + 1);
+    int eq = 0;
+    if (ca && cb) {
+        memcpy(ca, va, la); ca[la] = '\0';
+        memcpy(cb, vb, lb); cb[lb] = '\0';
+        char** ia = NULL;
+        char** ib = NULL;
+        size_t na = 0, nb = 0;
+        int sa = (ca[0] == '\x05') ? xpath_map_seq_items(ca, &ia, &na) : 0;
+        int sb = (cb[0] == '\x05') ? xpath_map_seq_items(cb, &ib, &nb) : 0;
+        if (!sa) {
+            ia = (char**)calloc(1, sizeof(char*));
+            if (ia) { ia[0] = leptris_strdup(ca); na = 1; sa = 1; }
+        }
+        if (!sb) {
+            ib = (char**)calloc(1, sizeof(char*));
+            if (ib) { ib[0] = leptris_strdup(cb); nb = 1; sb = 1; }
+        }
+        if (sa && sb && na == nb) {
+            eq = 1;
+            for (size_t i = 0; i < na && eq; i++) {
+                eq = de_entry_value_eq(ia[i] ? ia[i] : "",
+                                       ia[i] ? strlen(ia[i]) : 0,
+                                       ib[i] ? ib[i] : "",
+                                       ib[i] ? strlen(ib[i]) : 0, coll);
+            }
+        }
+        if (ia) {
+            for (size_t i = 0; i < na; i++) free(ia[i]);
+            free(ia);
+        }
+        if (ib) {
+            for (size_t i = 0; i < nb; i++) free(ib[i]);
+            free(ib);
+        }
+    }
+    free(ca);
+    free(cb);
+    return eq;
+}
+
+/* Compare one map/array entry value (a slice of the carrier body):
+ * byte equality first, then the semantic forms — the same atom may be
+ * stored marked or plain, a nested aggregate carrier may differ in
+ * its inner member marks (recurse after unescaping one level), and
+ * plain strings honour the collation, markup the reparsed compare. */
+static int de_entry_value_eq(const char* va, size_t la,
+                             const char* vb, size_t lb,
+                             const leptris_collation* coll) {
+    if (la == lb && memcmp(va, vb, la) == 0) return 1;
+    /* sequence-valued entries ("\x05"-framed or a plain single value
+     * standing for a one-item sequence) compare item-wise */
+    if (la > 0 && lb > 0 && (va[0] == '\x05' || vb[0] == '\x05'))
+        return de_seq_items_eq(va, la, vb, lb, coll);
+    /* nested aggregate carriers (escaped one level): unescape + recurse */
+    if (la >= 4 && lb >= 4 && va[0] == '\x03' && vb[0] == '\x03' &&
+        (va[1] == 'M' || va[1] == 'L') && va[1] == vb[1] &&
+        memcmp(va, vb, 4) == 0) {
+        char* ua = (char*)malloc(la + 1);
+        char* ub = (char*)malloc(lb + 1);
+        if (ua && ub) {
+            memcpy(ua, va, la); ua[la] = '\0';
+            memcpy(ub, vb, lb); ub[lb] = '\0';
+            xpath_agg_unescape_inplace(ua);
+            xpath_agg_unescape_inplace(ub);
+            if (xpath_carrier_is_agg(ua) && xpath_carrier_is_agg(ub) &&
+                ua[1] == ub[1]) {
+                int eq = de_map_equal(ua, ub, coll);
+                free(ua); free(ub);
+                return eq;
+            }
+        }
+        free(ua); free(ub);
+    }
+    /* marked vs plain atom: unmark both and compare again */
+    const char* sa = va; size_t sla = la;
+    const char* sb = vb; size_t slb = lb;
+    de_atom_unmark(&sa, &sla);
+    de_atom_unmark(&sb, &slb);
+    int marked = (sla != la) || (slb != lb);
+    if (sla == slb && memcmp(sa, sb, sla) == 0) return 1;
+    /* numeric forms of one value (1 vs 1.0): only when a typed numeric
+     * mark took part — two plain strings compare as strings */
+    if (marked && sla > 0 && slb > 0 && sla < 64 && slb < 64) {
+        char ba[64], bb[64], *ea = NULL, *eb = NULL;
+        memcpy(ba, sa, sla); ba[sla] = '\0';
+        memcpy(bb, sb, slb); bb[slb] = '\0';
+        double da = strtod(ba, &ea);
+        double db = strtod(bb, &eb);
+        if (ea && eb && *ea == '\0' && *eb == '\0' &&
+            ea != ba && eb != bb && da == db)
+            return 1;
+    }
+#if LEPTRIS_HAS_DUCET
+    if (coll && va[0] != '\x03' && vb[0] != '\x03' &&
+        va[0] != '<' && vb[0] != '<' &&
+        leptris_collation_compare(va, la, vb, lb, coll) == 0)
+        return 1;
+#endif
+    if (va[0] == '<' && vb[0] == '<' &&
+        de_markup_equal_n(va, la, vb, lb))
+        return 1;
+    return 0;
+}
+
 /* Map carriers ("\x03MAP" + ("\x02" key "\x01" value)*; entries are
  * canonically key-sorted at construction) compare entry-wise:
  * keys lexically, values with the markup fallback. Segment bytes
@@ -1118,24 +1254,9 @@ static int de_map_equal(const char* a, const char* b,
         while (*a && *a != '\x02') a++;
         const char* vb = b;
         while (*b && *b != '\x02') b++;
-        int v_eq = a - va == b - vb &&
-                   memcmp(va, vb, (size_t)(a - va)) == 0;
-#if LEPTRIS_HAS_DUCET
-        /* Plain string values compare under the collation; marked
-         * carriers and markup keep the value-space comparison. */
-        if (!v_eq && coll && va[0] != '<' && vb[0] != '<' &&
-            va[0] != '\x03' && vb[0] != '\x03' &&
-            leptris_collation_compare(va, (size_t)(a - va),
-                                      vb, (size_t)(b - vb),
-                                      coll) == 0)
-            v_eq = 1;
-#endif
-        if (!v_eq) {
-            if (va[0] != '<' || vb[0] != '<') return 0;
-            if (!de_markup_equal_n(va, (size_t)(a - va),
-                                   vb, (size_t)(b - vb)))
-                return 0;
-        }
+        if (!de_entry_value_eq(va, (size_t)(a - va), vb, (size_t)(b - vb),
+                               coll))
+            return 0;
     }
     return *a == 0 && *b == 0;
 }

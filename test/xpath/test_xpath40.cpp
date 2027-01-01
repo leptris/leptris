@@ -1851,4 +1851,48 @@ TEST(XPath40ElementToMap, PlansAndOptions) {
     leptris_document_free(doc);
 }
 
+/* Slice 19: byte-stuffed nested aggregate carriers, fold accumulators
+ * keeping array/map items, XPath 4.0 lookup over sequences, numeric-
+ * sequence predicates and map:merge options. */
+TEST(XPath40Carriers, Slice19Fixes) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* four-deep nested map values round-trip */
+    EXPECT_EQ(xq40_string(doc,
+        "let $m := map{'a': map{'b': map{'c': map{'d': 1}}}} "
+        "return string($m?a?b?c?d)"), "1");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(map{'a': map{'b': map{'c': map{'d': 1}}}}, "
+        "map{'a': map{'b': map{'c': map{'d': 1}}}})"), "true");
+    /* fold-left accumulator keeps array/map carriers as items */
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for $a in fold-left((1,2), (), "
+        "function($p, $n) { ($p, [$n]) }) "
+        "return string-join($a?*, ','), '|')"), "1|2");
+    /* lookup over a non-singleton sequence maps over each item */
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(((map{'k':1}, map{'k':2})?k) ! string(.), ',')"),
+        "1,2");
+    /* XPath 4.0 §4.2.2: xs:numeric+ predicate selects positions */
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(((1,2,3,4,5)[2 to 4]) ! string(.), ',')"), "2,3,4");
+    /* map:merge options form */
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(map:merge((map{'a':1}, map{'a':2}), "
+        "{'duplicates':'combine'}), map{'a':(1,2)})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(map:merge((map{'a':1}, map{'a':2})), map{'a':1})"),
+        "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(map:merge((map{'a':1}, map{'a':2}), "
+        "{'duplicates':'use-last'}), map{'a':2})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map:merge((map{'a':1}, map{'a':2}), "
+        "{'duplicates':'reject'}))"), "(null)");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map:merge((map{'a':1}), {'duplicates':'bogus'}))"),
+        "(null)");
+    leptris_document_free(doc);
+}
+
 }  // namespace
