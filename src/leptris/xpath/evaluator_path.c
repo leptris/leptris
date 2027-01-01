@@ -1296,8 +1296,15 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
 
                 /* Special case: parent axis from attribute should return owner directly */
                 if (axis_id == XPATH_AXIS_PARENT) {
-                    if (attr_node->owner && matches_node_test(ctx, (LeptrisNode*)attr_node->owner, node_test)) {
-                        xpath_nodeset_add(result, (LeptrisNode*)attr_node->owner);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (attr_node->owner && matches_node_test(ctx, (LeptrisNode*)attr_node->owner, node_test)) {
+                            xpath_nodeset_add(axis_result, (LeptrisNode*)attr_node->owner);
+                        }
+                        /* The step's predicates run in merge_step_axis_result
+                         * — adding straight to `result` skipped them
+                         * (parent::*[false()] on an @attr context). */
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
                     }
                     continue;  /* Skip normal axis processing */
                 }
@@ -1307,9 +1314,13 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * ATTRIBUTE itself (XPath §2.2 — attributes are
                  * nodes in their own right). */
                 if (axis_id == XPATH_AXIS_SELF) {
-                    if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
-                                          node_test))
-                        xpath_nodeset_add(result, node_ptr);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, node_ptr);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                     continue;
                 }
                 if (axis_id == XPATH_AXIS_ANCESTOR ||
@@ -1331,14 +1342,23 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                 LeptrisElement owner =
                     ((LeptrisNamespaceNode*)node_ptr)->owner;
                 if (axis_id == XPATH_AXIS_SELF) {
-                    if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
-                                          node_test))
-                        xpath_nodeset_add(result, node_ptr);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, node_ptr);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                 } else if (axis_id == XPATH_AXIS_PARENT) {
-                    if (owner &&
-                        matches_node_test(ctx, (LeptrisNode*)owner,
-                                          node_test))
-                        xpath_nodeset_add(result, (LeptrisNode*)owner);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (owner &&
+                            matches_node_test(ctx, (LeptrisNode*)owner,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, (LeptrisNode*)owner);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
+                    continue;
                 } else if (owner &&
                            (axis_id == XPATH_AXIS_ANCESTOR ||
                             axis_id == XPATH_AXIS_ANCESTOR_OR_SELF)) {
@@ -1355,17 +1375,25 @@ LEPTRIS_CACHELINE_ALIGNED struct leptris_xpath_result* evaluate_step(
                  * contexts, bug-133); child/descendant axes are
                  * empty from these nodes. */
                 if (axis_id == XPATH_AXIS_SELF) {
-                    if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
-                                          node_test))
-                        xpath_nodeset_add(result, (LeptrisNode*)node_ptr);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (matches_node_test(ctx, (LeptrisNode*)node_ptr,
+                                              node_test))
+                            xpath_nodeset_add(axis_result, node_ptr);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                 } else if (axis_id == XPATH_AXIS_PARENT) {
                     /* leptris_node_parent returns LeptrisElement —
                      * musl GCC rejects the mismatched store (#582). */
                     LeptrisElement up = leptris_node_parent(
                         (LeptrisNodeRef)node_ptr);
-                    if (up &&
-                        matches_node_test(ctx, (LeptrisNode*)up, node_test))
-                        xpath_nodeset_add(result, (LeptrisNode*)up);
+                    XPathNodeSet* axis_result = xpath_nodeset_new_ctx(ctx);
+                    if (axis_result) {
+                        if (up &&
+                            matches_node_test(ctx, (LeptrisNode*)up, node_test))
+                            xpath_nodeset_add(axis_result, (LeptrisNode*)up);
+                        merge_step_axis_result(ctx, result, axis_result, axis_id, step);
+                    }
                     continue;
                 } else if (axis_id == XPATH_AXIS_ANCESTOR ||
                            axis_id == XPATH_AXIS_ANCESTOR_OR_SELF ||
