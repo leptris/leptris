@@ -430,6 +430,37 @@ void xslt_pop_vars_to(XsltExec* ex, XsltVar* mark) {
     while (ex->vars && ex->vars != mark) xslt_pop_var(ex, NULL);
 }
 
+/* ---- RTF fragment construction (xslt_capture_content) ----
+ *
+ * The fragment is a DOCUMENT node whose children are the captured
+ * top-level nodes in emission order (doc_children chain): text runs,
+ * elements, comments, PIs. The first top-level element is also the
+ * fragment root (new_dom_root) for absolute-path `/name` matching.
+ * Top-level text is buffered in ex->rtf_text and flushed as ONE text
+ * node before any non-text node and at capture end — adjacent text
+ * merges as in the XPath data model. */
+static void rtf_doc_append_child(XsltExec* ex, LeptrisNodeRef n) {
+    struct leptris_document* fd = (struct leptris_document*)ex->result;
+    if (!fd || !n) return;
+    if (!fd->doc_children_head) {
+        fd->doc_children_head = n;
+        fd->doc_children_tail = n;
+    } else {
+        leptris_node_set_next_sibling(fd->doc_children_tail, n);
+        fd->doc_children_tail = n;
+    }
+}
+
+static void rtf_flush_text(XsltExec* ex) {
+    if (!ex->rtf_fragment || ex->rtf_text_len == 0 || !ex->rtf_text)
+        return;
+    LeptrisNodeRef t = leptris_text_node_create(ex->result, ex->rtf_text);
+    if (!t) return;
+    rtf_doc_append_child(ex, t);
+    ex->rtf_text_len = 0;
+    ex->rtf_text[0] = '\0';
+}
+
 /* ---- Shared small helpers ---- */
 
 /* Place a created element into the result (root chain or parent),
@@ -438,6 +469,18 @@ static LeptrisElement out_place_elem(XsltExec* ex, LeptrisElement parent,
                                      LeptrisElement e) {
     if (!e) return NULL;
     if (!parent) {
+        if (ex->rtf_fragment) {
+            /* RTF capture: the element joins the fragment document's
+             * child chain in emission order (flushing any pending
+             * top-level text first); the first element is the root. */
+            rtf_flush_text(ex);
+            rtf_doc_append_child(ex, leptris_element_as_node(e));
+            if (!leptris_document_root(ex->result)) {
+                leptris_document_set_root(ex->result, e);
+                ex->root_sib_tail = NULL;
+            }
+            return e;
+        }
         LeptrisElement root = leptris_document_root(ex->result);
         if (!root) {
             leptris_document_set_root(ex->result, e);
@@ -1420,6 +1463,13 @@ static int op_result_elem(XsltExec* ex, const XsltInstr* in,
  * append at the CACHED tail — the per-append tail walk was O(N)
  * (#682). */
 static void xslt_append_fragment_node(XsltExec* ex, LeptrisNodeRef n) {
+    if (ex->rtf_fragment) {
+        /* RTF capture: top-level node joins the fragment document's
+         * child chain in order (pending text first). */
+        rtf_flush_text(ex);
+        rtf_doc_append_child(ex, n);
+        return;
+    }
     LeptrisElement root = leptris_document_root(ex->result);
     if (root) {
         /* Chain AFTER the root's sibling tail — the same layout
@@ -2924,6 +2974,51 @@ static int op_if(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
                           LeptrisElement parent, LeptrisElement* out_e);
 
+/* Copy one non-element node into the result for xsl:copy-of (also
+ * used for each non-element child of a copied DOCUMENT node): text
+ * appends at the pending parent (or fragment level); comment/PI/CDATA
+ * become fresh nodes. */
+static void copy_of_leaf_node(XsltExec* ex, LeptrisNodeRef cn, int cty) {
+    if (cty == LEPTRIS_NODE_TYPE_COMMENT) {
+        LeptrisNodeRef cm = leptris_comment_node_create(
+            ex->result, leptris_comment_node_get_content(cn));
+        if (cm) {
+            if (ex->pending_parent)
+                leptris_element_append_child_internal(
+                    ex->pending_parent, (LeptrisNode*)cm);
+            else
+                xslt_append_fragment_node(ex, cm);
+        }
+    } else if (cty == LEPTRIS_NODE_TYPE_PI) {
+        LeptrisNodeRef pi = leptris_pi_node_create(
+            ex->result, leptris_pi_node_get_target(cn),
+            leptris_pi_node_get_data(cn));
+        if (pi) {
+            if (ex->pending_parent)
+                leptris_element_append_child_internal(
+                    ex->pending_parent, (LeptrisNode*)pi);
+            else
+                xslt_append_fragment_node(ex, pi);
+        }
+    } else if (cty == LEPTRIS_NODE_TYPE_CDATA) {
+        const char* ccd =
+            leptris_cdata_get_content((LeptrisCDATANode*)cn);
+        LeptrisNodeRef cc = (LeptrisNodeRef)leptris_cdata_create(
+            ccd, ccd ? strlen(ccd) : 0,
+            ((struct leptris_document*)ex->result)->pool);
+        if (cc) {
+            if (ex->pending_parent)
+                leptris_element_append_child_internal(
+                    ex->pending_parent, (LeptrisNode*)cc);
+            else
+                xslt_append_fragment_node(ex, cc);
+        }
+    } else if (cty == LEPTRIS_NODE_TYPE_TEXT) {
+        const char* tc = leptris_text_get_content((LeptrisTextNode*)cn);
+        if (tc) out_append_text(ex, ex->pending_parent, tc);
+    }
+}
+
 static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                       LeptrisElement node) {
     struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
@@ -2937,16 +3032,25 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
             LeptrisNodeRef cn = leptris_xpath_result_get_node(r, i);
             if (cn && leptris_node_get_type(cn) ==
                          LEPTRIS_NODE_TYPE_DOCUMENT) {
-                /* An RTF fragment root: copy its children (the
-                 * top-level nodes of the fragment). */
+                /* An RTF fragment / document node: copy ALL of its
+                 * children in document order — top-level text nodes,
+                 * elements, comments/PIs (the doc_children chain; fall
+                 * back to the root chain for docs without one). The
+                 * old root-only walk dropped every top-level text
+                 * node (t28: <xsl:variable> of a text node copy-of'd
+                 * empty; t30/t31: mixed content lost its text). */
                 struct leptris_document* fd =
                     ((LeptrisDocumentNode*)cn)->doc;
-                for (LeptrisNodeRef c =
-                         (LeptrisNodeRef)(fd->new_dom_root
-                              ? fd->new_dom_root : fd->root);
-                     c; c = leptris_node_next_sibling(c)) {
-                    if (leptris_node_get_type(c) ==
-                        LEPTRIS_NODE_TYPE_ELEMENT) {
+                LeptrisNodeRef start =
+                    (LeptrisNodeRef)fd->doc_children_head;
+                if (!start)
+                    start = (LeptrisNodeRef)(fd->new_dom_root
+                                                 ? fd->new_dom_root
+                                                 : fd->root);
+                for (LeptrisNodeRef c = start; c;
+                     c = leptris_node_next_sibling(c)) {
+                    int cty = leptris_node_get_type(c);
+                    if (cty == LEPTRIS_NODE_TYPE_ELEMENT) {
                         LeptrisElement ce = NULL;
                         copy_node_deep(ex, (LeptrisElement)c,
                                        ex->pending_parent, &ce);
@@ -2955,6 +3059,8 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                         if (ce && xslt_apply_result_validation(ex, in,
                                                                ce))
                             vrc = 1;
+                    } else {
+                        copy_of_leaf_node(ex, c, cty);
                     }
                 }
             } else if (cn && leptris_node_get_type(cn) ==
@@ -2966,46 +3072,11 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                     vrc = 1;
             } else if (cn) {
                 int cty = leptris_node_get_type(cn);
-                if (cty == LEPTRIS_NODE_TYPE_COMMENT) {
-                    LeptrisNodeRef cm = leptris_comment_node_create(
-                        ex->result,
-                        leptris_comment_node_get_content(cn));
-                    if (cm) {
-                        if (ex->pending_parent)
-                            leptris_element_append_child_internal(
-                                ex->pending_parent, (LeptrisNode*)cm);
-                        else
-                            xslt_append_fragment_node(ex, cm);
-                    }
-                } else if (cty == LEPTRIS_NODE_TYPE_PI) {
-                    LeptrisNodeRef pi = leptris_pi_node_create(
-                        ex->result,
-                        leptris_pi_node_get_target(cn),
-                        leptris_pi_node_get_data(cn));
-                    if (pi) {
-                        if (ex->pending_parent)
-                            leptris_element_append_child_internal(
-                                ex->pending_parent, (LeptrisNode*)pi);
-                        else
-                            xslt_append_fragment_node(ex, pi);
-                    }
-                } else if (cty == LEPTRIS_NODE_TYPE_CDATA) {
-                    const char* ccd =
-                        leptris_text_get_content((LeptrisTextNode*)cn);
-                    LeptrisNodeRef cc = (LeptrisNodeRef)leptris_cdata_create(
-                        ccd, ccd ? strlen(ccd) : 0,
-                        ((struct leptris_document*)ex->result)->pool);
-                    if (cc) {
-                        if (ex->pending_parent)
-                            leptris_element_append_child_internal(
-                                ex->pending_parent, (LeptrisNode*)cc);
-                        else
-                            xslt_append_fragment_node(ex, cc);
-                    }
-                } else if (cty == LEPTRIS_NODE_TYPE_TEXT) {
-                    const char* tc =
-                        leptris_text_get_content((LeptrisTextNode*)cn);
-                    if (tc) out_append_text(ex, ex->pending_parent, tc);
+                if (cty == LEPTRIS_NODE_TYPE_COMMENT ||
+                    cty == LEPTRIS_NODE_TYPE_PI ||
+                    cty == LEPTRIS_NODE_TYPE_CDATA ||
+                    cty == LEPTRIS_NODE_TYPE_TEXT) {
+                    copy_of_leaf_node(ex, cn, cty);
                 } else if (cty == LEPTRIS_NODE_ATTRIBUTE) {
                     /* §11.3: copy-of an attribute node adds the
                      * name/value onto the pending parent (bug-3-:
@@ -3399,6 +3470,13 @@ static struct leptris_xpath_result* xslt_capture_content(
     LeptrisNodeRef o_la_child = ex->last_append_child;
     ex->last_append_parent = NULL;
     ex->last_append_child = NULL;
+    /* The main result's pre-root fragment list belongs to the
+     * suspended result tree; the fragment's own top-level nodes go on
+     * its DOCUMENT child chain (rtf_fragment mode), never there. */
+    void* o_frag_nodes = ex->frag_nodes;
+    void* o_frag_tail = ex->frag_tail;
+    ex->frag_nodes = NULL;
+    ex->frag_tail = NULL;
     ex->result = leptris_document_create();
     ex->pending_parent = NULL;
     /* Fresh buffer per capture (the xslt_capture_children_text
@@ -3410,11 +3488,17 @@ static struct leptris_xpath_result* xslt_capture_content(
     char* o_buf = ex->rtf_text;
     size_t o_cap = ex->rtf_text_cap;
     int o_capt = ex->rtf_capturing;
+    int o_frag = ex->rtf_fragment;
     ex->rtf_capturing = 1;
+    ex->rtf_fragment = 1;
     ex->rtf_text = (char*)calloc(1, 1);
     ex->rtf_text_len = 0;
     ex->rtf_text_cap = 1;
     xslt_exec_instrs(ex, child, node);
+    /* Materialize the trailing top-level text run as a document child
+     * (non-trailing runs were flushed before the node that followed). */
+    rtf_flush_text(ex);
+    ex->rtf_fragment = o_frag;
     ex->rtf_capturing = 0;
     ex->pending_parent = saved;
     char* frag_text = ex->rtf_text;   /* owned by this block */
@@ -3427,6 +3511,8 @@ static struct leptris_xpath_result* xslt_capture_content(
     ex->root_sib_tail = o_sib_tail;
     ex->last_append_parent = o_la_parent;
     ex->last_append_child = o_la_child;
+    ex->frag_nodes = o_frag_nodes;
+    ex->frag_tail = o_frag_tail;
     LeptrisDocument frag_doc = ex->result;
     ex->result = main_result;
     LeptrisElement rr = leptris_document_root(frag_doc);
@@ -5155,7 +5241,9 @@ static char* xslt_capture_children_text(XsltExec* ex,
     char* saved_buf = ex->rtf_text;
     size_t saved_cap = ex->rtf_text_cap;
     int saved_capturing = ex->rtf_capturing;
+    int saved_fragment = ex->rtf_fragment;
     ex->rtf_capturing = 1;
+    ex->rtf_fragment = 0;   /* string capture: text goes to the buffer */
     ex->rtf_text = (char*)calloc(1, 1);
     ex->rtf_text_len = 0;
     ex->rtf_text_cap = 1;   /* MUST match the fresh 1-byte buffer —
@@ -5170,6 +5258,7 @@ static char* xslt_capture_children_text(XsltExec* ex,
     ex->rtf_text_len = saved_len;
     ex->rtf_text_cap = saved_cap;
     ex->rtf_capturing = saved_capturing;
+    ex->rtf_fragment = saved_fragment;
     return acc;
 }
 
