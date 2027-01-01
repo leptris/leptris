@@ -1555,6 +1555,9 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                  * 4.0 GNode comparisons answer the empty sequence on an
                  * empty operand — AST interpreter. */
                 op == XPATH_OP_OTHERWISE ||
+                /* 4.0 `but with`: record coercion/merge — AST
+                 * interpreter. */
+                op == XPATH_OP_BUT_WITH ||
                 op == XPATH_OP_STRING_TEMPLATE ||
                 op == XPATH_OP_IS_NOT ||
                 op == XPATH_OP_PRECEDES_OR_IS ||

@@ -642,6 +642,120 @@ bool function_type_matches(const std::string& t) {
     return n == "function(item()*)asitem()*";
 }
 
+/* Calendar-type lexical shapes for assert-type (fn:build-dateTime
+ * results are formatted canonically: at least-4-digit year with
+ * optional leading '-', optional timezone tail Z|±hh:mm). */
+bool cal_digits(const std::string& s, size_t pos, size_t n) {
+    if (pos + n > s.size()) return false;
+    for (size_t i = 0; i < n; i++)
+        if (s[pos + i] < '0' || s[pos + i] > '9') return false;
+    return true;
+}
+bool cal_tz(const std::string& s, size_t pos) {
+    if (pos == s.size()) return true;
+    if (s.size() - pos == 1 && s[pos] == 'Z') return true;
+    if (s.size() - pos == 6 && (s[pos] == '+' || s[pos] == '-') &&
+        cal_digits(s, pos + 1, 2) && s[pos + 3] == ':' &&
+        cal_digits(s, pos + 4, 2))
+        return true;
+    return false;
+}
+bool cal_year(const std::string& s, size_t* pos) {
+    size_t p = *pos;
+    if (p < s.size() && s[p] == '-') p++;
+    size_t d = p;
+    while (p < s.size() && s[p] >= '0' && s[p] <= '9') p++;
+    if (p - d < 4) return false;
+    *pos = p;
+    return true;
+}
+bool cal_time_part(const std::string& s, size_t pos, bool need_tz) {
+    if (!cal_digits(s, pos, 2) || pos + 2 >= s.size() || s[pos + 2] != ':')
+        return false;
+    if (!cal_digits(s, pos + 3, 2) || pos + 5 >= s.size() ||
+        s[pos + 5] != ':')
+        return false;
+    if (!cal_digits(s, pos + 6, 2)) return false;
+    pos += 8;
+    if (pos < s.size() && s[pos] == '.') {
+        pos++;
+        size_t d = pos;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') pos++;
+        if (pos == d) return false;
+    }
+    if (need_tz && pos == s.size()) return false;
+    return cal_tz(s, pos);
+}
+bool cal_date_part(const std::string& s, size_t* pos) {
+    if (!cal_year(s, pos)) return false;
+    if (*pos + 3 > s.size() || s[*pos] != '-' ||
+        !cal_digits(s, *pos + 1, 2))
+        return false;
+    *pos += 3;
+    if (*pos + 3 > s.size() || s[*pos] != '-' ||
+        !cal_digits(s, *pos + 1, 2))
+        return false;
+    *pos += 3;
+    return true;
+}
+bool is_calendar_lexical(const std::string& t, const std::string& s) {
+    size_t pos = 0;
+    if (t == "xs:gMonth") {
+        if (s.size() < 4 || s[0] != '-' || s[1] != '-' ||
+            !cal_digits(s, 2, 2))
+            return false;
+        return cal_tz(s, 4);
+    }
+    if (t == "xs:gMonthDay") {
+        if (s.size() < 7 || s[0] != '-' || s[1] != '-' ||
+            !cal_digits(s, 2, 2) || s[4] != '-' ||
+            !cal_digits(s, 5, 2))
+            return false;
+        return cal_tz(s, 7);
+    }
+    if (t == "xs:gDay") {
+        if (s.size() < 5 || s.compare(0, 3, "---") != 0 ||
+            !cal_digits(s, 3, 2))
+            return false;
+        return cal_tz(s, 5);
+    }
+    if (t == "xs:gYear") {
+        if (!cal_year(s, &pos)) return false;
+        return cal_tz(s, pos);
+    }
+    if (t == "xs:gYearMonth") {
+        if (!cal_year(s, &pos)) return false;
+        if (pos + 3 > s.size() || s[pos] != '-' ||
+            !cal_digits(s, pos + 1, 2))
+            return false;
+        return cal_tz(s, pos + 3);
+    }
+    if (t == "xs:time") return cal_time_part(s, 0, false);
+    if (t == "xs:date") {
+        if (!cal_date_part(s, &pos)) return false;
+        return cal_tz(s, pos);
+    }
+    if (t == "xs:dateTime") {
+        if (!cal_date_part(s, &pos)) return false;
+        if (pos >= s.size() || s[pos] != 'T') return false;
+        return cal_time_part(s, pos + 1, false);
+    }
+    if (t == "xs:dateTimeStamp") {
+        if (!cal_date_part(s, &pos)) return false;
+        if (pos >= s.size() || s[pos] != 'T') return false;
+        return cal_time_part(s, pos + 1, true);
+    }
+    return false;
+}
+
+bool is_calendar_type_name(const std::string& t) {
+    return t == "xs:date" || t == "xs:dateTime" ||
+           t == "xs:dateTimeStamp" || t == "xs:time" ||
+           t == "xs:gYear" || t == "xs:gYearMonth" ||
+           t == "xs:gMonth" || t == "xs:gMonthDay" ||
+           t == "xs:gDay";
+}
+
 bool is_supported(const Assertion& a) {
     if (a.kind == "any-of") {
         for (const Assertion& c : a.children)
@@ -662,7 +776,9 @@ bool is_supported(const Assertion& a) {
                t == "xs:double" || t == "xs:double*" ||
                t == "xs:float" || t == "xs:float*" ||
                t == "xs:decimal" || t == "xs:decimal*" ||
-               t == "item()" || is_function_type_name(t);
+               t == "item()" || is_function_type_name(t) ||
+               is_calendar_type_name(t) || t == "fn:dateTime-record" ||
+               t == "record(*)";
     }
     if (a.kind == "assert-deep-eq" || a.kind == "assert-permutation") {
         std::vector<DeepItem> items;
@@ -753,7 +869,7 @@ std::string split_prolog(const std::string& q, std::string& body) {
  * usually over `$result` bound to the test expression's value.  Evaluated
  * by wrapping the test query as `let $result := (<query>) return (<assert>)`
  * on the same document/environment. */
-bool eval_wrapped_assert(
+bool eval_wrapped_expr(
     const std::string& decl_prefix, const std::string& raw_query,
     const std::vector<std::pair<std::string, std::string>>* params,
     const std::string& astext, LeptrisDocument doc) {
@@ -779,6 +895,13 @@ bool eval_wrapped_assert(
     if (r) leptris_xpath_result_free(r);
     leptris_xquery_free(xq);
     return ok;
+}
+
+bool eval_wrapped_assert(
+    const std::string& decl_prefix, const std::string& raw_query,
+    const std::vector<std::pair<std::string, std::string>>* params,
+    const std::string& astext, LeptrisDocument doc) {
+    return eval_wrapped_expr(decl_prefix, raw_query, params, astext, doc);
 }
 
 /* assert-deep-eq fallback for expression-shaped expected values
@@ -875,6 +998,15 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
         if (is_function_type_name(t))
             return leptris_xpath_result_type(r) == LEPTRIS_XPATH_FUNCTION &&
                    function_type_matches(t);
+        if (is_calendar_type_name(t))
+            return is_calendar_lexical(t, result_string(r));
+        if (t == "fn:dateTime-record" || t == "record(*)") {
+            if (!raw_query) return false;
+            return eval_wrapped_expr(decl_prefix ? *decl_prefix
+                                                 : std::string(),
+                                     *raw_query, params,
+                                     "$result instance of " + t, doc);
+        }
         return false;
     }
     if (a.kind == "assert-empty") {
@@ -1821,7 +1953,10 @@ TEST(Qt4Subset, RecordType) {
 
 /* prod/ChoiceItemType — 50 cases: XPath 4.0 choice (T1 | T2 | …). 18
  * cases carry the user-defined-types schema environment (skipped,
- * env-unsupported); of the 32 run, 22 adopt. Named exclusions:
+ * env-unsupported); of the 32 run, 23 adopt (union-type-003 adopts
+ * now that assert-type understands the calendar lexical type names —
+ * `"2016-10-07" cast as (xs:dateTime | xs:date | xs:time)`). Named
+ * exclusions:
  *   union-type-004 / -005 / -008 — declared functions with a choice
  *     parameter typed (xs:dateTime | xs:date | xs:time) dispatched by
  *     typeswitch (declared-function parameter coercion is advisory);
@@ -1834,7 +1969,7 @@ TEST(Qt4Subset, RecordType) {
  *     on inline functions declared as xs:integer/xs:decimal/double
  *     (builtin inline-fn annotations stay advisory). */
 TEST(Qt4Subset, ChoiceItemType) {
-    run_test_set("prod/ChoiceItemType.xml", kCtxEnvs, kParamEnvs, 22, {},
+    run_test_set("prod/ChoiceItemType.xml", kCtxEnvs, kParamEnvs, 23, {},
                  {"union-type-004", "union-type-005", "union-type-008",
                   "union-type-009", "choice-type-150", "choice-type-151",
                   "choice-type-152", "choice-type-164", "choice-type-166",
@@ -2044,4 +2179,49 @@ TEST(Qt4Subset, ProdCountClause) {
  * (TraceClause-003/005 are XPST0003). All 6 adopt. */
 TEST(Qt4Subset, ProdTraceClause) {
     run_test_set("prod/TraceClause.xml", kCtxEnvs, kParamEnvs, 6);
+}
+
+/* fn/parts-of-dateTime — 20 cases: F&O 4.0 fn:parts-of-dateTime over
+ * xs:dateTime (zone/Z/naive, 24:00 midnight rollover, fractional
+ * seconds), xs:date, xs:time, xs:gYear, xs:gYearMonth, xs:gMonth,
+ * xs:gMonthDay, xs:gDay; the 7-field fn:dateTime-record result
+ * (empty fields ride the empty-sequence carrier), round-trips through
+ * build-dateTime/atomic-equal, and the arity/type errors. */
+TEST(Qt4Subset, FnPartsOfDateTime) {
+    run_test_set("fn/parts-of-dateTime.xml", kCtxEnvs, kParamEnvs, 20);
+}
+
+/* fn/build-dateTime — 91 cases: F&O 4.0 fn:build-dateTime (the inverse
+ * of parts-of-dateTime): component-record validation and coercion
+ * (decimal->integer relabel when integral, double/float not coercible
+ * to integer, double->decimal implicit cast for seconds, duration->
+ * dayTimeDuration relabel for timezone), the eight output datatypes
+ * (dateTimeStamp when all seven components are non-empty, dateTime,
+ * date, time, gYear, gYearMonth, gMonth, gMonthDay, gDay), negative
+ * and zero years, timezone range FODT0003, field-set FODT0005,
+ * component-range FORG0001 and coercion XPTY0004 errors.
+ * Deferred (named exclusion):
+ *   fn-build-dateTime-date-without-timezone-from-nodes — query uses
+ *     map:build(), not implemented. */
+TEST(Qt4Subset, FnBuildDateTime) {
+    run_test_set("fn/build-dateTime.xml", kCtxEnvs, kParamEnvs, 90,
+                 {"map:build"});
+}
+
+/* prod/ButWithExpr — 28 cases: the XPath 4.0 `but with` record-put
+ * operator (A but with B): LHS must be a record (fn:dateTime-record),
+ * RHS a single map whose keys are declared fields; values coerce to
+ * the field types (integer/decimal/dayTimeDuration), RHS wins on
+ * duplicates, fixed fields cannot be overwritten; precedence is
+ * tighter than otherwise / `=>` and looser than treat as /
+ * instance of (`A but with B instance of map(*)` parses the instance
+ * test as the RHS). 25 adopt.
+ * Deferred (named exclusions):
+ *   butWith-008 — `[{'year': 2027}]/1`: JNode array/map path
+ *     navigation (prod/PathExpr.J) not implemented;
+ *   butWith-016 / butWith-912 — `declare record`, record constructor
+ *     calls and `%fixed` field declarations are outside this slice. */
+TEST(Qt4Subset, ProdButWith) {
+    run_test_set("prod/ButWithExpr.xml", kCtxEnvs, kParamEnvs, 25, {},
+                 {"butWith-008", "butWith-016", "butWith-912"});
 }

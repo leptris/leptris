@@ -1294,6 +1294,12 @@ typedef enum {
      * not evaluated when A is non-empty. Precedence: tighter than
      * every comparison, looser than `||`. */
     XPATH_OP_OTHERWISE,
+    /* XPath 4.0 `A but with B` (record put, §4.15.4): A must be a
+     * record (fn:dateTime-record); B a map whose keys are declared
+     * fields. The result is a new record with B's coerced entries
+     * replacing A's. Precedence: tighter than `otherwise`/`=>`,
+     * looser than `treat as`/`instance of`. */
+    XPATH_OP_BUT_WITH,
     /* String template `lit {expr} lit`: children are the fixed-part
      * literal nodes (XPATH_AST_STRING, already unescaped) and the
      * variable-part expression nodes. A variable part expands as

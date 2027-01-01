@@ -2370,4 +2370,313 @@ TEST(XPath40FlworClauses, TraceClause) {
     leptris_document_free(doc);
 }
 
+/* F&O 4.0 fn:parts-of-dateTime (§9.6.17, qt4tests
+ * fn/parts-of-dateTime.xml): decompose a Gregorian value into the
+ * 7-field fn:dateTime-record (absent components are the empty
+ * sequence; the record matches `instance of fn:dateTime-record`). */
+TEST(XPath40DateTimeRecord, PartsOfDateTime) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40_items(doc,
+        "let $r := parts-of-dateTime(xs:dateTime('1999-05-31T13:20:00-05:00')) "
+        "return string-join(($r?year, $r?month, $r?day, $r?hours, "
+        "$r?minutes, $r?seconds, $r?timezone), ' ')"), "1999 5 31 13 20 0 -PT5H");
+    EXPECT_EQ(eval_xq40(doc,
+        "map:size(parts-of-dateTime(xs:dateTime('2000-06-12T13:20:00Z')))"),
+        "7");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:dateTime('2000-06-12T13:20:00Z'))"
+        "?timezone)"), "PT0S");
+    /* a missing component is the empty sequence */
+    EXPECT_EQ(eval_xq40(doc,
+        "string(empty(parts-of-dateTime(xs:date('2026-02-21'))?timezone))"),
+        "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(empty(parts-of-dateTime(xs:time('13:30:04.2678'))?year))"),
+        "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:time('13:30:04.2678'))?seconds)"),
+        "4.2678");
+    /* calendar fragments */
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:gYearMonth('2007-05Z'))?timezone)"),
+        "PT0S");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:gMonth('--10'))?month)"), "10");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:gDay('---08'))?day)"), "8");
+    /* 24:00 midnight folds to 00:00:00 (dateTime rolls the date) */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "let $r := parts-of-dateTime(xs:dateTime('1999-12-31T24:00:00')) "
+        "return string-join(($r?year, $r?month, $r?day, $r?hours), ' ')"),
+        "2000 1 1 0");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:time('24:00:00'))?hours)"), "0");
+    /* the result's label matches the named record type */
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:date('2026-09-13')) "
+        "instance of fn:dateTime-record)"), "true");
+    // typed components survive map lookup
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parts-of-dateTime(xs:dateTime('1999-05-31T13:20:00-05:00'))"
+        "?timezone instance of xs:dayTimeDuration)"), "true");
+    // edge inputs
+    EXPECT_EQ(eval_xq40(doc, "string(empty(parts-of-dateTime(())))"),
+              "true");
+    EXPECT_EQ(eval_xq40(doc, "parts-of-dateTime('today')"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "parts-of-dateTime(xs:dayTimeDuration('-PT5H'))"), "(error)");
+    EXPECT_EQ(eval_xq40(doc, "parts-of-dateTime()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "parts-of-dateTime(xs:date('1941-10-08'), xs:time('13:30:04'))"),
+        "(error)");
+    leptris_document_free(doc);
+}
+
+/* F&O 4.0 fn:build-dateTime (§9.4.2, qt4tests fn/build-dateTime.xml):
+ * compose the components into the Gregorian datatype selected by the
+ * non-empty field set; coercion rules distinguish doubles (not
+ * coercible to xs:integer) from decimals (relabel when integral). */
+TEST(XPath40DateTimeRecord, BuildDateTime) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* all seven components + timezone -> xs:dateTimeStamp lexical */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':1999, 'month':5, 'day':31, 'hours':13, "
+        "'minutes':20, 'seconds':0, "
+        "'timezone':xs:dayTimeDuration('-PT5H')})"),
+        "1999-05-31T13:20:00-05:00");
+    /* no timezone -> xs:dateTime */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':2000, 'month':6, 'day':12, 'hours':13, "
+        "'minutes':20, 'seconds':0})"),
+        "2000-06-12T13:20:00");
+    /* the other seven output datatypes */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':2026, 'month':2, 'day':21, "
+        "'timezone':xs:dayTimeDuration('-PT5H')})"),
+        "2026-02-21-05:00");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':2007, "
+        "'timezone':xs:dayTimeDuration('-PT2H')})"), "2007-02:00");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':2007, 'month':5, "
+        "'timezone':xs:dayTimeDuration('PT12H')})"), "2007-05+12:00");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'month':10, "
+        "'timezone':xs:dayTimeDuration('-PT5H30M')})"), "--10-05:30");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'month':10, 'day':8, "
+        "'timezone':xs:dayTimeDuration('PT5H30M')})"), "--10-08+05:30");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'day':8, "
+        "'timezone':xs:dayTimeDuration('PT9H')})"), "---08+09:00");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'hours':13, 'minutes':30, 'seconds':4.2678})"),
+        "13:30:04.2678");
+    /* negative and zero years (proleptic Gregorian) */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':-1, 'month':7, 'day':1})"), "-0001-07-01");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':0, 'month':7, 'day':1})"), "0000-07-01");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':10000, 'month':1, 'day':1, 'hours':0, "
+        "'minutes':0, 'seconds':0})"), "10000-01-01T00:00:00");
+    /* zero timezone canonicalises to Z */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':0, 'month':1, 'day':1, "
+        "'timezone':xs:duration('PT0S')})"), "0000-01-01Z");
+    /* fraction formatting: decisecond, centisecond, millisecond */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'hours':1, 'minutes':59, 'seconds':1.2})"),
+        "01:59:01.2");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'hours':1, 'minutes':59, 'seconds':1.09})"),
+        "01:59:01.09");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'hours':1, 'minutes':59, 'seconds':1.005})"),
+        "01:59:01.005");
+    /* negative zero double seconds coerces to decimal 0 */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'hours':23, 'minutes':0.0, 'seconds':-0.0e0})"),
+        "23:00:00");
+    /* coercion: xs:decimal integral relabels to xs:integer; a double
+     * is not coercible to xs:integer; a duration relabels to
+     * xs:dayTimeDuration when it has no months */
+    EXPECT_EQ(eval_xq40(doc, "build-dateTime({'day':31.0})"), "---31");
+    EXPECT_EQ(eval_xq40(doc, "build-dateTime({'day':3.1e1})"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'hours':8.5, 'minutes':0, 'seconds':0})"),
+        "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':1999, 'month':5, 'day':31, 'hours':13, "
+        "'minutes':20, 'seconds':0, 'timezone':xs:duration('-PT5H')})"),
+        "1999-05-31T13:20:00-05:00");
+    /* empty sequence argument -> empty result; non-record -> error */
+    EXPECT_EQ(eval_xq40(doc, "string(empty(build-dateTime(())))"), "true");
+    EXPECT_EQ(eval_xq40(doc, "build-dateTime('today')"), "(error)");
+    EXPECT_EQ(eval_xq40(doc, "build-dateTime()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':2007}, {'year':2007})"), "(error)");
+    /* error taxonomy: field set FODT0005, component range FORG0001,
+     * timezone range FODT0003, coercion XPTY0004 */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':1970, 'day':1})"), "(error)");   /* FODT0005 */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':1970, 'month':1, 'day':1, 'hours':(), "
+        "'minutes':0, 'seconds':()})"), "(error)");               /* FODT0005 */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':1, 'month':13, 'day':1})"), "(error)"); /* FORG0001 */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':1913, 'month':2, 'day':29})"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'hours':24, 'minutes':0, 'seconds':0})"),
+        "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'seconds':60})"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':1999, 'month':5, 'day':31, 'hours':13, "
+        "'minutes':20, 'seconds':0, "
+        "'timezone':xs:duration('-P1DT5H')})"), "(error)");       /* FODT0003 */
+    EXPECT_EQ(eval_xq40(doc,
+        "build-dateTime({'year':(), 'month':(), 'day':(), 'hours':(), "
+        "'minutes':(), 'seconds':(), 'timezone':xs:dayTimeDuration('PT6H')})"),
+        "(error)");                                               /* FODT0005 */
+    /* exact decimal lexical beyond the double carrier survives */
+    EXPECT_EQ(xq40_string(doc,
+        "substring(string(build-dateTime({'hours':23, 'minutes':59, "
+        "'seconds':59.999999999999999999999})), 1, 12)"),
+        "23:59:59.999");
+    leptris_document_free(doc);
+}
+
+/* F&O 4.0 fn:atomic-equal (§2.2.1) and the parts/build round trip. */
+TEST(XPath40DateTimeRecord, AtomicEqualRoundTrip) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc,
+        "xs:dateTime('1999-05-31T13:30:04.2678') "
+        "=> parts-of-dateTime() => build-dateTime() "
+        "=> atomic-equal(xs:dateTime('1999-05-31T13:30:04.2678'))"),
+        "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "current-dateTime() => parts-of-dateTime() => build-dateTime() "
+        "=> atomic-equal(current-dateTime())"), "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "current-dateTime() => parts-of-dateTime() "
+        "=> map:remove('timezone') => build-dateTime() "
+        "=> atomic-equal(current-dateTime() "
+        "=> adjust-dateTime-to-timezone(()))"), "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "atomic-equal(xs:dateTime('1999-05-31T13:20:00-05:00'), "
+        "xs:dateTime('1999-05-31T18:20:00Z'))"), "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "atomic-equal(xs:dateTime('1999-05-31T13:20:00-05:00'), "
+        "xs:dateTime('1999-05-31T13:20:00Z'))"), "false");
+    EXPECT_EQ(eval_xq40(doc, "atomic-equal((), ())"), "true");
+    leptris_document_free(doc);
+}
+
+/* XPath 4.0 `A but with B` record put (§4.15.4, qt4tests
+ * prod/ButWithExpr.xml): record-typed LHS, map RHS, RHS-wins merge
+ * with field coercion, precedence over otherwise / under treat as and
+ * instance of. */
+TEST(XPath40ButWith, RecordPut) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027}) => build-dateTime()"), "2027-09-13");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027} but with {'month': 10}) "
+        "=> build-dateTime()"), "2027-10-13");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027, 'month': 10}) => build-dateTime()"),
+        "2027-10-13");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) but with {}) "
+        "=> build-dateTime()"), "2026-09-13");
+    /* repeat wins */
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027} but with {'year': 2028}) "
+        "=> build-dateTime()"), "2028-09-13");
+    /* value coercion: duration -> dayTimeDuration; node -> atomic */
+    EXPECT_EQ(eval_xq40(doc,
+        "string((parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'timezone': xs:duration('PT1H')})?timezone "
+        "instance of xs:dayTimeDuration)"), "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "string((let $tz := parse-xml('<a>PT1H</a>') return "
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'timezone': $tz}))?timezone "
+        "instance of xs:dayTimeDuration)"), "true");
+    /* key coercion */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $key := parse-xml('<a>month</a>') return "
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {$key: 10}) => build-dateTime()"), "2026-10-13");
+    /* clearing a field */
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:dateTime('2026-09-13T10:00:00+01:00')) "
+        "but with {'timezone': ()}) => build-dateTime()"),
+        "2026-09-13T10:00:00");
+    /* result keeps the record label */
+    EXPECT_EQ(eval_xq40(doc,
+        "string((parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027}) instance of fn:dateTime-record)"),
+        "true");
+    /* precedence */
+    EXPECT_EQ(eval_xq40(doc,
+        "42 otherwise parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027}"), "42");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) treat as "
+        "fn:dateTime-record but with {'year': 2027} treat as "
+        "map(xs:string, xs:integer))?year"), "2027");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027} => map:put('month', 10)) "
+        "=> build-dateTime()"), "2027-10-13");
+    /* grammar: instance-of binds to the RHS of but with */
+    EXPECT_EQ(eval_xq40(doc,
+        "parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027} instance of map(*)"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "parts-of-dateTime(xs:date('2026-09-13')) "
+        "instance of record(*) but with {'year': 2027}"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 2027}?year"), "(error)");
+    /* errors */
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'century': 19}) => build-dateTime()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {22: 19}) => build-dateTime()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with {'year': 'nineteen-eighty-four'}) => build-dateTime()"),
+        "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with [1982, 1983]) => build-dateTime()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) "
+        "but with ({'year': 1984}, {'month': 10})) => build-dateTime()"),
+        "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "(parts-of-dateTime(xs:date('2026-09-13')) but with ()) "
+        "=> build-dateTime()"), "(error)");
+    EXPECT_EQ(eval_xq40(doc, "{'a': 2, 'b': 3} but with {'a': 1}"),
+              "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "parts-of-dateTime(xs:date('2026-09-13'))[800] "
+        "but with {'year': 1066}"), "(error)");
+    leptris_document_free(doc);
+}
+
 }  // namespace

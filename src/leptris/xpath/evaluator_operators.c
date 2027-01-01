@@ -2979,6 +2979,166 @@ static struct leptris_xpath_result* xp40_for_member_eval(
     return res;
 }
 
+/* ---- XPath 4.0 `A but with B` record put (§4.15.4) ---- */
+
+/* The single synthetic map carrier of a map/record result, or NULL. */
+static const char* bw_map_carrier(struct leptris_xpath_result* r) {
+    if (!r || r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value ||
+        r->value.nodeset_value->count != 1)
+        return NULL;
+    void* nd = r->value.nodeset_value->nodes[0];
+    if (!nd || (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT)
+        return NULL;
+    const char* c = ((XPathTextNode*)nd)->content;
+    if (!c || !xpath_carrier_is_map(c)) return NULL;
+    return c;
+}
+
+/* Field order of the map constructor's canonical key sort. */
+static const char* const k_bw_order[] = {
+    "day", "hours", "minutes", "month", "seconds", "timezone", "year"
+};
+
+static int bw_field_index(const char* name) {
+    if (!name) return -1;
+    for (int i = 0; i < 7; i++)
+        if (strcmp(name, k_bw_order[i]) == 0) return i;
+    return -1;
+}
+
+/* LHS must be a labeled fn:dateTime-record: a map whose seven entries
+ * are exactly the record's declared fields. */
+static int bw_is_dt_record(const char* carrier) {
+    if (!carrier || !xpath_carrier_is_map(carrier)) return 0;
+    char** keys = NULL;
+    char** vals = NULL;
+    size_t n = 0;
+    if (!xpath_agg_entries_raw(carrier, &keys, &vals, &n)) return 0;
+    int ok = (n == 7);
+    int seen[7] = { 0 };
+    for (size_t i = 0; i < n; i++) {
+        int idx = bw_field_index(keys[i]);
+        if (ok && (idx < 0 || seen[idx])) ok = 0;
+        if (idx >= 0) seen[idx] = 1;
+        free(keys[i]);
+        free(vals[i]);
+    }
+    free(keys);
+    free(vals);
+    return ok;
+}
+
+static void bw_free_entries(char** k, char** v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(k ? k[i] : NULL);
+        free(v ? v[i] : NULL);
+    }
+    free(k);
+    free(v);
+}
+
+static struct leptris_xpath_result* eval_but_with(XPathContext* ctx,
+                                                  XPathASTNode* ast) {
+    if (ast->child_count < 2) return NULL;
+    struct leptris_xpath_result* lres =
+        evaluate_expr(ctx, ast->children[0]);
+    if (!lres) return NULL;
+    const char* lc = bw_map_carrier(lres);
+    if (!lc || !bw_is_dt_record(lc)) {
+        xpath_result_free_ctx(ctx, lres);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "but with: left operand is not a record");
+        return NULL;
+    }
+    char* lcarrier = leptris_strdup(lc);
+    xpath_result_free_ctx(ctx, lres);
+    struct leptris_xpath_result* rres =
+        evaluate_expr(ctx, ast->children[1]);
+    if (!rres) {
+        free(lcarrier);
+        return NULL;
+    }
+    const char* rc = bw_map_carrier(rres);
+    if (!rc) {
+        xpath_result_free_ctx(ctx, rres);
+        free(lcarrier);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "but with: right operand is not a map");
+        return NULL;
+    }
+    char* rcarrier = leptris_strdup(rc);
+    xpath_result_free_ctx(ctx, rres);
+    char** lk = NULL;
+    char** lv = NULL;
+    size_t ln = 0;
+    char** rk = NULL;
+    char** rv = NULL;
+    size_t rn = 0;
+    if (!xpath_agg_entries_raw(lcarrier, &lk, &lv, &ln) ||
+        !xpath_agg_entries_raw(rcarrier, &rk, &rv, &rn)) {
+        free(lcarrier);
+        free(rcarrier);
+        bw_free_entries(lk, lv, ln);
+        bw_free_entries(rk, rv, rn);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "but with: undecodable record");
+        return NULL;
+    }
+    free(lcarrier);
+    free(rcarrier);
+    char* slot[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    int ok = 1;
+    for (size_t i = 0; i < ln && ok; i++) {
+        int idx = bw_field_index(lk[i]);
+        if (idx < 0 || slot[idx]) { ok = 0; break; }
+        slot[idx] = lv[i];
+        lv[i] = NULL;   /* ownership moves into slot */
+    }
+    for (size_t i = 0; i < rn && ok; i++) {
+        int idx = bw_field_index(rk[i]);
+        if (idx < 0) { ok = 0; break; }
+        char* enc = NULL;
+        int r = xp40_dt_field_coerce(k_bw_order[idx], rv[i], &enc);
+        if (r < 0) {
+            free(enc);
+            bw_free_entries(lk, lv, ln);
+            bw_free_entries(rk, rv, rn);
+            for (int f = 0; f < 7; f++) free(slot[f]);
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "FODT0003");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "but with: timezone out of range");
+            return NULL;
+        }
+        if (r == 0) { ok = 0; break; }
+        free(slot[idx]);
+        slot[idx] = enc;
+    }
+    bw_free_entries(lk, lv, ln);
+    bw_free_entries(rk, rv, rn);
+    for (int f = 0; f < 7; f++)
+        if (!slot[f]) ok = 0;
+    if (!ok) {
+        for (int f = 0; f < 7; f++) free(slot[f]);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "but with: record fields do not match fn:dateTime-record");
+        return NULL;
+    }
+    void* b = xpath_map_builder_new();
+    if (!b) {
+        for (int f = 0; f < 7; f++) free(slot[f]);
+        return NULL;
+    }
+    for (int f = 0; f < 7; f++)
+        xpath_map_builder_add(b, k_bw_order[f], slot[f]);
+    for (int f = 0; f < 7; f++) free(slot[f]);
+    return xpath_map_builder_finish(b);
+}
+
 struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                               XPathASTNode* ast) {
     if (!ast) return NULL;
@@ -3037,6 +3197,9 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         xpath_result_free_ctx(ctx, oleft);
         return evaluate_expr(ctx, ast->children[1]);
     }
+
+    /* XPath 4.0 `A but with B`: record put (§4.15.4). */
+    if (op == XPATH_OP_BUT_WITH) return eval_but_with(ctx, ast);
 
     /* XPath 4.0 pipeline `E1 -> E2` (4.20): E1's result sequence is
      * bound as the context value (fixed focus: position 1, size 1)
@@ -5729,7 +5892,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             wr->value.nodeset_value = wns;
             return wr;
         }
-        char* val = xpath_map_lookup_result(v, ast->value);
+        const char* atype = NULL;
+        char* val = xpath_map_lookup_typed(v, ast->value, &atype);
         xpath_result_free_ctx(ctx,v);
         if (!val) val = leptris_strdup("");
         /* Sequence-valued entry ("\x05"-marked): return the items as
@@ -5769,6 +5933,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
         if (!out) { free(val); return NULL; }
         out->value.string_value = val;
+        out->atomic_type = atype;
         return out;
     }
 
@@ -6240,6 +6405,19 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             snprintf(xdnq, sizeof(xdnq), "xs:%s", base);
             tlen = strlen(xdnq);
             memcpy(base, xdnq, tlen + 1);
+        }
+
+        /* F&O 4.0 fn:dateTime-record (§9.3): a named labeled record
+         * type. Resolve to its structural record(...) spelling so the
+         * shared P3 record matcher assesses the 7 fields. */
+        if (strcmp(base, "fn:dateTime-record") == 0) {
+            static const char k_dt_record[] =
+                "record(year as xs:integer?,month as xs:integer?,"
+                "day as xs:integer?,hours as xs:integer?,"
+                "minutes as xs:integer?,seconds as xs:decimal?,"
+                "timezone as xs:dayTimeDuration?)";
+            snprintf(base, sizeof base, "%s", k_dt_record);
+            tlen = strlen(base);
         }
 
         /* XPath 4.0 P3 item types (#2612): enum / record / choice are
