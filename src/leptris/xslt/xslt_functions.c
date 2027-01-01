@@ -718,8 +718,12 @@ static void acc_fire(XsltAccFold* fc, const XsltAccRule* r,
     struct leptris_xpath_result* v = NULL;
     if (r->select) {
         v = xslt_eval(ex, r->select, (LeptrisElement)n);
+    } else if (r->body) {
+        /* §18.2.4 sequence-constructor rule value. */
+        v = xslt_eval_constructor(ex, r->body, (LeptrisElement)n);
     } else {
-        /* No @select: the new value is an empty sequence. */
+        /* No @select and no constructor: the new value is an empty
+         * sequence. */
         v = res_empty_ns();
     }
     xslt_pop_var(ex, "value");
@@ -786,13 +790,17 @@ static XsltAccMap* acc_map_build(XsltExec* ex, const XsltAccumulator* a,
         (LeptrisNodeRef)leptris_document_get_node(
             (struct leptris_document*)doc);
     if (!start) { fc.failed = 1; fc.cur = NULL; }
-    else if (a->initial) {
+    else if (a->initial || a->initial_body) {
         /* initial-value: singleton focus on the root of the tree. */
         LeptrisElement saved_cur = ex->current_node;
         LeptrisDocument saved_src = ex->source;
         ex->current_node = (LeptrisElement)start;
         if (doc != ex->source) ex->source = doc;
-        fc.cur = xslt_eval(ex, a->initial, (LeptrisElement)start);
+        if (a->initial)
+            fc.cur = xslt_eval(ex, a->initial, (LeptrisElement)start);
+        else
+            fc.cur = xslt_eval_constructor(ex, a->initial_body,
+                                           (LeptrisElement)start);
         ex->source = saved_src;
         ex->current_node = saved_cur;
         if (!fc.cur) fc.failed = 1;
@@ -813,13 +821,30 @@ static XsltAccMap* acc_map_build(XsltExec* ex, const XsltAccumulator* a,
 }
 
 /* §18.2.2 applicability: on the principal source document an
- * accumulator must be named in the (unnamed) mode's
- * use-accumulators (or #all); every other tree inherits it. */
+ * accumulator must be named in the CURRENT MODE's use-accumulators
+ * (or #all); every other tree inherits it. The current mode is the
+ * mode of the template being executed (ex->current_template->mode;
+ * NULL = the unnamed mode). #2684: named-mode declarations are read
+ * from the XsltModeDecl table; a mode with no declaration falls back
+ * to the unnamed mirror (the pre-#2684 behaviour). */
 static int acc_applicable(XsltExec* ex, const XsltAccumulator* a,
                           LeptrisDocument doc) {
     if (doc != ex->source) return 1;
     const XsltStylesheet* s = ex->sheet;
     if (!s) return 0;
+    const char* mode =
+        ex->current_template ? ex->current_template->mode : NULL;
+    const XsltModeDecl* d = xslt_sheet_mode_decl(s, mode);
+    if (d && (d->use_acc_raw || d->name)) {
+        if (d->use_acc_all) return 1;
+        for (size_t i = 0; i < d->use_acc_count; i++)
+            if (d->use_acc_names[i] && a->name &&
+                strcmp(d->use_acc_names[i], a->name) == 0)
+                return 1;
+        /* A named mode declaration with no use-accumulators makes
+         * every accumulator inapplicable (§18.2.2). */
+        if (d->name || d->use_acc_raw) return 0;
+    }
     if (s->mode_acc_all) return 1;
     for (size_t i = 0; i < s->mode_acc_count; i++)
         if (s->mode_acc_names[i] && a->name &&

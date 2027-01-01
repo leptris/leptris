@@ -505,6 +505,7 @@ target_compile_definitions(test_xquery PRIVATE
 # The libxslt general suite (test/xslt/libxslt_suite_general) as
 # behavioral specs — data files stay in the source tree.
 leptris_add_test(test_libxslt_suite xslt/test_libxslt_suite.cpp)
+leptris_add_test(test_xslt_streaming xslt/test_xslt_streaming.cpp)
 target_compile_definitions(test_libxslt_suite PRIVATE
     LEPTRIS_XSLT_SUITE_DIR="${PROJECT_SOURCE_DIR}/test/xslt/libxslt_suite_general"
     LEPTRIS_XSLT_OPEN_LIST="${PROJECT_SOURCE_DIR}/test/xslt/open_cases.txt")

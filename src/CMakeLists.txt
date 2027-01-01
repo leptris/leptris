@@ -110,6 +110,7 @@ set(LEPTRIS_SOURCES
     leptris/xslt/xslt_exec.c
     leptris/xslt/xslt_public.c
     leptris/xslt/xslt_functions.c
+    leptris/xslt/xslt_grounded.c
 
     # XQuery 1.0 core (TODO.xslt-full/11): orchestration over the
     # XPath engine — prolog bindings + FLWOR tuple stream.
