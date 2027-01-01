@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+## [1.10.38] - 2027-01-01
+
+### Added
+
+- xsl:validate instruction + chameleon schema include resolution (#2692) (#2724) (xslt)
+- streaming/incremental XML writer sink (leptris-rs#215) (#2719) (serialize)
+- FLWOR count and trace clauses — qt4tests CountClause and TraceClause (#2612 slice 24) (#2716) (xquery)
+- XPath 4.0 method-call arrow =?> and function items in maps (#2612 slice 23) (#2715) (xpath)
+- adopt the fn:reverse qt4tests set and declare ordering prolog (#2612 slice 22) (#2714) (xpath)
+- schema-aware XSLT 3.0 S5 — schema kind tests in instance-of/typeswitch + element-scoped attribute validation (#2685) (#2713) (xslt)
+- schema-aware XSLT 3.0 S4 — attribute type annotations + schema-attribute() (#2692) (#2712) (xslt)
+- streaming XSLT 3.0 S5 — serializer completeness + CLI --stream (#2684) (#2711) (xslt)
+- streaming XSLT 3.0 S4 — accumulators over the event stream (#2684) (#2710) (xslt)
+
+### Fixed
+
+- run step predicates on attribute/namespace/non-element parent and self axes (#2718) (#2725) (xpath)
+- honor disable-output-escaping raw flag in the text-leaf fast paths (#2718) (#2722) (serialize)
+- evaluate xsl:attribute-set xsl:attribute content and AVT names at use site (#2718) (#2721) (xslt)
+- RTF fragment document children for top-level text (#2720) (xslt)
+- variable/param content, lazy globals, RTF absolute paths + nested capture termination (#2718) (#2717) (xslt)
+
+
+
 ## [1.10.37] - 2027-01-01
 
 ### Added
