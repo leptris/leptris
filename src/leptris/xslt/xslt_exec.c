@@ -5131,6 +5131,7 @@ static void register_ops(void) {
 
 void xslt_exec_free(XsltExec* ex) {
     if (!ex) return;
+    xslt_host_states_free(ex);
     if (ex->sbuf) { buffer_free(ex->sbuf); ex->sbuf = NULL; }
     xslt_keys_free(ex);
     xslt_accs_free(ex);
@@ -5187,6 +5188,9 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
     ex->source = source;
     ex->current_pos = 1;   /* §12.4: position() default context position */
     ex->current_size = 1;  /* last() default context size */
+    /* XSLT-scoped extension functions (#2686): per-apply state slots
+     * for the stylesheet's host-function registrations. */
+    xslt_host_states_init(ex);
     ex->result = leptris_document_create();
     if (!ex->result) { xslt_exec_free(ex); return NULL; }
     if (allow_stream && sheet->can_stream) {

@@ -23,6 +23,7 @@
 #include "../common/format_number.h"
 #include "../xpath/evaluator_internal.h"
 #include "../xpath/functions.h"
+#include "../xpath/xpath_carrier.h"
 #include "../dom/element.h"
 #include "../dom/document_node.h"
 #include "../dtd/model.h"
@@ -75,6 +76,11 @@ static struct leptris_xpath_result* res_nodeset_copy(const XPathNodeSet* in) {
 static XsltExec* exec_from(XPathContext* ctx) {
     return (XsltExec*)ctx->current_fn_user_data;
 }
+
+/* XSLT-scoped extension function lookup for function-available()
+ * (defined with the host-function bridge at the end of this file). */
+static int host_fn_available(XPathContext* ctx, const char* name,
+                             XPathFunctionDef* out);
 
 static char* arg_string(XPathContext* ctx, XPathASTNode** args,
                         size_t n, size_t i) {
@@ -1388,6 +1394,10 @@ static struct leptris_xpath_result* xslt_fn_function_available(
                 if (strcmp(name, kXslt[i]) == 0) { avail = 1; break; }
             }
         }
+        if (!avail) {
+            XPathFunctionDef hdef;
+            if (host_fn_available(ctx, name, &hdef)) avail = 1;
+        }
     }
     free(name);
     struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_BOOLEAN);
@@ -1616,4 +1626,519 @@ void xslt_bridge_free(XsltExec* ex) {
     if (!ex || !ex->bridge) return;
     xpath_function_registry_free((XPathFunctionRegistry*)ex->bridge);
     ex->bridge = NULL;
+}
+
+/* ============================================================
+ * XSLT-scoped extension functions (leptris#2686)
+ *
+ * Registrations live on the compiled stylesheet handle (LeptrisXslt,
+ * xslt_public.c owns the list; sheet->host_fns borrows it). Every
+ * expression evaluation inside a transform of that handle can resolve
+ * a registration by namespace URI + local name: the evaluator asks
+ * xslt_host_function_lookup(doc->xslt_state, uri, local, &def) before
+ * the built-in registry (evaluator.c, evaluate_function_call_impl).
+ *
+ * The dispatch handler is xslt_host_fn_thunk below: it receives the
+ * registration entry through ctx->current_fn_user_data, evaluates the
+ * arguments once into a LeptrisXsltFnCall view (typed accessors), and
+ * calls the host callback.
+ * ============================================================ */
+
+struct leptris_xslt_fn_call {
+    XPathContext* ctx;
+    XsltExec* exec;
+    const XsltHostFn* entry;
+    void* user_data;
+    void* state;                 /* per-apply state (init_state or user_data) */
+    struct leptris_xpath_result** args;
+    size_t arg_count;
+    char** arg_strings;          /* lazily converted string cache */
+    char*** seq_items;           /* lazily decoded sequence members */
+    size_t* seq_n;
+    unsigned char* seq_ready;
+    /* Result (set by leptris_xslt_fn_return_*). */
+    int result_kind;             /* 0 none, 1 string, 2 number, 3 boolean, 4 nodes */
+    char* result_string;
+    double result_number;
+    int result_boolean;
+    LeptrisNodeRef* result_nodes;
+    size_t result_node_count;
+    /* Failure (set by leptris_xslt_fn_fail). */
+    int failed;
+    char error_code[64];
+    char error_message[256];
+};
+
+static struct leptris_xpath_result* xslt_host_fn_thunk(
+        XPathContext* ctx, XPathASTNode** args, size_t arg_count);
+
+int xslt_host_function_lookup(void* xslt_state, const char* ns_uri,
+                              const char* local_name,
+                              XPathFunctionDef* out) {
+    if (!xslt_state || !local_name || !out) return 0;
+    XsltExec* ex = (XsltExec*)xslt_state;
+    const XsltStylesheet* sheet = ex->sheet;
+    if (!sheet || !sheet->host_fns) return 0;
+    const XsltHostFns* reg = (const XsltHostFns*)sheet->host_fns;
+    const char* uri = ns_uri ? ns_uri : "";
+    for (const XsltHostFn* e = reg->head; e; e = e->next) {
+        if (e->name && e->ns_uri &&
+            strcmp(e->name, local_name) == 0 &&
+            strcmp(e->ns_uri, uri) == 0) {
+            out->name = local_name;
+            out->handler = xslt_host_fn_thunk;
+            out->min_args = e->min_args;
+            out->max_args = e->max_args;
+            out->user_data = (void*)e;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Per-apply state slots: init_state(user_data) per registration (or
+ * the user_data itself when no hook is set), released at exec free. */
+void xslt_host_states_init(XsltExec* ex) {
+    if (!ex) return;
+    const XsltStylesheet* sheet = ex->sheet;
+    const XsltHostFns* reg =
+        sheet ? (const XsltHostFns*)sheet->host_fns : NULL;
+    if (!reg || reg->count == 0) {
+        ex->host_states = NULL;
+        ex->host_state_count = 0;
+        return;
+    }
+    ex->host_state_count = reg->count;
+    ex->host_states = (void**)calloc(reg->count, sizeof(void*));
+    if (!ex->host_states) return;
+    for (const XsltHostFn* e = reg->head; e; e = e->next) {
+        if (e->order >= ex->host_state_count) continue;
+        ex->host_states[e->order] =
+            e->init_state ? e->init_state(e->user_data) : e->user_data;
+    }
+}
+
+void xslt_host_states_free(XsltExec* ex) {
+    if (!ex) return;
+    const XsltStylesheet* sheet = ex->sheet;
+    const XsltHostFns* reg =
+        sheet ? (const XsltHostFns*)sheet->host_fns : NULL;
+    if (ex->host_states && reg) {
+        for (const XsltHostFn* e = reg->head; e; e = e->next) {
+            if (e->order < ex->host_state_count && e->free_state)
+                e->free_state(ex->host_states[e->order], e->user_data);
+        }
+    }
+    free(ex->host_states);
+    ex->host_states = NULL;
+    ex->host_state_count = 0;
+}
+
+/* ---- Call view accessors ---- */
+
+static struct leptris_xpath_result* call_arg(
+        LeptrisXsltFnCall call, size_t index) {
+    if (!call || index >= call->arg_count || !call->args) return NULL;
+    return call->args[index];
+}
+
+static int call_arg_is_sequence(const struct leptris_xpath_result* r) {
+    return r && r->type == XPATH_RESULT_STRING &&
+           r->value.string_value &&
+           strncmp(r->value.string_value, "\x03SEQ", 4) == 0;
+}
+
+size_t leptris_xslt_fn_arg_count(LeptrisXsltFnCall call) {
+    return call ? call->arg_count : 0;
+}
+
+LeptrisXsltFnArgKind leptris_xslt_fn_arg_kind(LeptrisXsltFnCall call,
+                                              size_t index) {
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r) return LEPTRIS_XSLT_FN_ARG_OTHER;
+    switch (r->type) {
+    case XPATH_RESULT_NODESET: return LEPTRIS_XSLT_FN_ARG_NODESET;
+    case XPATH_RESULT_NUMBER: return LEPTRIS_XSLT_FN_ARG_NUMBER;
+    case XPATH_RESULT_BOOLEAN: return LEPTRIS_XSLT_FN_ARG_BOOLEAN;
+    case XPATH_RESULT_STRING:
+    default: {
+        const char* s = r->value.string_value;
+        if (!s) return LEPTRIS_XSLT_FN_ARG_STRING;
+        if (strncmp(s, "\x03SEQ", 4) == 0) return LEPTRIS_XSLT_FN_ARG_SEQUENCE;
+        if (xpath_carrier_is_agg(s)) return LEPTRIS_XSLT_FN_ARG_OTHER;
+        if (s[0] == '\x03' && s[1]) return LEPTRIS_XSLT_FN_ARG_OTHER;
+        return LEPTRIS_XSLT_FN_ARG_STRING;
+    }
+    }
+}
+
+const char* leptris_xslt_fn_arg_string(LeptrisXsltFnCall call,
+                                       size_t index) {
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r) return NULL;
+    if (r->type == XPATH_RESULT_STRING && r->value.string_value &&
+        !xpath_carrier_is_agg(r->value.string_value) &&
+        strncmp(r->value.string_value, "\x03SEQ", 4) != 0 &&
+        !(r->value.string_value[0] == '\x03' && r->value.string_value[1]))
+        return r->value.string_value;
+    if (!call->arg_strings) return NULL;
+    if (!call->arg_strings[index]) {
+        char* s = leptris_xpath_result_string((LeptrisXPathResult)r);
+        call->arg_strings[index] = s ? s : leptris_strdup("");
+    }
+    return call->arg_strings[index];
+}
+
+int leptris_xslt_fn_arg_number(LeptrisXsltFnCall call, size_t index,
+                               double* out) {
+    if (!out) return 0;
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r) return 0;
+    *out = leptris_xpath_result_number((LeptrisXPathResult)r);
+    return 1;
+}
+
+int leptris_xslt_fn_arg_boolean(LeptrisXsltFnCall call, size_t index,
+                                int* out) {
+    if (!out) return 0;
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r) return 0;
+    *out = leptris_xpath_result_boolean((LeptrisXPathResult)r) ? 1 : 0;
+    return 1;
+}
+
+const char* leptris_xslt_fn_arg_type_name(LeptrisXsltFnCall call,
+                                          size_t index) {
+    struct leptris_xpath_result* r = call_arg(call, index);
+    return r ? r->atomic_type : NULL;
+}
+
+size_t leptris_xslt_fn_arg_node_count(LeptrisXsltFnCall call,
+                                      size_t index) {
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r || r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value)
+        return 0;
+    return r->value.nodeset_value->count;
+}
+
+LeptrisNodeRef leptris_xslt_fn_arg_node(LeptrisXsltFnCall call,
+                                        size_t index, size_t node_index) {
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r || r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value)
+        return NULL;
+    if (node_index >= r->value.nodeset_value->count) return NULL;
+    return (LeptrisNodeRef)r->value.nodeset_value->nodes[node_index];
+}
+
+/* Decode argument `index` as a SEQUENCE carrier (lazily, cached on
+ * the call). Returns the member count (0 when not a sequence). */
+static size_t call_sequence(struct leptris_xslt_fn_call* call,
+                            size_t index) {
+    if (!call || index >= call->arg_count || !call->seq_ready) return 0;
+    if (!call->seq_ready[index]) {
+        call->seq_ready[index] = 1;
+        struct leptris_xpath_result* r = call->args ? call->args[index] : NULL;
+        if (call_arg_is_sequence(r)) {
+            char** items = NULL;
+            size_t n = 0;
+            if (xpath_seq_members_of(r->value.string_value, &items, &n)) {
+                call->seq_items[index] = items;
+                call->seq_n[index] = n;
+            }
+        }
+    }
+    return call->seq_n ? call->seq_n[index] : 0;
+}
+
+size_t leptris_xslt_fn_arg_item_count(LeptrisXsltFnCall call,
+                                      size_t index) {
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_NODESET)
+        return r->value.nodeset_value ? r->value.nodeset_value->count : 0;
+    if (call_arg_is_sequence(r))
+        return call_sequence((struct leptris_xslt_fn_call*)call, index);
+    return 1;
+}
+
+const char* leptris_xslt_fn_arg_item_string(LeptrisXsltFnCall call,
+                                            size_t index,
+                                            size_t item_index) {
+    struct leptris_xpath_result* r = call_arg(call, index);
+    if (!r) return NULL;
+    if (call_arg_is_sequence(r)) {
+        size_t n = call_sequence((struct leptris_xslt_fn_call*)call, index);
+        if (item_index >= n) return NULL;
+        char** items = call->seq_items[index];
+        return items ? items[item_index] : NULL;
+    }
+    if (r->type == XPATH_RESULT_NODESET) return NULL;
+    if (item_index != 0) return NULL;
+    return leptris_xslt_fn_arg_string(call, index);
+}
+
+LeptrisNodeRef leptris_xslt_fn_context_node(LeptrisXsltFnCall call) {
+    if (!call || !call->ctx) return NULL;
+    return (LeptrisNodeRef)call->ctx->context_node;
+}
+
+LeptrisNodeRef leptris_xslt_fn_current_node(LeptrisXsltFnCall call) {
+    if (!call || !call->exec) return NULL;
+    return (LeptrisNodeRef)call->exec->current_node;
+}
+
+double leptris_xslt_fn_context_position(LeptrisXsltFnCall call) {
+    if (!call || !call->ctx) return 0;
+    return (double)call->ctx->context_position;
+}
+
+double leptris_xslt_fn_context_size(LeptrisXsltFnCall call) {
+    if (!call || !call->ctx) return 0;
+    return (double)call->ctx->context_size;
+}
+
+const char* leptris_xslt_fn_namespace_uri(LeptrisXsltFnCall call,
+                                          const char* prefix) {
+    if (!call || !call->ctx) return NULL;
+    XPathContext* ctx = call->ctx;
+    void* node = ctx->context_node;
+    int is_elem =
+        node && leptris_node_get_type((LeptrisNodeRef)node) ==
+                    LEPTRIS_NODE_TYPE_ELEMENT;
+    if (prefix && prefix[0]) {
+        size_t pl = strlen(prefix);
+        const char* uri = leptris_xpath_ns_lookup(
+            (const struct leptris_xpath_ns_map*)ctx->ns_set, prefix, pl);
+        if (uri) return uri;
+        uri = xpath_function_ns_for_prefix(prefix);
+        if (uri) return uri;
+        if (is_elem)
+            return leptris_element_namespace_for_prefix((LeptrisElement)node,
+                                                        prefix);
+        return NULL;
+    }
+    /* Default namespace: the stylesheet binding first, then the
+     * context element's in-scope declarations. */
+    {
+        const char* uri = leptris_xpath_ns_lookup(
+            (const struct leptris_xpath_ns_map*)ctx->ns_set, "", 0);
+        if (uri) return uri;
+    }
+    if (is_elem)
+        return leptris_element_namespace_for_prefix((LeptrisElement)node,
+                                                    NULL);
+    return NULL;
+}
+
+void* leptris_xslt_fn_user_data(LeptrisXsltFnCall call) {
+    return call ? call->user_data : NULL;
+}
+
+void* leptris_xslt_fn_state(LeptrisXsltFnCall call) {
+    return call ? call->state : NULL;
+}
+
+void leptris_xslt_fn_fail(LeptrisXsltFnCall call, const char* code,
+                          const char* message) {
+    if (!call) return;
+    call->failed = 1;
+    if (code) snprintf(call->error_code, sizeof(call->error_code), "%s", code);
+    if (message)
+        snprintf(call->error_message, sizeof(call->error_message), "%s",
+                 message);
+}
+
+void leptris_xslt_fn_return_string(LeptrisXsltFnCall call,
+                                   const char* value) {
+    if (!call) return;
+    free(call->result_string);
+    call->result_string = leptris_strdup(value ? value : "");
+    call->result_kind = 1;
+}
+
+void leptris_xslt_fn_return_number(LeptrisXsltFnCall call, double value) {
+    if (!call) return;
+    call->result_number = value;
+    call->result_kind = 2;
+}
+
+void leptris_xslt_fn_return_boolean(LeptrisXsltFnCall call, int value) {
+    if (!call) return;
+    call->result_boolean = value ? 1 : 0;
+    call->result_kind = 3;
+}
+
+void leptris_xslt_fn_return_nodes(LeptrisXsltFnCall call,
+                                  const LeptrisNodeRef* nodes, size_t count) {
+    if (!call) return;
+    free(call->result_nodes);
+    call->result_nodes = NULL;
+    call->result_node_count = 0;
+    call->result_kind = 4;
+    if (count == 0 || !nodes) return;
+    call->result_nodes =
+        (LeptrisNodeRef*)malloc(count * sizeof(LeptrisNodeRef));
+    if (!call->result_nodes) return;
+    memcpy(call->result_nodes, nodes, count * sizeof(LeptrisNodeRef));
+    call->result_node_count = count;
+}
+
+/* Free every allocation the call view owns; leaves the result node
+ * array intact until the nodeset result has been copied (see below). */
+static void call_release_args(struct leptris_xslt_fn_call* call) {
+    for (size_t i = 0; i < call->arg_count; i++) {
+        if (call->args && call->args[i]) {
+            leptris_xpath_result_free(call->args[i]);
+            call->args[i] = NULL;
+        }
+        if (call->arg_strings && call->arg_strings[i]) {
+            free(call->arg_strings[i]);
+            call->arg_strings[i] = NULL;
+        }
+        if (call->seq_items && call->seq_items[i]) {
+            for (size_t k = 0; k < call->seq_n[i]; k++)
+                free(call->seq_items[i][k]);
+            free(call->seq_items[i]);
+            call->seq_items[i] = NULL;
+        }
+    }
+    free(call->args); call->args = NULL;
+    free(call->arg_strings); call->arg_strings = NULL;
+    free(call->seq_items); call->seq_items = NULL;
+    free(call->seq_n); call->seq_n = NULL;
+    free(call->seq_ready); call->seq_ready = NULL;
+}
+
+/* The dispatch handler: evaluates arguments once, builds the call
+ * view, invokes the host callback and converts its result. */
+static struct leptris_xpath_result* xslt_host_fn_thunk(
+        XPathContext* ctx, XPathASTNode** args, size_t arg_count) {
+    if (!ctx) return NULL;
+    const XsltHostFn* entry = (const XsltHostFn*)ctx->current_fn_user_data;
+    if (!entry || !entry->callback) return NULL;
+    XsltExec* ex = ctx->document
+        ? (XsltExec*)((struct leptris_document*)ctx->document)->xslt_state
+        : NULL;
+
+    struct leptris_xslt_fn_call call;
+    memset(&call, 0, sizeof(call));
+    call.ctx = ctx;
+    call.exec = ex;
+    call.entry = entry;
+    call.user_data = entry->user_data;
+    if (entry->init_state && ex && entry->order < ex->host_state_count &&
+        ex->host_states)
+        call.state = ex->host_states[entry->order];
+    else
+        call.state = entry->user_data;
+    call.arg_count = arg_count;
+    if (arg_count > 0) {
+        call.args = (struct leptris_xpath_result**)
+            calloc(arg_count, sizeof(*call.args));
+        call.arg_strings = (char**)calloc(arg_count, sizeof(char*));
+        call.seq_items = (char***)calloc(arg_count, sizeof(char**));
+        call.seq_n = (size_t*)calloc(arg_count, sizeof(size_t));
+        call.seq_ready = (unsigned char*)calloc(arg_count,
+                                                sizeof(unsigned char));
+        if (!call.args || !call.arg_strings || !call.seq_items ||
+            !call.seq_n || !call.seq_ready) {
+            call_release_args(&call);
+            return NULL;
+        }
+    }
+    for (size_t i = 0; i < arg_count; i++) {
+        call.args[i] = evaluate_expr(ctx, args[i]);
+        if (!call.args[i]) {   /* argument failure: propagate its error */
+            call_release_args(&call);
+            return NULL;
+        }
+    }
+
+    int rc = entry->callback(&call, entry->user_data);
+    struct leptris_xpath_result* out = NULL;
+    if (rc != 0 || call.failed) {
+        if (call.error_message[0])
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
+                     call.error_message);
+        else
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "extension function %s() failed",
+                     entry->name ? entry->name : "");
+        if (call.error_code[0])
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "%s",
+                     call.error_code);
+    } else {
+        switch (call.result_kind) {
+        case 2:
+            out = xpath_result_new(XPATH_RESULT_NUMBER);
+            if (out) out->value.number_value = call.result_number;
+            break;
+        case 3:
+            out = xpath_result_new(XPATH_RESULT_BOOLEAN);
+            if (out) out->value.boolean_value = call.result_boolean;
+            break;
+        case 4:
+            out = xpath_result_new(XPATH_RESULT_NODESET);
+            if (out) {
+                out->value.nodeset_value = xpath_nodeset_new();
+                if (!out->value.nodeset_value) {
+                    xpath_result_free(out);
+                    out = NULL;
+                    break;
+                }
+                for (size_t i = 0; i < call.result_node_count; i++) {
+                    LeptrisNodeRef nd = call.result_nodes[i];
+                    if (nd) xpath_nodeset_add(out->value.nodeset_value, nd);
+                }
+            }
+            break;
+        case 1:
+        default: {
+            out = xpath_result_new(XPATH_RESULT_STRING);
+            if (out) {
+                if (call.result_kind == 1 && call.result_string) {
+                    out->value.string_value = call.result_string;
+                    call.result_string = NULL;   /* ownership moved */
+                } else {
+                    out->value.string_value = leptris_strdup("");
+                }
+                if (!out->value.string_value) {
+                    xpath_result_free(out);
+                    out = NULL;
+                }
+            }
+            break;
+        }
+        }
+    }
+    call_release_args(&call);
+    free(call.result_string);
+    free(call.result_nodes);
+    return out;
+}
+
+/* Resolve a lexical QName to the host registry — used by
+ * function-available() so it reports per-stylesheet registrations. */
+static int host_fn_available(XPathContext* ctx, const char* name,
+                             XPathFunctionDef* out) {
+    if (!ctx || !name || !ctx->document ||
+        !ctx->document->xslt_state)
+        return 0;
+    const char* colon = strchr(name, ':');
+    if (colon && colon != name && colon[1]) {
+        size_t plen = (size_t)(colon - name);
+        char pfx[128];
+        if (plen >= sizeof(pfx)) return 0;
+        memcpy(pfx, name, plen);
+        pfx[plen] = '\0';
+        const char* uri = leptris_xpath_ns_lookup(
+            (const struct leptris_xpath_ns_map*)ctx->ns_set, name, plen);
+        if (!uri) uri = xpath_function_ns_for_prefix(pfx);
+        if (!uri || !uri[0]) return 0;
+        return xslt_host_function_lookup(ctx->document->xslt_state, uri,
+                                         colon + 1, out);
+    }
+    if (colon) return 0;
+    return xslt_host_function_lookup(ctx->document->xslt_state, "", name,
+                                     out);
 }

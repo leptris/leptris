@@ -3730,6 +3730,248 @@ LEPTRIS_API char* leptris_xslt_apply_string_params(
     LeptrisXslt xslt, LeptrisDocument doc,
     const char* const* pairs, size_t count);
 
+/* ============================================================================
+ * XSLT-scoped extension functions (leptris#2686)
+ * ============================================================================
+ *
+ * Extension functions registered on a COMPILED STYLESHEET handle
+ * (leptris_xslt_register_function*) exist only for transforms applied
+ * with THAT handle (isolated from other stylesheets and from the
+ * document-scoped leptris_xpath_register_function registry). They are
+ * callable from template select/match expressions, XPath predicates,
+ * attribute value templates ({...}), xsl:value-of and xsl:if/when tests.
+ *
+ * Resolution is by namespace URI + local name:
+ *   - a prefixed call `prefix:local(...)` resolves `prefix` through
+ *     the in-scope stylesheet namespace bindings of the calling
+ *     instruction (then the pre-bound fn/xs/math/map/array/err
+ *     prefixes) to its URI, and matches (URI, local) against this
+ *     stylesheet's registrations;
+ *   - an unprefixed call `local(...)` matches a registration with an
+ *     empty/NULL namespace URI.
+ * The per-transform registry is consulted BEFORE the built-in /
+ * document-scoped registry (a registered function wins over a built-in
+ * of the same expanded name). Unprefixed built-ins that the bytecode
+ * VM inlines (count, position, concat, ...) cannot be shadowed — use a
+ * namespace for those.
+ *
+ * A registration replaces any earlier registration for the same
+ * (ns_uri, local_name) on the handle. Register/unregister before
+ * applying the handle; concurrent transforms of one handle are safe
+ * (callbacks must be reentrant unless the per-transform state hooks of
+ * leptris_xslt_register_function_ex are used).
+ *
+ * Memory: registrations live on the LeptrisXslt handle and are released
+ * by leptris_xslt_free (or leptris_xslt_unregister_function). The
+ * callback's `user_data` is owned by the caller unless a
+ * free_user_data hook is supplied.
+ */
+
+/** Argument kinds reported by leptris_xslt_fn_arg_kind(). */
+typedef enum {
+    LEPTRIS_XSLT_FN_ARG_STRING = 0,    /* string / untyped atomic value */
+    LEPTRIS_XSLT_FN_ARG_NUMBER = 1,    /* XPath number (double) */
+    LEPTRIS_XSLT_FN_ARG_BOOLEAN = 2,   /* XPath boolean */
+    LEPTRIS_XSLT_FN_ARG_NODESET = 3,   /* XPath node-set */
+    LEPTRIS_XSLT_FN_ARG_SEQUENCE = 4,  /* XPath 2.0+/3.1 sequence value */
+    LEPTRIS_XSLT_FN_ARG_OTHER = 5      /* map / array / opaque carrier */
+} LeptrisXsltFnArgKind;
+
+/**
+ * XSLT-scoped extension function callback.
+ *
+ * `call` is a per-invocation view: typed arguments
+ * (leptris_xslt_fn_arg_*), the XPath focus (context node, position,
+ * size), the stylesheet namespace bindings
+ * (leptris_xslt_fn_namespace_uri), the registration's user_data and
+ * the per-transform state (leptris_xslt_fn_state — equals user_data
+ * unless the registration supplied init_state). `call` is valid only
+ * for the duration of the callback; do not retain it.
+ *
+ * Return 0 on success and set the result with one of the
+ * leptris_xslt_fn_return_* functions (no return call = empty string).
+ * Return non-zero (or call leptris_xslt_fn_fail) to abort the
+ * transform; the code/message passed to leptris_xslt_fn_fail is
+ * recorded on the XPath error channel.
+ */
+typedef int (*LeptrisXsltFnCallback)(LeptrisXsltFnCall call,
+                                     void* user_data);
+
+/** Release hook for an owned user_data (leptris_xslt_register_function_ex). */
+typedef void (*LeptrisXsltFnFreeUserData)(void* user_data);
+/** Per-transform state initializer — called once per apply of the stylesheet. */
+typedef void* (*LeptrisXsltFnInitState)(void* user_data);
+/** Per-transform state releaser — called when the transform ends. */
+typedef void (*LeptrisXsltFnFreeState)(void* state, void* user_data);
+
+/**
+ * Optional hooks for leptris_xslt_register_function_ex().
+ * Zero-initialise (struct_size = sizeof(LeptrisXsltFnHooks)).
+ */
+typedef struct LeptrisXsltFnHooks {
+    size_t struct_size;                        /* sizeof(LeptrisXsltFnHooks) */
+    LeptrisXsltFnFreeUserData free_user_data;  /* on unregister / xslt free; NULL = caller-owned */
+    LeptrisXsltFnInitState init_state;          /* per-apply state factory; NULL = state is user_data */
+    LeptrisXsltFnFreeState free_state;          /* per-apply state release; NULL = none */
+    unsigned flags;                             /* reserved: 0 */
+} LeptrisXsltFnHooks;
+
+/**
+ * Register a per-stylesheet extension function.
+ *
+ * @param xslt Compiled stylesheet handle (from leptris_xslt_parse)
+ * @param ns_uri Namespace URI ("" or NULL = no namespace)
+ * @param local_name Local name of the function
+ * @param min_args Minimum arity accepted (>= 0)
+ * @param max_args Maximum arity accepted (-1 = unlimited)
+ * @param callback Handler (must not be NULL)
+ * @param user_data Opaque pointer passed back to callback/hooks
+ * @return LEPTRIS_OK; LEPTRIS_ERROR_NULL_ARG for NULL
+ *         xslt/local_name/callback; LEPTRIS_ERROR_INVALID_ARG for a
+ *         bad arity range; LEPTRIS_ERROR_MEMORY on allocation failure.
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_register_function(
+    LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+    int min_args, int max_args,
+    LeptrisXsltFnCallback callback, void* user_data);
+
+/**
+ * Register a per-stylesheet extension function with ownership/state
+ * hooks. See leptris_xslt_register_function; `hooks` may be NULL.
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_register_function_ex(
+    LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+    int min_args, int max_args,
+    LeptrisXsltFnCallback callback, void* user_data,
+    const LeptrisXsltFnHooks* hooks);
+
+/**
+ * Remove a per-stylesheet extension function registration.
+ *
+ * Runs the registration's free_user_data hook (when set).
+ * @return LEPTRIS_OK; LEPTRIS_ERROR_NULL_ARG for NULL
+ *         xslt/local_name; LEPTRIS_ERROR_NOT_FOUND when no such
+ *         registration exists on the handle.
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_unregister_function(
+    LeptrisXslt xslt, const char* ns_uri, const char* local_name);
+
+/* ---- Invocation view accessors (valid only inside the callback) ---- */
+
+/** Number of arguments passed to the call. */
+LEPTRIS_API size_t leptris_xslt_fn_arg_count(LeptrisXsltFnCall call);
+
+/** Kind of argument `index` (LEPTRIS_XSLT_FN_ARG_OTHER for out-of-range). */
+LEPTRIS_API LeptrisXsltFnArgKind leptris_xslt_fn_arg_kind(
+    LeptrisXsltFnCall call, size_t index);
+
+/**
+ * String value of argument `index` (XPath string conversion: strings
+ * are returned directly; numbers/booleans/node-sets are converted).
+ * Valid until the callback returns. NULL for an out-of-range index.
+ */
+LEPTRIS_API const char* leptris_xslt_fn_arg_string(
+    LeptrisXsltFnCall call, size_t index);
+
+/**
+ * Numeric value of argument `index` (XPath number conversion:
+ * numbers are exact; strings/node-sets convert per XPath rules).
+ * @return 1 when `out` was set, 0 for a NULL call/out or out-of-range index.
+ */
+LEPTRIS_API int leptris_xslt_fn_arg_number(
+    LeptrisXsltFnCall call, size_t index, double* out);
+
+/**
+ * Boolean value of argument `index` (XPath boolean conversion).
+ * @return 1 when `out` was set, 0 for a NULL call/out or out-of-range index.
+ */
+LEPTRIS_API int leptris_xslt_fn_arg_boolean(
+    LeptrisXsltFnCall call, size_t index, int* out);
+
+/** Atomic type name of argument `index` (e.g. "xs:untypedAtomic",
+ *  "xs:date"), or NULL when untyped / not applicable. */
+LEPTRIS_API const char* leptris_xslt_fn_arg_type_name(
+    LeptrisXsltFnCall call, size_t index);
+
+/** Node count of a node-set argument (0 for any other kind). */
+LEPTRIS_API size_t leptris_xslt_fn_arg_node_count(
+    LeptrisXsltFnCall call, size_t index);
+
+/** Node `node_index` of a node-set argument (borrowed node handle —
+ *  an element, attribute, text, comment, PI or document node; the
+ *  pointer stays valid while the transform runs). */
+LEPTRIS_API LeptrisNodeRef leptris_xslt_fn_arg_node(
+    LeptrisXsltFnCall call, size_t index, size_t node_index);
+
+/** Item count of argument `index` (1 for an atomic scalar, node count
+ *  for a node-set, member count for a sequence, 0 for an empty value). */
+LEPTRIS_API size_t leptris_xslt_fn_arg_item_count(
+    LeptrisXsltFnCall call, size_t index);
+
+/** String value of item `item_index` of argument `index` (valid until
+ *  the callback returns; NULL for out-of-range). */
+LEPTRIS_API const char* leptris_xslt_fn_arg_item_string(
+    LeptrisXsltFnCall call, size_t index, size_t item_index);
+
+/** The XPath focus's context item (node handle; may be an element,
+ *  attribute or document node — check leptris_node_get_type). NULL
+ *  when the focus item is not a node. */
+LEPTRIS_API LeptrisNodeRef leptris_xslt_fn_context_node(
+    LeptrisXsltFnCall call);
+
+/** XSLT current() node of the template/for-each in flight (NULL outside). */
+LEPTRIS_API LeptrisNodeRef leptris_xslt_fn_current_node(
+    LeptrisXsltFnCall call);
+
+/** XPath focus position (1-based) of the call site. */
+LEPTRIS_API double leptris_xslt_fn_context_position(
+    LeptrisXsltFnCall call);
+
+/** XPath focus size of the call site. */
+LEPTRIS_API double leptris_xslt_fn_context_size(
+    LeptrisXsltFnCall call);
+
+/** Resolve a namespace prefix in the calling instruction's in-scope
+ *  stylesheet bindings (then the pre-bound fn/xs/math/map/array/err
+ *  prefixes, then the context node's in-scope declarations). Prefix
+ *  NULL or "" resolves the default namespace. Returns the URI (owned
+ *  by the engine, valid for the transform) or NULL when unbound. */
+LEPTRIS_API const char* leptris_xslt_fn_namespace_uri(
+    LeptrisXsltFnCall call, const char* prefix);
+
+/** The registration's user_data. */
+LEPTRIS_API void* leptris_xslt_fn_user_data(LeptrisXsltFnCall call);
+
+/** The per-transform state (init_state(user_data) when registered with
+ *  an init_state hook, else user_data). */
+LEPTRIS_API void* leptris_xslt_fn_state(LeptrisXsltFnCall call);
+
+/** Fail the call: records `code` (e.g. "FOER0000"; NULL/"" = none) and
+ *  `message` on the XPath error channel and aborts the transform. The
+ *  callback should return non-zero afterwards. */
+LEPTRIS_API void leptris_xslt_fn_fail(LeptrisXsltFnCall call,
+                                       const char* code,
+                                       const char* message);
+
+/** Set the call's result to a string (copied). */
+LEPTRIS_API void leptris_xslt_fn_return_string(LeptrisXsltFnCall call,
+                                               const char* value);
+
+/** Set the call's result to a number. */
+LEPTRIS_API void leptris_xslt_fn_return_number(LeptrisXsltFnCall call,
+                                               double value);
+
+/** Set the call's result to a boolean. */
+LEPTRIS_API void leptris_xslt_fn_return_boolean(LeptrisXsltFnCall call,
+                                                int value);
+
+/** Set the call's result to a node-set of `count` borrowed node
+ *  handles (pointer array copied; nodes must remain alive for the
+ *  transform — source/result document nodes do). */
+LEPTRIS_API void leptris_xslt_fn_return_nodes(LeptrisXsltFnCall call,
+                                              const LeptrisNodeRef* nodes,
+                                              size_t count);
+
 /**
  * Custom XPath function handler (string-valued).
  *

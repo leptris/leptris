@@ -565,6 +565,11 @@ typedef struct leptris_xpath_compiled* LeptrisXPathCompiled;
  * compiled — apply it to any number of documents, from any threads. */
 typedef struct leptris_xslt* LeptrisXslt;
 
+/* Per-invocation view of an XSLT-scoped extension function call
+ * (leptris#2686). Opaque; valid only for the duration of the callback
+ * — see leptris_xslt_register_function in leptris.h. */
+typedef struct leptris_xslt_fn_call* LeptrisXsltFnCall;
+
 /* ============================================================================
  * Capability Descriptor (leptris#1905)
  * ============================================================================ */

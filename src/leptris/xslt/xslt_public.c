@@ -25,6 +25,9 @@
 struct leptris_xslt {
     LeptrisDocument sheet_doc;    /* owns the stylesheet tree */
     XsltStylesheet* compiled;
+    /* XSLT-scoped extension function registrations (#2686):
+     * owned here; compiled->host_fns borrows it. */
+    XsltHostFns host_reg;
 };
 /* §2.7 Embedding Stylesheets: when the document root is not an
  * xsl:stylesheet, resolve the xml-stylesheet PI's href="#id"
@@ -93,6 +96,7 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
     }
     x->sheet_doc = doc;
     x->compiled = sheet;
+    sheet->host_fns = &x->host_reg;   /* borrowed (#2686) */
     return x;
 }
 
@@ -109,9 +113,148 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse_file(const char* path) {
 
 LEPTRIS_API void leptris_xslt_free(LeptrisXslt xslt) {
     if (!xslt) return;
+    if (xslt->compiled) xslt->compiled->host_fns = NULL;
+    xslt_host_fns_free(&xslt->host_reg);
     xslt_stylesheet_free(xslt->compiled);
     leptris_document_free(xslt->sheet_doc);
     free(xslt);
+}
+
+/* ---- XSLT-scoped extension functions (#2686) ---- */
+
+void xslt_host_fns_free(XsltHostFns* reg) {
+    if (!reg) return;
+    XsltHostFn* e = reg->head;
+    while (e) {
+        XsltHostFn* next = e->next;
+        if (e->free_user_data)
+            e->free_user_data(e->user_data);
+        free(e->ns_uri);
+        free(e->name);
+        free(e);
+        e = next;
+    }
+    reg->head = NULL;
+    reg->count = 0;
+}
+
+static XsltHostFn* host_fn_find(const XsltHostFns* reg,
+                                const char* uri, const char* name) {
+    if (!reg || !uri || !name) return NULL;
+    for (XsltHostFn* e = reg->head; e; e = e->next)
+        if (e->ns_uri && e->name &&
+            strcmp(e->ns_uri, uri) == 0 && strcmp(e->name, name) == 0)
+            return e;
+    return NULL;
+}
+
+static void host_fn_renumber(XsltHostFns* reg) {
+    size_t i = 0;
+    for (XsltHostFn* e = reg->head; e; e = e->next) e->order = i++;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_function_ex(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+        int min_args, int max_args,
+        LeptrisXsltFnCallback callback, void* user_data,
+        const LeptrisXsltFnHooks* hooks) {
+    if (!xslt || !local_name || !local_name[0] || !callback)
+        return LEPTRIS_ERROR_NULL_ARG;
+    if (min_args < 0 || max_args < -1 ||
+        (max_args >= 0 && max_args < min_args)) {
+        leptris_set_error(LEPTRIS_ERROR_INVALID_ARGUMENT,
+                          "xslt extension function: invalid arity range");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    if (hooks && hooks->struct_size != 0 &&
+        hooks->struct_size < sizeof(LeptrisXsltFnHooks)) {
+        leptris_set_error(LEPTRIS_ERROR_INVALID_ARGUMENT,
+                          "xslt extension function: hooks struct_size");
+        return LEPTRIS_ERROR_INVALID_ARG;
+    }
+    const char* uri = ns_uri ? ns_uri : "";
+    XsltHostFn* existing = host_fn_find(&xslt->host_reg, uri, local_name);
+    if (existing) {
+        /* Re-registration replaces in place (last wins); the previous
+         * registration's owned user_data is released when a free hook
+         * was supplied and the pointer actually changes. */
+        if (existing->free_user_data &&
+            existing->user_data != user_data)
+            existing->free_user_data(existing->user_data);
+        existing->min_args = min_args;
+        existing->max_args = max_args;
+        existing->callback = callback;
+        existing->user_data = user_data;
+        existing->free_user_data = hooks ? hooks->free_user_data : NULL;
+        existing->init_state = hooks ? hooks->init_state : NULL;
+        existing->free_state = hooks ? hooks->free_state : NULL;
+        return LEPTRIS_OK;
+    }
+    XsltHostFn* e = (XsltHostFn*)calloc(1, sizeof(*e));
+    if (!e) return LEPTRIS_ERROR_MEMORY;
+    e->ns_uri = leptris_strdup(uri);
+    e->name = leptris_strdup(local_name);
+    if (!e->ns_uri || !e->name) {
+        free(e->ns_uri);
+        free(e->name);
+        free(e);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+    e->min_args = min_args;
+    e->max_args = max_args;
+    e->callback = callback;
+    e->user_data = user_data;
+    e->free_user_data = hooks ? hooks->free_user_data : NULL;
+    e->init_state = hooks ? hooks->init_state : NULL;
+    e->free_state = hooks ? hooks->free_state : NULL;
+    e->order = xslt->host_reg.count;
+    e->next = NULL;
+    if (!xslt->host_reg.head) {
+        xslt->host_reg.head = e;
+    } else {
+        XsltHostFn* tail = xslt->host_reg.head;
+        while (tail->next) tail = tail->next;
+        tail->next = e;
+    }
+    xslt->host_reg.count++;
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_function(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+        int min_args, int max_args,
+        LeptrisXsltFnCallback callback, void* user_data) {
+    return leptris_xslt_register_function_ex(
+        xslt, ns_uri, local_name, min_args, max_args, callback,
+        user_data, NULL);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_unregister_function(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name) {
+    if (!xslt || !local_name || !local_name[0])
+        return LEPTRIS_ERROR_NULL_ARG;
+    const char* uri = ns_uri ? ns_uri : "";
+    XsltHostFn* prev = NULL;
+    XsltHostFn* e = xslt->host_reg.head;
+    while (e) {
+        if (e->ns_uri && e->name &&
+            strcmp(e->ns_uri, uri) == 0 &&
+            strcmp(e->name, local_name) == 0)
+            break;
+        prev = e;
+        e = e->next;
+    }
+    if (!e) return LEPTRIS_ERROR_NOT_FOUND;
+    if (prev) prev->next = e->next;
+    else xslt->host_reg.head = e->next;
+    xslt->host_reg.count--;
+    if (e->free_user_data)
+        e->free_user_data(e->user_data);
+    free(e->ns_uri);
+    free(e->name);
+    free(e);
+    host_fn_renumber(&xslt->host_reg);
+    return LEPTRIS_OK;
 }
 
 

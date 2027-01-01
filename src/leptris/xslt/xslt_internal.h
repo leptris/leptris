@@ -578,9 +578,42 @@ struct xslt_styles {
      * media-type (advisory). */
     int out_standalone;
     const char* out_media_type;
+
+    /* XSLT-scoped extension function registry (#2686): a BORROWED
+     * pointer to the LeptrisXslt wrapper's XsltHostFns (owned by the
+     * wrapper, freed by leptris_xslt_free). NULL for stylesheets
+     * parsed outside leptris_xslt_parse (internal callers). */
+    void* host_fns;
 };
 
 typedef struct xslt_styles XsltStylesheet;
+
+/* ---- XSLT-scoped extension function registry (#2686) ----
+ * One registration on a compiled stylesheet handle: callable by
+ * namespace URI + local name from every expression evaluated while a
+ * transform of that handle is in flight. Entries are owned by the
+ * wrapper (LeptrisXslt) and immutable while transforms run; `order` is
+ * the slot index into each XsltExec's per-transform state array. */
+typedef struct xslt_host_fn {
+    char* ns_uri;                  /* owned; "" = no namespace */
+    char* name;                    /* owned local name */
+    int min_args;
+    int max_args;                  /* -1 = unlimited */
+    LeptrisXsltFnCallback callback;
+    void* user_data;
+    LeptrisXsltFnFreeUserData free_user_data;
+    LeptrisXsltFnInitState init_state;
+    LeptrisXsltFnFreeState free_state;
+    size_t order;
+    struct xslt_host_fn* next;
+} XsltHostFn;
+
+typedef struct xslt_host_fns {
+    XsltHostFn* head;
+    size_t count;
+} XsltHostFns;
+
+void xslt_host_fns_free(XsltHostFns* reg);
 
 /* xslt_exec.c — §16.1 character-map substitution on a serialized
  * result string (NULL when no active map matches). Used by the
@@ -802,6 +835,15 @@ typedef struct xslt_exec {
      * wrong append. */
     LeptrisElement last_append_parent;
     LeptrisNodeRef last_append_child;
+
+    /* XSLT-scoped extension functions (#2686): per-APPLY state slots,
+     * one per registration on the stylesheet (xslt_host_states_init
+     * fills them at transform start, xslt_host_states_free releases
+     * them at exec free). A slot holds init_state(user_data) when the
+     * registration installed an init_state hook, else the
+     * registration's user_data. */
+    void** host_states;
+    size_t host_state_count;
 } XsltExec;
 
 /* xslt_exec.c — public transform entry. xslt_transform_doc_params
@@ -906,6 +948,10 @@ void xslt_accs_free(XsltExec* ex);
 void xslt_docs_free(XsltExec* ex);
 void xslt_ufn_free(XsltExec* ex);
 void xslt_gids_free(XsltExec* ex);
+
+/* xslt_functions.c — XSLT-scoped extension functions (#2686). */
+void xslt_host_states_init(XsltExec* ex);
+void xslt_host_states_free(XsltExec* ex);
 
 /* format-number(§12.3) — shared by the bridge; returns an OWNED
  * string. df_name NULL/"" selects the default decimal-format. */
