@@ -77,7 +77,9 @@ const char* xpath_token_type_names[] = {
     "NODE_AFTER",
     "VARIABLE_REFERENCE",
     "STRING_TEMPLATE",
-    "METHOD_ARROW"
+    "METHOD_ARROW",
+    "TERNARY_Q",
+    "DOUBLE_BANG"
 };
 
 /* Forward declarations */
@@ -433,6 +435,16 @@ XPathToken xpath_lexer_next_token(XPathLexer* lexer) {
             return token;
 
         case '?':
+            /* XPath 4.0 ternary conditional `??` (before 3.1 postfix
+             * lookup ?key / ?integer). */
+            if (lexer->pos + 1 < lexer->end && lexer->pos[1] == '?') {
+                token.type = TOK_TERNARY_Q;
+                token.value = lexer->pos;
+                token.value_len = 2;
+                lexer->pos += 2;
+                lexer->column += 2;
+                return token;
+            }
             /* 3.1 postfix lookup: ?key / ?integer. Was a hard lex
              * error — only previously-failing input changes. */
             token.type = TOK_QUESTION;
@@ -623,6 +635,15 @@ XPathToken xpath_lexer_next_token(XPathLexer* lexer) {
     }
 
     if (c == '!') {
+        if (lexer->pos + 1 < lexer->end && lexer->pos[1] == '!') {
+            /* XPath 4.0 ternary conditional `!!`. */
+            token.type = TOK_DOUBLE_BANG;
+            token.value = lexer->pos;
+            token.value_len = 2;
+            lexer->pos += 2;
+            lexer->column += 2;
+            return token;
+        }
         if (lexer->pos + 1 < lexer->end && lexer->pos[1] == '=') {
             token.type = TOK_NOT_EQUALS;
             token.value = lexer->pos;
