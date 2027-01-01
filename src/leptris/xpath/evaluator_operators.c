@@ -4218,7 +4218,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         buf[0] = 0;
         for (size_t i = 0; i < ast->child_count; i++) {
             struct leptris_xpath_result* v = evaluate_expr(ctx, ast->children[i]);
-            if (!v) continue;
+            if (!v) {
+                /* an enclosed expression that raised a spec error must
+                 * propagate it (partition-901: XPTY0004 inside a
+                 * direct constructor's content) */
+                if (ctx->error_code[0]) { free(buf); return NULL; }
+                continue;
+            }
             if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value) {
                 for (size_t m = 0; m < v->value.nodeset_value->count; m++) {
                     void* mnode = v->value.nodeset_value->nodes[m];
@@ -4466,6 +4472,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (ast->child_count >= 1) {
                 struct leptris_xpath_result* v =
                     evaluate_expr(ctx, ast->children[0]);
+                if (!v && ctx->error_code[0]) return NULL;
                 if (v &&
                     leptris_xpath_result_type(v) ==
                         LEPTRIS_XPATH_NODESET &&
@@ -4643,7 +4650,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                          (XPathOperatorType)ci->number_value ==
                              XPATH_OP_TEXT_CTOR;
             struct leptris_xpath_result* v = evaluate_expr(ctx, ci);
-            if (!v) continue;
+            if (!v) {
+                if (ctx->error_code[0]) { free(buf); return NULL; }
+                continue;
+            }
             if (v->type == XPATH_RESULT_NODESET &&
                 v->value.nodeset_value) {
                 /* Sequence: members concatenate with no separator

@@ -1547,18 +1547,19 @@ TEST(Qt4Subset, FnDuplicateValues) {
                   "duplicate-values-405", "duplicate-values-406"});
 }
 
-/* fn:partition — 25 cases: 23 run/adopt (array-literal assert-deep-eq
+/* fn:partition — 25 cases: 24 run/adopt (array-literal assert-deep-eq
  * compared against the engine's dense-array carrier). partition-021
  * adopts now that element-constructor enclosed expressions flatten
  * arrays with array:flatten() (XQuery 4.0 §4.7.3: the `{ $group }`
- * array members splice into the constructed element).
- * Deferred (named excludes): partition-901 — the callback's
- * non-boolean result error is swallowed by the enclosing direct
- * constructor's enclosed expression; partition-100 — deep-equal over
- * arrays built with `?*` lookup / dynamic function calls. */
+ * array members splice into the constructed element). partition-901
+ * adopts now that a direct constructor's enclosed expression
+ * propagates a spec error from evaluate_expr (XPTY0004) instead of
+ * swallowing it into an empty constructor.
+ * Deferred (named exclude): partition-100 — deep-equal over arrays
+ * built with `?*` lookup / dynamic function calls. */
 TEST(Qt4Subset, FnPartition) {
-    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 23, {},
-                 {"partition-100", "partition-901"});
+    run_test_set("fn/partition.xml", kCtxEnvs, kParamEnvs, 24, {},
+                 {"partition-100"});
 }
 
 /* fn:slice — 104 cases: all 104 run/adopt. The predicate-filtered
@@ -1824,4 +1825,28 @@ TEST(Qt4Subset, ChoiceItemType) {
                   "union-type-009", "choice-type-150", "choice-type-151",
                   "choice-type-152", "choice-type-164", "choice-type-166",
                   "choice-type-167"});
+}
+
+/* fn:generate — 16 cases: bounded eager generation (cap 256 items),
+ * 9 adopt. Named exclusions:
+ *   generate-02 — fn:random-number-generator() (fn: namespace) is not
+ *     implemented in this slice;
+ *   generate-03 — the array-producing focus action `fn{[?2, ?1+?2]}`
+ *     does not receive the array carrier as its context item;
+ *   generate-04 — `generate($node, fn{..}) ! name()`: walking up into
+ *     the document node (the 5th item, name "") is not produced;
+ *   generate-06 — `generate(...)[1 to 10]` relies on a numeric-range
+ *     predicate over a non-sequence value (`(1,12,…)[1 to 2]` keeps
+ *     every item — pre-existing positional-predicate semantics);
+ *   generate-08 — `=> subsequence(10, 20)` over the generated element
+ *     items raises XPTY0004 in the arrow/subsequence argument path;
+ *   generate-12 — map-accumulating action `map:merge(($map, …),
+ *     {'duplicates':'combine'})` (map:merge options form);
+ *   generate-13 — `(generate(…) ! (., .+1)) => subsequence(1, 9)`
+ *     fails to parse (arrow target over a parenthesised `!` body). */
+TEST(Qt4Subset, FnGenerate) {
+    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 9, {},
+                 {"generate-02", "generate-03", "generate-04",
+                  "generate-06", "generate-08", "generate-12",
+                  "generate-13"});
 }

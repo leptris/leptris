@@ -11374,6 +11374,171 @@ static struct leptris_xpath_result* fn_partition(XPathContext* ctx,
     return out;
 }
 
+/* ---- fn:generate (F&O 4.0) ----
+ * generate($start, $action) — the infinite sequence $start,
+ * $action($start, 1), $action(prev, 2), … terminated when the action
+ * returns the empty sequence. The engine materialises sequences, so
+ * generation is bounded to XP40_GENERATE_CAP items (random access
+ * `[100]`, subsequence(1, 10), slice(end := 20) all fit). */
+enum { XP40_GENERATE_CAP = 256 };
+
+static int xp40_gen_item_count(struct leptris_xpath_result* r) {
+    if (!r) return -1;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count == 0) return 0;
+        if (ns->count == 1 && ns->nodes[0] &&
+            (int)XPATH_NODE_TYPE(ns->nodes[0]) == (int)LEPTRIS_NODE_TEXT) {
+            const char* mc = ((XPathTextNode*)ns->nodes[0])->content;
+            if (mc && mc[0] == '\x03' && mc[1] == 'E' && mc[2] == 0)
+                return 0;
+        }
+        return (int)ns->count;
+    }
+    return 1;
+}
+
+/* Raw carrier string of a single generated item (numeric mark kept). */
+static char* xp40_gen_item_raw(struct leptris_xpath_result* r) {
+    if (!r) return NULL;
+    if (r->type == XPATH_RESULT_NUMBER) {
+        char* s = xpath_to_string(r);
+        if (!s) return NULL;
+        size_t l = strlen(s);
+        char* m = (char*)malloc(l + 3);
+        if (!m) { free(s); return NULL; }
+        m[0] = '\x03';
+        m[1] = 'N';
+        memcpy(m + 2, s, l + 1);
+        free(s);
+        return m;
+    }
+    /* Any non-text node member rides its pointer so node identity
+     * (parent axis `..`, name()) survives into the next action call —
+     * fn_item_arg_string only pointer-encodes elements, which dropped
+     * the document node in generate-04. */
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+        r->value.nodeset_value->count == 1) {
+        void* nd = r->value.nodeset_value->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT &&
+            (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_ELEMENT) {
+            char pc[24];
+            snprintf(pc, sizeof(pc), "\x03P%016llx",
+                     (unsigned long long)(uintptr_t)nd);
+            return leptris_strdup(pc);
+        }
+    }
+    return fn_item_arg_string(r);
+}
+
+static void xp40_gen_push(struct leptris_xpath_result* out,
+                          struct leptris_xpath_result* r) {
+    if (!out || !r) return;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        for (size_t j = 0; j < ns->count; j++) {
+            void* nd = ns->nodes[j];
+            int ty = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+            if (ty == (int)LEPTRIS_NODE_ELEMENT ||
+                ty == (int)LEPTRIS_NODE_TYPE_DOCUMENT ||
+                ty == (int)LEPTRIS_NODE_TYPE_COMMENT)
+                xpath_nodeset_add(out->value.nodeset_value, nd);
+            else if (ty == (int)LEPTRIS_NODE_TEXT)
+                seq_push_str(out,
+                             ((XPathTextNode*)nd)->content
+                                 ? ((XPathTextNode*)nd)->content
+                                 : "");
+            else {
+                char* t = get_node_text(nd);
+                seq_push_str(out, t ? t : "");
+                free(t);
+            }
+        }
+        return;
+    }
+    if (r->type == XPATH_RESULT_NUMBER) {
+        seq_push_num(out, r->value.number_value);
+        return;
+    }
+    char* s = fn_item_arg_string(r);
+    seq_push_str(out, s ? s : "");
+    free(s);
+}
+
+static struct leptris_xpath_result* fn_generate(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    char* cc = fn_item_content(ctx, args, 1);
+    if (!cc) return NULL;
+    int arity = fn40_item_arity(cc);
+    if (arity < 0 || arity > 2) {
+        free(cc);
+        return fn40_err(ctx, "XPTY0004",
+                        "generate() action must take at most two arguments");
+    }
+    struct leptris_xpath_result* sres = xpath_evaluate(ctx, args[0]);
+    if (!sres) { free(cc); return NULL; }
+    if (xp40_gen_item_count(sres) != 1) {
+        xpath_result_free(sres);
+        free(cc);
+        return fn40_err(ctx, "XPTY0004",
+                        "generate() start must be a single item");
+    }
+    char* prev = xp40_gen_item_raw(sres);
+    struct leptris_xpath_result* out = seq_new();
+    if (!out || !prev) {
+        free(prev);
+        xpath_result_free(sres);
+        if (out) xpath_result_free(out);
+        free(cc);
+        return NULL;
+    }
+    xp40_gen_push(out, sres);
+    xpath_result_free(sres);
+    for (size_t pos = 1; pos < (size_t)XP40_GENERATE_CAP && prev; pos++) {
+        char posbuf[32];
+        snprintf(posbuf, sizeof(posbuf), "\x03N%zu", pos);
+        struct leptris_xpath_result* r;
+        if (arity == 0) {
+            r = xpath_call_function_item(ctx, cc, NULL, 0);
+        } else if (arity == 1) {
+            char* argv[1] = { prev };
+            r = xpath_call_function_item(ctx, cc, argv, 1);
+        } else {
+            char* argv[2] = { prev, posbuf };
+            r = xpath_call_function_item(ctx, cc, argv, 2);
+        }
+        if (!r) {
+            free(prev);
+            xpath_result_free(out);
+            free(cc);
+            return NULL;
+        }
+        /* A predicate-filtered empty function result reaches here as
+         * a NUMBER NaN (xpath_call_function_item numeric fallback) —
+         * that is the empty sequence: terminate the generation
+         * (generate-05: `$i*2[$p lt 10]` empties at position 10). */
+        if (r->type == XPATH_RESULT_NUMBER &&
+            isnan(r->value.number_value)) {
+            xpath_result_free(r);
+            break;
+        }
+        int cnt = xp40_gen_item_count(r);
+        if (cnt == 0) {
+            xpath_result_free(r);
+            break;
+        }
+        xp40_gen_push(out, r);
+        char* nr = xp40_gen_item_raw(r);
+        xpath_result_free(r);
+        free(prev);
+        prev = nr;
+    }
+    free(prev);
+    free(cc);
+    return out;
+}
+
 /* ---- fn:slice (F&O 4.0) ---- */
 
 static struct leptris_xpath_result* fn_slice(XPathContext* ctx,
@@ -12494,6 +12659,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "replicate", fn_replicate, 2, 2);
     xpath_function_registry_register(registry, "items-at", fn_items_at, 2, 2);
     xpath_function_registry_register(registry, "take-while", fn_take_while, 2, 2);
+    xpath_function_registry_register(registry, "generate", fn_generate, 2, 2);
     xpath_function_registry_register(registry, "index-where",
                                      fn_index_where, 2, 2);
     xpath_function_registry_register(registry, "all-equal",
