@@ -296,6 +296,41 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
         case XPATH_AST_NODE_TEST_TYPE:
             /* Node type tests (node(), text(), comment(), etc.) */
             if (test->value) {
+                if (strcmp(test->value, "schema-element") == 0) {
+                    /* #2685: schema-element(QName) — the element must
+                     * match the declaration name and carry an assessed
+                     * type annotation from the imported schema (a
+                     * schema-aware transform's type map). Without a
+                     * schema-aware transform no node is annotated, so
+                     * the test matches nothing. */
+                    if (!test->local_name) return 0;
+                    const char* sname = leptris_element_get_name(elem);
+                    if (!sname || strcmp(sname, test->local_name) != 0)
+                        return 0;
+                    if (test->prefix) {
+                        const char* test_uri = xpath_expr_prefix_uri(
+                            ctx, test->prefix, strlen(test->prefix));
+                        if (test_uri) {
+                            const char* nuri =
+                                leptris_element_get_namespace_uri(elem);
+                            if (!nuri || strcmp(nuri, test_uri) != 0)
+                                return 0;
+                        } else {
+                            const char* npfx =
+                                leptris_element_get_prefix(elem);
+                            if (!npfx || strcmp(npfx, test->prefix) != 0)
+                                return 0;
+                        }
+                    } else {
+                        const char* nuri =
+                            leptris_element_get_namespace_uri(elem);
+                        if (nuri && nuri[0]) return 0;
+                    }
+                    if (!ctx || !ctx->doc_types) return 0;
+                    return xslt_type_map_lookup(ctx->doc_types, elem) != NULL;
+                }
+                if (strcmp(test->value, "schema-attribute") == 0)
+                    return 0;   /* attributes are not annotated yet */
                 if (strcmp(test->value, "node") == 0) return 1;
                 /* text()/comment()/processing-instruction() never
                  * match elements — the non-element branch above tests

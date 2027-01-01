@@ -321,3 +321,64 @@ TEST(XsltSchemaAware, UntypedDataAtomizationUnchanged) {
     leptris_xslt_free(x);
 }
 
+// ---- S2: schema-element() node tests + patterns ------------------
+
+namespace {
+std::string schema_elem_sheet(bool with_schema) {
+    const char* schema =
+        "<xsl:import-schema><xs:schema>"
+        "<xs:element name='doc'><xs:complexType><xs:sequence>"
+        "<xs:element name='n' type='xs:integer'/>"
+        "</xs:sequence></xs:complexType></xs:element>"
+        "</xs:schema></xsl:import-schema>";
+    std::string s = std::string("<xsl:stylesheet ") + KXSL3 +
+        " exclude-result-prefixes='xs' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>";
+    if (with_schema) s += schema;
+    s +=
+        "<xsl:template match='/'>"
+        "<out>"
+        "<a><xsl:value-of select=\"count(/schema-element(doc))\"/></a>"
+        "<b><xsl:value-of select=\"count(/schema-element(zzz))\"/></b>"
+        "<c><xsl:value-of select=\"count(/doc/schema-element(n))\"/></c>"
+        "</out></xsl:template></xsl:stylesheet>";
+    return s;
+}
+}  // namespace
+
+TEST(XsltSchemaAware, SchemaElementNodeTest) {
+    const char* xml = "<doc><n>7</n></doc>";
+    std::string sheet = schema_elem_sheet(true);
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, xml), "<out><a>1</a><b>0</b><c>1</c></out>");
+    leptris_xslt_free(x);
+    std::string plain = schema_elem_sheet(false);
+    LeptrisXslt y = leptris_xslt_parse(plain.c_str(), plain.size());
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, xml), "<out><a>0</a><b>0</b><c>0</c></out>");
+    leptris_xslt_free(y);
+}
+
+TEST(XsltSchemaAware, SchemaElementPattern) {
+    std::string sheet =
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "
+        "xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+        "exclude-result-prefixes='xs' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema><xs:schema>"
+        "<xs:element name='doc'><xs:complexType><xs:sequence>"
+        "<xs:element name='n' type='xs:integer'/>"
+        "</xs:sequence></xs:complexType></xs:element>"
+        "</xs:schema></xsl:import-schema>"
+        "<xsl:template match='/'>"
+        "<res><xsl:apply-templates select='/doc'/></res></xsl:template>"
+        "<xsl:template match='schema-element(doc)'><matched/></xsl:template>"
+        "</xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<doc><n>7</n></doc>"), "<res><matched/></res>");
+    leptris_xslt_free(x);
+}
+
+
