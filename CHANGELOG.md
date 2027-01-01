@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+## [1.10.37] - 2027-01-01
+
+### Added
+
+- XSLT 2.0 xsl:function stylesheet-defined functions (#2703) (#2708) (xslt)
+
+### Fixed
+
+- fn:serialize JSON segfault on real nodes + JSON method serialization (#2707) (xpath)
+- compile xpath/collation.c unconditionally (UTF8PROC=OFF link error) (#2706) (build)
+
+
+
 ## [1.10.36] - 2027-01-01
 
 ### Added
