@@ -5413,3 +5413,60 @@ TEST(XsltFull, KeyIndexesContextDocumentAcrossTempTrees) {
     }
     EXPECT_EQ(cnt, (size_t)3) << "out=" << got;
 }
+
+/* XPath 1.0 §3.4: when neither operand is a node-set and at least one
+ * is a boolean, the other operand is converted with boolean() — NOT
+ * with number(). When one operand is a node-set and the other a
+ * boolean, the node-set converts with boolean() (for every comparison
+ * operator, not just = and !=). Reported by arrolio t1p: in the EVS
+ * composite `$isNoteOrFnExist = 'true'` (a boolean variable compared
+ * with the non-empty string 'true') must be true. Oracle xsltproc on
+ * /tmp/bool.xsl yields b1=true, b2=yes, b3/b4 empty. */
+TEST(XsltFull, BooleanComparisonsConvertOtherOperand) {
+    std::string sheet =
+        "<xsl:template match='/'>"
+        "<xsl:variable name='b' select='true()'/>"
+        "<xsl:variable name='c' select='1 = 1'/>"
+        "<xsl:variable name='d' select='//x'/>"
+        "<xsl:variable name='e' select='//y'/>"
+        "<out>"
+        "<t1><xsl:value-of select=\"true() = 'true'\"/></t1>"
+        "<t2><xsl:value-of select=\"true() = 'false'\"/></t2>"
+        "<t3><xsl:value-of select=\"true() = ''\"/></t3>"
+        "<t4><xsl:value-of select=\"false() = ''\"/></t4>"
+        "<t5><xsl:value-of select=\"false() = '0'\"/></t5>"
+        "<t6><xsl:value-of select='true() = 2'/></t6>"
+        "<t7><xsl:value-of select='false() = 0'/></t7>"
+        "<t8><xsl:value-of select='true() = 0'/></t8>"
+        "<t9><xsl:value-of select='false() != 1'/></t9>"
+        "<t10><xsl:value-of select='false() &lt; true()'/></t10>"
+        "<t11><xsl:value-of select='true() &gt; false()'/></t11>"
+        "<t12><xsl:value-of select='true() &lt;= true()'/></t12>"
+        "<t13><xsl:value-of select=\"'x' &lt; true()\"/></t13>"
+        "<t14><xsl:value-of select='2 &gt; true()'/></t14>"
+        "<t15><xsl:value-of select='0 &lt; true()'/></t15>"
+        "<b1><xsl:value-of select=\"$b = 'true'\"/></b1>"
+        "<b2><xsl:if test=\"$c = 'true'\">yes</xsl:if></b2>"
+        "<b3><xsl:if test=\"$d = 'true'\">yes</xsl:if></b3>"
+        "<b4><xsl:if test=\"$e = 'true'\">yes</xsl:if></b4>"
+        "<n1><xsl:value-of select='//x &lt; true()'/></n1>"
+        "<n2><xsl:value-of select='//x = true()'/></n2>"
+        "<n3><xsl:value-of select='//z &gt; false()'/></n3>"
+        "<n4><xsl:value-of select='//x &lt;= true()'/></n4>"
+        "</out></xsl:template>";
+    std::string got = run(sheet.c_str(), "<r><x/></r>");
+    const char* expect[] = {
+        "<t1>true</t1>",  "<t2>true</t2>",  "<t3>false</t3>",
+        "<t4>true</t4>",  "<t5>false</t5>", "<t6>true</t6>",
+        "<t7>true</t7>",  "<t8>false</t8>", "<t9>true</t9>",
+        "<t10>true</t10>", "<t11>true</t11>", "<t12>true</t12>",
+        "<t13>false</t13>", "<t14>false</t14>", "<t15>true</t15>",
+        "<b1>true</b1>",  "<b2>yes</b2>",   "<b3/>", "<b4/>",
+        "<n1>false</n1>", "<n2>true</n2>",  "<n3>false</n3>",
+        "<n4>true</n4>",
+    };
+    for (const char* want : expect) {
+        EXPECT_NE(got.find(want), std::string::npos)
+            << "missing " << want << " in " << got;
+    }
+}
