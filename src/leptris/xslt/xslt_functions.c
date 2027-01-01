@@ -578,7 +578,7 @@ typedef struct xslt_acc_map {
     struct xslt_acc_map* next;
 } XsltAccMap;
 
-static struct leptris_xpath_result* acc_result_copy(
+struct leptris_xpath_result* xslt_acc_result_copy(
         const struct leptris_xpath_result* r) {
     if (!r) return NULL;
     struct leptris_xpath_result* c = xpath_result_new(r->type);
@@ -715,7 +715,7 @@ static void acc_fire(XsltAccFold* fc, const XsltAccRule* r,
     LeptrisDocument saved_src = ex->source;
     ex->current_node = (LeptrisElement)n;
     if (fc->doc != ex->source) ex->source = fc->doc;
-    xslt_push_var(ex, "value", acc_result_copy(fc->cur));
+    xslt_push_var(ex, "value", xslt_acc_result_copy(fc->cur));
     struct leptris_xpath_result* v = NULL;
     if (r->select) {
         v = xslt_eval(ex, r->select, (LeptrisElement)n);
@@ -741,14 +741,14 @@ static void acc_fold_node(XsltAccFold* fc, LeptrisNodeRef n) {
     const XsltAccRule* r = acc_rule_for(fc->m->acc, n, fc->doc, 0);
     if (r) acc_fire(fc, r, n);
     if (fc->failed) return;
-    fc->m->vals[idx].before = acc_result_copy(fc->cur);
+    fc->m->vals[idx].before = xslt_acc_result_copy(fc->cur);
     for (LeptrisNodeRef c = leptris_node_first_child(n); c;
          c = leptris_node_next_sibling(c))
         acc_fold_node(fc, c);
     r = acc_rule_for(fc->m->acc, n, fc->doc, 1);
     if (r) acc_fire(fc, r, n);
     if (fc->failed) return;
-    fc->m->vals[idx].after = acc_result_copy(fc->cur);
+    fc->m->vals[idx].after = xslt_acc_result_copy(fc->cur);
 }
 
 static void acc_map_unlink(XsltExec* ex, XsltAccMap* m) {
@@ -909,6 +909,15 @@ static struct leptris_xpath_result* xslt_fn_accumulator(
         return NULL;
     }
     free(name);
+    if (ex->stream_acc) {
+        /* #2684 S4: the streamed walker owns the accumulator state —
+         * answer from its per-depth snapshots instead of the lazy
+         * whole-tree fold. */
+        struct leptris_xpath_result* sr =
+            xslt_stream_acc_value(ex, a, cn, after);
+        if (sr) return sr;
+        if (ex->eval_error) return NULL;
+    }
     LeptrisDocument doc = ex->source;
     XsltAccMap* m = acc_map_for(ex, a, cn, &doc);
     if (!m) return NULL;   /* build failed — eval_error already set */
@@ -929,7 +938,7 @@ static struct leptris_xpath_result* xslt_fn_accumulator(
     }
     XsltAccVal* v = acc_val_for(m, cn);
     if (!v) return NULL;
-    return acc_result_copy(after ? v->after : v->before);
+    return xslt_acc_result_copy(after ? v->after : v->before);
 }
 
 static struct leptris_xpath_result* xslt_fn_accumulator_before(

@@ -834,6 +834,10 @@ typedef struct xslt_exec {
     /* xslt_functions.c: per-(accumulator, tree) computed value maps
      * (3.0 §18.2) — see XsltAccMap. */
     void* accs;
+    /* xslt_stream.c (#2684 S4): streaming accumulator state when the
+     * transform runs through xslt_stream_apply — the live per-depth
+     * snapshots replace the lazy whole-tree fold. NULL elsewhere. */
+    void* stream_acc;
     void* docs;
 
     /* EXSLT func:function in flight: func:result stores the return
@@ -1136,6 +1140,19 @@ XPathFunctionRegistry* xslt_bridge_registry(XsltExec* ex);
 void xslt_bridge_free(XsltExec* ex);
 void xslt_keys_free(XsltExec* ex);
 void xslt_accs_free(XsltExec* ex);
+/* xslt_functions.c: snapshot copy of an accumulator value (shared with
+ * the streaming accumulator state machine in xslt_stream.c). */
+struct leptris_xpath_result* xslt_acc_result_copy(
+    const struct leptris_xpath_result* r);
+/* xslt_stream.c (#2684 S4): accumulator-before/after on a streamed
+ * context node. Returns an OWNED snapshot result, or NULL with
+ * ex->eval_error set and ex->error carrying the XTDE/XTSE code. Called
+ * from xslt_functions.c's accumulator functions when the transform runs
+ * in streaming mode (ex->stream_acc != NULL). */
+struct leptris_xpath_result* xslt_stream_acc_value(XsltExec* ex,
+                                                   const XsltAccumulator* a,
+                                                   const void* ctx_node,
+                                                   int after);
 void xslt_docs_free(XsltExec* ex);
 void xslt_ufn_free(XsltExec* ex);
 void xslt_gids_free(XsltExec* ex);
