@@ -341,6 +341,31 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_compiled_eval_vars(
         compiled, doc, context, NULL, (XPathVariableSet*)variables, 1, 1));
 }
 
+/* xslt_exec.c §11.4 global-variable dependency resolver: visit every
+ * XPATH_AST_VARIABLE_REFERENCE name in the pinned AST. Read-only —
+ * the AST is the canonical cache graph shared across handles. */
+static int walk_ast_vars(const XPathASTNode* n,
+                         int (*visit)(void* ud, const char* name),
+                         void* ud) {
+    if (!n) return 0;
+    if (n->type == XPATH_AST_VARIABLE_REFERENCE && n->value) {
+        int r = visit(ud, n->value);
+        if (r) return r;
+    }
+    for (size_t i = 0; i < n->child_count; i++) {
+        int r = walk_ast_vars(n->children[i], visit, ud);
+        if (r) return r;
+    }
+    return 0;
+}
+
+int xpath_compiled_walk_vars(struct leptris_xpath_compiled* compiled,
+                             int (*visit)(void* ud, const char* name),
+                             void* ud) {
+    if (!compiled || !compiled->ast || !visit) return 0;
+    return walk_ast_vars(compiled->ast, visit, ud);
+}
+
 LEPTRIS_API const char* leptris_xpath_compiled_text(LeptrisXPathCompiled compiled) {
     return compiled ? compiled->expr : NULL;
 }

@@ -90,12 +90,27 @@ static struct leptris_document* xpath_context_document(
         XPathContext* ctx) {
     if (!ctx || !ctx->context_node) return ctx ? ctx->document : NULL;
     LeptrisNode* cn = (LeptrisNode*)ctx->context_node;
+    /* A DOCUMENT-node context (exsl:node-set(RTF) / copy-of fragment,
+     * document() output) is the root of ITS OWN tree: absolute paths
+     * must root at the fragment document, not at the principal source
+     * document ctx->document points at. */
+    if (cn->type == LEPTRIS_NODE_TYPE_DOCUMENT) {
+        struct leptris_document* dd = ((LeptrisDocumentNode*)cn)->doc;
+        return dd ? dd : ctx->document;
+    }
     /* Non-element contexts (pattern matching on text()/comment()/PI)
      * walk any-kind parent links up to the nearest ELEMENT first -
      * leptris_element_get_document would misread their layout. */
     if (cn->type != LEPTRIS_NODE_TYPE_ELEMENT) {
         LeptrisElement e = leptris_node_parent((LeptrisNodeRef)cn);
-        if (!e) return ctx->document;
+        if (!e) {
+            /* Top-level leaf of a fragment document (parent NULL) or a
+             * detached synthetic node: the stamped owner document wins
+             * over the principal-document fallback. */
+            struct leptris_document* od =
+                leptris_element_get_document((LeptrisElement)cn);
+            return od ? od : ctx->document;
+        }
         cn = (LeptrisNode*)e;
     }
     struct leptris_document* nd =
@@ -1711,7 +1726,7 @@ normal_absolute_path:
                                  * slash-star sequence doesn't look like a nested comment). */
                                 DEBUG_LOG("  Special case: /* returns document root element");
                                 xpath_nodeset_add(current,
-                                    (LeptrisElement)ctx->document->new_dom_root);
+                                    (LeptrisElement)ctx_doc->new_dom_root);
                                 goto done_evaluating;
                             }
                         }

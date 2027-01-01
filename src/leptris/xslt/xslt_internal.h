@@ -761,6 +761,11 @@ typedef struct xslt_exec {
      * the caller value. */
     char** caller_param_names;
     size_t caller_param_count;
+    /* xslt_exec.c — §11.4 global-binding slots (opaque): per declared
+     * top-level xsl:variable/xsl:param state (unresolved / evaluating /
+     * resolved) driving dependency-ordered evaluation and circularity
+     * detection. NULL when the sheet declares no globals. */
+    void* globals_rt;
     int vars_dirty;                /* a frame changed since the last
                                       varset materialization — the
                                       next xslt_eval rebuilds the

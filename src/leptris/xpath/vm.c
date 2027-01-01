@@ -273,12 +273,27 @@ static struct leptris_document* xpath_context_document(
         XPathContext* ctx) {
     if (!ctx || !ctx->context_node) return ctx ? ctx->document : NULL;
     LeptrisNode* cn = (LeptrisNode*)ctx->context_node;
+    /* A DOCUMENT-node context (exsl:node-set(RTF) / copy-of fragment,
+     * document() output) is the root of ITS OWN tree: absolute paths
+     * must root at the fragment document, not at the principal source
+     * document ctx->document points at. */
+    if (cn->type == LEPTRIS_NODE_TYPE_DOCUMENT) {
+        struct leptris_document* dd = ((LeptrisDocumentNode*)cn)->doc;
+        return dd ? dd : ctx->document;
+    }
     /* Non-element contexts (pattern matching on text()/comment()/PI)
      * walk any-kind parent links up to the nearest ELEMENT first -
      * leptris_element_get_document would misread their layout. */
     if (cn->type != LEPTRIS_NODE_TYPE_ELEMENT) {
         LeptrisElement e = leptris_node_parent((LeptrisNodeRef)cn);
-        if (!e) return ctx->document;
+        if (!e) {
+            /* Top-level leaf of a fragment document (parent NULL) or a
+             * detached synthetic node: the stamped owner document wins
+             * over the principal-document fallback. */
+            struct leptris_document* od =
+                leptris_element_get_document((LeptrisElement)cn);
+            return od ? od : ctx->document;
+        }
         cn = (LeptrisNode*)e;
     }
     struct leptris_document* nd =
@@ -363,7 +378,11 @@ static inline int vm_unprefixed_name_matches(XPathContext* ctx,
 static struct leptris_xpath_result* vm_apply_absolute_type(
         XPathContext* ctx, const char* type_name, const char* pi_target) {
     if (!ctx || !ctx->document) return NULL;
-    LeptrisElement root = (LeptrisElement)ctx->document->new_dom_root;
+    /* Absolute paths root at the CONTEXT NODE's document (an RTF /
+     * document() fragment context must walk its own tree). */
+    struct leptris_document* ctx_doc = xpath_context_document(ctx);
+    if (!ctx_doc) return NULL;
+    LeptrisElement root = (LeptrisElement)ctx_doc->new_dom_root;
     if (!root) return NULL;
 
     int want = -1;
@@ -385,7 +404,7 @@ static struct leptris_xpath_result* vm_apply_absolute_type(
      * document too — the chain walks in document order (prolog
      * nodes, root, subtree, epilog nodes). */
     {
-        LeptrisNode* start = (LeptrisNode*)ctx->document->doc_children_head;
+        LeptrisNode* start = (LeptrisNode*)ctx_doc->doc_children_head;
         if (!start) start = (LeptrisNode*)root;
         for (LeptrisNode* c = start; c;
              c = leptris_node_get_next_sibling(c)) {
@@ -410,7 +429,7 @@ static struct leptris_xpath_result* vm_apply_absolute_type(
             }
             if (match) xpath_nodeset_add_fast(out, c);
         }
-        if (!ctx->document->doc_children_head) {
+        if (!ctx_doc->doc_children_head) {
             /* No chain (no doc-level nodes): plain subtree walk. */
             if (want == 0) xpath_nodeset_add_fast(out, root);
             vm_absolute_type_walk(out, root, want, pi_target);
@@ -2008,8 +2027,10 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
             }
 
             case XPATH_BC_PATH_ABSOLUTE: {
-                LeptrisElement root =
-                    (LeptrisElement)ctx->document->new_dom_root;
+                struct leptris_document* ctx_doc =
+                    xpath_context_document(ctx);
+                LeptrisElement root = ctx_doc
+                    ? (LeptrisElement)ctx_doc->new_dom_root : NULL;
                 struct leptris_xpath_result* r =
                     make_singleton_nodeset(ctx, root);
                 if (!r) { vm.error = 1; break; }
@@ -2576,12 +2597,16 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                     break;
                 }
 
+                /* Root at the CONTEXT NODE's document (fragment /
+                 * document() contexts walk their own tree). */
+                struct leptris_document* ctx_doc =
+                    xpath_context_document(ctx);
                 struct leptris_element_index* index =
-                    (ctx && ctx->document) ? ctx->document->element_index : NULL;
-                if (!index && ctx && ctx->document &&
-                    leptris_element_index_should_build(ctx->document)) {
-                    index = leptris_element_index_build(ctx->document);
-                    ctx->document->element_index = index;
+                    ctx_doc ? ctx_doc->element_index : NULL;
+                if (!index && ctx_doc &&
+                    leptris_element_index_should_build(ctx_doc)) {
+                    index = leptris_element_index_build(ctx_doc);
+                    ctx_doc->element_index = index;
                 }
 
                 XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
@@ -2632,8 +2657,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 if (!served) {
                     /* Fallback: full walk from root with inline
                      * hash-prefiltered attr filter. */
-                    LeptrisElement root = (ctx && ctx->document)
-                        ? (LeptrisElement)ctx->document->new_dom_root : NULL;
+                    LeptrisElement root = ctx_doc
+                        ? (LeptrisElement)ctx_doc->new_dom_root : NULL;
                     if (root) {
                         uint16_t attr_hash =
                             attr_hash15(attr_name, strlen(attr_name));
@@ -2730,12 +2755,16 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 char* value = xpath_to_string(&tmp);
                 if (!value) { vm.error = 1; break; }
 
+                /* Root at the CONTEXT NODE's document (fragment /
+                 * document() contexts walk their own tree). */
+                struct leptris_document* ctx_doc =
+                    xpath_context_document(ctx);
                 struct leptris_element_index* index =
-                    (ctx && ctx->document) ? ctx->document->element_index : NULL;
-                if (!index && ctx && ctx->document &&
-                    leptris_element_index_should_build(ctx->document)) {
-                    index = leptris_element_index_build(ctx->document);
-                    ctx->document->element_index = index;
+                    ctx_doc ? ctx_doc->element_index : NULL;
+                if (!index && ctx_doc &&
+                    leptris_element_index_should_build(ctx_doc)) {
+                    index = leptris_element_index_build(ctx_doc);
+                    ctx_doc->element_index = index;
                 }
 
                 XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
@@ -2768,8 +2797,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 }
 
                 if (!served) {
-                    LeptrisElement root = (ctx && ctx->document)
-                        ? (LeptrisElement)ctx->document->new_dom_root : NULL;
+                    LeptrisElement root = ctx_doc
+                        ? (LeptrisElement)ctx_doc->new_dom_root : NULL;
                     if (root) {
                         uint16_t attr_hash =
                             attr_hash15(attr_name, strlen(attr_name));
@@ -2833,8 +2862,10 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                     vm.error = 1;
                     break;
                 }
+                struct leptris_document* ctx_doc =
+                    xpath_context_document(ctx);
                 LeptrisNodeRef dn = (LeptrisNodeRef)
-                    leptris_document_get_node(ctx->document);
+                    leptris_document_get_node(ctx_doc);
                 if (dn) xpath_nodeset_add_fast(out, (LeptrisNode*)dn);
                 for (size_t i = 0; i < src->count; i++)
                     xpath_nodeset_add_fast(out, src->nodes[i]);
@@ -2852,21 +2883,25 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                  * then every node in document order (#645). */
                 XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
                 if (!out) { vm.error = 1; break; }
+                /* The CONTEXT NODE's document — an RTF / document()
+                 * fragment context walks its own document chain. */
+                struct leptris_document* ctx_doc =
+                    xpath_context_document(ctx);
                 LeptrisNodeRef dn = (LeptrisNodeRef)
-                    leptris_document_get_node(ctx->document);
+                    leptris_document_get_node(ctx_doc);
                 if (dn) {
                     xpath_nodeset_add_fast(out, (LeptrisNode*)dn);
                     /* Doc-node children = the document child chain
                      * (#580), root included. */
-                    struct leptris_document* d = ctx->document;
+                    struct leptris_document* d = ctx_doc;
                     LeptrisNode* start = (LeptrisNode*)d->doc_children_head;
                     if (!start) start = (LeptrisNode*)d->new_dom_root;
                     for (LeptrisNode* c = start; c;
                          c = leptris_node_get_next_sibling(c))
                         all_nodes_preorder(out, c);
-                } else if (ctx->document->new_dom_root) {
+                } else if (ctx_doc && ctx_doc->new_dom_root) {
                     all_nodes_preorder(
-                        out, (LeptrisNode*)ctx->document->new_dom_root);
+                        out, (LeptrisNode*)ctx_doc->new_dom_root);
                 }
                 struct leptris_xpath_result* r =
                     xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);

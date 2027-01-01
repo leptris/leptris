@@ -61,6 +61,11 @@ static char* xslt_capture_children_text(XsltExec* ex,
 static struct leptris_xpath_result* xslt_capture_content(
         XsltExec* ex, const XsltInstr* child, LeptrisElement node);
 
+/* §11.4: resolve unresolved globals referenced by a compiled
+ * expression (dependencies first; cycles set ex->eval_error). */
+static int xslt_resolve_globals_for_expr(XsltExec* ex,
+                                         LeptrisXPathCompiled c);
+
 /* Portable ASCII case-insensitive comparison (strcasecmp is
  * POSIX-only; MSVC has _stricmp). */
 static int xslt_ci_eq(const char* a, const char* b) {
@@ -89,6 +94,28 @@ struct xslt_rtf_entry {
     LeptrisDocument doc;
     struct xslt_rtf_entry* next;
 };
+
+/* §11.4 global variable/parameter dependency-driven evaluation.
+ * Every declared top-level xsl:variable/xsl:param (not bound by a
+ * caller-supplied param) gets a slot: state 0 = unresolved (its
+ * pre-bound placeholder frame holds an empty nodeset), 1 = evaluating
+ * (a reference back into it is a circularity), 2 = resolved (the
+ * frame carries the value). An XPath evaluation resolves an
+ * unresolved global it references — dependencies recursively first —
+ * so evaluation order follows the dependency graph, not document
+ * order; nothing is emitted and forward references work. */
+typedef struct xslt_global_slot {
+    const XsltInstr* instr;   /* borrowed from sheet->globals */
+    XsltVar* frame;           /* placeholder frame in the globals chain */
+    int state;                /* 0 unresolved, 1 evaluating, 2 resolved */
+} XsltGlobalSlot;
+
+typedef struct xslt_globals_rt {
+    XsltGlobalSlot* slots;    /* one per declared global, document order */
+    size_t count;
+    size_t pending;           /* unresolved slots remaining */
+    LeptrisElement ctx;       /* document node — globals' context node */
+} XsltGlobalsRt;
 
 /* ---- Scratch varset (the §11 frame mirror) ----
  *
@@ -255,6 +282,13 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
                                        LeptrisElement node) {
     if (!c || !ex) return NULL;
 
+    /* §11.4: resolve any still-unresolved global this expression
+     * references — dependencies recursively first (fast path when the
+     * sheet has no pending globals). A circularity sets eval_error. */
+    if (ex->globals_rt &&
+        xslt_resolve_globals_for_expr(ex, c) != 0)
+        return NULL;
+
     /* current() (§12.4): save and set on EVERY path — the var-less
      * fast route previously skipped this and current() resolved to
      * an empty nodeset in plain for-each bodies. Restore on exit so
@@ -308,6 +342,9 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
 static struct leptris_xpath_result* xslt_eval_absent_focus(
         XsltExec* ex, LeptrisXPathCompiled c) {
     if (!c || !ex || !ex->source) return NULL;
+    if (ex->globals_rt &&
+        xslt_resolve_globals_for_expr(ex, c) != 0)
+        return NULL;
     LeptrisElement anchor = leptris_document_root(ex->source);
     if (!anchor)
         anchor = (LeptrisElement)leptris_document_get_node(ex->source);
@@ -3344,6 +3381,24 @@ static struct leptris_xpath_result* xslt_capture_content(
     struct leptris_xpath_result* v = NULL;
     LeptrisDocument main_result = ex->result;
     LeptrisElement saved = ex->pending_parent;
+    /* A capture builds an RTF fragment, never streamed output: run the
+     * body on the result-tree path even when the sheet is streaming.
+     * A named template's content-valued variable/param is outside the
+     * static can_stream gate, and streaming emitters would write its
+     * literal result elements straight to the stream buffer instead of
+     * into the fragment. */
+    int o_stream = ex->streaming;
+    ex->streaming = 0;
+    /* The result-side append memos belong to the (suspended) main
+     * result tree; a fresh fragment starts with none. Save/restore
+     * keeps nested captures (and lazy global evaluation triggered
+     * mid-template) from chaining across documents. */
+    LeptrisNodeRef o_sib_tail = ex->root_sib_tail;
+    ex->root_sib_tail = NULL;
+    LeptrisElement o_la_parent = ex->last_append_parent;
+    LeptrisNodeRef o_la_child = ex->last_append_child;
+    ex->last_append_parent = NULL;
+    ex->last_append_child = NULL;
     ex->result = leptris_document_create();
     ex->pending_parent = NULL;
     /* Fresh buffer per capture (the xslt_capture_children_text
@@ -3368,6 +3423,10 @@ static struct leptris_xpath_result* xslt_capture_content(
     ex->rtf_text_len = o_len;
     ex->rtf_text_cap = o_cap;
     ex->rtf_capturing = o_capt;
+    ex->streaming = o_stream;
+    ex->root_sib_tail = o_sib_tail;
+    ex->last_append_parent = o_la_parent;
+    ex->last_append_child = o_la_child;
     LeptrisDocument frag_doc = ex->result;
     ex->result = main_result;
     LeptrisElement rr = leptris_document_root(frag_doc);
@@ -3439,6 +3498,139 @@ static struct leptris_xpath_result* xslt_capture_content(
         leptris_document_free(frag_doc);
     }
     return v;
+}
+
+/* ---- §11.4 global dependency resolution ---- */
+
+static int xslt_global_cycle_error(XsltExec* ex, const char* name) {
+    ex->eval_error = 1;
+    snprintf(ex->error, sizeof(ex->error),
+             "circular reference in global variable $%s",
+             name ? name : "(unnamed)");
+    return -1;
+}
+
+static int xslt_eval_global_slot(XsltExec* ex, XsltGlobalsRt* gr,
+                                 XsltGlobalSlot* slot);
+
+/* The unresolved-global slot `name` currently resolves to, or NULL:
+ * the newest frame with that name must BE the slot's placeholder
+ * (a local variable / parameter / template param shadowing the name
+ * hides the global, and resolved/already-evaluating slots are not
+ * returned as unresolved). */
+static XsltGlobalSlot* visible_unresolved_global(
+        XsltExec* ex, const XsltGlobalsRt* gr, const char* name) {
+    XsltVar* vis = NULL;
+    for (XsltVar* f = ex->vars; f; f = f->prev) {
+        if (f->name && strcmp(f->name, name) == 0) {
+            vis = f;
+            break;
+        }
+    }
+    if (!vis) return NULL;
+    for (size_t i = 0; i < gr->count; i++) {
+        if (gr->slots[i].frame == vis)
+            return gr->slots[i].state == 2 ? NULL : &gr->slots[i];
+    }
+    return NULL;
+}
+
+struct xslt_global_resolve_ctx {
+    XsltExec* ex;
+    XsltGlobalsRt* gr;
+};
+
+static int xslt_global_ref_visit(void* ud, const char* name) {
+    struct xslt_global_resolve_ctx* c =
+        (struct xslt_global_resolve_ctx*)ud;
+    if (c->ex->eval_error) return 1;
+    if (!name) return 0;
+    XsltGlobalSlot* slot = visible_unresolved_global(c->ex, c->gr, name);
+    if (!slot) return 0;
+    if (slot->state == 1)
+        return xslt_global_cycle_error(c->ex, slot->instr->name);
+    return xslt_eval_global_slot(c->ex, c->gr, slot) != 0;
+}
+
+static int xslt_resolve_globals_for_expr(XsltExec* ex,
+                                         LeptrisXPathCompiled c) {
+    if (!ex || !c) return 0;
+    XsltGlobalsRt* gr = (XsltGlobalsRt*)ex->globals_rt;
+    if (!gr || gr->pending == 0) return 0;
+    struct xslt_global_resolve_ctx ctx;
+    ctx.ex = ex;
+    ctx.gr = gr;
+    xpath_compiled_walk_vars(c, xslt_global_ref_visit, &ctx);
+    return ex->eval_error ? -1 : 0;
+}
+
+/* Evaluate one global binding (dependency-ordered, memoized). The
+ * binding runs in the GLOBAL scope: globals + caller params only
+ * (never the locals of the template that triggered the lazy
+ * resolution), with the document node as context and no in-flight
+ * template/position state (§11.4). */
+static int xslt_eval_global_slot(XsltExec* ex, XsltGlobalsRt* gr,
+                                 XsltGlobalSlot* slot) {
+    if (!slot || slot->state == 2) return 0;
+    if (!slot->instr || !slot->instr->name) {
+        slot->state = 2;
+        return 0;
+    }
+    if (slot->state == 1)
+        return xslt_global_cycle_error(ex, slot->instr->name);
+
+    const XsltInstr* g = slot->instr;
+    slot->state = 1;
+
+    XsltVar* saved_vars = ex->vars;
+    LeptrisXPathNsSet saved_gns = ex->current_ns;
+    LeptrisElement saved_cur = ex->current_node;
+    size_t saved_pos = ex->current_pos;
+    size_t saved_size = ex->current_size;
+    const XsltTemplate* saved_tmpl = ex->current_template;
+    int swapped = (ex->vars != ex->global_vars);
+    if (swapped) {
+        ex->vars = ex->global_vars;
+        ex->vars_dirty = 1;
+    }
+    ex->current_ns = g->ns;
+    ex->current_node = gr->ctx;
+    ex->current_pos = 1;
+    ex->current_size = 1;
+    ex->current_template = NULL;
+
+    struct leptris_xpath_result* gv =
+        eval_variable_value(ex, g, gr->ctx);
+
+    ex->current_ns = saved_gns;
+    ex->current_template = saved_tmpl;
+    ex->current_node = saved_cur;
+    ex->current_pos = saved_pos;
+    ex->current_size = saved_size;
+    if (swapped) {
+        ex->vars = saved_vars;
+        ex->vars_dirty = 1;
+    }
+
+    XsltVar* frame = slot->frame;
+    if (frame) {
+        if (frame->value) leptris_xpath_result_free(frame->value);
+        frame->value = gv;
+        /* Keep the scratch varset mirror in step: live-clean → bind
+         * the new value; otherwise the next eval rebuilds. */
+        if (ex->varset && !ex->vars_dirty)
+            xslt_scratch_bind(ex, frame->name, gv);
+        else
+            ex->vars_dirty = 1;
+    } else if (gv) {
+        leptris_xpath_result_free(gv);
+    }
+    slot->state = 2;
+    /* pending counts slots not yet RESOLVED (unresolved + evaluating),
+     * so the resolver's pending==0 fast path never skips a cycle
+     * check while another global is mid-evaluation. */
+    if (gr->pending) gr->pending--;
+    return ex->eval_error ? -1 : 0;
 }
 
 /* #2684: evaluate an xsl:sequence-constructor body (the content form
@@ -3874,33 +4066,14 @@ static int xslt_bind_param_defaults(XsltExec* ex, const XsltInstr* body,
         } else if (p->select) {
             v = xslt_eval(ex, p->select, node);
         } else if (p->child) {
-            /* Content default: build the RTF like op_variable. */
-            LeptrisElement saved = ex->pending_parent;
-            ex->pending_parent = NULL;
-            xslt_exec_instrs(ex, p->child, node);
-            ex->pending_parent = saved;
-            LeptrisElement rr = leptris_document_root(ex->result);
-            v = xpath_result_new(XPATH_RESULT_NODESET);
-            if (v && rr) {
-                v->value.nodeset_value = xpath_nodeset_new();
-                if (v->value.nodeset_value)
-                    for (LeptrisElement c = rr; c;
-                         c = leptris_element_next_sibling_any(c))
-                        xpath_nodeset_add(v->value.nodeset_value,
-                                          (LeptrisNodeRef)c);
-            }
-            if (rr) {
-                struct xslt_rtf_entry* ent =
-                    (struct xslt_rtf_entry*)malloc(sizeof(*ent));
-                if (ent) {
-                    ent->doc = ex->result;
-                    ent->next = (struct xslt_rtf_entry*)ex->rtf_chain;
-                    ex->rtf_chain = ent;
-                } else {
-                    leptris_document_free(ex->result);
-                }
-                ex->result = leptris_document_create();
-            }
+            /* §11.6 content default: evaluated exactly like an
+             * xsl:variable content body — captured into a fresh RTF
+             * document, bound as the fragment's string value, and
+             * NEVER emitted into the result tree at the call site.
+             * (The old pending_parent=NULL walk ran the content into
+             * the MAIN result doc: the text leaked at the call and
+             * the binding came out empty.) */
+            v = xslt_capture_content(ex, p->child, node);
         }
         xslt_push_var(ex, p->name, v);
         pushed++;
@@ -5327,7 +5500,34 @@ static unsigned long long any_number(const XsltInstr* in, LeptrisElement node,
         }
         return 1;
     }
-    unsigned long long pos = 1;
+    int target_ty = leptris_node_get_type((LeptrisNodeRef)node);
+    /* Walk the tree that OWNS the target: a source node, or a node
+     * from an RTF nodeset / document() tree (xsl:number applied to
+     * xalan:nodeset($rtf) content). ex->source is only the fallback
+     * for detached nodes. */
+    LeptrisDocument own = NULL;
+    if (target_ty == LEPTRIS_NODE_TYPE_DOCUMENT)
+        own = ((LeptrisDocumentNode*)node)->doc;
+    else
+        own = leptris_element_get_document((LeptrisElement)node);
+    if (own) doc = own;
+    /* Document node target: it is the first node in document order.
+     * §7.7 / libxslt parity: the default count matches the node's
+     * own kind and "/" matches the document node; any other pattern
+     * has no matching node at or before it, so the number is 0 (the
+     * instruction emits "0", never nothing). */
+    if (target_ty == LEPTRIS_NODE_TYPE_DOCUMENT) {
+        if (!in->num_count) return 1;
+        const char* e = leptris_xpath_compiled_text(in->num_count);
+        if (!e) return 0;
+        while (*e == ' ' || *e == '\t' || *e == '\n' || *e == '\r') e++;
+        size_t el = strlen(e);
+        while (el && (e[el - 1] == ' ' || e[el - 1] == '\t' ||
+                      e[el - 1] == '\n' || e[el - 1] == '\r'))
+            el--;
+        return (el == 1 && e[0] == '/') ? 1 : 0;
+    }
+    unsigned long long pos = 0;
     LeptrisNodeRef target = (LeptrisNodeRef)node;
     struct leptris_document* sd = (struct leptris_document*)doc;
     LeptrisNodeRef start =
@@ -5335,25 +5535,41 @@ static unsigned long long any_number(const XsltInstr* in, LeptrisElement node,
     if (!start)
         start = leptris_element_as_node(leptris_document_root(doc));
     for (LeptrisNodeRef n = start; n; n = next_node_doc_order(n)) {
-        if (n == target) return pos;
+        int nty = leptris_node_get_type(n);
         int m;
-        {
-            int nty = leptris_node_get_type(n);
-            if (nty == LEPTRIS_NODE_TYPE_ELEMENT) {
+        if (n == target) {
+            /* The target itself counts only when it matches the
+             * count pattern (the default count always matches the
+             * node's own kind). A non-matching target's number is
+             * the count of matching nodes strictly before it —
+             * which is 0 when none precede (libxslt §7.7). */
+            if (!in->num_count) {
+                m = 1;
+            } else if (nty == LEPTRIS_NODE_TYPE_ELEMENT) {
                 m = count_matches(in, (LeptrisElement)n, node, doc, ex);
-            } else if (in->num_count) {
+            } else {
                 XsltPattern pat;
                 memset(&pat, 0, sizeof(pat));
                 pat.expr = in->num_count;
                 m = pattern_matches_nodekind(&pat, nty, NULL);
-            } else {
-                /* §7.7 default count: the node's own kind. */
-                m = (nty == leptris_node_get_type(target));
             }
+            if (m) pos++;
+            return pos;
+        }
+        if (nty == LEPTRIS_NODE_TYPE_ELEMENT) {
+            m = count_matches(in, (LeptrisElement)n, node, doc, ex);
+        } else if (in->num_count) {
+            XsltPattern pat;
+            memset(&pat, 0, sizeof(pat));
+            pat.expr = in->num_count;
+            m = pattern_matches_nodekind(&pat, nty, NULL);
+        } else {
+            /* §7.7 default count: the node's own kind. */
+            m = (nty == target_ty);
         }
         if (m) pos++;
     }
-    return 0;   /* detached node: §7.7 says nothing is emitted */
+    return pos;   /* detached target: no matching nodes → 0 */
 }
 
 static void emit_number_chunk(unsigned long long v, char spec,
@@ -5578,7 +5794,6 @@ static int op_number(XsltExec* ex, const XsltInstr* in,
         nv = 1;
     } else if (in->num_level == 2) {
         values[0] = any_number(in, node, ex->source, ex);
-        if (!values[0]) return 0;
         if (in->num_start_at) values[0] += (unsigned long long)(in->num_start_at - 1);
         nv = 1;
     } else if (in->num_level == 1) {
@@ -5876,6 +6091,12 @@ void xslt_exec_free(XsltExec* ex) {
             free(ex->caller_param_names[i]);
         free(ex->caller_param_names);
     }
+    if (ex->globals_rt) {
+        XsltGlobalsRt* gr = (XsltGlobalsRt*)ex->globals_rt;
+        free(gr->slots);
+        free(gr);
+        ex->globals_rt = NULL;
+    }
     while (ex->tunnel_vars) {
         XsltVar* t = ex->tunnel_vars;
         ex->tunnel_vars = t->prev;
@@ -6032,23 +6253,34 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
         }
         if (ex->eval_error) { xslt_exec_free(ex); return NULL; }
     }
-    /* #2537 (libxslt bug-225): XSLT 1.0 §11 leaves the order of
-     * global variable evaluation unspecified, and a template or
-     * extension function applied while building an earlier global
-     * can reference a later (or in-progress) global. Pre-bind every
-     * declared global name with an empty nodeset placeholder so that
-     * reference resolves instead of aborting as an unbound variable;
-     * the sequential loop below replaces each frame's value in place
-     * as it evaluates the binding. */
+    /* §11.4 global variables/params: dependency-driven evaluation.
+     * Every declared top-level binding gets a slot and a pre-bound
+     * placeholder frame (caller-supplied params keep their value and
+     * get no slot). xslt_eval resolves an unresolved global the first
+     * time an expression references it — recursively resolving its
+     * dependencies first — so a global select, content body, or a
+     * template it calls may read a global declared LATER (or one
+     * still being built, which is reported as a circularity naming
+     * the variable). Once resolution is wired, the document-order
+     * sweep forces the remaining globals. Pre-binding the names keeps
+     * an in-progress reference from aborting as an unbound variable
+     * (#2537 / libxslt bug-225). */
     size_t gv_count = 0;
     for (const XsltInstr* g = sheet->globals; g; g = g->next)
         if (g->kind == XSLT_INSTR_VARIABLE && g->name) gv_count++;
-    XsltVar** gv_frames = gv_count
-        ? (XsltVar**)calloc(gv_count, sizeof(*gv_frames)) : NULL;
-    size_t gv_idx = 0;
-    if (gv_frames) {
+    XsltGlobalsRt* gr = (XsltGlobalsRt*)calloc(1, sizeof(*gr));
+    XsltGlobalSlot* gslots = gv_count
+        ? (XsltGlobalSlot*)calloc(gv_count, sizeof(*gslots)) : NULL;
+    if (gr && (gslots || gv_count == 0)) {
+        gr->slots = gslots;
+        gr->count = gv_count;
+        gr->ctx = globals_ctx;
+        size_t gi = 0;
         for (const XsltInstr* g = sheet->globals; g; g = g->next) {
             if (g->kind != XSLT_INSTR_VARIABLE || !g->name) continue;
+            XsltGlobalSlot* sl = &gslots[gi++];
+            sl->instr = g;
+            sl->state = 2;   /* caller-bound / placeholder-less: done */
             int cb = 0;
             for (size_t i = 0; i < ex->caller_param_count; i++) {
                 if (ex->caller_param_names[i] &&
@@ -6057,61 +6289,28 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
                     break;
                 }
             }
-            if (cb) { gv_frames[gv_idx++] = NULL; continue; }
+            if (cb) continue;
             struct leptris_xpath_result* ph =
                 xpath_result_new(XPATH_RESULT_NODESET);
             if (ph) {
                 ph->value.nodeset_value = xpath_nodeset_new();
                 xslt_push_var(ex, g->name, ph);
-                gv_frames[gv_idx++] = ex->vars;
-            } else {
-                gv_frames[gv_idx++] = NULL;
+                sl->frame = ex->vars;
+                sl->state = 0;
+                gr->pending++;
             }
         }
+        ex->globals_rt = gr;
         ex->global_vars = ex->vars;
-    }
-    size_t gvi = 0;
-    for (const XsltInstr* g = sheet->globals; g; g = g->next) {
-        if (g->kind == XSLT_INSTR_VARIABLE) {
-            XsltVar* pre = NULL;
-            if (g->name && gv_frames && gvi < gv_count)
-                pre = gv_frames[gvi];
-            if (g->name) gvi++;
-            int caller_bound = 0;
-            for (size_t i = 0; i < ex->caller_param_count; i++) {
-                if (g->name && ex->caller_param_names[i] &&
-                    strcmp(g->name, ex->caller_param_names[i]) == 0) {
-                    caller_bound = 1;
-                    break;
-                }
-            }
-            if (!caller_bound) {
-                LeptrisXPathNsSet saved_gns = ex->current_ns;
-                ex->current_ns = g->ns;
-                struct leptris_xpath_result* gv =
-                    eval_variable_value(ex, g, globals_ctx);
-                if (pre && pre->name == g->name) {
-                    struct leptris_xpath_result* old = pre->value;
-                    pre->value = gv;
-                    if (ex->varset && !ex->vars_dirty)
-                        xslt_scratch_bind(ex, g->name, gv);
-                    else
-                        ex->vars_dirty = 1;
-                    if (old) leptris_xpath_result_free(old);
-                } else {
-                    xslt_push_var(ex, g->name, gv);
-                }
-                ex->current_ns = saved_gns;
-            }
-            /* §11: a named template invoked while later globals are
-             * still evaluating (bug-192: $template-value calls
-             * get-dummy mid-loop) must see the globals bound so far —
-             * keep the call-template reset point current instead of
-             * leaving it NULL until the loop ends. */
-            ex->global_vars = ex->vars;
+        for (size_t i = 0; i < gr->count; i++) {
+            if (gr->slots[i].state == 0)
+                xslt_eval_global_slot(ex, gr, &gr->slots[i]);
+            if (ex->eval_error) break;
         }
+    } else {
+        free(gslots);
+        free(gr);
     }
-    if (gv_frames) free(gv_frames);
     ex->global_vars = ex->vars;   /* §11: the call-template reset point */
     if (!ex->terminated) {
 
