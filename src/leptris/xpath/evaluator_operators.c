@@ -161,6 +161,98 @@ extern int xq_anchor_on_source(XPathContext* ctx,
                                struct leptris_document* anchored);
 /* carrier-by-pointer decode (fold-left-009/016). */
 
+/* ---- XQuery 4.0 element constructor content: an array returned by an
+ * enclosed expression is flattened with array:flatten() before the
+ * text/node construction (§4.7.3 Enclosed Expressions). Build the
+ * markup/text contribution of one dense-array carrier ("\x03MAP" +
+ * positional entries; "\x05" sequence-valued entries decoded, element
+ * pointer carriers rendered as their markup). */
+typedef struct {
+    char* p;
+    size_t len, cap;
+} CtorBuf;
+
+static void ctor_buf_add(CtorBuf* b, const char* s, size_t n) {
+    if (!s || !n) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t c = b->cap ? b->cap : 64;
+        while (c < b->len + n + 1) c *= 2;
+        char* g = (char*)realloc(b->p, c);
+        if (!g) return;
+        b->p = g;
+        b->cap = c;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+static void ctor_array_markup_into(CtorBuf* b, const char* item,
+                                   int* prev_atomic);
+
+static char* ctor_array_markup(const char* content) {
+    char** mem = NULL;
+    size_t mn = 0;
+    if (!content || strncmp(content, "\x03MAP", 4) != 0) return NULL;
+    if (!xpath_array_members_of(content, &mem, &mn)) return NULL;
+    CtorBuf b = {0};
+    int prev_atomic = 0;
+    for (size_t i = 0; i < mn; i++)
+        ctor_array_markup_into(&b, mem[i], &prev_atomic);
+    for (size_t i = 0; i < mn; i++) free(mem[i]);
+    free(mem);
+    if (!b.p) return leptris_strdup("");
+    return b.p;
+}
+
+static void ctor_array_markup_into(CtorBuf* b, const char* item,
+                                   int* prev_atomic) {
+    if (!item || !*item) return;
+    if (item[0] == '\x03' && item[1] == 'P') {
+        void* cn = xpath_carrier_node_of(item);
+        if (cn) {
+            char* m = ctor_member_markup(cn);
+            if (m) {
+                ctor_buf_add(b, m, strlen(m));
+                free(m);
+            }
+            *prev_atomic = 0;
+            return;
+        }
+    }
+    if (item[0] == '\x03' && strncmp(item, "\x03MAP", 4) == 0) {
+        char* m = ctor_array_markup(item);
+        if (m) {
+            ctor_buf_add(b, m, strlen(m));
+            free(m);
+            *prev_atomic = 0;
+            return;
+        }
+    }
+    if (item[0] == '\x05') {
+        char** its = NULL;
+        size_t n = 0;
+        if (xpath_map_seq_items(item, &its, &n)) {
+            for (size_t i = 0; i < n; i++)
+                ctor_array_markup_into(b, its[i], prev_atomic);
+            for (size_t i = 0; i < n; i++) free(its[i]);
+            free(its);
+            return;
+        }
+    }
+    /* Plain atom or typed marker: strip a leading 2-byte type mark
+     * (\x03N/\x03D/\x03O/\x03F/\x03B/…) for the text contribution.
+     * Adjacent atomic items join with a single space (XQuery 4.0
+     * §4.7.3 enclosed-expression text-node construction). */
+    const char* s = item;
+    if (s[0] == '\x03' && s[1] && strncmp(s, "\x03MAP", 4) != 0 &&
+        strncmp(s, "\x03SEQ", 4) != 0 && s[1] != 'P')
+        s += 2;
+    if (*prev_atomic) ctor_buf_add(b, " ", 1);
+    ctor_buf_add(b, s, strlen(s));
+    *prev_atomic = 1;
+}
+
 /* #181: a materialized ctor node splices its MARKUP into a
  * parent's serialized content — get_node_text would yield only its
  * string value and the element would vanish. Comment and PI nodes
@@ -1054,6 +1146,118 @@ static int op_relational_cmp(XPathOperatorType op, double a, double b) {
         case XPATH_OP_GREATER_EQUAL: return a >= b;
         default: return 0;
     }
+}
+
+/* ---- XPath 4.0 numeric comparison helpers (§4.11.1 value comparisons:
+ * a floating operand is converted to a decimal without loss of
+ * precision, so numeric comparisons are transitive — 3.1 ≠ 3.1e0).
+ * Marked carrier atoms ("\x03D…" decimal, "\x03O…" double, "\x03F…"
+ * float, "\x03N…" integer-or-double) and untyped node text compare
+ * through xpath_num40_cmp (functions_ext31.c). */
+
+static int op_cmp_bool(XPathOperatorType op, int c) {
+    switch (op) {
+        case XPATH_OP_EQUAL:         return c == 0;
+        case XPATH_OP_NOT_EQUAL:     return c != 0;
+        case XPATH_OP_LESS:          return c < 0;
+        case XPATH_OP_LESS_EQUAL:    return c <= 0;
+        case XPATH_OP_GREATER:       return c > 0;
+        case XPATH_OP_GREATER_EQUAL: return c >= 0;
+        default: return 0;
+    }
+}
+
+/* xs:decimal lexical: [+-]? digits ('.' digits?)? — no exponent. */
+static int op_is_decimal_lex(const char* s) {
+    if (!s) return 0;
+    const char* p = s;
+    if (*p == '+' || *p == '-') p++;
+    int any = 0;
+    while (*p >= '0' && *p <= '9') { p++; any = 1; }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') { p++; any = 1; }
+    }
+    return any && *p == 0;
+}
+
+/* Parse a typed numeric carrier atom: returns the xpath_num40_cmp kind
+ * ('D' decimal/integer, 'O' double, 'F' float) or 0 when the atom is
+ * not a numeric carrier. dval/lex are set for the comparison. */
+static char op_num40_parse(const char* s, double* dval, const char** lex) {
+    *dval = 0.0;
+    *lex = NULL;
+    if (!s || s[0] != '\x03') return 0;
+    char mk = s[1];
+    if (mk == 'F' && (s[2] == 'R' || (s[2] == 'N' && s[3] == '\x02')))
+        return 0;   /* \x03FN / \x03FR closures, not floats */
+    if (mk != 'D' && mk != 'O' && mk != 'F' && mk != 'N') return 0;
+    const char* t = s + 2;
+    if (*t == '\x02') t++;
+    if (mk == 'D') {
+        *dval = strtod(t, NULL);
+        *lex = t;
+        return 'D';
+    }
+    if (mk == 'O') {
+        *dval = strtod(t, NULL);
+        return 'O';
+    }
+    if (mk == 'F') {
+        *dval = strtod(t, NULL);
+        return 'F';
+    }
+    /* 'N': an all-digit integer lexical is exact; anything else is a
+     * double carrier. */
+    const char* q = t;
+    if (*q == '+' || *q == '-') q++;
+    int isint = (*q != 0);
+    for (; *q; q++)
+        if (!(*q >= '0' && *q <= '9')) { isint = 0; break; }
+    *dval = strtod(t, NULL);
+    if (isint) {
+        *lex = t;
+        return 'D';
+    }
+    return 'O';
+}
+
+/* Compare one atom text (numeric carrier or untyped node text) with a
+ * numeric scalar. Returns -2 for NaN (unordered), -3 when the atom is
+ * a non-numeric typed carrier (caller keeps its fallback), else -1/0/1. */
+static int op_num40_vs_scalar(const char* a, double sd, const char* slex,
+                              char sk) {
+    double da;
+    const char* alex = NULL;
+    char ak = op_num40_parse(a, &da, &alex);
+    if (ak) return xpath_num40_cmp(da, alex, ak, sd, slex, sk);
+    if (!a || a[0] == '\x03') return -3;
+    /* untypedAtomic node value: cast to the numeric operand's type
+     * (§4.11.2: first the primitive base type of T, else xs:double) */
+    if (sk == 'D') {
+        if (op_is_decimal_lex(a))
+            return xpath_num40_cmp(0.0, a, 'D', sd, slex, sk);
+        double v = strtod(a, NULL);
+        return xpath_num40_cmp(v, NULL, 'O', sd, slex, sk);
+    }
+    double v = strtod(a, NULL);
+    return xpath_num40_cmp(v, NULL, sk, sd, slex, sk);
+}
+
+/* Compare two carrier/atom texts numerically under the 4.0 rules.
+ * Returns -3 when neither side is a numeric carrier. */
+static int op_num40_cmp2(const char* a, const char* b) {
+    double da, db;
+    const char *la, *lb;
+    char ka = op_num40_parse(a, &da, &la);
+    char kb = op_num40_parse(b, &db, &lb);
+    if (ka && kb) return xpath_num40_cmp(da, la, ka, db, lb, kb);
+    if (ka) {
+        int c = op_num40_vs_scalar(b, da, la, ka);
+        return c == -3 ? -3 : -c;
+    }
+    if (kb) return op_num40_vs_scalar(a, db, lb, kb);
+    return -3;
 }
 
 /* Per-member SequenceType classification — shared by
@@ -3020,7 +3224,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (!v) continue;
             if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value) {
                 for (size_t m = 0; m < v->value.nodeset_value->count; m++) {
-                    char* t = ctor_member_markup(v->value.nodeset_value->nodes[m]);
+                    void* mnode = v->value.nodeset_value->nodes[m];
+                    char* t = NULL;
+                    if (mnode &&
+                        (int)XPATH_NODE_TYPE(mnode) ==
+                            (int)LEPTRIS_NODE_TEXT &&
+                        ((XPathTextNode*)mnode)->content &&
+                        strncmp(((XPathTextNode*)mnode)->content,
+                                "\x03MAP", 4) == 0)
+                        t = ctor_array_markup(
+                            ((XPathTextNode*)mnode)->content);
+                    if (!t) t = ctor_member_markup(mnode);
                     if (!t) continue;
                     while (len + strlen(t) + 1 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); if (!buf) return NULL; }
                     memcpy(buf + len, t, strlen(t));
@@ -3439,9 +3653,20 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                  * (adjacent constructed items). */
                 for (size_t m = 0; m < v->value.nodeset_value->count;
                      m++) {
-                    char* t =
-                        ctor_member_markup(
-                            v->value.nodeset_value->nodes[m]);
+                    void* mnode = v->value.nodeset_value->nodes[m];
+                    char* t = NULL;
+                    if (mnode &&
+                        (int)XPATH_NODE_TYPE(mnode) ==
+                            (int)LEPTRIS_NODE_TEXT &&
+                        ((XPathTextNode*)mnode)->content &&
+                        strncmp(((XPathTextNode*)mnode)->content,
+                                "\x03MAP", 4) == 0)
+                        /* XQuery 4.0 enclosed expression: arrays are
+                         * flattened with array:flatten() before the
+                         * content construction (partition-021). */
+                        t = ctor_array_markup(
+                            ((XPathTextNode*)mnode)->content);
+                    if (!t) t = ctor_member_markup(mnode);
                     if (!t) continue;
                     for (const char* q = t; *q; q++) {
                         while (len + 8 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); if (!buf) return NULL; }
@@ -5134,7 +5359,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                  * ctor spreads) compare under F&O
                                  * promotion, not lexically */
                                 int eq = leptris_atom_seq_eq_n(a, b, 0);
-                                if (!eq && a[0] != '\x03' &&
+                                int num40_decided = 0;
+                                if (ctx->xpath40) {
+                                    int c40 = op_num40_cmp2(a, b);
+                                    if (c40 != -3) {
+                                        eq = (c40 == 0);
+                                        num40_decided = 1;
+                                    }
+                                }
+                                if (!num40_decided && !eq && a[0] != '\x03' &&
                                     b[0] == '\x03' &&
                                     strchr("NFDO", b[1])) {
                                     /* a node's atomized value is
@@ -5153,7 +5386,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                         eb && *eb == 0 && eb != b + 2)
                                         eq = (da == db);
                                 }
-                                if (!eq && a[0] == '\x03' &&
+                                if (!num40_decided && !eq && a[0] == '\x03' &&
                                     strchr("NFDO", a[1]) &&
                                     b[0] != '\x03') {
                                     /* Symmetric case: a typed numeric
@@ -5188,16 +5421,75 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                                   ? cmp > 0
                                                   : cmp >= 0;
                                 } else {
-                                    matches = op_relational_cmp(
-                                        op,
-                                        atof(a_marked ? a + 2 : a),
-                                        atof(b_marked ? b + 2 : b));
+                                    int num40_done = 0;
+                                    if (ctx->xpath40) {
+                                        int c40 = op_num40_cmp2(a, b);
+                                        if (c40 != -3) {
+                                            matches = (c40 != -2) &&
+                                                      op_cmp_bool(op, c40);
+                                            num40_done = 1;
+                                        }
+                                    }
+                                    if (!num40_done)
+                                        matches = op_relational_cmp(
+                                            op,
+                                            atof(a_marked ? a + 2 : a),
+                                            atof(b_marked ? b + 2 : b));
                                 }
                             }
                             LEPTRIS_FREE(b_owned);
                         }
                         LEPTRIS_FREE(a_owned);
                     }
+                    result->value.boolean_value = matches;
+                } else if (ctx->xpath40 &&
+                           other->type == XPATH_RESULT_NUMBER) {
+                    /* XPath 4.0 general comparison of untyped node
+                     * values / numeric carriers against a numeric
+                     * scalar: untyped casts to the scalar's primitive
+                     * type (§4.11.2) and mixed decimal/floating pairs
+                     * compare exactly (§4.11.1). */
+                    double sd = other->value.number_value;
+                    char sk = 'D';
+                    if (other->atomic_type &&
+                        strcmp(other->atomic_type, "xs:double") == 0)
+                        sk = 'O';
+                    else if (other->atomic_type &&
+                             strcmp(other->atomic_type, "xs:float") == 0)
+                        sk = 'F';
+                    const char* slex = other->decimal_lex;
+                    char* scalar_str = NULL;
+                    for (size_t i = 0; !matches && ns && i < ns->count; i++) {
+                        char* a_owned = op_node_raw_text(ns->nodes[i]);
+                        if (!a_owned) continue;
+                        int c = op_num40_vs_scalar(a_owned, sd, slex, sk);
+                        if (c == -3) {
+                            /* non-numeric typed carrier: keep the old
+                             * string (equality) / numeric fallback */
+                            if (is_equality_op) {
+                                if (!scalar_str)
+                                    scalar_str = xpath_to_string(other);
+                                if (scalar_str) {
+                                    int eq =
+                                        (strcmp(a_owned, scalar_str) == 0);
+                                    matches = negate ? !eq : eq;
+                                }
+                            } else {
+                                double nv = atof(a_owned[0] == '\x03'
+                                                     ? a_owned + 2 : a_owned);
+                                matches = ns_is_left
+                                    ? op_relational_cmp(op, nv, sd)
+                                    : op_relational_cmp(op, sd, nv);
+                            }
+                        } else if (c == -2) {
+                            matches = (op == XPATH_OP_NOT_EQUAL);
+                        } else {
+                            int cc = ns_is_left ? c : -c;
+                            matches = op_cmp_bool(op, cc);
+                        }
+                        LEPTRIS_FREE(a_owned);
+                    }
+                    if (scalar_str) LEPTRIS_FREE(scalar_str);
                     result->value.boolean_value = matches;
                 } else if (is_equality_op) {
                     /* nodeset vs scalar: any-node string compare.
@@ -5370,6 +5662,50 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             else {
                 double lval = xpath_to_number(left);
                 double rval = xpath_to_number(right);
+                /* XPath 4.0 (XQuery spelling) value comparisons are
+                 * transitive: a double/float operand is converted to
+                 * a decimal without loss of precision instead of the
+                 * decimal being converted to xs:double — 3.1 = 3.1e0
+                 * is false because 3.1e0's exact value is
+                 * 3.1000000000000000888... (§3.4, §4.11.1). Only the
+                 * mixed decimal/integer vs double/float pairs change;
+                 * same-kind pairs keep the branches below. */
+                if (ctx->xpath40 &&
+                    left->type == XPATH_RESULT_NUMBER &&
+                    right->type == XPATH_RESULT_NUMBER) {
+                    char lk = 'D', rk = 'D';
+                    if (left->atomic_type &&
+                        strcmp(left->atomic_type, "xs:double") == 0) lk = 'O';
+                    else if (left->atomic_type &&
+                             strcmp(left->atomic_type, "xs:float") == 0) lk = 'F';
+                    if (right->atomic_type &&
+                        strcmp(right->atomic_type, "xs:double") == 0) rk = 'O';
+                    else if (right->atomic_type &&
+                             strcmp(right->atomic_type, "xs:float") == 0) rk = 'F';
+                    if ((lk == 'D') != (rk == 'D')) {
+                        int c = xpath_num40_cmp(lval, left->decimal_lex, lk,
+                                                rval, right->decimal_lex, rk);
+                        int bv;
+                        if (c == -2) {
+                            /* NaN: eq/lt/gt/le/ge false, ne true. */
+                            bv = (op == XPATH_OP_NOT_EQUAL);
+                        } else {
+                            switch (op) {
+                                case XPATH_OP_EQUAL: bv = (c == 0); break;
+                                case XPATH_OP_NOT_EQUAL: bv = (c != 0); break;
+                                case XPATH_OP_LESS: bv = (c < 0); break;
+                                case XPATH_OP_LESS_EQUAL: bv = (c <= 0); break;
+                                case XPATH_OP_GREATER: bv = (c > 0); break;
+                                case XPATH_OP_GREATER_EQUAL: bv = (c >= 0); break;
+                                default: bv = 0; break;
+                            }
+                        }
+                        result->value.boolean_value = bv;
+                        xpath_result_free_ctx(ctx, left);
+                        xpath_result_free_ctx(ctx, right);
+                        return result;
+                    }
+                }
                 /* F&O 3.0 numeric type promotion on value
                  * comparisons: decimal-vs-decimal compares exactly;
                  * decimal-vs-float converts both to float; every

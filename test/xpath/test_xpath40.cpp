@@ -1561,4 +1561,63 @@ TEST(XPath40EngineFixes, OrSelfAxesXPath40) {
     leptris_document_free(doc);
 }
 
+/* ---------- XPath 4.0 evaluation mode (LEPTRIS_XQUERY_XPATH40) ---------- */
+
+static std::string xq40_string(LeptrisDocument doc, const std::string& q) {
+    LeptrisXQuery xq = leptris_xquery_parse(q.c_str(), q.size());
+    if (!xq) return "(parse-fail)";
+    LeptrisXPathResult r = leptris_xquery_eval_params_ex(
+        xq, doc, nullptr, nullptr, nullptr, 0,
+        (unsigned)LEPTRIS_XQUERY_XPATH40);
+    std::string out = join_result(r);
+    if (r) leptris_xpath_result_free(r);
+    leptris_xquery_free(xq);
+    return out;
+}
+
+TEST(XPath40EngineFixes, XPath40NumericComparisonMode) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* XPath 4.0 value comparisons are transitive: a double/float
+     * operand converts to a decimal without loss of precision, so
+     * 3.1 = 3.1e0 is false (3.1e0 exact is 3.1000000000000000888...). */
+    EXPECT_EQ(xq40_string(doc, "string(3.1 = 3.1e0)"), "false");
+    EXPECT_EQ(xq40_string(doc, "string(0.5 = 5e-1)"), "true");
+    EXPECT_EQ(xq40_string(doc, "string(1 = 1e0)"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(index-where((1.1, 2.1, 3.1, 4.1, 1.1e0, 2.1e0, 3.1e0, "
+        "4.1e0), fn{. = 3.1e0}) ! string(.), ' ')"), "7");
+    /* binding through variables keeps the exact model */
+    EXPECT_EQ(xq40_string(doc, "let $a := 3.1 return string($a = 3.1e0)"),
+              "false");
+    EXPECT_EQ(xq40_string(doc, "let $a := 3.1, $b := 3.1e0 "
+                               "return string($a = $b)"), "false");
+    /* legacy (no flag): the XQuery 3.1 promotion rules are unchanged */
+    EXPECT_EQ(xq_string(doc, "3.1 = 3.1e0"), "true");
+    EXPECT_EQ(xq_string(doc,
+        "string-join(index-where((1.1, 2.1, 3.1, 4.1, 1.1e0, 2.1e0, 3.1e0, "
+        "4.1e0), fn{. = 3.1e0}) ! string(.), ' ')"), "3 7");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40EngineFixes, ElementCtorFlattensArraysAndKeepsDocumentResults) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* XQuery 4.0 §4.7.3: arrays in an enclosed expression flatten
+     * (adjacent atomic items join with a single space). */
+    EXPECT_EQ(xq40_string(doc, "string(<g>{[1,2,3]}</g>)"), "1 2 3");
+    EXPECT_EQ(xq40_string(doc,
+        "let $g := <g>{ for $x in partition((1,2,3,5), "
+        "fn($p,$n){$n != foot($p)+1}) return <p>{$x}</p> }</g> "
+        "return string-join($g/* ! string(.), ',')"), "1 2 3,5");
+    /* FLWOR returns and inline-function carriers keep element and
+     * document node identity */
+    EXPECT_EQ(xq40_string(doc,
+        "let $d := document{<a><b/></a>} return count($d/*)"), "1");
+    EXPECT_EQ(xq40_string(doc,
+        "let $f := function($x){document{$x}} "
+        "return count($f(<a><b/></a>)/a/b)"), "1");
+    leptris_document_free(doc);
+}
+
 }  // namespace

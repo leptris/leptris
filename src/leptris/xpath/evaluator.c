@@ -190,6 +190,7 @@ void xpath_context_init(XPathContext* context,
     context->cap_ctor_cache = 0;
     context->xquery_default_ns = NULL;
     context->xquery_spelling = 0;
+    context->xpath40 = 0;
     /* #2183: base-uri anchoring and assert-subtree rooting are
      * per-eval — stale stack bytes must not root ordinary queries
      * at a previous assertion's element */
@@ -1569,6 +1570,12 @@ static struct leptris_xpath_result* evaluate_literal(XPathContext* ctx,
              * stashed "xs:decimal"/"xs:double" in value; integers
              * stay unlabeled). */
             result->atomic_type = ast->value;
+            /* XPath 4.0 value comparisons convert a double/float
+             * operand to an exact decimal: carry the decimal literal's
+             * exact lexical on decimal_lex for those comparisons. */
+            if (ctx->xpath40 && ast->number_lex) {
+                result->decimal_lex = leptris_strdup(ast->number_lex);
+            }
             return result;
         }
 

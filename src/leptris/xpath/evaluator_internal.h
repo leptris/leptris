@@ -171,6 +171,16 @@ struct leptris_xpath_result* evaluate_expr(XPathContext* ctx, XPathASTNode* ast)
 /* Marker-aware atomic eq over raw item strings (evaluator_operators.c). */
 int leptris_atom_seq_eq_n(const char* a, const char* b, int nan_equal);
 
+/* Exact XPath 4.0 numeric comparison across decimal/integer and
+ * double/float operands: the floating operand is converted to a
+ * decimal without loss of precision (XPath 4.0 §3.4 coercion rules /
+ * §4.11.1 value comparisons). kind: 'D' decimal/integer (lex may be
+ * NULL, then dval is used), 'O' double, 'F' float. Defined in
+ * functions_ext31.c. Returns -2 when either operand is NaN
+ * (unordered), otherwise -1/0/1. */
+int xpath_num40_cmp(double a, const char* alex, char akind,
+                    double b, const char* blex, char bkind);
+
 /* Typed-scalar carrier conversion for predicates (evaluator_path.c):
  * takes ownership; single numeric-marker carriers become NUMBER. */
 struct leptris_xpath_result* leptris_pred_scalar_convert(

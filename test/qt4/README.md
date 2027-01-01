@@ -130,11 +130,11 @@ widening the adopted set.
 | `replicate` | 21 | 18 | 3 | — |
 | `items-at` | 30 | 29 | 1 | — |
 | `take-while` | 18 | 16 | 2 | — |
-| `index-where` | 22 | 20 | 2 | — |
+| `index-where` | 22 | 22 | 0 | — |
 | `all-equal` | 35 | 35 | 0 | — |
 | `all-different` | 35 | 35 | 0 | — |
 | `duplicate-values` | 128 | 122 | 6 | — |
-| `partition` | 25 | 22 | 3 | — |
+| `partition` | 25 | 23 | 2 | — |
 | `slice` | 104 | 104 | 0 | — |
 | `trim-space` | 49 | 43 | 6 | — |
 | `distinct-ordered-nodes` | 10 | 7 | 3 | — |
@@ -152,7 +152,7 @@ widening the adopted set.
 | `parse-uri` | 76 | 76 | 0 | — |
 | `build-uri` | 58 | 57 | 1 | — |
 | `partial-apply` | 20 | 19 | 1 | — |
-| **total** | **1434** | **1332** | **99** | **3** |
+| **total** | **1434** | **1335** | **96** | **3** |
 
 The 1434 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
@@ -205,23 +205,23 @@ FOAR0001 inside closures (`*-901`), and the `1 to 1000000000` range
 cases (`starts/ends-with-subsequence-012/013`, range expression capped
 at 1,000,000 members); the `xs:untypedAtomic` `FORG0001` cases of
 `fn:highest()`/`fn:lowest()` (`*-122/123/124`, the constructor carries no
-`U` family mark — value model, P3); XQuery direct constructors in two
-remaining shapes (`partition-021`: enclosed content is a dense-array
-carrier whose node members the ctor content model does not expand;
-`index-where-50`: a `document{…}` inside an inline function returns a
-synthetic text carrier, not the document node); random-number-generator
+`U` family mark — value model, P3); random-number-generator
 `?permute()` and `jtree()` (`d-o-n-007/008/009`); `?*` / dynamic call
 forms (`replicate-019/020`, `partition-100`, `partition-901` whose
 non-boolean callback error is swallowed inside the enclosing direct
 constructor's enclosed expression); the 4M-member nodeset
-capacity guard (`replicate-009`); focus-function closure call through a
-higher-order callback (`index-where-110`);
+capacity guard (`replicate-009`);
 `transitive-closure` JNode forms (`trans-closure-025`;
 the `root($variable)` FLWOR body, the `*:local` wildcard / EQName
 step name tests and the XQuery `declare function` clause-chain bodies
 now work — see slices 10–12; the predicate-filtered atomic sequences
 `slice-127..156`/`slice-183` and the `characters`/`insert-separator`
-direct-constructor cases now work — see slice 14); and a handful of
+direct-constructor cases now work — see slice 14; `partition-021`
+(array content flattened with `array:flatten()` in element
+constructors), `index-where-50` (document-node results keep node
+identity through the FLWOR return), and `index-where-110` (XPath 4.0
+transitive numeric comparison mode, `LEPTRIS_XQUERY_XPATH40`) now
+work — see slice 15); and a handful of
 assertion-harness/ value-model limits (`is-NaN-011`, `parse-integer-916`,
 `items-at-043`, `take-while-903`, `trim-space-035/037`).
 
@@ -326,7 +326,29 @@ in reverse document order (self is position 1); the runner's
 Adopted: `characters` 12/12, `insert-separator` 13/13, `slice` 104/104
 (including slice-185, which needs `preceding-sibling-or-self` and
 `document{}`); totals 1434 vendored / 1332 adopted / 99 named-excluded
-/ 3 other-skipped / 0 red (`test_xpath40` 71/71).
+/ 3 other-skipped / 0 red (`test_xpath40` 71/71) at that slice.
+
+Slice 15 additions (adopted 1335 / named-excluded 96 / 0 red):
+(1) **XPath 4.0 evaluation mode** (`LEPTRIS_XQUERY_XPATH40`, passed by
+the runner to `leptris_xquery_eval_params_ex`): value comparisons are
+transitive — a double/float operand is converted to a decimal without
+loss of precision (§3.4, §4.11.1), so `3.1 = 3.1e0` is false; a decimal
+literal keeps its exact lexical, mixed decimal/double pairs compare via
+the exact decimal model, and an untyped node value compared with a
+numeric scalar casts to the scalar's primitive type (§4.11.2). The 3.1
+promotion rules stay the default for the QT3 / XQuery lanes.
+(2) **Element-constructor array flattening** (XQuery 4.0 §4.7.3): an
+array returned by an enclosed expression is flattened with
+`array:flatten()` before content construction (`partition-021`).
+(3) **Callback element results keep markup** (`seq_push_result`):
+`for-each`/`for-each-pair` callback results that are elements ride
+their markup instead of collapsing to text content.
+(4) **Document-node results keep identity through FLWOR returns and
+function-call carriers** (`index-where-50`: `document{…}` returned from
+an inline function comes back as the document node).
+Adopted deltas: `index-where` 22/22, `partition` 23/25;
+`test_xpath40` 71/71, `test_xquery` 77/77, `test_qt3` 62/62,
+`test_xpath` 119/119.
 
 ## Widening
 

@@ -176,6 +176,7 @@ static XPathASTNode* ast_node_new(XPathASTType type) {
     /* Initialize namespace support fields (v0.8.0) */
     node->prefix = NULL;
     node->local_name = NULL;
+    node->number_lex = NULL;
 
     /* #1842 Track C: the lazy node-test hash starts unset — the
      * explicit init is load-bearing (this constructor sets fields
@@ -208,6 +209,9 @@ void ast_node_free(XPathASTNode* node) {
     }
     if (node->local_name) {
         LEPTRIS_FREE(node->local_name);
+    }
+    if (node->number_lex) {
+        LEPTRIS_FREE(node->number_lex);
     }
 
     if (node->children) {
@@ -4084,8 +4088,18 @@ static XPathASTNode* parse_primary_expr(XPathParser* parser) {
             tok->value, tok->value_len, &is_double, &is_decimal);
         if (is_double)
             node->value = leptris_strdup("xs:double");
-        else if (is_decimal)
+        else if (is_decimal) {
             node->value = leptris_strdup("xs:decimal");
+            /* XPath 4.0 value comparisons are transitive (the double
+             * is converted to a decimal without loss of precision):
+             * keep the literal's exact lexical so the evaluator can
+             * compare it exactly against a double/float operand. */
+            node->number_lex = LEPTRIS_ALLOC_N(char, tok->value_len + 1);
+            if (node->number_lex) {
+                memcpy(node->number_lex, tok->value, tok->value_len);
+                node->number_lex[tok->value_len] = '\0';
+            }
+        }
         advance_token(parser);
         return node;
     }
