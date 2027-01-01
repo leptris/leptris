@@ -1474,6 +1474,35 @@ TEST(XPath40Maps, SequenceValuedEntries) {
     leptris_document_free(doc);
 }
 
+/* ---------- map-constructor carrier NUL termination ---------- */
+
+TEST(XPath40Maps, CarrierTerminatedAtEntryBoundaries) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* 4-byte header + \x02 + 50-char key + \x01 + 8-char value = 64
+     * bytes: the first entry fills the grown carrier exactly.  The
+     * duplicate-key scan for the next entry walks the previous
+     * entry's value until a NUL; without a terminator at each entry
+     * boundary it read uninitialized heap / past the allocation
+     * (ASAN heap-buffer-overflow; GCC PGO read a stray \x02 and raised
+     * a false XQDY0137). */
+    const std::string key50(50, 'k');
+    const std::string map_expr = "map { '" + key50 + "': '12345678', "
+                                 "'a': 2, 'b': 3 }";
+    EXPECT_EQ(eval_string(doc, ("map:size(" + map_expr + ")").c_str()),
+              "3");
+    EXPECT_EQ(eval_string(doc,
+        ("string(map:get(" + map_expr + ", 'a'))").c_str()), "2");
+    /* A carrier-filling first entry still participates in duplicate
+     * key detection for the following entry. */
+    EXPECT_TRUE(eval_fails(doc,
+        "map:size(map { 'a': '12345678', 'a': 2 })"));
+    EXPECT_TRUE(eval_fails(doc,
+        ("map:size(map { '" + key50 + "': '12345678', '" + key50 +
+         "': 2 })").c_str()));
+    leptris_document_free(doc);
+}
+
 /* ---------- slice 14: atomic-filter focus, XQuery general
  * comparisons, PI/comment node constructors, XPath 4.0 *-or-self
  * axes ---------- */
