@@ -1,0 +1,60 @@
+# Standalone release attestation (#2613).
+#
+# Runs the same build-provenance + SBOM attestation steps as the release
+# workflow's `attest` job against an already-published release tag. Used
+# when the release run's `attest` job was skipped (e.g. a PGO leg failed
+# after the tag was published) and as the re-attestation path for a tag.
+#
+#   gh workflow run attest-release.yml -f tag=v1.10.33
+#
+# Verify with:
+#   gh attestation verify <asset> --repo leptris/leptris
+name: Release attestation
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attest (e.g. v1.10.33)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  attest:
+    name: Attest release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download the release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --dir dist --clobber
+          ls -l dist
+
+      - name: Attest build provenance for the release assets
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/build-manifest.json
+            dist/leptris-pgo-*.tar.gz
+            dist/SHA256SUMS-*
+            dist/sbom.cdx.json
+
+      - name: Attest the CycloneDX SBOM against the built subjects
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: |
+            dist/build-manifest.json
+            dist/leptris-pgo-*.tar.gz
+            dist/SHA256SUMS-*
+          sbom-path: dist/sbom.cdx.json
