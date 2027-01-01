@@ -601,6 +601,7 @@ TEST(XsltExtFunctions, ConcurrentTransformsIsolatedState) {
                 std::string out = apply_str(x, xml);
                 if (out != "<out>12345</out>") failures++;
             }
+            leptris_thread_cleanup();
         });
     }
     for (auto& th : threads) th.join();
