@@ -83,6 +83,7 @@ set(LEPTRIS_SOURCES
 
     # Parser and Serializer
     leptris/serialize/serialize.c
+    leptris/serialize/writer.c
     leptris/serialize/c14n.c
 
     # XPath

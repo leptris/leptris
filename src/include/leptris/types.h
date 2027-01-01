@@ -570,6 +570,11 @@ typedef struct leptris_xslt* LeptrisXslt;
  * — see leptris_xslt_register_function in leptris.h. */
 typedef struct leptris_xslt_fn_call* LeptrisXsltFnCall;
 
+/* Streaming XML writer handle (leptris-rs#215). Opaque; created by
+ * leptris_xml_writer_new, freed by leptris_xml_writer_free (see
+ * leptris/dom/serialize.h). */
+typedef struct leptris_xml_writer* LeptrisXmlWriter;
+
 /* ============================================================================
  * Capability Descriptor (leptris#1905)
  * ============================================================================ */

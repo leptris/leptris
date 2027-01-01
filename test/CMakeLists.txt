@@ -520,6 +520,7 @@ target_compile_definitions(test_libxslt_suite PRIVATE
     LEPTRIS_XSLT_SUITE_DIR="${PROJECT_SOURCE_DIR}/test/xslt/libxslt_suite_general"
     LEPTRIS_XSLT_OPEN_LIST="${PROJECT_SOURCE_DIR}/test/xslt/open_cases.txt")
 leptris_add_test(test_serialize  serializer/test_serialize.cpp)
+leptris_add_test(test_xml_writer serializer/test_xml_writer.cpp)
 leptris_add_test(test_c14n       serializer/test_c14n.cpp)
 leptris_add_test(test_perf       perf/test_perf.cpp)
 leptris_add_test(test_sax        sax/test_sax.cpp)
