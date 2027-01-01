@@ -151,11 +151,13 @@ static inline int idx_name_char(unsigned char c) {
     return c >= 0x80 || (idx_ascii_class[c] & 0x03u) != 0;
 }
 
-/* Inline short-span equality: word loads at both ends for spans >= 8
- * bytes, a byte loop below that. Every hot equality check (intern ring,
- * hash probe, end-tag match) compares spans whose length is only known
- * at run time, so a libc memcmp call per check would dominate; this
- * stays inlined and exact. */
+/* Inline short-span equality: word loads at first and last 8 bytes for
+ * spans >= 8 bytes (plus a middle loop for spans > 16 — the first and
+ * last words alone would miss a difference in bytes 8..n-9), a byte
+ * loop below 8. Every hot equality check (intern ring, hash probe,
+ * end-tag match) compares spans whose length is only known at run time,
+ * so a libc memcmp call per check would dominate; this stays inlined and
+ * exact. */
 static inline int idx_memeq(const char* a, const char* b, size_t n) {
     if (n >= 8) {
         uint64_t x, y;
@@ -164,7 +166,10 @@ static inline int idx_memeq(const char* a, const char* b, size_t n) {
         if (x != y) return 0;
         memcpy(&x, a + n - 8, 8);
         memcpy(&y, b + n - 8, 8);
-        return x == y;
+        if (x != y) return 0;
+        for (size_t i = 8; i + 8 < n; i++)
+            if (a[i] != b[i]) return 0;
+        return 1;
     }
     for (size_t i = 0; i < n; i++)
         if (a[i] != b[i]) return 0;
@@ -208,29 +213,6 @@ static inline uint64_t idx_swar_eq(uint64_t x, unsigned char c) {
     return (v - IDX_ONES8) & ~v & IDX_H8;
 }
 
-/* High bit set on every 7-bit lane of x in [lo, hi] (x must have every
- * lane <= 0x7F so the additions cannot carry across lanes). */
-static inline uint64_t idx_swar_between(uint64_t x, unsigned char lo,
-                                        unsigned char hi) {
-    uint64_t ge = (x + IDX_ONES8 * (uint64_t)(0x80 - lo)) & IDX_H8;
-    uint64_t le = ~(x + IDX_ONES8 * (uint64_t)(0x7F - hi)) & IDX_H8;
-    return ge & le;
-}
-
-/* High bit set on every lane of w that is NOT an XML NameChar
- * (ASCII letters, digits, '-', '.', ':', '_'; bytes >= 0x80 count as
- * name bytes, matching idx_name_char). */
-static inline uint64_t idx_name_nonmask(uint64_t w) {
-    uint64_t hi = w & IDX_H8;
-    uint64_t x = w & ~IDX_H8;
-    uint64_t dig = idx_swar_between(x, '0', '9');
-    uint64_t let = idx_swar_between(x, 'A', 'Z') |
-                   idx_swar_between(x, 'a', 'z');
-    uint64_t pun = idx_swar_eq(x, '-') | idx_swar_eq(x, '.') |
-                   idx_swar_eq(x, ':') | idx_swar_eq(x, '_');
-    return ~(hi | dig | let | pun) & IDX_H8;
-}
-
 /* ------------------------------------------------------------------ */
 /* Quoted-value scan: closing quote + attribute flags in one pass     */
 /* ------------------------------------------------------------------ */
@@ -252,107 +234,27 @@ static inline uint32_t idx_mask16(uint8x16_t m) {
 
 /* ------------------------------------------------------------------ */
 /* Name span: first byte that is not a name character (or len).       */
-/* Phase 4: a block SIMD classification of the NameChar set           */
-/* (letters, digits, '_', ':', '-', '.', bytes >= 0x80) replaces the  */
-/* per-byte table loop at every element / attribute / end-tag name.  */
+/* Phase 9: scalar 256-entry Name class loop (supersedes the phase-4  */
+/* block SIMD classifier and the phase-8 SWAR prefix — see below).    */
 /* ------------------------------------------------------------------ */
 
+/* Name span: first byte that is not a name character (or len).
+ * Phase 9: a plain table loop over the 256-entry Name class table
+ * (idx_name_class256, bit 1 = NameChar, bytes >= 0x80 included — exact
+ * match of idx_name_char). Measured faster than both the phase-8 SWAR
+ * 8-byte prefix and the 16/32-byte SIMD block classifier on every
+ * target shape: the SWAR prefix compiled to ~45 instructions (LLVM
+ * SLP-vectorized the 64-bit lane adds with stack-reloaded constants)
+ * and the SIMD setup + mask reduction + vector->GPR move cost more
+ * than the 2-8 byte scalar loop it replaced. Names here are ASCII
+ * attribute/element qnames of 1-20 bytes; the loop is ~2-3 cycles per
+ * byte and is used at element, end-tag-adjacent and attribute names in
+ * both the index and stream scanners. */
 static inline size_t idx_scan_name_end(const char* buf, size_t len, size_t pos) {
     size_t i = pos;
-    /* Short names (the common case: 2-8 byte local names) end inside the
-     * first 8 bytes; classify that word with SWAR masks (one branch-free
-     * test for the whole prefix) and only names longer than this prefix
-     * reach the block classifier below. */
-    if (pos + 8 <= len) {
-        uint64_t w;
-        memcpy(&w, buf + pos, 8);
-        uint64_t nm = idx_name_nonmask(w);
-        if (nm) return pos + (size_t)(LEPTRIS_CTZ64(nm) >> 3);
-        i = pos + 8;
-    } else {
-        while (i < len && i < pos + 8 && idx_name_char((unsigned char)buf[i])) i++;
-    }
-    if (i < pos + 8 || i >= len) return i;
-#if defined(IDX_SIMD_AVX2)
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i c0 = _mm256_set1_epi8('0' - 1);
-    const __m256i c9 = _mm256_set1_epi8('9' + 1);
-    const __m256i ca = _mm256_set1_epi8('a' - 1);
-    const __m256i cz = _mm256_set1_epi8('z' + 1);
-    const __m256i cu = _mm256_set1_epi8('_');
-    const __m256i cc = _mm256_set1_epi8(':');
-    const __m256i cd = _mm256_set1_epi8('-');
-    const __m256i cp = _mm256_set1_epi8('.');
-    const __m256i v20 = _mm256_set1_epi8(0x20);
-    while (i + 32 <= len) {
-        __m256i c = _mm256_loadu_si256((const __m256i*)(buf + i));
-        __m256i l = _mm256_or_si256(c, v20);
-        __m256i hi = _mm256_cmpgt_epi8(zero, c);
-        __m256i dg = _mm256_and_si256(_mm256_cmpgt_epi8(c, c0),
-                                      _mm256_cmpgt_epi8(c9, c));
-        __m256i al = _mm256_and_si256(_mm256_cmpgt_epi8(l, ca),
-                                      _mm256_cmpgt_epi8(cz, l));
-        __m256i sp = _mm256_or_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(c, cu), _mm256_cmpeq_epi8(c, cc)),
-            _mm256_or_si256(_mm256_cmpeq_epi8(c, cd), _mm256_cmpeq_epi8(c, cp)));
-        __m256i m = _mm256_or_si256(_mm256_or_si256(hi, dg),
-                                    _mm256_or_si256(al, sp));
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
-        if (mask != 0xFFFFFFFFu) return i + (size_t)LEPTRIS_CTZ(~mask);
-        i += 32;
-    }
-#elif defined(IDX_SIMD_SSE2)
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i c0 = _mm_set1_epi8('0' - 1);
-    const __m128i c9 = _mm_set1_epi8('9' + 1);
-    const __m128i ca = _mm_set1_epi8('a' - 1);
-    const __m128i cz = _mm_set1_epi8('z' + 1);
-    const __m128i cu = _mm_set1_epi8('_');
-    const __m128i cc = _mm_set1_epi8(':');
-    const __m128i cd = _mm_set1_epi8('-');
-    const __m128i cp = _mm_set1_epi8('.');
-    const __m128i v20 = _mm_set1_epi8(0x20);
-    while (i + 16 <= len) {
-        __m128i c = _mm_loadu_si128((const __m128i*)(buf + i));
-        __m128i l = _mm_or_si128(c, v20);
-        __m128i hi = _mm_cmpgt_epi8(zero, c);
-        __m128i dg = _mm_and_si128(_mm_cmpgt_epi8(c, c0), _mm_cmpgt_epi8(c9, c));
-        __m128i al = _mm_and_si128(_mm_cmpgt_epi8(l, ca), _mm_cmpgt_epi8(cz, l));
-        __m128i sp = _mm_or_si128(
-            _mm_or_si128(_mm_cmpeq_epi8(c, cu), _mm_cmpeq_epi8(c, cc)),
-            _mm_or_si128(_mm_cmpeq_epi8(c, cd), _mm_cmpeq_epi8(c, cp)));
-        __m128i m = _mm_or_si128(_mm_or_si128(hi, dg), _mm_or_si128(al, sp));
-        uint32_t mask = idx_mask16(m) & 0xFFFFu;
-        if (mask != 0xFFFFu) return i + (size_t)LEPTRIS_CTZ((~mask) & 0xFFFFu);
-        i += 16;
-    }
-#elif defined(IDX_SIMD_NEON)
-    const uint8x16_t v0 = vdupq_n_u8('0');
-    const uint8x16_t v9 = vdupq_n_u8('9');
-    const uint8x16_t va = vdupq_n_u8('a');
-    const uint8x16_t vz = vdupq_n_u8('z');
-    const uint8x16_t vu = vdupq_n_u8('_');
-    const uint8x16_t vc = vdupq_n_u8(':');
-    const uint8x16_t vd = vdupq_n_u8('-');
-    const uint8x16_t vp = vdupq_n_u8('.');
-    const uint8x16_t v80 = vdupq_n_u8(0x80);
-    const uint8x16_t v20 = vdupq_n_u8(0x20);
-    while (i + 16 <= len) {
-        uint8x16_t c = vld1q_u8((const uint8_t*)(buf + i));
-        uint8x16_t l = vorrq_u8(c, v20);
-        uint8x16_t hi = vcgeq_u8(c, v80);
-        uint8x16_t dg = vandq_u8(vcgeq_u8(c, v0), vcleq_u8(c, v9));
-        uint8x16_t al = vandq_u8(vcgeq_u8(l, va), vcleq_u8(l, vz));
-        uint8x16_t sp = vorrq_u8(
-            vorrq_u8(vceqq_u8(c, vu), vceqq_u8(c, vc)),
-            vorrq_u8(vceqq_u8(c, vd), vceqq_u8(c, vp)));
-        uint8x16_t m = vorrq_u8(vorrq_u8(hi, dg), vorrq_u8(al, sp));
-        uint32_t mask = idx_mask16(m);
-        if (mask != 0xFFFFu) return i + (size_t)LEPTRIS_CTZ((~mask) & 0xFFFFu);
-        i += 16;
-    }
-#endif
-    while (i < len && idx_name_char((unsigned char)buf[i])) i++;
+    while (i < len &&
+           (idx_name_class256[(unsigned char)buf[i]] & 0x02u))
+        i++;
     return i;
 }
 
@@ -485,6 +387,23 @@ static inline uint32_t idx_attr_flags_span(const char* p, size_t n) {
 /* Byte is zero: the lowest flagged byte of the result is a true zero
  * (a borrow can only raise bytes after a real zero, never before). */
 #define IDX_SWAR_ZEROMASK(x) ((((x) - IDX_SWAR_ONES) & ~(x)) & IDX_SWAR_HIGHS)
+/* Byte offset of the first genuine q byte flagged in a SWAR zero-mask
+ * dm over the window at p (or -1). The lowest flag of a fresh zero-mask
+ * is always a true match, but a borrow out of a real zero byte can raise
+ * the following lane for a byte value of 0 (also a match) or 1 — e.g.
+ * with q == '"' the byte '#' (0x22 ^ 0x23 == 0x01) placed directly
+ * after an opening quote gets a spurious flag. Clearing the opening
+ * quote leaves such false candidates behind, so each flagged byte is
+ * confirmed against q before it is accepted. */
+static inline long idx_swar_quote_off(uint64_t dm, const char* p,
+                                      unsigned char q) {
+    while (dm) {
+        long off = (long)(LEPTRIS_CTZ64(dm) >> 3);
+        if ((unsigned char)p[off] == q) return off;
+        dm &= dm - 1;
+    }
+    return -1;
+}
 static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
                            size_t len, size_t pos, unsigned char q,
                            size_t* ve, uint32_t* flags) {
@@ -713,12 +632,14 @@ static LEPTRIS_ALWAYS_INLINE int idx_fast_attr_short(uint32_t tagidx,
     uint64_t dm0 = IDX_SWAR_ZEROMASK(w0 ^ (0x22ULL * IDX_SWAR_ONES));
     dm0 &= dm0 - 1;
     size_t rel;
-    if (dm0) {
-        rel = (size_t)(LEPTRIS_CTZ64(dm0) >> 3);
+    long r0 = idx_swar_quote_off(dm0, buf + as, '"');
+    if (r0 >= 0) {
+        rel = (size_t)r0;
     } else {
         uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ (0x22ULL * IDX_SWAR_ONES));
-        if (!dm1) return 0;
-        rel = 8 + (size_t)(LEPTRIS_CTZ64(dm1) >> 3);
+        long r1 = idx_swar_quote_off(dm1, buf + as + 8, '"');
+        if (r1 < 0) return 0;
+        rel = 8 + (size_t)r1;
     }
     uint32_t fl = 0;
     const uint64_t amp = 0x26ULL * IDX_SWAR_ONES;
@@ -771,14 +692,18 @@ static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
         uint64_t dm0 = IDX_SWAR_ZEROMASK(w0 ^ dq);
         dm0 &= dm0 - 1;
         uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ dq);
-        if (dm0 || dm1) return 0;        /* short step would have taken it */
+        if (idx_swar_quote_off(dm0, buf + as, '"') >= 0 ||
+            idx_swar_quote_off(dm1, buf + as + 8, '"') >= 0)
+            return 0;                    /* short step would have taken it */
         uint64_t dm2 = IDX_SWAR_ZEROMASK(w2 ^ dq);
-        if (dm2) {
-            rel = 16 + (size_t)(LEPTRIS_CTZ64(dm2) >> 3);
+        long r2 = idx_swar_quote_off(dm2, buf + as + 16, '"');
+        if (r2 >= 0) {
+            rel = 16 + (size_t)r2;
         } else {
             uint64_t dm3 = IDX_SWAR_ZEROMASK(w3 ^ dq);
-            if (!dm3) return 0;
-            rel = 24 + (size_t)(LEPTRIS_CTZ64(dm3) >> 3);
+            long r3 = idx_swar_quote_off(dm3, buf + as + 24, '"');
+            if (r3 < 0) return 0;
+            rel = 24 + (size_t)r3;
         }
     } else {
         /* 7..14-char name: '=' at eq, opening quote at eq+1 (in w1;
@@ -800,16 +725,19 @@ static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
         if (!ok) return 0;
         uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ dq);
         dm1 &= dm1 - 1;
-        if (dm1) {
-            rel = 8 + (size_t)(LEPTRIS_CTZ64(dm1) >> 3);
+        long r1 = idx_swar_quote_off(dm1, buf + as + 8, '"');
+        if (r1 >= 0) {
+            rel = 8 + (size_t)r1;
         } else {
             uint64_t dm2 = IDX_SWAR_ZEROMASK(w2 ^ dq);
-            if (dm2) {
-                rel = 16 + (size_t)(LEPTRIS_CTZ64(dm2) >> 3);
+            long r2 = idx_swar_quote_off(dm2, buf + as + 16, '"');
+            if (r2 >= 0) {
+                rel = 16 + (size_t)r2;
             } else {
                 uint64_t dm3 = IDX_SWAR_ZEROMASK(w3 ^ dq);
-                if (!dm3) return 0;
-                rel = 24 + (size_t)(LEPTRIS_CTZ64(dm3) >> 3);
+                long r3 = idx_swar_quote_off(dm3, buf + as + 24, '"');
+                if (r3 < 0) return 0;
+                rel = 24 + (size_t)r3;
             }
         }
     }
