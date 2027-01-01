@@ -4163,6 +4163,182 @@ LEPTRIS_API void leptris_xslt_fn_return_nodes(LeptrisXsltFnCall call,
                                               const LeptrisNodeRef* nodes,
                                               size_t count);
 
+/* ============================================================================
+ * XSLT extension instructions and output sinks (leptris#2693)
+ * ============================================================================
+ *
+ * Extension instructions: elements in a namespace named by the
+ * stylesheet's `extension-element-prefixes` that are not xsl:
+ * instructions. The engine compiles such an element with its
+ * attributes and body content. When the instruction executes, a handler
+ * registered for its expanded name (namespace URI + local name) on the
+ * stylesheet handle is invoked. Without a registered handler the
+ * standard §15 fallback runs: the element's xsl:fallback children are
+ * executed, and without them the instruction is a no-op.
+ *
+ * Output sinks: serialized-output destinations registered on the
+ * stylesheet handle by destination prefix (scheme), e.g. "memory:" or
+ * "file:". An extension-instruction callback writes content to a
+ * destination with leptris_xslt_ext_instr_write_output(); the
+ * registered sink whose scheme is the longest prefix of the
+ * destination receives the bytes. A close-destination hook lets a sink
+ * finalize one output document (e.g. per redirect:write).
+ *
+ * Both registries live on the LeptrisXslt handle (isolated between
+ * stylesheets), are freed by leptris_xslt_free (or the matching
+ * unregister call), and are read-only while a transform is in flight.
+ * Register/unregister before applying the handle.
+ */
+
+/** Opaque per-invocation view passed to an extension-instruction handler. */
+typedef struct leptris_xslt_ext_instr_call* LeptrisXsltExtInstrCall;
+
+/**
+ * Extension-instruction callback. Return 0 on success; return non-zero
+ * (or call leptris_xslt_ext_instr_fail) to abort the transform with the
+ * XPath error channel (catchable by xsl:try). `call` is valid only for
+ * the duration of the callback.
+ */
+typedef int (*LeptrisXsltExtInstrCallback)(LeptrisXsltExtInstrCall call,
+                                           void* user_data);
+
+/** Optional hooks for leptris_xslt_register_extension_instruction_ex. */
+typedef struct LeptrisXsltExtInstrHooks {
+    size_t struct_size;                        /* sizeof(LeptrisXsltExtInstrHooks) */
+    LeptrisXsltFnFreeUserData free_user_data;  /* on unregister / xslt free; NULL = caller-owned */
+    unsigned flags;                             /* reserved: 0 */
+} LeptrisXsltExtInstrHooks;
+
+/** Register an extension-instruction handler for (ns_uri, local_name)
+ *  on the stylesheet handle. Returns LEPTRIS_OK, NULL_ARG for a NULL
+ *  xslt/local_name/callback, or MEMORY. */
+LEPTRIS_API LeptrisStatus leptris_xslt_register_extension_instruction(
+    LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+    LeptrisXsltExtInstrCallback callback, void* user_data);
+
+/** As leptris_xslt_register_extension_instruction with ownership hooks
+ *  (`hooks` may be NULL). */
+LEPTRIS_API LeptrisStatus leptris_xslt_register_extension_instruction_ex(
+    LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+    LeptrisXsltExtInstrCallback callback, void* user_data,
+    const LeptrisXsltExtInstrHooks* hooks);
+
+/** Remove an extension-instruction registration (runs free_user_data).
+ *  Returns NOT_FOUND when none is registered. */
+LEPTRIS_API LeptrisStatus leptris_xslt_unregister_extension_instruction(
+    LeptrisXslt xslt, const char* ns_uri, const char* local_name);
+
+/* ---- Extension-instruction call accessors --------------------------- */
+
+/** Namespace URI of the instruction element ("" for none). */
+LEPTRIS_API const char* leptris_xslt_ext_instr_namespace_uri(
+    LeptrisXsltExtInstrCall call);
+
+/** Local name of the instruction element. */
+LEPTRIS_API const char* leptris_xslt_ext_instr_local_name(
+    LeptrisXsltExtInstrCall call);
+
+/** Number of attributes on the instruction element (xmlns excluded). */
+LEPTRIS_API size_t leptris_xslt_ext_instr_attribute_count(
+    LeptrisXsltExtInstrCall call);
+
+/** Attribute name at `index` (as written in the stylesheet), or NULL. */
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute_name(
+    LeptrisXsltExtInstrCall call, size_t index);
+
+/** Raw attribute value at `index` (not AVT-expanded), or NULL. */
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute_value(
+    LeptrisXsltExtInstrCall call, size_t index);
+
+/** Raw value of the attribute named `qname`, or NULL when absent. */
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute(
+    LeptrisXsltExtInstrCall call, const char* qname);
+
+/**
+ * AVT-expanded value of the attribute named `qname` ("{expr}" templates
+ * evaluated in the instruction's context; "{{"/"}}" unescaped). Returns
+ * a callback-owned string valid until the callback returns, or NULL when
+ * the attribute is absent or the expression fails.
+ */
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute_avt(
+    LeptrisXsltExtInstrCall call, const char* qname);
+
+/**
+ * Serialized result of the instruction's body content (its child
+ * instructions, xsl:fallback excluded), evaluated in the instruction's
+ * context into a scratch result tree. Returns a callback-owned string
+ * valid until the callback returns; NULL on evaluation failure (the
+ * transform fails).
+ */
+LEPTRIS_API const char* leptris_xslt_ext_instr_content(
+    LeptrisXsltExtInstrCall call);
+
+/**
+ * Write `len` bytes to the output sink whose registered scheme is the
+ * longest prefix of `destination`. Returns LEPTRIS_OK when the sink
+ * consumed every byte, LEPTRIS_ERROR_NOT_FOUND when no sink matches,
+ * LEPTRIS_ERROR_IO for a short write, or NULL_ARG for invalid args.
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_ext_instr_write_output(
+    LeptrisXsltExtInstrCall call, const char* destination,
+    const char* data, size_t len);
+
+/**
+ * Signal that the output document destined for `destination` is
+ * complete: invokes the matching sink's close_destination hook when
+ * registered. Returns LEPTRIS_OK or NOT_FOUND.
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_ext_instr_close_output(
+    LeptrisXsltExtInstrCall call, const char* destination);
+
+/** Abort the transform with `code` + `message` on the XPath error
+ *  channel (catchable by xsl:try). */
+LEPTRIS_API void leptris_xslt_ext_instr_fail(
+    LeptrisXsltExtInstrCall call, const char* code, const char* message);
+
+/* ---- Output-sink registry ------------------------------------------- */
+
+/**
+ * Output-sink write callback. Receives serialized output destined for
+ * `destination` (the value supplied by the extension instruction).
+ * Return the number of bytes consumed; a short return aborts the
+ * output write with LEPTRIS_ERROR_IO.
+ */
+typedef size_t (*LeptrisXsltOutputSinkWrite)(void* user_data,
+                                             const char* destination,
+                                             const char* data, size_t len);
+
+/** Optional destination-finished callback (one output document done). */
+typedef void (*LeptrisXsltOutputSinkClose)(void* user_data,
+                                            const char* destination);
+
+/** Optional hooks for leptris_xslt_register_output_sink_ex. */
+typedef struct LeptrisXsltOutputSinkHooks {
+    size_t struct_size;                        /* sizeof(LeptrisXsltOutputSinkHooks) */
+    LeptrisXsltFnFreeUserData free_user_data;  /* on unregister / xslt free; NULL = caller-owned */
+    LeptrisXsltOutputSinkClose close_destination; /* NULL = none */
+    unsigned flags;                             /* reserved: 0 */
+} LeptrisXsltOutputSinkHooks;
+
+/** Register an output sink for destinations starting with `scheme`
+ *  (e.g. "memory:" or "" for a catch-all). A later registration for
+ *  the same scheme replaces the earlier one (its hooks release the old
+ *  user_data). Returns LEPTRIS_OK, NULL_ARG or MEMORY. */
+LEPTRIS_API LeptrisStatus leptris_xslt_register_output_sink(
+    LeptrisXslt xslt, const char* scheme,
+    LeptrisXsltOutputSinkWrite write, void* user_data);
+
+/** As leptris_xslt_register_output_sink with hooks (`hooks` may be NULL). */
+LEPTRIS_API LeptrisStatus leptris_xslt_register_output_sink_ex(
+    LeptrisXslt xslt, const char* scheme,
+    LeptrisXsltOutputSinkWrite write, void* user_data,
+    const LeptrisXsltOutputSinkHooks* hooks);
+
+/** Remove an output sink registration (runs free_user_data). Returns
+ *  NOT_FOUND when no sink is registered for `scheme`. */
+LEPTRIS_API LeptrisStatus leptris_xslt_unregister_output_sink(
+    LeptrisXslt xslt, const char* scheme);
+
 /**
  * Custom XPath function handler (string-valued).
  *

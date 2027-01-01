@@ -924,10 +924,43 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
                         is_ext = 1; break;
                     }
                 if (is_ext) {
-                    XsltInstr* fin = instr_new(XSLT_INSTR_UNKNOWN_XSL);
+                    /* Extension instruction (#2693): keep the expanded
+                     * name, attributes and body content so a handler
+                     * registered on the stylesheet handle can execute it;
+                     * the xsl:fallback children keep their §15 body for
+                     * when no handler is registered. */
+                    XsltInstr* fin = instr_new(XSLT_INSTR_EXTENSION);
                     if (!fin) return NULL;
-                    fin->name = leptris_strdup(name);
-                    XsltInstr** ftail = &fin->child;
+                    fin->name = leptris_strdup(local ? local : "");
+                    const char* ext_uri =
+                        leptris_element_get_namespace_uri(e);
+                    fin->ns_uri =
+                        leptris_strdup(ext_uri ? ext_uri : "");
+                    fin->ns = build_ns_context(e);
+                    XsltLAttr** atail = &fin->attrs;
+                    size_t na = leptris_element_attribute_count(e);
+                    for (size_t i = 0; i < na; i++) {
+                        const char* an =
+                            leptris_element_attribute_name_at(e, i);
+                        const char* av =
+                            leptris_element_attribute_value_at(e, i);
+                        if (!an || !av) continue;
+                        if (strcmp(an, "xmlns") == 0 ||
+                            strncmp(an, "xmlns:", 6) == 0) continue;
+                        XsltLAttr* la =
+                            (XsltLAttr*)calloc(1, sizeof(*la));
+                        if (!la) continue;
+                        la->name = leptris_strdup(an);
+                        la->value = leptris_strdup(av);
+                        la->has_avt = strpbrk(av, "{}") != NULL;
+                        *atail = la;
+                        atail = &la->next;
+                    }
+                    /* Body content: xsl:fallback children compile to
+                     * no-op unknown-xsl containers, so the body carries
+                     * only the executed content instructions. */
+                    fin->child = parse_content(sp, e);
+                    XsltInstr** ftail = &fin->fallback;
                     for (LeptrisElement c =
                              leptris_element_first_child_any(e); c;
                          c = leptris_element_next_sibling_any(c)) {
@@ -2843,6 +2876,7 @@ static void free_instr_list(XsltInstr* list);
 static void free_instr(XsltInstr* in) {
     if (!in) return;
     free_instr_list(in->child);
+    free_instr_list(in->fallback);
     if (in->test) leptris_xpath_compiled_free(in->test);
     if (in->select) leptris_xpath_compiled_free(in->select);
     if (in->group_by) leptris_xpath_compiled_free(in->group_by);

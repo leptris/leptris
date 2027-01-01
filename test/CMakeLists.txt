@@ -469,6 +469,7 @@ leptris_add_test(test_nodeset_document_order xpath/test_nodeset_document_order.c
 leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 # #2686: XSLT-scoped extension function registration.
 leptris_add_test(test_xslt_ext_functions xslt/test_xslt_ext_functions.cpp)
+leptris_add_test(test_xslt_ext_compat xslt/test_xslt_ext_compat.cpp)
 # #2703: XSLT 2.0 xsl:function stylesheet-defined functions.
 leptris_add_test(test_xslt_functions_user xslt/test_xslt_functions_user.cpp)
 # XSLT 1.0 variable/param semantics: xsl:number in variable content,

@@ -263,4 +263,10 @@ const char* xpath_function_ns_for_prefix(const char* prefix);
  * array/err families plus the XSLT/EXSLT extension namespaces). */
 int xpath_uri_is_function_ns(const char* uri);
 
+/* The canonical registry prefix for a known extension-function
+ * namespace (e.g. http://exslt.org/strings -> "str",
+ * http://xml.apache.org/xalan -> "xalan"), or NULL when the URI is not
+ * a registered extension namespace (#2693). */
+const char* xpath_function_ns_canonical_prefix(const char* uri);
+
 #endif /* XPATH_EVALUATOR_H */

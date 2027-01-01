@@ -28,6 +28,11 @@ struct leptris_xslt {
     /* XSLT-scoped extension function registrations (#2686):
      * owned here; compiled->host_fns borrows it. */
     XsltHostFns host_reg;
+    /* Extension-instruction and output-sink registries (#2693):
+     * owned here; compiled->host_ext_instrs / host_output_sinks
+     * borrow them. */
+    XsltHostExtInstrReg ext_instr_reg;
+    XsltHostOutputSinkReg output_sink_reg;
     LeptrisElement sheet_root;    /* the stylesheet element actually
                                      compiled (root or §2.7 embedded) */
 };
@@ -119,6 +124,8 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse_ex(
     x->sheet_doc = doc;
     x->compiled = sheet;
     sheet->host_fns = &x->host_reg;   /* borrowed (#2686) */
+    sheet->host_ext_instrs = &x->ext_instr_reg;         /* #2693 */
+    sheet->host_output_sinks = &x->output_sink_reg;     /* #2693 */
     x->sheet_root = root;
     return x;
 }
@@ -302,8 +309,14 @@ LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
 
 LEPTRIS_API void leptris_xslt_free(LeptrisXslt xslt) {
     if (!xslt) return;
-    if (xslt->compiled) xslt->compiled->host_fns = NULL;
+    if (xslt->compiled) {
+        xslt->compiled->host_fns = NULL;
+        xslt->compiled->host_ext_instrs = NULL;
+        xslt->compiled->host_output_sinks = NULL;
+    }
     xslt_host_fns_free(&xslt->host_reg);
+    xslt_host_ext_instrs_free(&xslt->ext_instr_reg);
+    xslt_host_output_sinks_free(&xslt->output_sink_reg);
     xslt_stylesheet_free(xslt->compiled);
     leptris_document_free(xslt->sheet_doc);
     free(xslt);
@@ -446,6 +459,178 @@ LEPTRIS_API LeptrisStatus leptris_xslt_unregister_function(
     return LEPTRIS_OK;
 }
 
+
+/* ---- Extension-instruction and output-sink registries (#2693) ---- */
+
+void xslt_host_ext_instrs_free(XsltHostExtInstrReg* reg) {
+    if (!reg) return;
+    XsltHostExtInstr* e = reg->head;
+    while (e) {
+        XsltHostExtInstr* next = e->next;
+        if (e->free_user_data) e->free_user_data(e->user_data);
+        free(e->ns_uri);
+        free(e->name);
+        free(e);
+        e = next;
+    }
+    reg->head = NULL;
+    reg->count = 0;
+}
+
+void xslt_host_output_sinks_free(XsltHostOutputSinkReg* reg) {
+    if (!reg) return;
+    XsltHostOutputSink* e = reg->head;
+    while (e) {
+        XsltHostOutputSink* next = e->next;
+        if (e->free_user_data) e->free_user_data(e->user_data);
+        free(e->scheme);
+        free(e);
+        e = next;
+    }
+    reg->head = NULL;
+    reg->count = 0;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_extension_instruction_ex(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+        LeptrisXsltExtInstrCallback callback, void* user_data,
+        const LeptrisXsltExtInstrHooks* hooks) {
+    if (!xslt || !local_name || !*local_name || !callback)
+        return LEPTRIS_ERROR_NULL_ARG;
+    const char* uri = ns_uri ? ns_uri : "";
+    for (XsltHostExtInstr* e = xslt->ext_instr_reg.head; e; e = e->next) {
+        if (strcmp(e->ns_uri, uri) == 0 &&
+            strcmp(e->name, local_name) == 0) {
+            if (e->free_user_data) e->free_user_data(e->user_data);
+            e->callback = callback;
+            e->user_data = user_data;
+            e->free_user_data = hooks ? hooks->free_user_data : NULL;
+            return LEPTRIS_OK;
+        }
+    }
+    XsltHostExtInstr* e =
+        (XsltHostExtInstr*)calloc(1, sizeof(*e));
+    if (!e) return LEPTRIS_ERROR_MEMORY;
+    e->ns_uri = leptris_strdup(uri);
+    e->name = leptris_strdup(local_name);
+    if (!e->ns_uri || !e->name) {
+        free(e->ns_uri);
+        free(e->name);
+        free(e);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+    e->callback = callback;
+    e->user_data = user_data;
+    e->free_user_data = hooks ? hooks->free_user_data : NULL;
+    if (!xslt->ext_instr_reg.head) {
+        xslt->ext_instr_reg.head = e;
+    } else {
+        XsltHostExtInstr* tail = xslt->ext_instr_reg.head;
+        while (tail->next) tail = tail->next;
+        tail->next = e;
+    }
+    xslt->ext_instr_reg.count++;
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_extension_instruction(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name,
+        LeptrisXsltExtInstrCallback callback, void* user_data) {
+    return leptris_xslt_register_extension_instruction_ex(
+        xslt, ns_uri, local_name, callback, user_data, NULL);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_unregister_extension_instruction(
+        LeptrisXslt xslt, const char* ns_uri, const char* local_name) {
+    if (!xslt || !local_name || !*local_name)
+        return LEPTRIS_ERROR_NULL_ARG;
+    const char* uri = ns_uri ? ns_uri : "";
+    XsltHostExtInstr* prev = NULL;
+    XsltHostExtInstr* e = xslt->ext_instr_reg.head;
+    while (e) {
+        if (strcmp(e->ns_uri, uri) == 0 &&
+            strcmp(e->name, local_name) == 0)
+            break;
+        prev = e;
+        e = e->next;
+    }
+    if (!e) return LEPTRIS_ERROR_NOT_FOUND;
+    if (prev) prev->next = e->next;
+    else xslt->ext_instr_reg.head = e->next;
+    xslt->ext_instr_reg.count--;
+    if (e->free_user_data) e->free_user_data(e->user_data);
+    free(e->ns_uri);
+    free(e->name);
+    free(e);
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_output_sink_ex(
+        LeptrisXslt xslt, const char* scheme,
+        LeptrisXsltOutputSinkWrite write, void* user_data,
+        const LeptrisXsltOutputSinkHooks* hooks) {
+    if (!xslt || !scheme || !write) return LEPTRIS_ERROR_NULL_ARG;
+    for (XsltHostOutputSink* e = xslt->output_sink_reg.head; e;
+         e = e->next) {
+        if (strcmp(e->scheme, scheme) == 0) {
+            if (e->free_user_data) e->free_user_data(e->user_data);
+            e->write = write;
+            e->user_data = user_data;
+            e->free_user_data = hooks ? hooks->free_user_data : NULL;
+            e->close_destination =
+                hooks ? hooks->close_destination : NULL;
+            return LEPTRIS_OK;
+        }
+    }
+    XsltHostOutputSink* e =
+        (XsltHostOutputSink*)calloc(1, sizeof(*e));
+    if (!e) return LEPTRIS_ERROR_MEMORY;
+    e->scheme = leptris_strdup(scheme);
+    if (!e->scheme) {
+        free(e);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+    e->write = write;
+    e->user_data = user_data;
+    e->free_user_data = hooks ? hooks->free_user_data : NULL;
+    e->close_destination = hooks ? hooks->close_destination : NULL;
+    if (!xslt->output_sink_reg.head) {
+        xslt->output_sink_reg.head = e;
+    } else {
+        XsltHostOutputSink* tail = xslt->output_sink_reg.head;
+        while (tail->next) tail = tail->next;
+        tail->next = e;
+    }
+    xslt->output_sink_reg.count++;
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_register_output_sink(
+        LeptrisXslt xslt, const char* scheme,
+        LeptrisXsltOutputSinkWrite write, void* user_data) {
+    return leptris_xslt_register_output_sink_ex(xslt, scheme, write,
+                                                user_data, NULL);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_unregister_output_sink(
+        LeptrisXslt xslt, const char* scheme) {
+    if (!xslt || !scheme) return LEPTRIS_ERROR_NULL_ARG;
+    XsltHostOutputSink* prev = NULL;
+    XsltHostOutputSink* e = xslt->output_sink_reg.head;
+    while (e) {
+        if (strcmp(e->scheme, scheme) == 0) break;
+        prev = e;
+        e = e->next;
+    }
+    if (!e) return LEPTRIS_ERROR_NOT_FOUND;
+    if (prev) prev->next = e->next;
+    else xslt->output_sink_reg.head = e->next;
+    xslt->output_sink_reg.count--;
+    if (e->free_user_data) e->free_user_data(e->user_data);
+    free(e->scheme);
+    free(e);
+    return LEPTRIS_OK;
+}
 
 static int effective_html_method(const XsltStylesheet* sheet,
                                  LeptrisElement peek);

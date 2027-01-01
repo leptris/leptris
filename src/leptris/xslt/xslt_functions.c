@@ -1460,7 +1460,8 @@ static struct leptris_xpath_result* xslt_fn_function_available(
                 "accumulator-before", "accumulator-after",
                 "format-number", "document", "unparsed-entity-uri",
                 "element-available", "function-available",
-                "exslt:node-set", "node-set", "regexp:test",
+                "exslt:node-set", "node-set", "xalan:nodeset",
+                "regexp:test",
                 "regexp:match", "regexp:replace", "date:date-time",
                 NULL };
             for (size_t i = 0; kXslt[i]; i++) {
@@ -1634,6 +1635,10 @@ void xslt_register_bridge_static(XPathFunctionRegistry* r, void* exec) {
     xslt_register_handler(r, "document", xslt_fn_document, 1, 2, exec);
     xslt_register_handler(r, "exslt:node-set", xslt_fn_node_set, 1, 1, exec);
     xslt_register_handler(r, "node-set", xslt_fn_node_set, 1, 1, exec);
+    /* Xalan compatibility alias (#2693): xalan:nodeset($rtf) under any
+     * prefix bound to http://xml.apache.org/xalan resolves here through
+     * the canonical-prefix lookup. */
+    xslt_register_handler(r, "xalan:nodeset", xslt_fn_node_set, 1, 1, exec);
     xslt_register_handler(r, "regexp:test", xslt_fn_regexp_test, 2, 2, exec);
     xslt_register_handler(r, "regexp:match", xslt_fn_regexp_match_v1, 2, 2, exec);
     xslt_register_handler(r, "regexp:replace", xslt_fn_regexp_replace_v1, 3, 3, exec);
