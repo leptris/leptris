@@ -107,6 +107,13 @@ typedef enum {
 
 struct xslt_styles;  /* fwd */
 
+/* XSLT 3.0 §3.12 @validation codes (#2685 S3): 0 = absent or
+ * "unspecified"; the rest are the declared validation modes. */
+#define XSLT_VALID_STRICT 1
+#define XSLT_VALID_LAX 2
+#define XSLT_VALID_PRESERVE 3
+#define XSLT_VALID_STRIP 4
+
 /* One sort key (xsl:sort child of for-each/apply-templates). */
 typedef struct xslt_sort {
     LeptrisXPathCompiled select;   /* NULL → string-value of node */
@@ -225,6 +232,13 @@ typedef struct xslt_instr {
                                        disable-output-escaping="yes" */
     const char* letter_value;      /* NUMBER: "alphabetic"|"traditional"
                                        (§7.7 disambiguator, stored raw) */
+    /* #2685 S3: @validation / xsl:validation (XSLT_VALID_*, 0
+     * absent) and @type / xsl:type resolved expanded type name
+     * ("xs:integer", "Q{uri}local", or a bare local name) — result
+     * construction validation (§3.12) on RESULT_ELEM, ELEMENT,
+     * ATTRIBUTE, COPY and COPY_OF. */
+    unsigned char validation;
+    char* type_name;
 } XsltInstr;
 
 /* One literal result-element attribute (name, raw value with
@@ -906,6 +920,10 @@ typedef struct xslt_exec {
     /* #2685: schema-aware type annotations of the source document
      * (xslt_types.c); NULL outside schema-aware transforms. */
     struct xslt_type_map* types;
+    /* #2685 S3: 1 while a copy instruction propagates the source
+     * nodes' schema-type annotations to the copied nodes (the default
+     * for xsl:copy / xsl:copy-of unless validation="strip"). */
+    int copy_preserve;
 } XsltExec;
 
 /* xslt_exec.c — public transform entry. xslt_transform_doc_params
@@ -969,6 +987,43 @@ const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
                                               LeptrisDocument doc);
 int xslt_annotate_source(const XsltStylesheet* sheet, LeptrisDocument doc,
                          XsltTypeMap* map);
+
+/* #2685 S3: effective xsl:mode/@typed for the unnamed mode:
+ *  0 = no (source stays untyped even with imported schemas),
+ *  1 = validate and annotate (yes / lax / the default when schemas
+ *      are imported),
+ *  2 = strict (validate; an invalid source fails the transform). */
+int xslt_sheet_typed_mode(const XsltStylesheet* sheet);
+/* Validate a constructed result element against the imported schema
+ * matching its namespace and annotate the validated nodes in `map`.
+ * lax != 0 allows an element the schema does not declare to stay
+ * untyped. Returns 1 valid, 0 invalid (*err filled), -1 no schema. */
+int xslt_validate_result_element(const XsltStylesheet* sheet,
+                                 LeptrisElement elem, XsltTypeMap* map,
+                                 int lax, char* err, size_t errsz);
+/* Validate a constructed element against an explicit @type name
+ * ("xs:integer", "Q{uri}local", bare local). Returns 1 valid, 0
+ * invalid, -2 unresolved/unsupported type. */
+int xslt_validate_result_type(const XsltStylesheet* sheet,
+                              LeptrisElement elem, const char* type_name,
+                              XsltTypeMap* map, char* err, size_t errsz);
+/* Validate an attribute value against an explicit @type name.
+ * Returns 1 valid, 0 invalid, -2 unresolved/unsupported type. */
+int xslt_validate_attr_type(const XsltStylesheet* sheet,
+                            const char* type_name, const char* value,
+                            char* err, size_t errsz);
+/* Validate a constructed attribute (local name + namespace uri) against
+ * the schema's global attribute declaration (validation="strict"|"lax").
+ * Returns 1 valid, 0 invalid, -1 no matching declaration/schema. */
+int xslt_validate_result_attr(const XsltStylesheet* sheet,
+                              const char* local, const char* ns_uri,
+                              const char* value, char* err, size_t errsz);
+/* Attribute annotations (S4): keyed by owner element pointer + local
+ * attribute name (the XPath attribute node is synthetic per access). */
+void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,
+                            const char* local, const char* type_name);
+const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
+                                      const char* local);
 
 /* xslt_pattern.c — pattern matching (§5.2). ns carries the owning
  * template's in-scope bindings so prefixed name tests resolve by

@@ -696,4 +696,26 @@ typedef void (*XsdAnnotateFn)(void* ud, const void* node,
 int xsd_validate_annotate(struct leptris_xsd_schema* s, LeptrisDocument doc,
                           XsdAnnotateFn fn, void* ud);
 
+/* #2685 S3: validate ONE element subtree in place (constructed result
+ * nodes) against the schema's declaration for the element's name,
+ * reporting assessed element types to `fn` (may be NULL). Returns 1
+ * valid, 0 invalid (first validator message copied to errbuf), -1 bad
+ * args. Identity constraints are checked within the subtree. */
+int xsd_validate_annotate_element(struct leptris_xsd_schema* s,
+                                  LeptrisDocument doc, LeptrisElement elem,
+                                  XsdAnnotateFn fn, void* ud,
+                                  char* errbuf, size_t errcap);
+
+/* Top-level element declaration lookup by local name + namespace URI
+ * (compile.c; NULL when the schema does not declare it). */
+const XsdElementDecl* xsd_find_element_ns(struct leptris_xsd_schema* s,
+                                          const char* name, const char* uri);
+
+/* Schema-defined simple type lookup by local name (+ namespace URI);
+ * compile.c owns both. */
+const XsdSimple* xsd_find_simple_ns_pub(struct leptris_xsd_schema* s,
+                                        const char* name, const char* uri);
+const XsdSimple* xsd_find_simple_pub(struct leptris_xsd_schema* s,
+                                     const char* name);
+
 #endif /* LEPTRIS_XSD_INTERNAL_H */

@@ -4817,6 +4817,46 @@ int xsd_validate_annotate(struct leptris_xsd_schema* s, LeptrisDocument doc,
     return r;
 }
 
+/* #2685 S3: schema-aware XSLT result construction — validate ONE
+ * constructed element subtree in place (the element lives in the
+ * result document, not at the document root) against the schema's
+ * declaration for the element's expanded name. Same validator walk
+ * and tail passes as xsd_validator_run, rooted at `elem`; assessed
+ * types go to `fn` so the transform's type map can annotate the
+ * result nodes. Returns 1 valid, 0 invalid (first error message
+ * copied to errbuf), -1 bad arguments. */
+int xsd_validate_annotate_element(struct leptris_xsd_schema* s,
+                                  LeptrisDocument doc, LeptrisElement elem,
+                                  XsdAnnotateFn fn, void* ud,
+                                  char* errbuf, size_t errcap) {
+    if (!s || !doc || !elem) return -1;
+    if (errbuf && errcap) errbuf[0] = '\0';
+    struct xsd_validator* v = xsd_validator_new(s);
+    if (!v) return -1;
+    v->annotate_fn = fn;
+    v->annotate_ud = ud;
+    v->doc = doc;
+    validate_element(v, s, elem, 0);
+    if (xsd_schema_has_ics(v->s)) {
+        XsdKeyTable* keys = NULL;
+        XsdKeyTable* refs = NULL;
+        ic_walk(v, v->s, elem, &keys, &refs, 1);
+        ic_walk(v, v->s, elem, &keys, &refs, 2);
+        resolve_keyrefs(v, v->s, keys, refs);
+        tables_free(keys);
+        tables_free(refs);
+    }
+    xsd_id_root_content_check(v);
+    xsd_idrefs_resolve(v);
+    int ok = v->count == 0 ? 1 : 0;
+    if (!ok && errbuf && errcap)
+        snprintf(errbuf, errcap, "%s",
+                 (v->errors && v->errors->text) ? v->errors->text
+                                                : "validation failed");
+    xsd_validator_free(v);
+    return ok;
+}
+
 size_t xsd_validator_error_count(struct xsd_validator* v) {
     return v ? v->count : 0;
 }

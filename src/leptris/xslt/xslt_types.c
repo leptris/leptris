@@ -12,16 +12,29 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct xslt_type_slot {
     const void* node;   /* NULL = empty slot */
     char* type;         /* owned copy of the assessed type name */
 } XsltTypeSlot;
 
+/* #2685 S4: attribute annotations — the XPath attribute node is a
+ * synthetic per-access wrapper (LeptrisAttributeNode), so attribute
+ * types are keyed by (owner element pointer, attribute local name). */
+typedef struct xslt_attr_slot {
+    const void* owner;  /* owning element (NULL = empty) */
+    char* name;         /* owned local attribute name */
+    char* type;         /* owned assessed type name */
+} XsltAttrSlot;
+
 struct xslt_type_map {
     XsltTypeSlot* slots;
     size_t cap;         /* power of two */
     size_t count;
+    XsltAttrSlot* attr_slots;
+    size_t attr_cap;    /* power of two */
+    size_t attr_count;
 };
 
 static size_t type_slot_hash(const void* p) {
@@ -45,6 +58,11 @@ void xslt_type_map_free(XsltTypeMap* m) {
     if (!m) return;
     for (size_t i = 0; i < m->cap; i++) free(m->slots[i].type);
     free(m->slots);
+    for (size_t i = 0; i < m->attr_cap; i++) {
+        free(m->attr_slots[i].name);
+        free(m->attr_slots[i].type);
+    }
+    free(m->attr_slots);
     free(m);
 }
 
@@ -131,4 +149,373 @@ const void* leptris_doc_type_map(struct leptris_document* doc) {
     if (!doc || !doc->xslt_state) return NULL;
     const XsltExec* ex = (const XsltExec*)doc->xslt_state;
     return ex->types;
+}
+
+/* ---- S3: xsl:mode/@typed + result-construction validation ---- */
+
+int xslt_sheet_typed_mode(const XsltStylesheet* sheet) {
+    if (!sheet) return 0;
+    int typed = -1;
+    for (const XsltModeDecl* d = sheet->mode_decls; d; d = d->next)
+        if (!d->name) { typed = d->typed; break; }
+    if (typed == 0) return 0;                /* typed="no" */
+    if (typed == 2) return 2;                /* typed="strict" */
+    if (typed == 1 || typed == 3) return 1;  /* yes / lax */
+    return sheet->schemas ? 1 : 0;           /* unset/unspecified default */
+}
+
+static struct leptris_xsd_schema* schema_for_ns(const XsltStylesheet* sheet,
+                                                const char* uri) {
+    if (!sheet || !sheet->schemas) return NULL;
+    const char* u = uri ? uri : "";
+    for (const XsltImportedSchema* is = sheet->schemas; is; is = is->next) {
+        const char* tns = is->target_ns ? is->target_ns : "";
+        if (strcmp(tns, u) == 0) return is->schema;
+    }
+    return NULL;
+}
+
+int xslt_validate_result_element(const XsltStylesheet* sheet,
+                                 LeptrisElement elem, XsltTypeMap* map,
+                                 int lax, char* err, size_t errsz) {
+    if (!sheet || !elem) return -1;
+    if (err && errsz) err[0] = '\0';
+    const char* local = NULL;
+    const char* uri = NULL;
+    leptris_element_expanded_name(elem, &local, NULL, &uri);
+    struct leptris_xsd_schema* s = schema_for_ns(sheet, uri);
+    if (!s) {
+        if (err && errsz)
+            snprintf(err, errsz,
+                     "no imported schema matches the element namespace");
+        return -1;
+    }
+    if (!local || !xsd_find_element_ns(s, local, uri)) {
+        if (lax) return 1;   /* undeclared: the node stays untyped */
+        if (err && errsz)
+            snprintf(err, errsz,
+                     "element '%s' is not declared in the imported schema",
+                     local ? local : "?");
+        return 0;
+    }
+    struct leptris_document* doc = leptris_element_get_document(elem);
+    if (!doc) return -1;
+    return xsd_validate_annotate_element(s, doc, elem,
+                                         map ? annotate_cb : NULL, map,
+                                         err, errsz);
+}
+
+/* Validate a simple value against a built-in (builtin != 0) or a
+ * schema-defined simple type. Returns 1 valid, 0 invalid, -2 unknown
+ * type. */
+static int validate_simple_value(const XsltStylesheet* sheet,
+                                 const char* local, const char* uri,
+                                 int builtin, const char* value,
+                                 char* err, size_t errsz) {
+    if (builtin) {
+        char b[300];
+        snprintf(b, sizeof(b), "xs:%s", local);
+        int r = xsd_builtin_valid(b, value);
+        if (r == -1) {
+            if (err && errsz)
+                snprintf(err, errsz, "unknown built-in type '%s'", b);
+            return -2;
+        }
+        if (r != 1) {
+            if (err && errsz)
+                snprintf(err, errsz,
+                         "value '%s' is not valid for type '%s'",
+                         value ? value : "", b);
+            return 0;
+        }
+        return 1;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (const XsltImportedSchema* is = sheet ? sheet->schemas : NULL;
+             is; is = is->next) {
+            const char* tns = is->target_ns ? is->target_ns : "";
+            if (pass == 0 && uri && uri[0] && strcmp(tns, uri) != 0)
+                continue;
+            const XsdSimple* st =
+                xsd_find_simple_ns_pub(is->schema, local,
+                                       (uri && uri[0]) ? uri : NULL);
+            if (!st) st = xsd_find_simple_pub(is->schema, local);
+            if (!st) continue;
+            int r = xsd_simple_valid_chain(is->schema, st, value);
+            if (!r && err && errsz)
+                snprintf(err, errsz,
+                         "value '%s' is not valid for type '%s'",
+                         value ? value : "", local);
+            return r ? 1 : 0;
+        }
+    }
+    if (err && errsz)
+        snprintf(err, errsz, "unknown type '%s'", local ? local : "?");
+    return -2;
+}
+
+/* Canonicalise a built-in type name: "xs:local" stays, a QName in
+ * the XSD namespace via Q{uri}local becomes "xs:local". Returns 1
+ * when `type_name` names a built-in (spelling in out, size outsz);
+ * 0 otherwise. */
+static int builtin_type_spelling(const char* type_name, char* out,
+                                 size_t outsz) {
+    if (!type_name) return 0;
+    if (strncmp(type_name, "xs:", 3) == 0) {
+        snprintf(out, outsz, "%s", type_name);
+        return 1;
+    }
+    if (strncmp(type_name, "Q{", 2) == 0) {
+        const char* close = strchr(type_name + 2, '}');
+        if (close) {
+            size_t ul = (size_t)(close - (type_name + 2));
+            if (ul == strlen("http://www.w3.org/2001/XMLSchema") &&
+                memcmp(type_name + 2,
+                       "http://www.w3.org/2001/XMLSchema", ul) == 0) {
+                snprintf(out, outsz, "xs:%s", close + 1);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int xslt_validate_result_type(const XsltStylesheet* sheet,
+                              LeptrisElement elem, const char* type_name,
+                              XsltTypeMap* map, char* err, size_t errsz) {
+    if (!elem || !type_name || !type_name[0]) return -2;
+    if (err && errsz) err[0] = '\0';
+    if (strcmp(type_name, "xs:untyped") == 0) {
+        /* xs:untyped: any content; the element carries no type. */
+        return 1;
+    }
+    int has_elem_child = 0;
+    for (LeptrisNodeRef c = leptris_node_first_child(
+             leptris_element_as_node(elem));
+         c; c = leptris_node_next_sibling(c))
+        if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT) {
+            has_elem_child = 1;
+            break;
+        }
+    char bspell[300];
+    int is_builtin = builtin_type_spelling(type_name, bspell,
+                                           sizeof(bspell));
+    if (is_builtin &&
+        (strcmp(bspell, "xs:untypedAtomic") == 0 ||
+         strcmp(bspell, "xs:anySimpleType") == 0 ||
+         strcmp(bspell, "xs:anyAtomicType") == 0)) {
+        if (has_elem_child) {
+            if (err && errsz)
+                snprintf(err, errsz,
+                         "element with element children cannot have the "
+                         "simple type %s", bspell);
+            return 0;
+        }
+        if (map) xslt_type_map_set(map, elem, bspell);
+        return 1;
+    }
+    if (has_elem_child) {
+        /* Complex types are validated against the element
+         * declaration, not as simple content. */
+        if (err && errsz)
+            snprintf(err, errsz,
+                     "element with element children cannot have the "
+                     "simple type %s", type_name);
+        return 0;
+    }
+    char* text = leptris_element_get_text_content(elem);
+    const char* val = text ? text : "";
+    int res;
+    if (is_builtin) {
+        res = validate_simple_value(sheet, bspell + 3, NULL, 1, val,
+                                    err, errsz);
+        if (res == 1 && map) xslt_type_map_set(map, elem, bspell);
+    } else if (strncmp(type_name, "Q{", 2) == 0) {
+        const char* close = strchr(type_name + 2, '}');
+        if (!close) {
+            if (err && errsz)
+                snprintf(err, errsz, "bad type name '%s'", type_name);
+            free(text);
+            return -2;
+        }
+        size_t ul = (size_t)(close - (type_name + 2));
+        char uri[256];
+        if (ul >= sizeof(uri)) ul = sizeof(uri) - 1;
+        memcpy(uri, type_name + 2, ul);
+        uri[ul] = '\0';
+        res = validate_simple_value(sheet, close + 1, uri, 0, val,
+                                    err, errsz);
+        if (res == 1 && map) xslt_type_map_set(map, elem, type_name);
+    } else {
+        res = validate_simple_value(sheet, type_name, NULL, 0, val,
+                                    err, errsz);
+        if (res == 1 && map) xslt_type_map_set(map, elem, type_name);
+    }
+    free(text);
+    return res;
+}
+
+int xslt_validate_attr_type(const XsltStylesheet* sheet,
+                            const char* type_name, const char* value,
+                            char* err, size_t errsz) {
+    if (!type_name || !type_name[0]) return -2;
+    if (err && errsz) err[0] = '\0';
+    const char* v = value ? value : "";
+    if (strcmp(type_name, "xs:untypedAtomic") == 0 ||
+        strcmp(type_name, "xs:untyped") == 0 ||
+        strcmp(type_name, "xs:anySimpleType") == 0 ||
+        strcmp(type_name, "xs:anyAtomicType") == 0)
+        return 1;
+    char bspell[300];
+    if (builtin_type_spelling(type_name, bspell, sizeof(bspell)))
+        return validate_simple_value(sheet, bspell + 3, NULL, 1, v,
+                                     err, errsz);
+    if (strncmp(type_name, "Q{", 2) == 0) {
+        const char* close = strchr(type_name + 2, '}');
+        if (!close) {
+            if (err && errsz)
+                snprintf(err, errsz, "bad type name '%s'", type_name);
+            return -2;
+        }
+        size_t ul = (size_t)(close - (type_name + 2));
+        char uri[256];
+        if (ul >= sizeof(uri)) ul = sizeof(uri) - 1;
+        memcpy(uri, type_name + 2, ul);
+        uri[ul] = '\0';
+        return validate_simple_value(sheet, close + 1, uri, 0, v,
+                                     err, errsz);
+    }
+    return validate_simple_value(sheet, type_name, NULL, 0, v, err, errsz);
+}
+
+/* Validate a value against a simple-type reference as spelled in a
+ * schema declaration ("xs:integer", "t:MyType", "MyType"). Returns 1
+ * valid, 0 invalid, -1 unresolvable. */
+static int schema_typeref_valid(struct leptris_xsd_schema* s,
+                                const char* ref, const char* value,
+                                char* err, size_t errsz) {
+    if (!s || !ref) return -1;
+    if (strncmp(ref, "xs:", 3) == 0 || strncmp(ref, "xsd:", 4) == 0) {
+        const char* b = strchr(ref, ':') + 1;
+        char full[300];
+        snprintf(full, sizeof(full), "xs:%s", b);
+        int r = xsd_builtin_valid(full, value);
+        if (r == 1) return 1;
+        if (r == 0) {
+            if (err && errsz)
+                snprintf(err, errsz,
+                         "value '%s' is not valid for type '%s'",
+                         value ? value : "", full);
+            return 0;
+        }
+        return -1;
+    }
+    const char* colon = strchr(ref, ':');
+    const char* local = colon ? colon + 1 : ref;
+    const XsdSimple* st = xsd_find_simple_ns_pub(s, local, NULL);
+    if (!st) st = xsd_find_simple_pub(s, local);
+    if (!st) st = xsd_find_simple_pub(s, ref);
+    if (!st) return -1;
+    int r = xsd_simple_valid_chain(s, st, value);
+    if (!r && err && errsz)
+        snprintf(err, errsz, "value '%s' is not valid for type '%s'",
+                 value ? value : "", ref);
+    return r ? 1 : 0;
+}
+
+int xslt_validate_result_attr(const XsltStylesheet* sheet,
+                              const char* local, const char* ns_uri,
+                              const char* value, char* err, size_t errsz) {
+    if (!sheet || !local || !*local) return -1;
+    if (err && errsz) err[0] = '\0';
+    const char* au = ns_uri ? ns_uri : "";
+    for (int pass = 0; pass < 2; pass++) {
+        for (const XsltImportedSchema* is = sheet->schemas; is;
+             is = is->next) {
+            const char* tns = is->target_ns ? is->target_ns : "";
+            if (pass == 0 && strcmp(tns, au) != 0) continue;
+            if (pass == 1 && strcmp(tns, au) == 0) continue;
+            const struct xsd_attr_decl* a =
+                xsd_find_top_attr(is->schema, local);
+            if (!a) continue;
+            if (!a->type) return 1;   /* xs:anySimpleType */
+            int r = schema_typeref_valid(is->schema, a->type,
+                                         value ? value : "", err, errsz);
+            return r < 0 ? -1 : r;
+        }
+    }
+    return -1;
+}
+
+/* ---- S4: attribute annotation table ---- */
+
+static size_t attr_slot_hash(const void* owner, const char* name) {
+    uint64_t h = (uint64_t)(uintptr_t)owner * 11400714819323198485ull;
+    for (const unsigned char* p = (const unsigned char*)name; p && *p; p++)
+        h = (h ^ (uint64_t)*p) * 1099511628211ull;
+    h ^= h >> 29;
+    return (size_t)h;
+}
+
+void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,
+                            const char* local, const char* type_name) {
+    if (!m || !owner || !local || !local[0] || !type_name || !type_name[0])
+        return;
+    if ((m->attr_count + 1) * 10 >= m->attr_cap * 7) {
+        size_t new_cap = m->attr_cap ? m->attr_cap << 1 : 64;
+        XsltAttrSlot* grown =
+            (XsltAttrSlot*)calloc(new_cap, sizeof(XsltAttrSlot));
+        if (!grown) return;
+        for (size_t j = 0; j < m->attr_cap; j++) {
+            if (!m->attr_slots[j].owner) continue;
+            size_t k = attr_slot_hash(m->attr_slots[j].owner,
+                                      m->attr_slots[j].name) &
+                       (new_cap - 1);
+            while (grown[k].owner) k = (k + 1) & (new_cap - 1);
+            grown[k] = m->attr_slots[j];
+        }
+        free(m->attr_slots);
+        m->attr_slots = grown;
+        m->attr_cap = new_cap;
+    }
+    size_t i = attr_slot_hash(owner, local) & (m->attr_cap - 1);
+    while (m->attr_slots[i].owner) {
+        if (m->attr_slots[i].owner == owner &&
+            strcmp(m->attr_slots[i].name, local) == 0) {
+            if (strcmp(m->attr_slots[i].type, type_name) != 0) {
+                char* dup = leptris_strdup(type_name);
+                if (dup) {
+                    free(m->attr_slots[i].type);
+                    m->attr_slots[i].type = dup;
+                }
+            }
+            return;
+        }
+        i = (i + 1) & (m->attr_cap - 1);
+    }
+    char* dupt = leptris_strdup(type_name);
+    char* dupn = leptris_strdup(local);
+    if (!dupt || !dupn) {
+        free(dupt);
+        free(dupn);
+        return;
+    }
+    m->attr_slots[i].owner = owner;
+    m->attr_slots[i].name = dupn;
+    m->attr_slots[i].type = dupt;
+    m->attr_count++;
+}
+
+const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
+                                      const char* local) {
+    const XsltTypeMap* m = (const XsltTypeMap*)map;
+    if (!m || !owner || !local || !local[0] || !m->attr_slots) return NULL;
+    size_t i = attr_slot_hash(owner, local) & (m->attr_cap - 1);
+    while (m->attr_slots[i].owner) {
+        if (m->attr_slots[i].owner == owner &&
+            strcmp(m->attr_slots[i].name, local) == 0)
+            return m->attr_slots[i].type;
+        i = (i + 1) & (m->attr_cap - 1);
+    }
+    return NULL;
 }

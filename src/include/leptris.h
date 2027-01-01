@@ -3728,7 +3728,9 @@ LEPTRIS_API int leptris_xslt_is_schema_aware(LeptrisXslt xslt);
  *
  * @param xslt Compiled stylesheet (from leptris_xslt_parse_ex)
  * @param doc Source document
- * @param validation_mode 0 = strict, 1 = lax (untyped nodes allowed)
+ * @param validation_mode 0 = strict (a document whose element
+ *        namespace matches no imported schema is rejected), 1 = lax
+ *        (untyped nodes allowed: an unmatched root is accepted)
  * @param errbuf optional error message buffer (may be NULL)
  * @param errcap size of errbuf
  */

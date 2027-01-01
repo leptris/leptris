@@ -401,7 +401,15 @@ static LeptrisElement out_copy_elem(XsltExec* ex, LeptrisElement parent,
     if (pfx && *pfx) leptris_element_set_prefix(e, pfx);
     const char* uri = leptris_element_get_namespace_uri(src);
     if (uri && *uri) leptris_element_set_namespace_uri(e, uri);
-    return out_place_elem(ex, parent, e);
+    LeptrisElement placed = out_place_elem(ex, parent, e);
+    /* #2685 S3: validation="preserve" (the xsl:copy / xsl:copy-of
+     * default) carries the source element's schema-type annotation
+     * onto the copy. */
+    if (placed && ex->copy_preserve && ex->types) {
+        const char* ty = xslt_type_map_lookup(ex->types, src);
+        if (ty) xslt_type_map_set(ex->types, placed, ty);
+    }
+    return placed;
 }
 
 static void xslt_append_fragment_node(XsltExec* ex, LeptrisNodeRef n);
@@ -982,6 +990,105 @@ static const char* apply_ns_alias(const XsltStylesheet* sheet,
     return qname;
 }
 
+/* #2685 S3: validate a constructed result element per the
+ * instruction's validation / type attributes (XSLT 3.0 §3.12).
+ * Returns 0 when no validation is requested or it passes; on failure
+ * records ex->eval_error + ex->error and returns 1. `lax_undeclared`
+ * is set by xslt_validate_result_element itself (1 = valid). */
+static int xslt_apply_result_validation(XsltExec* ex, const XsltInstr* in,
+                                        LeptrisElement e) {
+    if (!ex || !in || !e) return 0;
+    if (!in->validation && !in->type_name) return 0;
+    char verr[220];
+    verr[0] = '\0';
+    const char* ename = leptris_element_get_name(e);
+    if (in->type_name) {
+        int vr = xslt_validate_result_type(ex->sheet, e, in->type_name,
+                                           ex->types, verr, sizeof(verr));
+        if (vr == 1) return 0;
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1540: element %s: type %s: %s",
+                 ename ? ename : "(unnamed)", in->type_name,
+                 verr[0] ? verr : "value is not valid for the type");
+        return 1;
+    }
+    if (in->validation == XSLT_VALID_STRICT ||
+        in->validation == XSLT_VALID_LAX) {
+        int lax = in->validation == XSLT_VALID_LAX;
+        int vr = xslt_validate_result_element(ex->sheet, e, ex->types, lax,
+                                              verr, sizeof(verr));
+        if (vr == 1) return 0;
+        if (vr == -1 && lax) return 0;   /* no schema: untyped in lax */
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1510: validation of element %s failed: %s",
+                 ename ? ename : "(unnamed)",
+                 verr[0] ? verr : "not valid against the imported schema");
+        return 1;
+    }
+    return 0;
+}
+
+/* #2685 S3: validate a constructed attribute (xsl:attribute) per its
+ * validation / type attributes and annotate it (owner element +
+ * local name) when valid. Returns 0 ok, 1 on failure (eval_error set). */
+static int xslt_apply_attribute_validation(XsltExec* ex,
+                                           const XsltInstr* in,
+                                           LeptrisElement parent,
+                                           const char* qname,
+                                           const char* value) {
+    if (!ex || !in || !parent || !qname) return 0;
+    if (!in->validation && !in->type_name) return 0;
+    const char* colon = strchr(qname, ':');
+    const char* local = colon ? colon + 1 : qname;
+    char verr[220];
+    verr[0] = '\0';
+    if (in->type_name) {
+        int vr = xslt_validate_attr_type(ex->sheet, in->type_name,
+                                         value ? value : "", verr,
+                                         sizeof(verr));
+        if (vr == 1) {
+            if (ex->types)
+                xslt_type_map_set_attr(ex->types, parent, local,
+                                       in->type_name);
+            return 0;
+        }
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1540: attribute %s: type %s: %s", qname,
+                 in->type_name,
+                 verr[0] ? verr : "value is not valid for the type");
+        return 1;
+    }
+    if (in->validation == XSLT_VALID_STRICT ||
+        in->validation == XSLT_VALID_LAX) {
+        int lax = in->validation == XSLT_VALID_LAX;
+        const char* auri = NULL;
+        if (colon) {
+            char pfx[128];
+            size_t pl = (size_t)(colon - qname);
+            if (pl < sizeof(pfx)) {
+                memcpy(pfx, qname, pl);
+                pfx[pl] = '\0';
+                auri = leptris_element_namespace_for_prefix(parent, pfx);
+            }
+        }
+        int vr = xslt_validate_result_attr(ex->sheet, local, auri,
+                                           value ? value : "", verr,
+                                           sizeof(verr));
+        if (vr == 1) return 0;
+        if (lax && vr <= 0 && !verr[0]) return 0;   /* undeclared: untyped */
+        if (vr < 0 && lax) return 0;
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "XTTE1510: validation of attribute %s failed: %s", qname,
+                 verr[0] ? verr : "not valid against the imported schema");
+        return 1;
+    }
+    return 0;
+}
+
 static int op_result_elem(XsltExec* ex, const XsltInstr* in,
                           LeptrisElement node) {
     /* libxslt's own test extension element (bug-100): <test/> in
@@ -1186,6 +1293,9 @@ static int op_result_elem(XsltExec* ex, const XsltInstr* in,
         ex->last_append_parent = parent;
         ex->last_append_child = (LeptrisNodeRef)e;
     }
+    /* #2685 S3: xsl:validation / xsl:type on the literal result
+     * element (whole subtree validated now that its content ran). */
+    if (rc == 0 && xslt_apply_result_validation(ex, in, e)) return 1;
     return rc;
 }
 
@@ -1331,7 +1441,7 @@ static char* value_of_string(XsltExec* ex,
 static void xslt_sort_items(XsltExec* ex, const XsltInstr* in,
                             LeptrisElement* items, size_t n);
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
-                          LeptrisElement parent);
+                          LeptrisElement parent, LeptrisElement* out_e);
 
 /* xsl:sequence / xsl:perform-sort (3.0): atomic items serialize
  * space-joined into the output; node items are copied in order
@@ -1374,7 +1484,7 @@ static int op_sequence(XsltExec* ex, const XsltInstr* in,
             ty == LEPTRIS_NODE_TYPE_COMMENT ||
             ty == LEPTRIS_NODE_TYPE_PI ||
             ty == LEPTRIS_NODE_TYPE_CDATA) {
-            copy_node_deep(ex, (LeptrisElement)it, ex->pending_parent);
+            copy_node_deep(ex, (LeptrisElement)it, ex->pending_parent, NULL);
             (void)0;
         } else {
             /* Atomic/textual item: space-joined text. */
@@ -2698,12 +2808,15 @@ static int op_if(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
 }
 
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
-                          LeptrisElement parent);
+                          LeptrisElement parent, LeptrisElement* out_e);
 
 static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                       LeptrisElement node) {
     struct leptris_xpath_result* r = xslt_eval(ex, in->select, node);
     if (!r) return 0;
+    int vrc = 0;
+    int saved_preserve = ex->copy_preserve;
+    ex->copy_preserve = in->validation != XSLT_VALID_STRIP;
     if (leptris_xpath_result_count(r) > 0) {
         size_t n = leptris_xpath_result_count(r);
         for (size_t i = 0; i < n; i++) {
@@ -2719,13 +2832,24 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                               ? fd->new_dom_root : fd->root);
                      c; c = leptris_node_next_sibling(c)) {
                     if (leptris_node_get_type(c) ==
-                        LEPTRIS_NODE_TYPE_ELEMENT)
+                        LEPTRIS_NODE_TYPE_ELEMENT) {
+                        LeptrisElement ce = NULL;
                         copy_node_deep(ex, (LeptrisElement)c,
-                                       ex->pending_parent);
+                                       ex->pending_parent, &ce);
+                        /* #2685 S3: xsl:copy-of validation / type on
+                         * each copied top-level element. */
+                        if (ce && xslt_apply_result_validation(ex, in,
+                                                               ce))
+                            vrc = 1;
+                    }
                 }
             } else if (cn && leptris_node_get_type(cn) ==
                                  LEPTRIS_NODE_TYPE_ELEMENT) {
-                copy_node_deep(ex, (LeptrisElement)cn, ex->pending_parent);
+                LeptrisElement ce = NULL;
+                copy_node_deep(ex, (LeptrisElement)cn, ex->pending_parent,
+                               &ce);
+                if (ce && xslt_apply_result_validation(ex, in, ce))
+                    vrc = 1;
             } else if (cn) {
                 int cty = leptris_node_get_type(cn);
                 if (cty == LEPTRIS_NODE_TYPE_COMMENT) {
@@ -2774,10 +2898,27 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
                      * previously masked by the copy auto-adding
                      * attributes). */
                     LeptrisAttributeNode* an = (LeptrisAttributeNode*)cn;
-                    if (ex->pending_parent && an->name)
+                    if (ex->pending_parent && an->name) {
                         leptris_element_set_attribute(
                             ex->pending_parent, an->name,
                             an->value ? an->value : "");
+                        /* #2685 S3/S4: validation / type on a copied
+                         * attribute + annotation transfer under
+                         * preserve. */
+                        if (xslt_apply_attribute_validation(
+                                ex, in, ex->pending_parent, an->name,
+                                an->value))
+                            vrc = 1;
+                        if (ex->copy_preserve && ex->types && an->owner) {
+                            const char* ac = strchr(an->name, ':');
+                            const char* al = ac ? ac + 1 : an->name;
+                            const char* at = xslt_type_map_lookup_attr(
+                                ex->types, an->owner, al);
+                            if (at)
+                                xslt_type_map_set_attr(
+                                    ex->types, ex->pending_parent, al, at);
+                        }
+                    }
                 } else if (cty == LEPTRIS_NODE_NAMESPACE) {
                     /* §7.5/§12.1: copying a namespace node adds the
                      * declaration onto the pending parent element
@@ -2807,8 +2948,9 @@ static int op_copy_of(XsltExec* ex, const XsltInstr* in,
         char* sv = leptris_xpath_result_string(r);
         if (sv) { out_append_text(ex, ex->pending_parent, sv); free(sv); }
     }
+    ex->copy_preserve = saved_preserve;
     leptris_xpath_result_free(r);
-    return 0;
+    return vrc;
 }
 
 static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
@@ -2893,7 +3035,12 @@ static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
         }
     }
     if (!leptris_element_get_name(node)) return 0;
+    /* #2685 S3: xsl:copy keeps the source element's schema-type
+     * annotation unless validation="strip". */
+    int saved_preserve = ex->copy_preserve;
+    ex->copy_preserve = in->validation != XSLT_VALID_STRIP;
     LeptrisElement e = out_copy_elem(ex, ex->pending_parent, node);
+    ex->copy_preserve = saved_preserve;
     if (!e) return -1;
     /* §7.5: copying an element copies its namespace nodes too —
      * the in-scope declarations travel with the copy (bug-122/124:
@@ -2939,15 +3086,18 @@ static int op_copy(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
         ex->last_append_parent = saved;
         ex->last_append_child = (LeptrisNodeRef)e;
     }
+    /* #2685 S3: validation / type on xsl:copy. */
+    if (rc == 0 && xslt_apply_result_validation(ex, in, e)) return 1;
     return rc;
 }
 
 static int copy_node_deep(XsltExec* ex, LeptrisElement node,
-                          LeptrisElement parent) {
+                          LeptrisElement parent, LeptrisElement* out_e) {
     const char* name = leptris_element_get_name(node);
     if (!name) return -1;
     LeptrisElement e = out_copy_elem(ex, parent, node);
     if (!e) return -1;
+    if (out_e) *out_e = e;
     /* Namespace fidelity (§7.5 + Names Rec): copy the element's
      * in-scope DECLARATIONS verbatim — a copy of <foo xmlns="u">
      * keeps xmlns="u" — and when the copy lands under a parent with
@@ -2989,7 +3139,17 @@ static int copy_node_deep(XsltExec* ex, LeptrisElement node,
     for (size_t i = 0; i < na; i++) {
         const char* an = leptris_element_attribute_name_at(node, i);
         const char* av = leptris_element_attribute_value_at(node, i);
-        if (an && av) leptris_element_set_attribute(e, an, av);
+        if (an && av) {
+            leptris_element_set_attribute(e, an, av);
+            /* #2685 S4: preserve the attribute's schema type. */
+            if (ex->copy_preserve && ex->types) {
+                const char* ac = strchr(an, ':');
+                const char* al = ac ? ac + 1 : an;
+                const char* at = xslt_type_map_lookup_attr(ex->types, node,
+                                                           al);
+                if (at) xslt_type_map_set_attr(ex->types, e, al, at);
+            }
+        }
     }
     /* §11.3 verbatim deep copy: every child kind in document order —
      * text/CDATA/comment/PI/element — not the concatenated
@@ -3000,7 +3160,7 @@ static int copy_node_deep(XsltExec* ex, LeptrisElement node,
          c; c = leptris_node_next_sibling(c)) {
         int ty = leptris_node_get_type(c);
         if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
-            copy_node_deep(ex, (LeptrisElement)c, e);
+            copy_node_deep(ex, (LeptrisElement)c, e, NULL);
         } else if (ty == LEPTRIS_NODE_TYPE_CDATA) {
             /* #1285 slice 4b: text and CDATA structs no longer
              * share `content`'s offset — use the CDATA accessor on
@@ -3798,7 +3958,12 @@ static int builtin_no_match(XsltExec* ex, const char* mode,
         LEPTRIS_NODE_TYPE_ELEMENT)
         return -1;
     if (v == 2) {                          /* deep-copy: verbatim */
-        copy_node_deep(ex, node, ex->pending_parent);
+        /* #2685 S3: the deep-copy built-in template keeps source
+         * schema-type annotations (preserve semantics). */
+        int saved_preserve = ex->copy_preserve;
+        ex->copy_preserve = 1;
+        copy_node_deep(ex, node, ex->pending_parent, NULL);
+        ex->copy_preserve = saved_preserve;
         return 0;
     }
     /* shallow-copy: copy the element, dispatch attributes (they
@@ -4261,6 +4426,8 @@ static int op_element(XsltExec* ex, const XsltInstr* in,
         ex->last_append_parent = saved;
         ex->last_append_child = (LeptrisNodeRef)e;
     }
+    /* #2685 S3: validation / type on xsl:element. */
+    if (rc == 0 && xslt_apply_result_validation(ex, in, e)) return 1;
     return rc;
 }
 
@@ -4324,14 +4491,19 @@ static int op_attribute(XsltExec* ex, const XsltInstr* in,
         }
     }
     char* acc = xslt_capture_children_text(ex, in->child, node);
-    if (final_nm && acc)
+    int vrc = 0;
+    if (final_nm && acc) {
         leptris_element_set_attribute(ex->pending_parent, final_nm,
                                       acc);
+        /* #2685 S3: validation / type on xsl:attribute. */
+        vrc = xslt_apply_attribute_validation(ex, in, ex->pending_parent,
+                                              final_nm, acc);
+    }
     if (final_nm != nm) free(final_nm);
     free(ans_uri);
     free(nm);
     free(acc);
-    return 0;
+    return vrc;
 }
 
 /* Run instruction children capturing their string-value (the
@@ -5315,13 +5487,35 @@ static XsltExec* transform_doc_ex(const XsltStylesheet* sheet,
 
     strip_source_whitespace(ex);
 
-    /* #2685: schema-aware processing — validate the source against
-     * the imported schema and record element-type annotations for
-     * typed atomization (fn:data / instance of). Annotations live on
-     * the exec; untyped nodes stay untyped when validation misses. */
+    /* #2685: schema-aware processing — honour xsl:mode/@typed:
+     * typed="no" leaves the source untyped even with imported schemas;
+     * typed="strict" fails the transform when the source is not valid;
+     * yes/lax/unspecified validate the source and record element-type
+     * annotations for typed atomization (fn:data / instance of).
+     * Annotations live on the exec; untyped nodes stay untyped when
+     * validation misses. */
     if (sheet->schemas) {
-        ex->types = xslt_type_map_new();
-        if (ex->types) xslt_annotate_source(sheet, source, ex->types);
+        int typed_mode = xslt_sheet_typed_mode(sheet);
+        if (typed_mode > 0) {
+            ex->types = xslt_type_map_new();
+            if (ex->types) {
+                int ar = xslt_annotate_source(sheet, source, ex->types);
+                if (typed_mode == 2 && ar != 1) {
+                    ex->eval_error = 1;
+                    snprintf(ex->error, sizeof(ex->error),
+                             "XTTE0590: source document is not valid "
+                             "against the imported schema "
+                             "(xsl:mode typed='strict')");
+                    char ebuf[sizeof(ex->error)];
+                    memcpy(ebuf, ex->error, sizeof(ebuf));
+                    src_doc->xslt_state = saved_xslt_state;
+                    leptris_xpath_invalidate_fn_registry(src_doc);
+                    xslt_exec_free(ex);
+                    leptris_set_error(LEPTRIS_ERROR_XPATH, ebuf);
+                    return NULL;
+                }
+            }
+        }
     }
 
     /* Globals — each with its DECLARING element's namespace
