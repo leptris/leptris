@@ -3805,9 +3805,18 @@ typedef struct LeptrisXsltStreamOptions {
  *
  * The source is consumed as a pull-parser event stream: the walker
  * dispatches template rules per mode against shallow DOM windows and
- * emits the serialized XML result to `out->write` in chunks (prefixed
- * with the XML declaration unless xsl:output sets
- * omit-xml-declaration="yes"). Only the streamable
+ * emits the serialized result to `out->write` in chunks. Serialization
+ * honors xsl:output (leptris#2684 S5): method xml (declaration,
+ * omit-xml-declaration, standalone, encoding declaration, doctypes,
+ * indent), method html (void/rawtext elements, attribute escaping and
+ * URI percent-encoding, meta charset injection, HTML PI form, HTML5
+ * doctype), method text, chunked encoding transcoding (us-ascii
+ * numeric character references, legacy encodings via iconv),
+ * cdata-section-elements and use-character-maps. Streaming layout
+ * notes: html output is compact (no formatter newlines), and
+ * indent="yes" (xml) is adaptive — an element is indented until its
+ * first text/CDATA child marks it mixed, after which it and its
+ * descendants render inline. Only the streamable
  * instruction set is supported (literal result elements + AVTs,
  * xsl:text/value-of/sequence, xsl:if/choose, grounded xsl:variable,
  * xsl:copy/copy-of, comment/PI, xsl:apply-templates/xsl:for-each on

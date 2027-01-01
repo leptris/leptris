@@ -8,17 +8,31 @@
 leptris-xslt - apply an XSLT stylesheet to an XML document
 
 == SYNOPSIS
-*leptris xslt* _-s STYLESHEET_ [_INPUT_]
+*leptris xslt* _-s STYLESHEET_ [*--stream*|*--stream-strict*] [_INPUT_]
 
 == DESCRIPTION
 Apply an XSLT stylesheet to an XML document and print the serialized
 result tree to standard output. The stylesheet is compiled with full
 xsl:include/xsl:import resolution relative to its file path.
 
+With *--stream*, the transformation runs on the streaming (pull-event)
+XSLT 3.0 engine: the source is consumed as a stream of parser events
+and result chunks are written straight to standard output without
+building the source tree. The streaming serializer honors xsl:output
+(method xml/html/text, omit-xml-declaration, standalone, encoding,
+doctypes, indent, cdata-section-elements and use-character-maps).
+
 == OPTIONS
 
 *-s* _FILE_::
     Stylesheet to apply (required).
+
+*--stream*::
+    Apply with the streaming (pull-event) XSLT engine.
+
+*--stream-strict*::
+    Like *--stream*, and fail with XTSE3430 unless the stylesheet
+    declares a streamable mode (xsl:mode streamable="yes").
 
 *INPUT*::
     Input document: a file path, '-' for standard input, or absent to

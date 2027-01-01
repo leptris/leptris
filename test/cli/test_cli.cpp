@@ -619,6 +619,110 @@ TEST(CliXslt, MissingStylesheetIsAnArgumentError) {
     EXPECT_NE(r.err.find("-s"), std::string::npos) << r.err;
 }
 
+TEST(CliXslt, StreamOptionMatchesInMemoryOutput) {
+    write_file("leptris_cli_xsl_stream_sheet.xsl",
+               "<xsl:stylesheet version=\"3.0\""
+               " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+               "<xsl:mode streamable=\"yes\""
+               " on-no-match=\"shallow-skip\"/>"
+               "<xsl:output indent=\"yes\"/>"
+               "<xsl:template match=\"/\"><rows>"
+               "<xsl:apply-templates select=\"r/item\"/>"
+               "</rows></xsl:template>"
+               "<xsl:template match=\"item\">"
+               "<i n=\"{@id}\"><xsl:value-of select=\".\"/></i>"
+               "</xsl:template></xsl:stylesheet>");
+    write_file("leptris_cli_xsl_stream_in.xml",
+               "<r><item id=\"1\">a</item><item id=\"2\">b &amp; c</item>"
+               "</r>");
+    auto plain = run_cli({"xslt", "-s", "leptris_cli_xsl_stream_sheet.xsl",
+                          "leptris_cli_xsl_stream_in.xml"});
+    EXPECT_EQ(plain.exit_code, 0) << plain.err;
+    auto streamed = run_cli({"xslt", "--stream", "-s",
+                             "leptris_cli_xsl_stream_sheet.xsl",
+                             "leptris_cli_xsl_stream_in.xml"});
+    EXPECT_EQ(streamed.exit_code, 0) << streamed.err;
+    EXPECT_EQ(streamed.out, plain.out);
+    EXPECT_NE(streamed.out.find("<i n=\"2\">b &amp; c</i>"),
+              std::string::npos) << streamed.out;
+}
+
+TEST(CliXslt, StreamOptionReadsInputFromStdin) {
+    write_file("leptris_cli_xsl_stream_stdin.xsl",
+               "<xsl:stylesheet version=\"3.0\""
+               " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+               "<xsl:output method=\"text\"/>"
+               "<xsl:template match=\"/\">"
+               "<xsl:text>r:</xsl:text>"
+               "<xsl:apply-templates select=\"r/item\"/>"
+               "</xsl:template>"
+               "<xsl:template match=\"item\"><xsl:text>*</xsl:text>"
+               "</xsl:template></xsl:stylesheet>");
+    auto r = run_cli({"xslt", "--stream", "-s",
+                      "leptris_cli_xsl_stream_stdin.xsl"},
+                     "<r><item/><item/></r>");
+    EXPECT_EQ(r.exit_code, 0) << r.err;
+    EXPECT_EQ(r.out, "r:**\n");
+}
+
+TEST(CliXslt, StreamStrictRequiresStreamableMode) {
+    write_file("leptris_cli_xsl_strict.xsl",
+               "<xsl:stylesheet version=\"3.0\""
+               " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+               "<xsl:template match=\"/\"><out>"
+               "<xsl:apply-templates select=\"r/item\"/></out>"
+               "</xsl:template>"
+               "<xsl:template match=\"item\"><i><xsl:value-of"
+               " select=\".\"/></i></xsl:template>"
+               "</xsl:stylesheet>");
+    write_file("leptris_cli_xsl_strict_in.xml",
+               "<r><item>a</item><item>b</item></r>");
+    auto strict = run_cli({"xslt", "--stream-strict", "-s",
+                           "leptris_cli_xsl_strict.xsl",
+                           "leptris_cli_xsl_strict_in.xml"});
+    EXPECT_NE(strict.exit_code, 0);
+    EXPECT_NE(strict.err.find("XTSE3430"), std::string::npos) << strict.err;
+    /* the same sheet streams without the strict flag */
+    auto loose = run_cli({"xslt", "--stream", "-s",
+                          "leptris_cli_xsl_strict.xsl",
+                          "leptris_cli_xsl_strict_in.xml"});
+    EXPECT_EQ(loose.exit_code, 0) << loose.err;
+    EXPECT_NE(loose.out.find("<out><i>a</i><i>b</i></out>"),
+              std::string::npos) << loose.out;
+    /* declaring a streamable mode satisfies --stream-strict */
+    write_file("leptris_cli_xsl_strict_ok.xsl",
+               "<xsl:stylesheet version=\"3.0\""
+               " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+               "<xsl:mode streamable=\"yes\""
+               " on-no-match=\"shallow-skip\"/>"
+               "<xsl:template match=\"/\"><out>"
+               "<xsl:apply-templates select=\"r/item\"/></out>"
+               "</xsl:template>"
+               "<xsl:template match=\"item\"><i><xsl:value-of"
+               " select=\".\"/></i></xsl:template>"
+               "</xsl:stylesheet>");
+    auto ok = run_cli({"xslt", "--stream-strict", "-s",
+                       "leptris_cli_xsl_strict_ok.xsl",
+                       "leptris_cli_xsl_strict_in.xml"});
+    EXPECT_EQ(ok.exit_code, 0) << ok.err;
+    EXPECT_NE(ok.out.find("<out><i>a</i><i>b</i></out>"),
+              std::string::npos) << ok.out;
+}
+
+TEST(CliXslt, StreamModeReportsMissingInput) {
+    write_file("leptris_cli_xsl_stream_sheet2.xsl",
+               "<xsl:stylesheet version=\"1.0\""
+               " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+               "<xsl:template match=\"/\"><out/></xsl:template>"
+               "</xsl:stylesheet>");
+    auto r = run_cli({"xslt", "--stream", "-s",
+                      "leptris_cli_xsl_stream_sheet2.xsl",
+                      "leptris_cli_xsl_does_not_exist.tmp"});
+    EXPECT_NE(r.exit_code, 0);
+    EXPECT_NE(r.err.find("cannot read input document"), std::string::npos)
+        << r.err;
+}
+
 #endif  /* !_WIN32 */
 
 // ---- --help lists every registered command ----------------------------------

@@ -211,6 +211,27 @@ New TU `src/leptris/xslt/xslt_stream.c` (+ decls in `xslt_internal.h`):
   #682 emitters (`xslt_exec.c:407+`); add a flush hook so the buffer
   never grows past the chunk. Start with XML/UTF-8/no-indent; HTML, text,
   indent, encoding transcoding and cdata/character maps follow in S5.
+- S5 serializer state (S5 PR): an open-result-element stack in
+  `XsltSOut` carries html void/rawtext flags, cdata-section-elements
+  membership and indent mixed-content state; emit primitives resolve
+  the output method (including the unqualified-`html`-root sniff when
+  xsl:output names no method) and prologue (XML declaration with
+  encoding/standalone, doctype, HTML5 doctype) on the first output
+  token; the flush path transcodes UTF-8 chunks (us-ascii numeric
+  character references, legacy encodings via `leptris_encoding_convert`)
+  holding back partial codepoints at chunk boundaries; character maps
+  substitute on the escaped serialized text/attribute span (never
+  inside CDATA, matching the tree path); `<head>` meta charset injection
+  is deferred to the first child so an author `<meta charset>` wins.
+  Streaming layout notes: HTML output is compact (the DOM-lookahead
+  formatter newlines are not streamable; indent="no" tree output is the
+  byte-parity oracle), XML indent="yes" is adaptive (an element formats
+  until its first text/CDATA child marks it — and its descendants —
+  mixed), and XHTML serialization mode (XHTML 1.0 doctype ids) is not
+  applied on the stream path.
+- CLI: `leptris xslt --stream` writes the streamed result to stdout;
+  `--stream-strict` also sets require_streamable (XTSE3430 without a
+  streamable mode). Both go through the public stream API only.
 - The existing `can_stream` fast path stays for non-streaming inputs.
 
 ### 3.7 Public API (append-only ABI)
