@@ -1780,8 +1780,16 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
                 size_t body_len = epl + nl;
                 size_t body_off = (size_t)(out - buf->data) - 1 - body_len;
                 if (tc0 && tl0) {
-                    out = ser_emit_text_span(buf, out, &out_end, tc0, tl0);
-                    if (!out) goto done;
+                    if (tn0->base.raw) {
+                        /* §16.4 disable-output-escaping: raw text is
+                         * emitted verbatim, never escaped. */
+                        SER_RESERVE(tl0);
+                        memcpy(out, tc0, tl0);
+                        out += tl0;
+                    } else {
+                        out = ser_emit_text_span(buf, out, &out_end, tc0, tl0);
+                        if (!out) goto done;
+                    }
                 }
                 SER_RESERVE(3 + epl + nl);
                 *out++ = '<';
@@ -1875,8 +1883,14 @@ static LEPTRIS_HOT void serialize_element_compact(LeptrisElement root_elem,
             SER_RESERVE(5 + epl + nl);
             *out++ = '>';
             if (tc && tlen) {
-                out = ser_emit_text_span(buf, out, &out_end, tc, tlen);
-                if (!out) goto done;
+                if (tn->base.raw) {
+                    SER_RESERVE(tlen);
+                    memcpy(out, tc, tlen);
+                    out += tlen;
+                } else {
+                    out = ser_emit_text_span(buf, out, &out_end, tc, tlen);
+                    if (!out) goto done;
+                }
             }
             SER_RESERVE(3 + epl + nl);
             *out++ = '<';
@@ -2105,7 +2119,10 @@ static LEPTRIS_HOT void serialize_element_pretty(LeptrisElement root_elem,
             *q++ = '>';
             size_t body_len = epl + nl;
             char* body = q - 1 - body_len;
-            if (tc0 && tl0) q = ser_emit_text_cr_fast(q, tc0, tl0);
+            if (tc0 && tl0) {
+                if (tn0->base.raw) { memcpy(q, tc0, tl0); q += tl0; }
+                else q = ser_emit_text_cr_fast(q, tc0, tl0);
+            }
             *q++ = '<';
             *q++ = '/';
             q = ser_copy_short(q, body, body_len);
@@ -2559,7 +2576,10 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                 }
                 q = ser_copy_short(q, name, nl);
                 *q++ = '>';
-                if (tc0 && tl0) q = ser_emit_text_cr_fast(q, tc0, tl0);
+                if (tc0 && tl0) {
+                    if (tn0->base.raw) { memcpy(q, tc0, tl0); q += tl0; }
+                    else q = ser_emit_text_cr_fast(q, tc0, tl0);
+                }
                 *q++ = '<'; *q++ = '/';
                 if (epl) {
                     q = ser_copy_prefix(q, epfx, epl - 1);
@@ -2859,7 +2879,10 @@ void serialize_element_internal(LeptrisElement root_elem, SerializeBuffer* buf, 
                 buffer_ensure_capacity(buf, 2 + epl + nl + 6 * tlen + 2 + 1);
                 char* te = buf->data + buf->size;
                 *te++ = '>';
-                if (tc && tlen) te = ser_emit_text_cr_fast(te, tc, tlen);
+                if (tc && tlen) {
+                    if (tn->base.raw) { memcpy(te, tc, tlen); te += tlen; }
+                    else te = ser_emit_text_cr_fast(te, tc, tlen);
+                }
                 *te++ = '<'; *te++ = '/';
                 if (epl) {
                     te = ser_copy_prefix(te, epfx, epl - 1);

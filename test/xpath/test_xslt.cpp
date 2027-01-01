@@ -5204,3 +5204,54 @@ TEST(XsltAttrSets, DynamicNameAvtAndNumber) {
     EXPECT_NE(out.find("<r key=\"dyn\" num=\"5\"/>"), std::string::npos)
         << "out=" << out;
 }
+
+/* §16.4 disable-output-escaping INSIDE an element (arrolio t1p
+ * report): the serializer's text-only-element and fused-leaf fast
+ * paths escaped the raw text node, emitting "&lt;b&gt;hi&lt;/b&gt;"
+ * instead of the raw markup. Oracle: xsltproc
+ * /tmp/leptris-doe-direct.xsl -> <out><u><b>hi</b></u><t a="1"><b>x</b></t></out>. */
+TEST(XsltFull, DisableOutputEscapingInsideElement) {
+    std::string out = run(
+        "<xsl:template match='/'>"
+        "<out><u><xsl:text disable-output-escaping='yes'>"
+        "&lt;b&gt;hi&lt;/b&gt;</xsl:text></u>"
+        "<t a='1'><xsl:text disable-output-escaping='yes'>"
+        "&lt;b&gt;x&lt;/b&gt;</xsl:text></t></out>"
+        "</xsl:template>",
+        "<r/>");
+    EXPECT_NE(out.find("<u><b>hi</b></u>"), std::string::npos)
+        << "out=" << out;
+    EXPECT_NE(out.find("<t a=\"1\"><b>x</b></t>"), std::string::npos)
+        << "out=" << out;
+    EXPECT_EQ(out.find("&lt;b&gt;"), std::string::npos) << "out=" << out;
+}
+
+/* DOE raw flag survives RTF capture (variable content): JSON-method
+ * serialize of the fragment element emits the raw markup inside the
+ * XML string (arrolio pagebreak workaround). */
+TEST(XsltFull, DisableOutputEscapingInRtfSerializesRaw) {
+    std::string sheet = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:exsl='http://exslt.org/common' version='3.0'>"
+        "<xsl:output method='text'/>"
+        "<xsl:template match='/'>"
+        "<xsl:variable name='g'><root><t>"
+        "<xsl:text disable-output-escaping='yes'>&lt;b&gt;hi&lt;/b&gt;"
+        "</xsl:text></t></root></xsl:variable>"
+        "<xsl:value-of select=\"serialize(exsl:node-set($g)/*, "
+        "map{'method':'json'})\"/>"
+        "</xsl:template></xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << "stylesheet failed to compile";
+    LeptrisDocument d = leptris_parse_string("<r/>", 4, nullptr);
+    ASSERT_NE(d, nullptr);
+    char* out = leptris_xslt_apply_string(x, d);
+    std::string got = out ? out : "(null)";
+    leptris_free_string(out);
+    leptris_document_free(d);
+    leptris_xslt_free(x);
+    /* JSON string content escapes '/' as '\/' (RFC 8259 / json_quoted);
+     * the markup itself is emitted RAW inside <t>. */
+    EXPECT_NE(got.find("<t><b>hi<\\/b><\\/t>"), std::string::npos)
+        << "out=" << got;
+    EXPECT_EQ(got.find("&lt;b&gt;"), std::string::npos) << "out=" << got;
+}
