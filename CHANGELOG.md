@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.36] - 2027-01-01
+
+### Added
+
+- F&O 4.0 substring-*-last, drop-while, while-do, do-until, void and fn:collation (#2612 slice 21) (#2702) (xpath)
+- schema-aware XSLT 3.0 S3 — validation modes on result construction (#2692) (#2701) (xslt)
+- streaming XSLT 3.0 S3 — pull-event walker and chunked output sink (#2684) (#2700) (xslt)
+
+
+
 ## [1.10.35] - 2027-01-01
 
 ### Added
