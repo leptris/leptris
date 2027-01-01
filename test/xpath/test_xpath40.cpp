@@ -1620,4 +1620,92 @@ TEST(XPath40EngineFixes, ElementCtorFlattensArraysAndKeepsDocumentResults) {
     leptris_document_free(doc);
 }
 
+/* ---------- XPath 4.0 P3 item types: enum / record / choice ---------- */
+
+TEST(XPath40Types, EnumItemType) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"c\" instance of enum(\"a\", \"b\", \"c\", \"d\"))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"g\" instance of enum(\"a\", \"b\", \"c\", \"d\"))"), "false");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"a\" instance of enum(\"a\"))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"c\" castable as enum(\"a\", \"b\", \"c\", \"d\"))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"g\" castable as enum(\"a\", \"b\", \"c\", \"d\"))"), "false");
+    EXPECT_EQ(xq40_string(doc,
+        "\"a\" cast as enum(\"a\", \"b\", \"c\", \"d\")"), "a");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"a\" castable as enum())"), "(parse-fail)");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"z\" instance of (enum(\"a\") | enum(\"z\")))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"z\" castable as (enum(\"a\") | enum(\"z\")))"), "true");
+    /* atomization: a node's string value participates */
+    EXPECT_EQ(xq40_string(doc,
+        "string(parse-xml('<_>d</_>') cast as enum(\"a\", \"b\", \"c\", \"d\"))"),
+        "d");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Types, RecordItemType) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"x\":3, \"y\":4} instance of record(x, y))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"x\":3, \"y\":4} instance of record(x, y, z))"), "false");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"x\":3} instance of record(x as xs:integer))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"x\":\"three\"} instance of record(x as xs:integer))"), "false");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"name\":\"xyz\"} instance of "
+        "record(name as xs:string, value as item()?))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"name\":\"xyz\", \"value\":()} instance of "
+        "record(name as xs:string, value as item()?))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"name\":1, \"value\":(), \"extra\":3} instance of "
+        "record(name as xs:string, value as item()?))"), "false");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{} instance of record())"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"a\":1} instance of record())"), "false");
+    EXPECT_EQ(xq40_string(doc,
+        "string(map{\"name\":1, \"value\":(), \"extra\":3} instance of "
+        "record(name as xs:numeric, value as item()?, *))"), "(parse-fail)");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Types, ChoiceItemType) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(xq40_string(doc,
+        "string(2 instance of (xs:integer | xs:double | xs:string))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(current-date() instance of (xs:hexBinary | xs:base64Binary))"),
+        "false");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"2016-10-07\" castable as (xs:dateTime | xs:date | xs:time))"),
+        "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"2016-10-07:123\" castable as (xs:dateTime | xs:date | xs:time))"),
+        "false");
+    EXPECT_EQ(xq40_string(doc,
+        "string(2 instance of (enum(\"a\",\"b\") | xs:integer))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(2 instance of (enum(\"a\",\"b\") | (xs:date | xs:integer)))"),
+        "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"alpha\" castable as (xs:dateTime | enum(\"a\",\"b\",\"c\") | "
+        "enum(\"alpha\", \"beta\", \"gamma\")))"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "string(\"delta\" castable as (xs:dateTime | enum(\"a\",\"b\",\"c\") | "
+        "enum(\"alpha\", \"beta\", \"gamma\")))"), "false");
+    leptris_document_free(doc);
+}
+
 }  // namespace

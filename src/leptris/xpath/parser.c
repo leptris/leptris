@@ -397,8 +397,62 @@ static int token_begins_expr(XPathTokenType t) {
     }
 }
 
+/* Occurrence indicator suffix on a SequenceType (`?`, `*`, `+`; `#744`
+ * lookahead for `*`/`+`) + malloc the canonical type string. */
+static char* sequence_type_tail(XPathParser* parser, char* buf, size_t len,
+                                size_t cap) {
+    if (current_token_is(parser, TOK_QUESTION)) {
+        if (len + 1 < cap) { buf[len++] = '?'; buf[len] = 0; }
+        advance_token(parser);
+    } else if (current_token_is(parser, TOK_STAR) ||
+               current_token_is(parser, TOK_PLUS)) {
+        XPathTokenType oc = current_token(parser)->type;
+        XPathToken* after = (parser->token_pos + 1 < parser->token_count)
+                                ? &parser->tokens[parser->token_pos + 1] : NULL;
+        if (!after || !token_begins_expr(after->type)) {
+            if (len + 1 < cap) {
+                buf[len++] = (oc == TOK_STAR) ? '*' : '+';
+                buf[len] = 0;
+            }
+            advance_token(parser);
+        }
+    }
+    char* out = LEPTRIS_ALLOC_N(char, len + 1);
+    if (out) memcpy(out, buf, len + 1);
+    return out;
+}
+
 static char* parse_sequence_type(XPathParser* parser) {
     XPathToken* t = current_token(parser);
+    /* XPath 4.0 §2.6.1.2 choice (union) item type: `( T1 | T2 | ... )`
+     * — canonical spelling `(T1|T2)`; the evaluator splits at the
+     * top-level `|`. */
+    if (t && t->type == TOK_LPAREN) {
+        advance_token(parser);
+        char buf[1024];
+        size_t len = 0;
+        buf[len++] = '('; buf[len] = 0;
+        for (;;) {
+            char* alt = parse_sequence_type(parser);
+            if (!alt) return NULL;
+            size_t al = strlen(alt);
+            if (len + al + 2 >= sizeof(buf)) { free(alt); return NULL; }
+            memcpy(buf + len, alt, al); len += al; buf[len] = 0;
+            free(alt);
+            if (current_token_is(parser, TOK_PIPE)) {
+                advance_token(parser);
+                if (len + 2 >= sizeof(buf)) return NULL;
+                buf[len++] = '|'; buf[len] = 0;
+                continue;
+            }
+            break;
+        }
+        if (!current_token_is(parser, TOK_RPAREN)) return NULL;
+        advance_token(parser);
+        if (len + 2 >= sizeof(buf)) return NULL;
+        buf[len++] = ')'; buf[len] = 0;
+        return sequence_type_tail(parser, buf, len, sizeof(buf));
+    }
     /* The lexer keyword-tokenizes node tests — `text()`,
      * `comment()`, `processing-instruction()` are type names here
      * too (issue #744). */
@@ -407,23 +461,134 @@ static char* parse_sequence_type(XPathParser* parser) {
                t->type != TOK_COMMENT &&
                t->type != TOK_PROCESSING_INSTRUCTION))
         return NULL;
-    char buf[192];
+    char buf[1024];
     size_t len = t->value_len;
     if (len >= sizeof(buf) - 8) return NULL;
     memcpy(buf, t->value, len);
     buf[len] = '\0';
     advance_token(parser);
-    /* KindTest argument list: node() / item(), or element(...) /
-     * attribute(...) with a wildcard/name and optional type name
-     * (XSD 1.1 CTA `instance of element(*, xs:untyped)`). The
-     * canonical spelling is rebuilt without whitespace. */
     if (current_token_is(parser, TOK_LPAREN)) {
+        /* XPath 4.0 P3 enum item type: enum("a", "b", ...) — at
+         * least one string literal (empty `enum()` is XPST0003). */
+        if (len == 4 && memcmp(buf, "enum", 4) == 0) {
+            advance_token(parser);   /* '(' */
+            buf[len++] = '('; buf[len] = 0;
+            int n = 0;
+            while (!current_token_is(parser, TOK_RPAREN)) {
+                XPathToken* st = current_token(parser);
+                if (!st || st->type != TOK_STRING || !st->value ||
+                    st->value_len < 2)
+                    return NULL;
+                /* TOK_STRING's value spans both quotes. */
+                const char* sv = st->value + 1;
+                size_t sl = st->value_len - 2;
+                if (len + sl * 2 + 6 >= sizeof(buf)) return NULL;
+                buf[len++] = '"';
+                for (size_t k = 0; k < sl; k++) {
+                    if (sv[k] == '"' || sv[k] == '\\') buf[len++] = '\\';
+                    buf[len++] = sv[k];
+                }
+                buf[len++] = '"';
+                advance_token(parser);
+                n++;
+                if (current_token_is(parser, TOK_COMMA)) {
+                    advance_token(parser);
+                    if (current_token_is(parser, TOK_RPAREN)) return NULL;
+                    buf[len++] = ','; buf[len] = 0;
+                    continue;
+                }
+                break;
+            }
+            if (n == 0 || !current_token_is(parser, TOK_RPAREN)) return NULL;
+            advance_token(parser);
+            buf[len++] = ')'; buf[len] = 0;
+            return sequence_type_tail(parser, buf, len, sizeof(buf));
+        }
+        /* XPath 4.0 P3 record item type: record(a, b as xs:string,
+         * c?, ..., *) / record() — canonical spelling
+         * `record(a,b as xs:string,c?)`; `record(*)` is wildcard. */
+        if (len == 6 && memcmp(buf, "record", 6) == 0) {
+            advance_token(parser);   /* '(' */
+            buf[len++] = '('; buf[len] = 0;
+            if (current_token_is(parser, TOK_RPAREN)) {
+                advance_token(parser);
+                buf[len++] = ')'; buf[len] = 0;
+                return sequence_type_tail(parser, buf, len, sizeof(buf));
+            }
+            if (current_token_is(parser, TOK_STAR)) {
+                advance_token(parser);
+                if (!current_token_is(parser, TOK_RPAREN)) return NULL;
+                advance_token(parser);
+                buf[len++] = '*'; buf[len++] = ')'; buf[len] = 0;
+                return sequence_type_tail(parser, buf, len, sizeof(buf));
+            }
+            for (;;) {
+                XPathToken* ft = current_token(parser);
+                if (!ft || ft->type != TOK_NCNAME) return NULL;
+                if (len + ft->value_len + 8 >= sizeof(buf)) return NULL;
+                memcpy(buf + len, ft->value, ft->value_len);
+                len += ft->value_len; buf[len] = 0;
+                advance_token(parser);
+                int opt = 0;
+                if (current_token_is(parser, TOK_QUESTION)) {
+                    opt = 1;
+                    advance_token(parser);
+                }
+                if (ncname_is(current_token(parser), "as", 2)) {
+                    advance_token(parser);
+                    char* fty = parse_sequence_type(parser);
+                    if (!fty) return NULL;
+                    size_t fl = strlen(fty);
+                    if (len + fl + 8 >= sizeof(buf)) { free(fty); return NULL; }
+                    memcpy(buf + len, " as ", 4); len += 4;
+                    memcpy(buf + len, fty, fl); len += fl; buf[len] = 0;
+                    if (opt) {
+                        char last = fty[fl - 1];
+                        if (last != '?' && last != '*' && last != '+')
+                            buf[len++] = '?';
+                    }
+                    buf[len] = 0;
+                    free(fty);
+                } else if (opt) {
+                    buf[len++] = '?'; buf[len] = 0;
+                }
+                if (current_token_is(parser, TOK_COMMA)) {
+                    advance_token(parser);
+                    if (current_token_is(parser, TOK_STAR)) return NULL;
+                    if (len + 2 >= sizeof(buf)) return NULL;
+                    buf[len++] = ','; buf[len] = 0;
+                    continue;
+                }
+                break;
+            }
+            if (!current_token_is(parser, TOK_RPAREN)) return NULL;
+            advance_token(parser);
+            buf[len++] = ')'; buf[len] = 0;
+            return sequence_type_tail(parser, buf, len, sizeof(buf));
+        }
+        /* KindTest argument list: node() / item(), or element(...) /
+         * attribute(...) with a wildcard/name and optional type name
+         * (XSD 1.1 CTA `instance of element(*, xs:untyped)`). The
+         * canonical spelling is rebuilt without whitespace. */
         advance_token(parser);
         if (len + 1 < sizeof(buf) - 1) buf[len++] = '(';
         int args = 0;
-        while (!current_token_is(parser, TOK_RPAREN)) {
+        int pdepth = 0;
+        while (!current_token_is(parser, TOK_RPAREN) || pdepth > 0) {
             XPathToken* at = current_token(parser);
             if (!at || at->type == TOK_EOF) return NULL;
+            if (at->type == TOK_LPAREN) {
+                if (len + 1 < sizeof(buf) - 1) buf[len++] = '(';
+                pdepth++;
+                advance_token(parser);
+                continue;
+            }
+            if (at->type == TOK_RPAREN) {
+                if (len + 1 < sizeof(buf) - 1) buf[len++] = ')';
+                pdepth--;
+                advance_token(parser);
+                continue;
+            }
             if (at->type == TOK_COMMA) {
                 if (len + 1 < sizeof(buf) - 1) buf[len++] = ',';
                 advance_token(parser);
@@ -447,28 +612,7 @@ static char* parse_sequence_type(XPathParser* parser) {
         buf[len] = '\0';
         (void)args;
     }
-    /* Occurrence indicators. `?` is unambiguous (postfix lookup
-     * applies to primary exprs, never type names); `*`/`+` need
-     * lookahead (#744). */
-    if (current_token_is(parser, TOK_QUESTION)) {
-        if (len + 1 < sizeof(buf) - 1) { buf[len++] = '?'; buf[len] = 0; }
-        advance_token(parser);
-    } else if (current_token_is(parser, TOK_STAR) ||
-               current_token_is(parser, TOK_PLUS)) {
-        XPathTokenType oc = current_token(parser)->type;
-        XPathToken* after = (parser->token_pos + 1 < parser->token_count)
-                                ? &parser->tokens[parser->token_pos + 1] : NULL;
-        if (!after || !token_begins_expr(after->type)) {
-            if (len + 1 < sizeof(buf) - 1) {
-                buf[len++] = (oc == TOK_STAR) ? '*' : '+';
-                buf[len] = 0;
-            }
-            advance_token(parser);
-        }
-    }
-    char* out = LEPTRIS_ALLOC_N(char, len + 1);
-    if (out) memcpy(out, buf, len + 1);
-    return out;
+    return sequence_type_tail(parser, buf, len, sizeof(buf));
 }
 
 static XPathASTNode* parse_expr(XPathParser* parser) {
@@ -1258,7 +1402,7 @@ static XPathASTNode* parse_union_expr(XPathParser* parser) {
  * evaluator can tell the two shapes apart. */
 static XPathASTNode* parse_inline_function_item(XPathParser* parser) {
     advance_token(parser);   /* consume `function` / `fn` */
-    char params[256];
+    char params[1024];
     size_t plen = 0;
     params[0] = 0;
     if (current_token_is(parser, TOK_LPAREN)) {
@@ -1277,15 +1421,23 @@ static XPathASTNode* parse_inline_function_item(XPathParser* parser) {
             }
             params[plen] = 0;
             advance_token(parser);
-            /* Optional `as SequenceType` per param — advisory
-             * (dynamic typing); parsed and discarded
-             * (fold-left-009: `$this as node()`). */
+            /* Optional `as SequenceType` per param. Builtin annotations
+             * stay advisory (dynamic typing, fold-left-009: `$this as
+             * node()`); the XPath 4.0 P3 types (#2612) ride the
+             * carrier after "\x0B" so the evaluator can enforce them. */
             if (current_token(parser)->type == TOK_NCNAME &&
                 current_token(parser)->value_len == 2 &&
                 memcmp(current_token(parser)->value, "as", 2) == 0) {
                 advance_token(parser);
                 char* ty = parse_sequence_type(parser);
                 if (!ty) return NULL;
+                size_t tl = strlen(ty);
+                if (plen + tl + 1 < sizeof(params)) {
+                    params[plen++] = '\x0B';
+                    memcpy(params + plen, ty, tl);
+                    plen += tl;
+                    params[plen] = 0;
+                }
                 free(ty);
             }
             if (current_token_is(parser, TOK_COMMA))
@@ -1294,14 +1446,21 @@ static XPathASTNode* parse_inline_function_item(XPathParser* parser) {
         }
         if (!current_token_is(parser, TOK_RPAREN)) return NULL;
         advance_token(parser);
-        /* Optional return `as SequenceType` before '{' — also
-         * advisory (fold-left-009: `as node()*`). */
+        /* Optional return `as SequenceType` before '{' — advisory for
+         * builtins, enforced for the P3 types (carrier "\x0D" suffix). */
         if (current_token(parser)->type == TOK_NCNAME &&
             current_token(parser)->value_len == 2 &&
             memcmp(current_token(parser)->value, "as", 2) == 0) {
             advance_token(parser);
             char* rty = parse_sequence_type(parser);
             if (!rty) return NULL;
+            size_t rl = strlen(rty);
+            if (plen + rl + 1 < sizeof(params)) {
+                params[plen++] = '\x0D';
+                memcpy(params + plen, rty, rl);
+                plen += rl;
+                params[plen] = 0;
+            }
             free(rty);
         }
     } else if (current_token_is(parser, TOK_LBRACE)) {

@@ -1907,26 +1907,45 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             s.p = iw + iwl;
                         } else {
                             /* optional `as SequenceType` — accepted
-                             * and ignored (value model is dynamic) */
+                             * and ignored (value model is dynamic).
+                             * Bracket-aware skip: the type may carry
+                             * nested parens/quotes (`record(a as
+                             * xs:string, b?)`, `(xs:integer |
+                             * xs:string)`, `enum("a","b")`,
+                             * `function(item()*) as item()*`). */
                             {
                                 Scan at2 = s;
                                 const char* aw2;
                                 size_t aw2l = scan_word(&at2, &aw2);
                                 if (aw2l && word_is(aw2, aw2l, "as")) {
+                                    int td = 0;
                                     at2.p = aw2 + aw2l;
-                                    scan_ws(&at2);
-                                    const char* tw3 = at2.p;
-                                    while (at2.p < at2.end &&
-                                           (isalnum((unsigned char)*at2.p) ||
-                                            *at2.p == ':' || *at2.p == '_' ||
-                                            *at2.p == '.' || *at2.p == '-'))
-                                        at2.p++;
-                                    if (at2.p > tw3) {
-                                        scan_ws(&at2);
-                                        if (at2.p < at2.end &&
-                                            (*at2.p == '?' || *at2.p == '*' ||
-                                             *at2.p == '+'))
+                                    while (at2.p < at2.end) {
+                                        char tc = *at2.p;
+                                        if (tc == '\'' || tc == '"') {
+                                            scan_string(&at2);
+                                            continue;
+                                        }
+                                        if (tc == '(' || tc == '[' ||
+                                            tc == '{') {
+                                            td++;
                                             at2.p++;
+                                            continue;
+                                        }
+                                        if (tc == ')' || tc == ']' ||
+                                            tc == '}') {
+                                            if (td == 0) break;
+                                            td--;
+                                            at2.p++;
+                                            continue;
+                                        }
+                                        if (td == 0 && tc == ':' &&
+                                            at2.p + 1 < at2.end &&
+                                            at2.p[1] == '=')
+                                            break;
+                                        at2.p++;
+                                    }
+                                    if (td == 0 && at2.p > aw2 + aw2l) {
                                         s = at2;
                                         scan_ws(&s);
                                     }
@@ -3795,10 +3814,21 @@ static LeptrisXPathResult xq_eval_impl(
                                 }
                                 xpath_result_free(r);
                             }
+                        } else {
+                            /* a return expression that raised an error
+                             * (NULL) must propagate it — not leave an
+                             * empty result (#2612 XPTY0004 in FLWOR
+                             * returns, enum/record param checks). */
+                            err = 1;
+                            break;
                         }
                         xq_unbind_all(ctx, q->clauses, q->nclauses);
                     }
-                    if (adopted)
+                    if (err) {
+                        xpath_nodeset_free(out);
+                        xpath_result_free(result);
+                        result = NULL;
+                    } else if (adopted)
                         xpath_nodeset_free(out);
                     else
                         result->value.nodeset_value = out;

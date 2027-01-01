@@ -1771,3 +1771,57 @@ TEST(Qt4Subset, FnPartialApply) {
     run_test_set("fn/partial-apply.xml", kCtxEnvs, kParamEnvs, 19, {},
                  {"fn-partial-apply-12"});
 }
+
+/* prod/EnumerationType — 35 cases: XPath 4.0 enum("a","b",…). 32
+ * adopt. Named exclusions:
+ *   enum-022 — `$f instance of function(enum(...)) as xs:integer`
+ *     needs function-type subtyping on enum parameters (the engine's
+ *     function-type instance-of is permissive);
+ *   enum-023 — function-type coercion in a parameter signature
+ *     (function(enum(...)) as string accepting a string→string fn);
+ *   enum-028 — `let $x as enum(...)* := [(), "d", "a"]` needs let-type
+ *     coercion to atomize/flatten the array (let annotations are
+ *     advisory in the engine's dynamic value model). */
+TEST(Qt4Subset, EnumerationType) {
+    run_test_set("prod/EnumerationType.xml", kCtxEnvs, kParamEnvs, 32, {},
+                 {"enum-022", "enum-023", "enum-028"});
+}
+
+/* prod/RecordType — 23 cases: XPath 4.0 record(a as T, b?). 19 adopt.
+ * Named exclusions:
+ *   RecordType-011 — map:keys() order: expects the constructor's
+ *     insertion order ("c","a","b","d"); the value-level map carrier
+ *     keeps entries in canonical key-sorted order;
+ *   RecordType-018 — function-argument coercion must add the missing
+ *     optional field c so count(map:keys()) = 3 (no record coercion
+ *     into function parameters);
+ *   RecordType-103 / -104 — XQ40 `record(*)` tests expecting false
+ *     for `map instance of record(*)` (suite-metadata semantics of
+ *     PR2979; record(*) is treated as the any-map record test). */
+TEST(Qt4Subset, RecordType) {
+    run_test_set("prod/RecordType.xml", kCtxEnvs, kParamEnvs, 19, {},
+                 {"RecordType-011", "RecordType-018", "RecordType-103",
+                  "RecordType-104"});
+}
+
+/* prod/ChoiceItemType — 50 cases: XPath 4.0 choice (T1 | T2 | …). 18
+ * cases carry the user-defined-types schema environment (skipped,
+ * env-unsupported); of the 32 run, 22 adopt. Named exclusions:
+ *   union-type-004 / -005 / -008 — declared functions with a choice
+ *     parameter typed (xs:dateTime | xs:date | xs:time) dispatched by
+ *     typeswitch (declared-function parameter coercion is advisory);
+ *   union-type-009 — `<elem att="{... instance of (t:hexBinary | …)}"/>`
+ *     with the t: alias bound to the XML Schema namespace (the
+ *     matcher resolves xs: names only);
+ *   choice-type-150 / -151 / -152 — let-type coercion to a choice
+ *     (xs:integer | xs:string): atomize/skip the document node;
+ *   choice-type-164 / -166 / -167 — function-type parameter checks
+ *     on inline functions declared as xs:integer/xs:decimal/double
+ *     (builtin inline-fn annotations stay advisory). */
+TEST(Qt4Subset, ChoiceItemType) {
+    run_test_set("prod/ChoiceItemType.xml", kCtxEnvs, kParamEnvs, 22, {},
+                 {"union-type-004", "union-type-005", "union-type-008",
+                  "union-type-009", "choice-type-150", "choice-type-151",
+                  "choice-type-152", "choice-type-164", "choice-type-166",
+                  "choice-type-167"});
+}

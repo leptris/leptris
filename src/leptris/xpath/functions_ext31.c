@@ -6534,8 +6534,27 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr) {
         char* mc;
         int mtype = (int)XPATH_NODE_TYPE(mns->nodes[j]);
         if (mtype == (int)LEPTRIS_NODE_TEXT) {
-            mc = leptris_strdup(
-                ((XPathTextNode*)mns->nodes[j])->content);
+            const char* raw_mc =
+                ((XPathTextNode*)mns->nodes[j])->content;
+            /* Nested map/array carriers contain the outer entry
+             * separators (\x02/\x01) — escape them so a sequence of
+             * maps/arrays survives the sequence carrier (#2612:
+             * record tests pass map sequences to declared functions). */
+            if (raw_mc && (strchr(raw_mc, '\x02') ||
+                           strchr(raw_mc, '\x01'))) {
+                size_t rl = strlen(raw_mc);
+                mc = (char*)malloc(rl + 1);
+                if (mc) {
+                    for (size_t q = 0; q < rl; q++) {
+                        char c = raw_mc[q];
+                        mc[q] = c == '\x02' ? '\x0E'
+                              : c == '\x01' ? '\x0F' : c;
+                    }
+                    mc[rl] = '\0';
+                }
+            } else {
+                mc = leptris_strdup(raw_mc);
+            }
         } else if (mtype == (int)LEPTRIS_NODE_TYPE_ELEMENT) {
             /* carrier-by-pointer (fold-left-009/016): element
              * members ride their NODE POINTER, not markup — the
@@ -6834,6 +6853,14 @@ int xpath_seq_members_of(const char* content, char*** out, size_t* out_n) {
             return 0;
         }
         slots[idx - 1] = leptris_strdup(e.v[j] ? e.v[j] : "");
+        /* Unescape nested map/array carriers (\x0E→\x02, \x0F→\x01)
+         * written by xpath_seq_carrier_of (#2612). */
+        if (slots[idx - 1]) {
+            for (char* q = slots[idx - 1]; *q; q++) {
+                if (*q == '\x0E') *q = '\x02';
+                else if (*q == '\x0F') *q = '\x01';
+            }
+        }
     }
     map_entries_free(&e);
     *out = slots;
