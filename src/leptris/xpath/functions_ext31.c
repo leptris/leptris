@@ -33,6 +33,7 @@ static int str_eq_coll(const char* a, const char* b,
 #include "../dom/document_node.h" /* leptris_document_get_node: fn:root */
 #include "../common/format_number.h"
 #include "../common/uri_base.h"
+#include "../encoding/utf16.h"
 #include "../unicode/unicode.h"
 #include <time.h>
 #include <limits.h>
@@ -5598,23 +5599,63 @@ static struct leptris_xpath_result* fn_array_append(XPathContext* ctx,
     return out;
 }
 
+/* Numeric positions argument (array:remove / array:subarray):
+ * accepts a single number or a sequence of numbers; fills malloc'd
+ * array of longs. Returns 1 on success. */
+static int collect_positions_arg(XPathContext* ctx, XPathASTNode** args,
+                                 size_t idx, long** out, size_t* out_n) {
+    *out = NULL;
+    *out_n = 0;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[idx]);
+    if (!r) return 0;
+    long* arr = NULL;
+    size_t n = 0;
+    if (r->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns && ns->count) {
+            arr = (long*)calloc(ns->count, sizeof(long));
+            if (arr) {
+                for (size_t i = 0; i < ns->count; i++) {
+                    char* t = get_node_text(ns->nodes[i]);
+                    arr[i] = t ? (long)strtod(t, NULL) : 0;
+                    free(t);
+                }
+                n = ns->count;
+            }
+        }
+    } else {
+        arr = (long*)calloc(1, sizeof(long));
+        if (arr) {
+            arr[0] = (long)leptris_xpath_result_number(r);
+            n = 1;
+        }
+    }
+    leptris_xpath_result_free(r);
+    *out = arr;
+    *out_n = n;
+    return 1;
+}
+
 /* array:remove: drop the idx-th POSITION and renumber 1..n —
- * unlike map:remove, positional keys shift (arrays-18). */
+ * unlike map:remove, positional keys shift (arrays-18). The second
+ * argument may be a sequence of positions (#2612 slice 26:
+ * parse-csv-803 removes (1,3)). */
 static struct leptris_xpath_result* fn_array_remove(
         XPathContext* ctx, XPathASTNode** args, size_t n) {
-    long idx = 1;
-    struct leptris_xpath_result* ir = xpath_evaluate(ctx, args[1]);
-    if (ir) {
-        idx = (long)leptris_xpath_result_number(ir);
-        leptris_xpath_result_free(ir);
-    }
+    long* positions = NULL;
+    size_t npos = 0;
+    if (!collect_positions_arg(ctx, args, 1, &positions, &npos))
+        return NULL;
     MapEntries e = {0};
     map_entries_arg(ctx, args, 0, &e);
     MapEntries out = {0};
     long pos = 0;
     for (size_t i = 0; i < e.n; i++) {
         long k = strtol(e.k[i], NULL, 10);
-        if (k == idx) continue;
+        int drop = 0;
+        for (size_t j = 0; j < npos; j++)
+            if (positions[j] == k) { drop = 1; break; }
+        if (drop) continue;
         pos++;
         char nk[24];
         snprintf(nk, sizeof(nk), "%ld", pos);
@@ -5624,7 +5665,79 @@ static struct leptris_xpath_result* fn_array_remove(
     struct leptris_xpath_result* r = xpath_array_value(&out);
     map_entries_free(&out);
     map_entries_free(&e);
+    free(positions);
     (void)n;
+    return r;
+}
+
+/* array:join($arrays as array(*)*) — concatenate the arrays in the
+ * argument sequence into one dense array (#2612 slice 26). */
+static struct leptris_xpath_result* fn_array_join(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    MapEntries out = {0};
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        size_t pos = 0;
+        for (size_t i = 0; i < ns->count; i++) {
+            const char* c = xpath_synth_content(ns->nodes[i]);
+            if (!c || !xpath_carrier_is_array(c)) continue;
+            MapEntries e = {0};
+            map_entries_decode(&e, c + 4);
+            for (size_t j = 0; j < e.n; j++) {
+                pos++;
+                char nk[24];
+                snprintf(nk, sizeof(nk), "%zu", pos);
+                map_entries_push(&out, nk, strlen(nk), e.v[j],
+                                 strlen(e.v[j]));
+            }
+            map_entries_free(&e);
+        }
+    }
+    leptris_xpath_result_free(r);
+    struct leptris_xpath_result* res = xpath_array_value(&out);
+    map_entries_free(&out);
+    (void)n;
+    return res;
+}
+
+/* array:subarray($array, $start, $length?) — positional slice with
+ * 1-based start, renumbered 1..m (#2612 slice 26: parse-csv-804). */
+static struct leptris_xpath_result* fn_array_subarray(
+        XPathContext* ctx, XPathASTNode** args, size_t n) {
+    long start = 1;
+    struct leptris_xpath_result* sr = xpath_evaluate(ctx, args[1]);
+    if (sr) {
+        start = (long)leptris_xpath_result_number(sr);
+        leptris_xpath_result_free(sr);
+    }
+    int has_len = n >= 3;
+    long len = 0;
+    if (has_len) {
+        struct leptris_xpath_result* lr = xpath_evaluate(ctx, args[2]);
+        if (lr) {
+            len = (long)leptris_xpath_result_number(lr);
+            leptris_xpath_result_free(lr);
+        }
+    }
+    MapEntries e = {0};
+    map_entries_arg(ctx, args, 0, &e);
+    MapEntries out = {0};
+    long pos = 0;
+    for (size_t i = 0; i < e.n; i++) {
+        long k = strtol(e.k[i], NULL, 10);
+        if (start < 1 || k < start) continue;
+        if (has_len && k >= start + len) continue;
+        pos++;
+        char nk[24];
+        snprintf(nk, sizeof(nk), "%ld", pos);
+        map_entries_push(&out, nk, strlen(nk), e.v[i],
+                         strlen(e.v[i]));
+    }
+    struct leptris_xpath_result* r = xpath_array_value(&out);
+    map_entries_free(&out);
+    map_entries_free(&e);
     return r;
 }
 
@@ -6623,6 +6736,11 @@ size_t xpath_fn_carrier_arity(const char* cc) {
     if (strncmp(cc, "\x03" "FR", 3) == 0) {
         const char* hash = strchr(cc + 3, '#');
         return hash ? (size_t)atol(hash + 1) : 0;
+    }
+    if (strncmp(cc, "\x03" "FB", 3) == 0) {
+        /* Builtin closure: "\x03FB" + "<arity>:" + payload. */
+        const char* colon = strchr(cc + 3, ':');
+        return colon ? (size_t)atol(cc + 3) : 0;
     }
     if (strncmp(cc, "\x03" "FN", 3) == 0) {
         const char* p = cc + 4;
@@ -8754,6 +8872,19 @@ static char* read_file_text(const char* path, size_t* out_len) {
 static struct leptris_xpath_result* fn_unparsed_text(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     char* path = re_str_arg(ctx, args, 0);
+    if (path && path[0] && path[0] != '/' && path[0] != '\\' &&
+        !leptris_uri_is_absolute(path) && ctx->xquery_base_uri &&
+        ctx->xquery_base_uri[0]) {
+        char merged[8192];
+        if (leptris_uri_merge(ctx->xquery_base_uri, path, merged,
+                              sizeof(merged)) == 0) {
+            char* resolved = leptris_strdup(merged);
+            if (resolved) {
+                free(path);
+                path = resolved;
+            }
+        }
+    }
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(path); return NULL; }
     out->value.string_value = leptris_strdup("");
@@ -9206,6 +9337,7 @@ static int fn40_is_fn_carrier(const char* c) {
     if (c[2] == 'R') return 1;
     if (c[2] == 'N' && c[3] == '\x02') return 1;
     if (c[2] == 'P') return 1;   /* fn:partial-apply carrier */
+    if (c[2] == 'B') return 1;   /* builtin closure carrier */
     return 0;
 }
 
@@ -17089,6 +17221,1287 @@ static struct leptris_xpath_result* fn_atomic_equal(
     return out;
 }
 
+/* ============================================================================
+ * F&O 4.0 CSV functions (#2612 slice 26): fn:parse-csv (§17.5),
+ * fn:csv-to-xml (§17.5.2) and fn:csv-doc (§17.5.3).
+ * ========================================================================== */
+
+static void csv_err(XPathContext* ctx, const char* code, const char* msg) {
+    if (!ctx) return;
+    snprintf(ctx->error_code, sizeof(ctx->error_code), "%s",
+             code ? code : "");
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
+             msg ? msg : "");
+}
+
+typedef struct {
+    char** f;
+    size_t n;
+} CsvRow;
+
+typedef struct {
+    CsvRow* rows;
+    size_t n;
+} CsvRows;
+
+static void csv_row_clear(CsvRow* row) {
+    if (!row) return;
+    for (size_t i = 0; i < row->n; i++) free(row->f[i]);
+    free(row->f);
+    row->f = NULL;
+    row->n = 0;
+}
+
+static void csv_rows_free(CsvRows* rows) {
+    if (!rows) return;
+    for (size_t i = 0; i < rows->n; i++) csv_row_clear(&rows->rows[i]);
+    free(rows->rows);
+    rows->rows = NULL;
+    rows->n = 0;
+}
+
+static int csv_row_push(CsvRow* row, const char* s, size_t n) {
+    char* cp = (char*)malloc(n + 1);
+    if (!cp) return 0;
+    if (n) memcpy(cp, s, n);
+    cp[n] = '\0';
+    char** nf = (char**)realloc(row->f, (row->n + 1) * sizeof(char*));
+    if (!nf) {
+        free(cp);
+        return 0;
+    }
+    row->f = nf;
+    row->f[row->n++] = cp;
+    return 1;
+}
+
+static int csv_rows_push(CsvRows* rows, CsvRow row) {
+    CsvRow* nr = (CsvRow*)realloc(rows->rows,
+                                  (rows->n + 1) * sizeof(CsvRow));
+    if (!nr) return 0;
+    rows->rows = nr;
+    rows->rows[rows->n++] = row;
+    return 1;
+}
+
+typedef struct {
+    char sep[8];
+    size_t sep_len;
+    char quote[8];
+    size_t quote_len;
+    char comment[8];
+    size_t comment_len;
+    int has_comment;
+    int trim_ws;
+    int trim_rows;
+    int header_mode; /* 0 none, 1 auto, 2 explicit */
+    char** header_names;
+    size_t n_header_names;
+    int has_select;
+    long long* sel;
+    size_t n_sel;
+} CsvOpts;
+
+static void csv_opts_init(CsvOpts* o) {
+    memset(o, 0, sizeof(*o));
+    o->sep[0] = ',';
+    o->sep_len = 1;
+    o->quote[0] = '"';
+    o->quote_len = 1;
+    o->header_mode = 0;
+}
+
+static int csv_parse_header_opt(XPathContext* ctx, const char* raw,
+                                CsvOpts* o) {
+    if (!raw) return 1;
+    if (strcmp(raw, "true") == 0 || strcmp(raw, "\x03" "Bt") == 0) {
+        o->header_mode = 1;
+        return 1;
+    }
+    if (strcmp(raw, "false") == 0 || strcmp(raw, "\x03" "Bf") == 0) {
+        o->header_mode = 0;
+        return 1;
+    }
+    o->header_mode = 2;
+    char** items = NULL;
+    size_t n = 0;
+    if (raw[0] == '\x05') {
+        if (!xpath_map_seq_items(raw, &items, &n)) {
+            csv_err(ctx, "XPTY0004", "header must be boolean or string*");
+            return 0;
+        }
+    } else {
+        items = (char**)calloc(1, sizeof(char*));
+        if (!items) return 0;
+        items[0] = leptris_strdup(raw);
+        n = 1;
+    }
+    o->header_names = items;
+    o->n_header_names = n;
+    return 1;
+}
+
+static int csv_parse_select_opt(XPathContext* ctx, const char* raw,
+                                CsvOpts* o) {
+    if (!raw) return 1;
+    char** items = NULL;
+    size_t n = 0;
+    if (raw[0] == '\x05') {
+        if (!xpath_map_seq_items(raw, &items, &n)) {
+            csv_err(ctx, "XPTY0004",
+                    "select-columns must be a sequence of integers");
+            return 0;
+        }
+    } else {
+        items = (char**)calloc(1, sizeof(char*));
+        if (!items) return 0;
+        items[0] = leptris_strdup(raw);
+        n = 1;
+    }
+    long long* sel = n ? (long long*)calloc(n, sizeof(long long)) : NULL;
+    int ok = sel != NULL || n == 0;
+    for (size_t i = 0; i < n; i++) {
+        const char* v = items[i] ? items[i] : "";
+        if (v[0] == '\x03' && v[1] &&
+            (v[1] == 'N' || v[1] == 'D' || v[1] == 'O' ||
+             (v[1] == 'F' && v[2] != 'N' && v[2] != 'R')))
+            v += 2;
+        char* end = NULL;
+        long long k = strtoll(v, &end, 10);
+        if (ok && (end == v || (end && *end != '\0'))) {
+            csv_err(ctx, "XPTY0004",
+                    "select-columns must be a sequence of integers");
+            ok = 0;
+        } else if (ok) {
+            sel[i] = k;
+        }
+        free(items[i]);
+    }
+    free(items);
+    if (!ok) {
+        free(sel);
+        return 0;
+    }
+    o->sel = sel;
+    o->n_sel = n;
+    o->has_select = 1;
+    return 1;
+}
+
+static void csv_opts_free(CsvOpts* o) {
+    for (size_t i = 0; i < o->n_header_names; i++)
+        free(o->header_names[i]);
+    free(o->header_names);
+    free(o->sel);
+    o->header_names = NULL;
+    o->sel = NULL;
+    o->n_header_names = 0;
+    o->n_sel = 0;
+}
+
+static int utf8_cp_len(const char* s, size_t n) {
+    if (n == 0) return 0;
+    unsigned char c = (unsigned char)s[0];
+    size_t l;
+    if (c < 0x80) l = 1;
+    else if ((c & 0xE0) == 0xC0) l = 2;
+    else if ((c & 0xF0) == 0xE0) l = 3;
+    else if ((c & 0xF8) == 0xF0) l = 4;
+    else return 0;
+    if (l != n) return 0;
+    for (size_t i = 1; i < l; i++)
+        if (((unsigned char)s[i] & 0xC0) != 0x80) return 0;
+    return (int)l;
+}
+
+static int csv_set_char_option(XPathContext* ctx, const char* name,
+                               const char* raw, char out[8],
+                               size_t* out_len) {
+    if (!raw || raw[0] == '\x05' || utf8_cp_len(raw, strlen(raw)) <= 0) {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "%s must be a single character", name);
+        csv_err(ctx, "FOCV0002", msg);
+        return 0;
+    }
+    if (strcmp(raw, "\n") == 0 || strcmp(raw, "\r") == 0) {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "%s must not be a newline", name);
+        csv_err(ctx, "FOCV0002", msg);
+        return 0;
+    }
+    size_t n = strlen(raw);
+    memcpy(out, raw, n);
+    out[n] = '\0';
+    *out_len = n;
+    return 1;
+}
+
+static int csv_bool_value(const char* raw, int* out) {
+    if (!raw) { *out = 0; return 1; }
+    if (strcmp(raw, "true") == 0 || strcmp(raw, "\x03" "Bt") == 0) {
+        *out = 1;
+        return 1;
+    }
+    if (strcmp(raw, "false") == 0 || strcmp(raw, "\x03" "Bf") == 0) {
+        *out = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int csv_parse_options(XPathContext* ctx, const char* mapcontent,
+                             CsvOpts* o) {
+    MapEntries me = {0};
+    if (mapcontent) map_entries_decode(&me, mapcontent + 4);
+    int ok = 1;
+    for (size_t i = 0; i < me.n && ok; i++) {
+        const char* k = me.k[i];
+        const char* v = me.v[i];
+        if (strcmp(k, "separator") == 0 ||
+            strcmp(k, "quote-character") == 0 ||
+            strcmp(k, "comment-marker") == 0) {
+            char tmp[8];
+            size_t tl = 0;
+            if (!csv_set_char_option(ctx, k, v, tmp, &tl)) {
+                ok = 0;
+                break;
+            }
+            if (strcmp(k, "separator") == 0) {
+                memcpy(o->sep, tmp, tl + 1);
+                o->sep_len = tl;
+            } else if (strcmp(k, "quote-character") == 0) {
+                memcpy(o->quote, tmp, tl + 1);
+                o->quote_len = tl;
+            } else {
+                memcpy(o->comment, tmp, tl + 1);
+                o->comment_len = tl;
+                o->has_comment = 1;
+            }
+        } else if (strcmp(k, "trim-whitespace") == 0) {
+            int b = 0;
+            if (!csv_bool_value(v, &b)) {
+                csv_err(ctx, "XPTY0004",
+                        "trim-whitespace must be a boolean");
+                ok = 0;
+                break;
+            }
+            o->trim_ws = b;
+        } else if (strcmp(k, "trim-rows") == 0) {
+            int b = 0;
+            if (!csv_bool_value(v, &b)) {
+                csv_err(ctx, "XPTY0004", "trim-rows must be a boolean");
+                ok = 0;
+                break;
+            }
+            o->trim_rows = b;
+        } else if (strcmp(k, "header") == 0) {
+            if (!csv_parse_header_opt(ctx, v, o)) {
+                ok = 0;
+                break;
+            }
+        } else if (strcmp(k, "select-columns") == 0) {
+            if (!csv_parse_select_opt(ctx, v, o)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            csv_err(ctx, "XPTY0004", "unknown parse-csv option");
+            ok = 0;
+            break;
+        }
+    }
+    map_entries_free(&me);
+    if (!ok) return 0;
+    if (o->sep_len == o->quote_len &&
+        memcmp(o->sep, o->quote, o->sep_len) == 0) {
+        csv_err(ctx, "FOCV0002",
+                "separator and quote-character must differ");
+        return 0;
+    }
+    if (o->has_comment) {
+        if (o->comment_len == o->sep_len &&
+            memcmp(o->comment, o->sep, o->comment_len) == 0) {
+            csv_err(ctx, "FOCV0002",
+                    "comment-marker and separator must differ");
+            return 0;
+        }
+        if (o->comment_len == o->quote_len &&
+            memcmp(o->comment, o->quote, o->comment_len) == 0) {
+            csv_err(ctx, "FOCV0002",
+                    "comment-marker and quote-character must differ");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int csv_buf_put(char** b, size_t* len, size_t* cap,
+                       const char* s, size_t n) {
+    while (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 32;
+        while (nc < *len + n + 1) nc *= 2;
+        char* nb = (char*)realloc(*b, nc);
+        if (!nb) return 0;
+        *b = nb;
+        *cap = nc;
+    }
+    if (n) memcpy(*b + *len, s, n);
+    *len += n;
+    (*b)[*len] = '\0';
+    return 1;
+}
+
+static int csv_is_ws_c(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int csv_tokenize(XPathContext* ctx, const char* s, size_t len,
+                        const CsvOpts* o, CsvRows* out) {
+    size_t i = 0;
+    while (i < len) {
+        if (o->has_comment && o->comment_len &&
+            i + o->comment_len <= len &&
+            memcmp(s + i, o->comment, o->comment_len) == 0) {
+            while (i < len && s[i] != '\r' && s[i] != '\n') i++;
+            if (i < len) {
+                if (s[i] == '\r') {
+                    i++;
+                    if (i < len && s[i] == '\n') i++;
+                } else {
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (s[i] == '\r' || s[i] == '\n') {
+            CsvRow empty = {0};
+            if (!csv_rows_push(out, empty)) {
+                csv_rows_free(out);
+                return 0;
+            }
+            if (s[i] == '\r') {
+                i++;
+                if (i < len && s[i] == '\n') i++;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        CsvRow row = {0};
+        int only_ws = 1;
+        int ended_delim = 0;
+        int oom = 0;
+        for (;;) {
+            char* fb = NULL;
+            size_t fl = 0, fcap = 0;
+            int quoted = 0;
+            if (o->quote_len && i + o->quote_len <= len &&
+                memcmp(s + i, o->quote, o->quote_len) == 0) {
+                quoted = 1;
+                i += o->quote_len;
+                int closed = 0;
+                while (i < len) {
+                    if (o->quote_len && i + o->quote_len <= len &&
+                        memcmp(s + i, o->quote, o->quote_len) == 0) {
+                        if (i + 2 * o->quote_len <= len &&
+                            memcmp(s + i + o->quote_len, o->quote,
+                                   o->quote_len) == 0) {
+                            if (!csv_buf_put(&fb, &fl, &fcap, o->quote,
+                                             o->quote_len)) {
+                                oom = 1;
+                                break;
+                            }
+                            i += 2 * o->quote_len;
+                            continue;
+                        }
+                        i += o->quote_len;
+                        closed = 1;
+                        break;
+                    }
+                    if (s[i] == '\r') {
+                        if (!csv_buf_put(&fb, &fl, &fcap, "\n", 1)) {
+                            oom = 1;
+                            break;
+                        }
+                        i++;
+                        if (i < len && s[i] == '\n') i++;
+                        continue;
+                    }
+                    if (!csv_buf_put(&fb, &fl, &fcap, s + i, 1)) {
+                        oom = 1;
+                        break;
+                    }
+                    i++;
+                }
+                if (oom) {
+                    free(fb);
+                    csv_row_clear(&row);
+                    csv_rows_free(out);
+                    return 0;
+                }
+                if (!closed) {
+                    free(fb);
+                    csv_row_clear(&row);
+                    csv_rows_free(out);
+                    csv_err(ctx, "FOCV0001",
+                            "unclosed quoted field");
+                    return 0;
+                }
+                if (i < len) {
+                    int at_sep = o->sep_len &&
+                                 i + o->sep_len <= len &&
+                                 memcmp(s + i, o->sep,
+                                        o->sep_len) == 0;
+                    if (!at_sep && s[i] != '\r' && s[i] != '\n') {
+                        free(fb);
+                        csv_row_clear(&row);
+                        csv_rows_free(out);
+                        csv_err(ctx, "FOCV0001",
+                                "unexpected character after closing "
+                                "quote");
+                        return 0;
+                    }
+                }
+            } else {
+                size_t start = i;
+                while (i < len && s[i] != '\r' && s[i] != '\n' &&
+                       !(o->sep_len && i + o->sep_len <= len &&
+                         memcmp(s + i, o->sep, o->sep_len) == 0))
+                    i++;
+                const char* fp = s + start;
+                size_t fpl = i - start;
+                if (o->trim_ws) {
+                    while (fpl && (fp[0] == ' ' || fp[0] == '\t')) {
+                        fp++;
+                        fpl--;
+                    }
+                    while (fpl &&
+                           (fp[fpl - 1] == ' ' || fp[fpl - 1] == '\t'))
+                        fpl--;
+                }
+                if (!csv_buf_put(&fb, &fl, &fcap, fp, fpl)) {
+                    oom = 1;
+                    free(fb);
+                    csv_row_clear(&row);
+                    csv_rows_free(out);
+                    return 0;
+                }
+            }
+            if (quoted) {
+                only_ws = 0;
+            } else {
+                for (size_t k = 0; k < fl; k++)
+                    if (!csv_is_ws_c(fb[k])) {
+                        only_ws = 0;
+                        break;
+                    }
+            }
+            if (!csv_row_push(&row, fb ? fb : "", fl)) {
+                free(fb);
+                csv_row_clear(&row);
+                csv_rows_free(out);
+                return 0;
+            }
+            free(fb);
+            int at_sep = i < len && o->sep_len &&
+                         i + o->sep_len <= len &&
+                         memcmp(s + i, o->sep, o->sep_len) == 0;
+            if (at_sep) {
+                only_ws = 0;
+                i += o->sep_len;
+                continue;
+            }
+            if (i < len) {
+                ended_delim = 1;
+                if (s[i] == '\r') {
+                    i++;
+                    if (i < len && s[i] == '\n') i++;
+                } else if (s[i] == '\n') {
+                    i++;
+                }
+            }
+            break;
+        }
+        if (o->trim_ws && only_ws) {
+            if (!ended_delim) {
+                /* trailing whitespace-only tail after the final
+                 * row delimiter is not a row */
+                csv_row_clear(&row);
+                break;
+            }
+            csv_row_clear(&row);
+            CsvRow empty = {0};
+            if (!csv_rows_push(out, empty)) {
+                csv_rows_free(out);
+                return 0;
+            }
+        } else if (!csv_rows_push(out, row)) {
+            csv_row_clear(&row);
+            csv_rows_free(out);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static char* csv_strndup_trim(const char* s, size_t n, int do_trim) {
+    if (do_trim) {
+        while (n && csv_is_ws_c(s[0])) {
+            s++;
+            n--;
+        }
+        while (n && csv_is_ws_c(s[n - 1])) n--;
+    }
+    char* cp = (char*)malloc(n + 1);
+    if (!cp) return NULL;
+    if (n) memcpy(cp, s, n);
+    cp[n] = '\0';
+    return cp;
+}
+
+typedef struct {
+    CsvRows rows;
+    char** columns;
+    size_t n_columns;
+} CsvResult;
+
+static void csv_result_free(CsvResult* r) {
+    if (!r) return;
+    for (size_t i = 0; i < r->n_columns; i++) free(r->columns[i]);
+    free(r->columns);
+    csv_rows_free(&r->rows);
+    memset(r, 0, sizeof(*r));
+}
+
+static int csv_process(CsvRows* raw, const CsvOpts* o, CsvResult* out) {
+    memset(out, 0, sizeof(*out));
+    if (o->header_mode == 1 && raw->n > 0) {
+        CsvRow* hr = &raw->rows[0];
+        size_t cnt = o->has_select ? o->n_sel : hr->n;
+        out->n_columns = cnt;
+        out->columns = cnt ? (char**)calloc(cnt, sizeof(char*)) : NULL;
+        if (cnt && !out->columns) return 0;
+        for (size_t k = 0; k < cnt; k++) {
+            const char* v = "";
+            if (o->has_select) {
+                long long idx = o->sel[k];
+                if (idx >= 1 && (unsigned long long)idx <= hr->n)
+                    v = hr->f[idx - 1];
+            } else {
+                v = hr->f[k];
+            }
+            out->columns[k] = csv_strndup_trim(v, strlen(v), 1);
+            if (!out->columns[k]) return 0;
+        }
+        csv_row_clear(&raw->rows[0]);
+        for (size_t r = 1; r < raw->n; r++)
+            raw->rows[r - 1] = raw->rows[r];
+        raw->n--;
+    } else if (o->header_mode == 2) {
+        out->n_columns = o->n_header_names;
+        out->columns = out->n_columns
+                           ? (char**)calloc(out->n_columns,
+                                            sizeof(char*))
+                           : NULL;
+        if (out->n_columns && !out->columns) return 0;
+        for (size_t k = 0; k < out->n_columns; k++) {
+            const char* v = o->header_names[k] ? o->header_names[k] : "";
+            out->columns[k] = csv_strndup_trim(v, strlen(v), 0);
+            if (!out->columns[k]) return 0;
+        }
+    }
+    if (o->has_select) {
+        for (size_t r = 0; r < raw->n; r++) {
+            CsvRow* row = &raw->rows[r];
+            CsvRow nr = {0};
+            for (size_t k = 0; k < o->n_sel; k++) {
+                long long idx = o->sel[k];
+                const char* v = "";
+                if (idx >= 1 && (unsigned long long)idx <= row->n)
+                    v = row->f[idx - 1];
+                if (!csv_row_push(&nr, v, strlen(v))) {
+                    csv_row_clear(&nr);
+                    return 0;
+                }
+            }
+            csv_row_clear(row);
+            *row = nr;
+        }
+    }
+    if (o->trim_rows) {
+        size_t width;
+        if (o->header_mode == 1 ||
+            (o->header_mode == 2 && o->n_header_names > 0)) {
+            width = out->n_columns;
+        } else if (raw->n > 0) {
+            width = raw->rows[0].n;
+        } else {
+            width = 0;
+        }
+        for (size_t r = 0; r < raw->n; r++) {
+            CsvRow* row = &raw->rows[r];
+            if (row->n > width) {
+                for (size_t k = width; k < row->n; k++) free(row->f[k]);
+                row->n = width;
+            } else {
+                while (row->n < width) {
+                    if (!csv_row_push(row, "", 0)) return 0;
+                }
+            }
+        }
+    }
+    out->rows = *raw;
+    raw->rows = NULL;
+    raw->n = 0;
+    return 1;
+}
+
+static void csv_sort_entries(MapEntries* e) {
+    for (size_t a = 1; a < e->n; a++) {
+        char* ek = e->k[a];
+        char* ev = e->v[a];
+        size_t b = a;
+        while (b > 0) {
+            const char* pk = e->k[b - 1];
+            size_t pl = strlen(pk), el = strlen(ek);
+            size_t ml = pl < el ? pl : el;
+            int c = strncmp(pk, ek, ml);
+            if (c == 0) c = pl < el ? -1 : pl > el ? 1 : 0;
+            if (c <= 0) break;
+            e->k[b] = e->k[b - 1];
+            e->v[b] = e->v[b - 1];
+            b--;
+        }
+        e->k[b] = ek;
+        e->v[b] = ev;
+    }
+}
+
+static char* csv_seq_value(char** items, size_t n) {
+    char* buf = NULL;
+    size_t len = 0, cap = 0;
+    map_seq_append_raw(&buf, &len, &cap, "\x05", 1);
+    for (size_t i = 0; i < n; i++) {
+        char idx[32];
+        int il = snprintf(idx, sizeof(idx), "\x0B%zu\x0C", i + 1);
+        map_seq_append_raw(&buf, &len, &cap, idx, (size_t)il);
+        const char* it = items[i] ? items[i] : "";
+        map_seq_append_item(&buf, &len, &cap, it, strlen(it));
+    }
+    return buf ? buf : leptris_strdup("\x05");
+}
+
+static char* csv_colindex_raw(const CsvResult* res) {
+    MapEntries e = {0};
+    for (size_t i = 0; i < res->n_columns; i++) {
+        const char* name = res->columns[i];
+        if (!name || !name[0]) continue;
+        int dup = 0;
+        for (size_t j = 0; j < e.n; j++)
+            if (strcmp(e.k[j], name) == 0) {
+                dup = 1;
+                break;
+            }
+        if (dup) continue;
+        char pos[24];
+        int pl = snprintf(pos, sizeof(pos), "%zu", i + 1);
+        map_entries_push(&e, name, strlen(name), pos, (size_t)pl);
+    }
+    csv_sort_entries(&e);
+    char* raw = xpath_map_encode(&e);
+    map_entries_free(&e);
+    return raw;
+}
+
+static char* csv_row_array_raw(const CsvRow* row) {
+    MapEntries e = {0};
+    for (size_t j = 0; j < row->n; j++) {
+        char key[24];
+        int kl = snprintf(key, sizeof(key), "%zu", j + 1);
+        const char* v = row->f[j] ? row->f[j] : "";
+        map_entries_push(&e, key, (size_t)kl, v, strlen(v));
+    }
+    char* raw = xpath_array_encode(&e);
+    map_entries_free(&e);
+    return raw;
+}
+
+static char* csv_build_result_map(const CsvResult* res) {
+    char* ci_raw = csv_colindex_raw(res);
+    char* ci_val = NULL;
+    size_t cl = 0, cc = 0;
+    if (ci_raw) {
+        map_seq_append_escaped(&ci_val, &cl, &cc, ci_raw,
+                               strlen(ci_raw));
+        free(ci_raw);
+    }
+    if (!ci_val) ci_val = leptris_strdup("");
+    char* cols_val = res->n_columns
+                         ? csv_seq_value(res->columns, res->n_columns)
+                         : leptris_strdup("\x05");
+    if (!cols_val) cols_val = leptris_strdup("\x05");
+    char* rows_val = NULL;
+    size_t rl = 0, rc = 0;
+    map_seq_append_raw(&rows_val, &rl, &rc, "\x05", 1);
+    for (size_t r = 0; r < res->rows.n; r++) {
+        char* ac = csv_row_array_raw(&res->rows.rows[r]);
+        if (!ac) ac = leptris_strdup("\x03LST");
+        char idx[32];
+        int il = snprintf(idx, sizeof(idx), "\x0B%zu\x0C", r + 1);
+        map_seq_append_raw(&rows_val, &rl, &rc, idx, (size_t)il);
+        map_seq_append_item(&rows_val, &rl, &rc, ac, strlen(ac));
+        free(ac);
+    }
+    if (!rows_val) rows_val = leptris_strdup("\x05");
+    size_t rvl = rows_val ? strlen(rows_val) : 0;
+    size_t civl = ci_val ? strlen(ci_val) : 0;
+    char* payload = (char*)malloc(64 + rvl + civl);
+    char* get_val = NULL;
+    if (payload) {
+        size_t o = (size_t)snprintf(payload, 48, "%zu:", rvl);
+        memcpy(payload + o, rows_val ? rows_val : "", rvl);
+        o += rvl;
+        o += (size_t)snprintf(payload + o, 32, "%zu:", civl);
+        memcpy(payload + o, ci_val ? ci_val : "", civl);
+        o += civl;
+        payload[o] = '\0';
+        char* carrier = (char*)malloc(o + 32);
+        if (carrier) {
+            int co = snprintf(carrier, 32, "\x03" "FB2:csvget:");
+            if (co > 0) {
+                memcpy(carrier + co, payload, o);
+                carrier[co + (int)o] = '\0';
+                char* gv = NULL;
+                size_t gl = 0, gc = 0;
+                map_seq_append_escaped(&gv, &gl, &gc, carrier,
+                                       strlen(carrier));
+                get_val = gv;
+            }
+            free(carrier);
+        }
+        free(payload);
+    }
+    if (!get_val) get_val = leptris_strdup("");
+    MapEntries me = {0};
+    map_entries_push(&me, "column-index", 12, ci_val ? ci_val : "",
+                     strlen(ci_val ? ci_val : ""));
+    map_entries_push(&me, "columns", 7, cols_val ? cols_val : "",
+                     strlen(cols_val ? cols_val : ""));
+    map_entries_push(&me, "get", 3, get_val ? get_val : "",
+                     strlen(get_val ? get_val : ""));
+    map_entries_push(&me, "rows", 4, rows_val ? rows_val : "",
+                     strlen(rows_val ? rows_val : ""));
+    csv_sort_entries(&me);
+    char* out = xpath_map_encode(&me);
+    map_entries_free(&me);
+    free(ci_val);
+    free(cols_val);
+    free(get_val);
+    free(rows_val);
+    return out;
+}
+
+static struct leptris_xpath_result* csv_map_result(char* content) {
+    if (!content) return NULL;
+    XPathNodeSet* ns = xpath_nodeset_new();
+    if (!ns) {
+        free(content);
+        return NULL;
+    }
+    ns->owns_synthetic_text = 1;
+    ns->is_sequence = 1;
+    XPathTextNode* tn = xpath_synth_text(content, strlen(content));
+    free(content);
+    if (!tn) {
+        xpath_nodeset_free(ns);
+        return NULL;
+    }
+    xpath_nodeset_add(ns, tn);
+    struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) {
+        xpath_nodeset_free(ns);
+        return NULL;
+    }
+    r->value.nodeset_value = ns;
+    return r;
+}
+
+static struct leptris_xpath_result* csv_empty_result(void) {
+    struct leptris_xpath_result* r = xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) return NULL;
+    r->value.nodeset_value = xpath_nodeset_new();
+    if (!r->value.nodeset_value) {
+        xpath_result_free(r);
+        return NULL;
+    }
+    return r;
+}
+
+/* Evaluate argument `idx` as a string; *out == NULL signals the empty
+ * sequence (returns 1 with *out NULL). Returns 0 when the argument
+ * expression itself raised an error. */
+static int csv_arg_string(XPathContext* ctx, XPathASTNode** args,
+                          size_t idx, char** out) {
+    *out = NULL;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[idx]);
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_NODESET &&
+        (!r->value.nodeset_value || r->value.nodeset_value->count == 0)) {
+        leptris_xpath_result_free(r);
+        return 1;
+    }
+    char* s = xpath_to_string(r);
+    leptris_xpath_result_free(r);
+    *out = s;
+    return 1;
+}
+
+/* Evaluate the options argument: empty/absent -> *out NULL; a map
+ * carrier -> copied map content. */
+static int csv_arg_options(XPathContext* ctx, XPathASTNode** args,
+                           size_t idx, int present, char** out) {
+    *out = NULL;
+    if (!present) return 1;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[idx]);
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_NODESET &&
+        (!r->value.nodeset_value || r->value.nodeset_value->count == 0)) {
+        leptris_xpath_result_free(r);
+        return 1;
+    }
+    const char* c = NULL;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+        r->value.nodeset_value->count == 1)
+        c = xpath_synth_content(r->value.nodeset_value->nodes[0]);
+    if (!c || !xpath_carrier_is_map(c)) {
+        leptris_xpath_result_free(r);
+        csv_err(ctx, "XPTY0004", "options argument must be a map");
+        return 0;
+    }
+    *out = leptris_strdup(c);
+    leptris_xpath_result_free(r);
+    return *out != NULL;
+}
+
+static struct leptris_xpath_result* fn_parse_csv(XPathContext* ctx,
+                                                 XPathASTNode** args,
+                                                 size_t n) {
+    char* input = NULL;
+    if (!csv_arg_string(ctx, args, 0, &input)) return NULL;
+    if (!input) return csv_empty_result();
+    char* optc = NULL;
+    if (!csv_arg_options(ctx, args, 1, n >= 2, &optc)) {
+        free(input);
+        return NULL;
+    }
+    CsvOpts o;
+    csv_opts_init(&o);
+    int ok = csv_parse_options(ctx, optc, &o);
+    free(optc);
+    CsvRows raw = {0};
+    CsvResult res;
+    memset(&res, 0, sizeof(res));
+    if (ok) ok = csv_tokenize(ctx, input, strlen(input), &o, &raw);
+    free(input);
+    if (ok) ok = csv_process(&raw, &o, &res);
+    if (!ok) {
+        csv_rows_free(&raw);
+        csv_result_free(&res);
+        csv_opts_free(&o);
+        return NULL;
+    }
+    char* content = csv_build_result_map(&res);
+    csv_result_free(&res);
+    csv_opts_free(&o);
+    return csv_map_result(content);
+}
+
+typedef struct {
+    char* b;
+    size_t len;
+    size_t cap;
+} CsvXml;
+
+static void cx_put(CsvXml* x, const char* s, size_t n) {
+    (void)csv_buf_put(&x->b, &x->len, &x->cap, s, n);
+}
+
+static void cx_adds(CsvXml* x, const char* s) {
+    cx_put(x, s, strlen(s));
+}
+
+static void cx_esc(CsvXml* x, const char* s, int attr) {
+    for (const char* p = s ? s : ""; *p; p++) {
+        if (*p == '&') cx_adds(x, "&amp;");
+        else if (*p == '<') cx_adds(x, "&lt;");
+        else if (*p == '>') cx_adds(x, "&gt;");
+        else if (attr && *p == '"') cx_adds(x, "&quot;");
+        else if (attr && *p == '\n') cx_adds(x, "&#10;");
+        else if (attr && *p == '\r') cx_adds(x, "&#13;");
+        else if (attr && *p == '\t') cx_adds(x, "&#9;");
+        else cx_put(x, p, 1);
+    }
+}
+
+static char* csv_to_xml_markup(const CsvResult* res) {
+    CsvXml x = {0};
+    int any_col = 0;
+    for (size_t i = 0; i < res->n_columns; i++)
+        if (res->columns[i] && res->columns[i][0]) {
+            any_col = 1;
+            break;
+        }
+    cx_adds(&x, "<csv xmlns=\"http://www.w3.org/2005/xpath-functions\">");
+    if (any_col) {
+        cx_adds(&x, "<columns>");
+        for (size_t i = 0; i < res->n_columns; i++) {
+            const char* name = res->columns[i] ? res->columns[i] : "";
+            if (!name[0]) {
+                cx_adds(&x, "<column/>");
+            } else {
+                cx_adds(&x, "<column>");
+                cx_esc(&x, name, 0);
+                cx_adds(&x, "</column>");
+            }
+        }
+        cx_adds(&x, "</columns>");
+    }
+    cx_adds(&x, "<rows>");
+    for (size_t r = 0; r < res->rows.n; r++) {
+        const CsvRow* row = &res->rows.rows[r];
+        if (row->n == 0) {
+            cx_adds(&x, "<row/>");
+            continue;
+        }
+        cx_adds(&x, "<row>");
+        for (size_t j = 0; j < row->n; j++) {
+            const char* colname = NULL;
+            if (j < res->n_columns && res->columns[j] &&
+                res->columns[j][0])
+                colname = res->columns[j];
+            const char* v = row->f[j] ? row->f[j] : "";
+            cx_adds(&x, "<field");
+            if (colname) {
+                cx_adds(&x, " column=\"");
+                cx_esc(&x, colname, 1);
+                cx_adds(&x, "\"");
+            }
+            if (!v[0]) {
+                cx_adds(&x, "/>");
+            } else {
+                cx_adds(&x, ">");
+                cx_esc(&x, v, 0);
+                cx_adds(&x, "</field>");
+            }
+        }
+        cx_adds(&x, "</row>");
+    }
+    cx_adds(&x, "</rows></csv>");
+    return x.b;
+}
+
+static struct leptris_xpath_result* fn_csv_to_xml(XPathContext* ctx,
+                                                  XPathASTNode** args,
+                                                  size_t n) {
+    char* input = NULL;
+    if (!csv_arg_string(ctx, args, 0, &input)) return NULL;
+    if (!input) return csv_empty_result();
+    char* optc = NULL;
+    if (!csv_arg_options(ctx, args, 1, n >= 2, &optc)) {
+        free(input);
+        return NULL;
+    }
+    CsvOpts o;
+    csv_opts_init(&o);
+    int ok = csv_parse_options(ctx, optc, &o);
+    free(optc);
+    CsvRows raw = {0};
+    CsvResult res;
+    memset(&res, 0, sizeof(res));
+    if (ok) ok = csv_tokenize(ctx, input, strlen(input), &o, &raw);
+    free(input);
+    if (ok) ok = csv_process(&raw, &o, &res);
+    if (!ok) {
+        csv_rows_free(&raw);
+        csv_result_free(&res);
+        csv_opts_free(&o);
+        return NULL;
+    }
+    char* markup = csv_to_xml_markup(&res);
+    csv_result_free(&res);
+    csv_opts_free(&o);
+    if (!markup) return NULL;
+    LeptrisDocument pdoc = leptris_parse_string(markup, strlen(markup), NULL);
+    free(markup);
+    if (!pdoc) {
+        csv_err(ctx, "FODC0002", "csv-to-xml: cannot build document");
+        return NULL;
+    }
+    if (xq_anchor_on_source(ctx, pdoc) != 0) {
+        csv_err(ctx, "FODC0002", "csv-to-xml: cannot anchor document");
+        return NULL;
+    }
+    LeptrisNode* dn = leptris_document_get_node(pdoc);
+    if (!dn) {
+        csv_err(ctx, "FODC0002", "csv-to-xml: cannot build document node");
+        return NULL;
+    }
+    LeptrisDocumentNode* dnode = (LeptrisDocumentNode*)dn;
+    if (dnode->doc && dnode->doc->doc_children_head == (void*)dn)
+        dnode->doc->doc_children_head = NULL;
+    XPathNodeSet* ns = xpath_nodeset_new();
+    struct leptris_xpath_result* out =
+        ns ? xpath_result_new(XPATH_RESULT_NODESET) : NULL;
+    if (!out) {
+        if (ns) xpath_nodeset_free(ns);
+        return NULL;
+    }
+    out->value.nodeset_value = ns;
+    xpath_nodeset_add(ns, dn);
+    return out;
+}
+
+static int csv_utf8_valid(const unsigned char* s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = s[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        size_t need;
+        unsigned int cp;
+        if ((c & 0xE0) == 0xC0) {
+            need = 2;
+            cp = c & 0x1F;
+        } else if ((c & 0xF0) == 0xE0) {
+            need = 3;
+            cp = c & 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            need = 4;
+            cp = c & 0x07;
+        } else {
+            return 0;
+        }
+        if (i + need > len) return 0;
+        for (size_t k = 1; k < need; k++) {
+            if ((s[i + k] & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (s[i + k] & 0x3F);
+        }
+        if ((need == 2 && cp < 0x80) || (need == 3 && cp < 0x800) ||
+            (need == 4 && cp < 0x10000))
+            return 0;
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+        i += need;
+    }
+    return 1;
+}
+
+static char* csv_decode_bytes(const unsigned char* data, size_t len) {
+    const unsigned char* p = data;
+    size_t n = len;
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) {
+        p += 3;
+        n -= 3;
+    } else if (n >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) ||
+                          (p[0] == 0xFE && p[1] == 0xFF))) {
+        utf16_encoding_t enc =
+            p[0] == 0xFF ? UTF16_LE : UTF16_BE;
+        p += 2;
+        n -= 2;
+        if (n % 2 != 0) return NULL;
+        size_t need = utf16_to_utf8_size(p, n, enc);
+        char* out = (char*)malloc(need ? need : 1);
+        if (!out) return NULL;
+        size_t got = utf16_to_utf8(p, n, out, need, enc);
+        out[got] = '\0';
+        return out;
+    }
+    if (!csv_utf8_valid(p, n)) return NULL;
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    if (n) memcpy(out, p, n);
+    out[n] = '\0';
+    return out;
+}
+
+static struct leptris_xpath_result* fn_csv_doc(XPathContext* ctx,
+                                                XPathASTNode** args,
+                                                size_t n) {
+    char* path = NULL;
+    if (!csv_arg_string(ctx, args, 0, &path)) return NULL;
+    if (!path) return csv_empty_result();
+    char* optc = NULL;
+    if (!csv_arg_options(ctx, args, 1, n >= 2, &optc)) {
+        free(path);
+        return NULL;
+    }
+    if (path[0] && path[0] != '/' && path[0] != '\\' &&
+        !leptris_uri_is_absolute(path) && ctx->xquery_base_uri &&
+        ctx->xquery_base_uri[0]) {
+        char merged[8192];
+        if (leptris_uri_merge(ctx->xquery_base_uri, path, merged,
+                              sizeof(merged)) == 0) {
+            char* resolved = leptris_strdup(merged);
+            if (resolved) {
+                free(path);
+                path = resolved;
+            }
+        }
+    }
+    size_t flen = 0;
+    char* buf = read_file_text(path, &flen);
+    free(path);
+    if (!buf) {
+        free(optc);
+        csv_err(ctx, "FOUT1170", "csv-doc: cannot read resource");
+        return NULL;
+    }
+    char* text = csv_decode_bytes((const unsigned char*)buf, flen);
+    free(buf);
+    if (!text) {
+        free(optc);
+        csv_err(ctx, "FOUT1200", "csv-doc: invalid encoding");
+        return NULL;
+    }
+    CsvOpts o;
+    csv_opts_init(&o);
+    int ok = csv_parse_options(ctx, optc, &o);
+    free(optc);
+    CsvRows raw = {0};
+    CsvResult res;
+    memset(&res, 0, sizeof(res));
+    if (ok) ok = csv_tokenize(ctx, text, strlen(text), &o, &raw);
+    free(text);
+    if (ok) ok = csv_process(&raw, &o, &res);
+    if (!ok) {
+        csv_rows_free(&raw);
+        csv_result_free(&res);
+        csv_opts_free(&o);
+        return NULL;
+    }
+    char* content = csv_build_result_map(&res);
+    csv_result_free(&res);
+    csv_opts_free(&o);
+    return csv_map_result(content);
+}
+
+/* Builtin closure dispatcher ("\x03FB" carriers, #2612 slice 26):
+ * the fn:parse-csv()/fn:csv-doc() result map's `get` entry is a
+ * 2-argument function item whose payload carries the encoded rows
+ * and column index. */
+struct leptris_xpath_result* xpath_call_builtin_fn(
+        XPathContext* ctx, const char* cc, char** argv, size_t argc) {
+    if (!cc || strncmp(cc, "\x03" "FB", 3) != 0) return NULL;
+    const char* p = cc + 3;
+    const char* c1 = strchr(p, ':');
+    if (!c1) return NULL;
+    const char* name = c1 + 1;
+    const char* c2 = strchr(name, ':');
+    if (!c2) return NULL;
+    size_t nlen = (size_t)(c2 - name);
+    if (nlen != 6 || strncmp(name, "csvget", 6) != 0) return NULL;
+    const char* payload = c2 + 1;
+    if (argc != 2 || !argv || !argv[0] || !argv[1]) {
+        csv_err(ctx, "XPTY0004", "get() requires two arguments");
+        return NULL;
+    }
+    size_t plen = strlen(payload);
+    char* end = NULL;
+    unsigned long rl = strtoul(payload, &end, 10);
+    if (end == payload || *end != ':') {
+        csv_err(ctx, "XPTY0004", "get(): malformed payload");
+        return NULL;
+    }
+    const char* rv = end + 1;
+    if ((size_t)(rv - payload) + rl > plen) {
+        csv_err(ctx, "XPTY0004", "get(): malformed payload");
+        return NULL;
+    }
+    const char* p2 = rv + rl;
+    unsigned long cl = strtoul(p2, &end, 10);
+    if (end == p2 || *end != ':') {
+        csv_err(ctx, "XPTY0004", "get(): malformed payload");
+        return NULL;
+    }
+    const char* cv = end + 1;
+    if ((size_t)(cv - payload) + cl > plen) {
+        csv_err(ctx, "XPTY0004", "get(): malformed payload");
+        return NULL;
+    }
+    char* e1 = NULL;
+    long long rowno = strtoll(argv[0], &e1, 10);
+    if (!e1 || *e1 != '\0' || e1 == argv[0]) {
+        csv_err(ctx, "XPTY0004", "get(): row must be an integer");
+        return NULL;
+    }
+    char* e2 = NULL;
+    long long colno = strtoll(argv[1], &e2, 10);
+    int col_is_int = e2 && *e2 == '\0' && e2 != argv[1];
+    if (!col_is_int) {
+        char* cmap = (char*)malloc(cl + 1);
+        if (!cmap) return NULL;
+        memcpy(cmap, cv, cl);
+        cmap[cl] = '\0';
+        xpath_agg_unescape_inplace(cmap);
+        int found = 0;
+        if (xpath_carrier_is_map(cmap)) {
+            MapEntries ce = {0};
+            map_entries_decode(&ce, cmap + 4);
+            for (size_t i = 0; i < ce.n; i++) {
+                if (strcmp(ce.k[i], argv[1]) == 0) {
+                    colno = strtoll(ce.v[i], NULL, 10);
+                    found = 1;
+                    break;
+                }
+            }
+            map_entries_free(&ce);
+        }
+        free(cmap);
+        if (!found) {
+            csv_err(ctx, "FOCV0004", "get(): no such column");
+            return NULL;
+        }
+    }
+    char* rows_copy = (char*)malloc(rl + 1);
+    if (!rows_copy) return NULL;
+    memcpy(rows_copy, rv, rl);
+    rows_copy[rl] = '\0';
+    char** rows = NULL;
+    size_t nrows = 0;
+    if (!xpath_map_seq_items(rows_copy, &rows, &nrows)) {
+        free(rows_copy);
+        csv_err(ctx, "XPTY0004", "get(): malformed rows");
+        return NULL;
+    }
+    free(rows_copy);
+    char* field = NULL;
+    if (rowno >= 1 && (unsigned long long)rowno <= nrows && colno >= 1) {
+        const char* ac = rows[rowno - 1];
+        if (ac && xpath_carrier_is_array(ac)) {
+            MapEntries re = {0};
+            map_entries_decode(&re, ac + 4);
+            for (size_t i = 0; i < re.n; i++) {
+                long long k = strtoll(re.k[i], NULL, 10);
+                if (k == colno) {
+                    field = leptris_strdup(re.v[i] ? re.v[i] : "");
+                    break;
+                }
+            }
+            map_entries_free(&re);
+        }
+    }
+    for (size_t i = 0; i < nrows; i++) free(rows[i]);
+    free(rows);
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_STRING);
+    if (out) out->value.string_value = field ? field : leptris_strdup("");
+    else free(field);
+    return out;
+}
+
 void xpath_register_fn31(XPathFunctionRegistry* registry) {
     if (!registry) return;
     xpath_function_registry_register(registry, "exists", fn_exists, 1, 1);
@@ -17304,6 +18717,9 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "array:append", fn_array_append, 2, 2);
     xpath_function_registry_register(registry, "array:put", fn_array_put, 3, 3);
     xpath_function_registry_register(registry, "array:remove", fn_array_remove, 2, 2);
+    xpath_function_registry_register(registry, "array:join", fn_array_join, 1, 1);
+    xpath_function_registry_register(registry, "array:subarray",
+                                     fn_array_subarray, 2, 3);
     /* JSON (08D). */
     xpath_function_registry_register(registry, "parse-json", fn_parse_json, 1, 1);
     xpath_function_registry_register(registry, "json-to-xml", fn_json_to_xml, 1, 1);
@@ -17375,4 +18791,10 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
                                      fn_build_datetime, 1, 1);
     xpath_function_registry_register(registry, "atomic-equal",
                                      fn_atomic_equal, 2, 2);
+    /* F&O 4.0 CSV family (#2612 slice 26). */
+    xpath_function_registry_register(registry, "parse-csv", fn_parse_csv,
+                                     1, 2);
+    xpath_function_registry_register(registry, "csv-to-xml",
+                                     fn_csv_to_xml, 1, 2);
+    xpath_function_registry_register(registry, "csv-doc", fn_csv_doc, 1, 2);
 }

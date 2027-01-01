@@ -61,14 +61,19 @@ Everything below is the task board for those four proofs.
       2026-12-17, 8ab179a3); **C14N 1.1** (xml:base/xml:lang/xml:space/
       xml:id, subset-apex in-scope namespaces) shipped 2027-01-01
       (PR #2631; `test_c14n` 78/78).
-- [ ] **QT4 4.0 (#2612)** — in progress: qt4tests harness + XPath 4.0
-      slices 1–3 merged (otherwise, string templates, GNode comparisons,
-      numeric literals, braced if, brace map, mapping arrow `=!>`,
-      focus functions `fn{}`, pipeline `->`, 17 F&O 4.0 functions;
-      `test_qt4` 26 sets / 857 vendored / 686 adopted / 0 red;
-      `test_xpath40` 42/42). Pending: keyword args, partial apply, EQName,
-      `for member`/`for key-value`, P3 record/enum types, P4 XQuery 4.0,
-      P5 XSLT 4.0.
+- [ ] **QT4 4.0 (#2612)** — in progress: qt4tests harness + XPath 4.0 /
+      F&O 4.0 / XQuery 4.0 slices 1–26 merged (otherwise, string
+      templates, GNode comparisons, numeric literals, braced if, brace
+      map, mapping arrow `=!>`, focus functions `fn{}`, pipeline `->`,
+      keyword args, partial apply, EQName, `for member`/`for key-value`,
+      P3 enum/record/choice types, `fn:element-to-map`, method-call
+      `=?>`; FLWOR `count`/`trace`; dateTime-record family + `but with`;
+      F&O 4.0 CSV family `fn:parse-csv`/`fn:csv-to-xml`/`fn:csv-doc` +
+      `array:join`/`array:subarray`; `test_qt4` 64 sets / 2511 vendored /
+      2291 adopted / 0 red; `test_xpath40` 97/97). Pending: P4 XQuery
+      4.0 (e.g. `prod/TernaryConditionalExpr`), P5 XSLT 4.0; remaining
+      gaps `fn:jtree`/`fn:jvalue`, `fn:matching-segments`,
+      `fn:function-annotations`, `map:build`.
 - [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–4:
       `LEPTRIS_PARSE_STRICT_WF` (PR #2627), XML 1.1 char rules + AVN
       normalization (PR #2644), XML 1.1 prefix undeclaration + NEL/LS

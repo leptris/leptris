@@ -778,7 +778,7 @@ bool is_supported(const Assertion& a) {
                t == "xs:decimal" || t == "xs:decimal*" ||
                t == "item()" || is_function_type_name(t) ||
                is_calendar_type_name(t) || t == "fn:dateTime-record" ||
-               t == "record(*)";
+               t == "record(*)" || t.compare(0, 14, "document-node(") == 0;
     }
     if (a.kind == "assert-deep-eq" || a.kind == "assert-permutation") {
         std::vector<DeepItem> items;
@@ -804,18 +804,59 @@ bool is_supported(const Assertion& a) {
 }
 
 /* assert-xml: serialized-fragment compare with inter-tag whitespace
- * collapsed and self-closing tags folded open (QT comparison is over
- * the infoset, not the serialization spelling). */
+ * collapsed, intra-tag whitespace folded (XML allows line breaks
+ * between attributes / around '=' / before '>'), and self-closing
+ * tags folded open (QT comparison is over the infoset, not the
+ * serialization spelling). */
 std::string norm_xml(const std::string& s) {
     std::string out;
     out.reserve(s.size());
     size_t i = 0, n = s.size();
+    int in_tag = 0;
+    char quote = 0;
     while (i < n) {
         char c = s[i];
+        if (in_tag) {
+            if (quote) {
+                out += c;
+                if (c == quote) quote = 0;
+                i++;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+                out += c;
+                i++;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                size_t j = i;
+                while (j < n && (s[j] == ' ' || s[j] == '\t' ||
+                                 s[j] == '\n' || s[j] == '\r'))
+                    j++;
+                char prev = out.empty() ? '>' : out.back();
+                char next = j < n ? s[j] : '>';
+                if (prev != '<' && prev != '>' && prev != '=' &&
+                    next != '>' && next != '=')
+                    out += ' ';
+                i = j;
+                continue;
+            }
+            out += c;
+            if (c == '>') in_tag = 0;
+            i++;
+            continue;
+        }
+        if (c == '<') {
+            in_tag = 1;
+            out += c;
+            i++;
+            continue;
+        }
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
             size_t j = i;
-            while (j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' ||
-                             s[j] == '\r'))
+            while (j < n && (s[j] == ' ' || s[j] == '\t' ||
+                             s[j] == '\n' || s[j] == '\r'))
                 j++;
             char prev = out.empty() ? '>' : out.back();
             char next = j < n ? s[j] : '<';
@@ -826,6 +867,38 @@ std::string norm_xml(const std::string& s) {
             i++;
         }
     }
+    return out;
+}
+
+/* Canonical XML fragment form: parse the fragment inside a wrapper and
+ * serialize its element children with libleptris's own serializer.
+ * This folds serialization spelling differences (whitespace inside
+ * tags, character-reference spelling such as &#10; vs literal
+ * newline) to the infoset level — the qt4tests assert-xml contract
+ * (parse + canonicalize, or fn:deep-equal). Returns a marker string
+ * when the fragment does not parse. */
+std::string canon_xml(const std::string& frag) {
+    std::string wrapped = "<__qt4_w>" + frag + "</__qt4_w>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d =
+        leptris_parse_string(wrapped.data(), wrapped.size(), &st);
+    if (!d) return std::string("\x02UNPARSEABLE");
+    LeptrisElement root = leptris_document_root(d);
+    std::string out;
+    if (root) {
+        for (LeptrisElement c = leptris_element_first_child_any(root); c;
+             c = leptris_element_next_sibling_any(c)) {
+            if (leptris_node_get_type((LeptrisNodeRef)c) !=
+                LEPTRIS_NODE_TYPE_ELEMENT)
+                continue;
+            char* s = leptris_element_serialize(c, NULL);
+            if (s) {
+                out += s;
+                leptris_free_string(s);
+            }
+        }
+    }
+    leptris_document_free(d);
     return out;
 }
 
@@ -875,8 +948,14 @@ bool eval_wrapped_expr(
     const std::string& astext, LeptrisDocument doc) {
     std::string qbody;
     std::string qprolog = split_prolog(raw_query, qbody);
+    /* The qt4tests <assert> contract evaluates the assertion with the
+     * context value bound to the query result (unary lookups like
+     * `?columns` / `?get(1,1)` read `.`); the pipeline operator binds
+     * the left sequence as the context value for the right side while
+     * keeping `$result` in scope. */
     std::string wrapped = decl_prefix + qprolog + "let $result := (" +
-                          qbody + ") return (" + astext + ")";
+                          qbody + ") return ($result -> (" + astext +
+                          "))";
     LeptrisXQuery xq = leptris_xquery_parse(wrapped.c_str(), wrapped.size());
     if (!xq) return false;
     LeptrisXPathResult r = NULL;
@@ -1000,7 +1079,8 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
                    function_type_matches(t);
         if (is_calendar_type_name(t))
             return is_calendar_lexical(t, result_string(r));
-        if (t == "fn:dateTime-record" || t == "record(*)") {
+        if (t == "fn:dateTime-record" || t == "record(*)" ||
+            t.compare(0, 14, "document-node(") == 0) {
             if (!raw_query) return false;
             return eval_wrapped_expr(decl_prefix ? *decl_prefix
                                                  : std::string(),
@@ -1068,6 +1148,12 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
             }
         } else {
             got = result_string(r);
+        }
+        std::string ce = canon_xml(a.text);
+        if (ce.compare(0, 13, "\x02UNPARSEABLE") != 0) {
+            std::string cg = canon_xml(got);
+            if (cg.compare(0, 13, "\x02UNPARSEABLE") != 0 && cg == ce)
+                return true;
         }
         return norm_xml(got) == norm_xml(a.text);
     }
@@ -1249,7 +1335,7 @@ static void run_test_set(
             std::string qbody;
             std::string qprolog = split_prolog(q, qbody);
             std::string wrapped = qprolog + "let $result := (" + qbody +
-                                  ") return (" + a.text + ")";
+                                  ") return ($result -> (" + a.text + "))";
             LeptrisXQuery probe_xq =
                 leptris_xquery_parse(wrapped.c_str(), wrapped.size());
             if (!probe_xq) {
@@ -2041,12 +2127,9 @@ TEST(Qt4Subset, ForClauseMap) {
  * (element-to-map-plan included), attribute-marker / content-key /
  * name-format / escape-names / liberal options and the 14.6.3 type
  * inference. 37 cases carry the specimen schema environment (skipped,
- * env-unsupported); of the 184 run, 167 adopt. Named exclusions:
- *   element-to-map-101 — the lookup chain `?chap?section?*?para` now
- *     evaluates correctly (sequence lookup is implemented), but the
- *     case's `<assert>` body uses a bare unary lookup (`?chap`) whose
- *     context item is expected to be `$result` — the runner's wrapped
- *     assertion evaluates with the document node as context item;
+ * env-unsupported); of the 184 run, 168 adopt (element-to-map-101
+ * adopts now that the harness <assert> wrapping binds the query
+ * result as the context value — slice 26). Named exclusions:
  *   element-to-map-507 — `?a?1?1 instance of xs:integer`: decoded map
  *     values are synthetic text (xs:string) in the scalar carrier —
  *     the XDM type of a map value is not preserved;
@@ -2061,8 +2144,8 @@ TEST(Qt4Subset, ForClauseMap) {
  *     `map-to-element()` inverse function (not implemented). */
 TEST(Qt4Subset, FnElementToMap) {
     run_test_set(
-        "fn/element-to-map.xml", kCtxEnvs, kParamEnvs, 167, {},
-        {"element-to-map-101", "element-to-map-507",
+        "fn/element-to-map.xml", kCtxEnvs, kParamEnvs, 168, {},
+        {"element-to-map-507",
          "element-to-map-559", "element-to-map-560",
          "element-to-map-561", "element-to-map-562",
          "element-to-map-563", "element-to-map-564",
@@ -2224,4 +2307,36 @@ TEST(Qt4Subset, FnBuildDateTime) {
 TEST(Qt4Subset, ProdButWith) {
     run_test_set("prod/ButWithExpr.xml", kCtxEnvs, kParamEnvs, 25, {},
                  {"butWith-008", "butWith-016", "butWith-912"});
+}
+
+/* fn/parse-csv — F&O 4.0 §17.5 CSV parsing (124 live cases): the
+ * row/field tokenizer (separator, quote-character with doubled-quote
+ * escapes and CR/CRLF normalization, comment-marker lines, optional
+ * trim-whitespace with whitespace-only rows collapsing to empty rows),
+ * header:true (first row, trimmed, removed from the data) and explicit
+ * header sequences (untrimmed), select-columns (ordered, duplicates,
+ * non-positive / out-of-range → empty field), trim-rows
+ * padding/truncation, and the result map { columns, column-index,
+ * rows (sequence of arrays), get (2-argument function item) }. All 124
+ * live cases run/adopt. */
+TEST(Qt4Subset, FnParseCsv) {
+    run_test_set("fn/parse-csv.xml", kCtxEnvs, kParamEnvs, 124);
+}
+
+/* fn/csv-to-xml — F&O 4.0 §17.5.2: the same CSV parse rendered as a
+ * parentless document node `<csv xmlns="http://www.w3.org/2005/
+ * xpath-functions">` with `<columns>/<column>` (omitted when no column
+ * name is non-empty), `<rows>/<row>/<field column="...">`. 68 run,
+ * all adopt; 2 cases carry the specimen-schema environment
+ * (csv-to-xml-schema) and are env-unsupported. */
+TEST(Qt4Subset, FnCsvToXml) {
+    run_test_set("fn/csv-to-xml.xml", kCtxEnvs, kParamEnvs, 68);
+}
+
+/* fn/csv-doc — F&O 4.0 §17.5.3: csv-doc($href, $options) reads the
+ * resource (BOM-aware UTF-8 / UTF-16LE / UTF-16BE decoding, FOUT1170
+ * for a missing/unresolvable resource, FOUT1200 for invalid encoding)
+ * and returns the parse-csv() map. All 20 cases adopt. */
+TEST(Qt4Subset, FnCsvDoc) {
+    run_test_set("fn/csv-doc.xml", kCtxEnvs, kParamEnvs, 20);
 }

@@ -62,6 +62,11 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `prod/MethodCall.xml` | 29 | method-call arrow `=?>` (method receivers, `×`, function values in maps) |
 | `prod/CountClause.xml` | 13 | FLWOR `count $v` clause (XQuery 3.0) |
 | `prod/TraceClause.xml` | 6 | FLWOR `trace ExprSingle` clause (XQuery 4.0) |
+| `fn/parse-csv.xml` | 124 | `fn:parse-csv` (F&O 4.0 §17.5; result map, `get()` function item) |
+| `fn/csv-to-xml.xml` | 70 | `fn:csv-to-xml` (F&O 4.0 §17.5.2; document node) |
+| `fn/csv-doc.xml` | 20 | `fn:csv-doc` (F&O 4.0 §17.5.3; BOM/encoding-aware resource load) |
+| `fn/parse-csv/*.csv` | — | `csv-doc()` fixtures (`bom-*.csv`, `csv-doc-*.csv`) |
+| `fn/csv-to-xml/schema-for-csv.xsd` | — | specimen-schema environment fixture (schema cases env-skipped) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
@@ -83,23 +88,30 @@ and gates **exact**: `agree == run == expected_adopted` per set.
 
 Supported assertions: `assert-string-value`, `assert-eq`,
 `assert-true`, `assert-false`, `assert-empty`, `assert-count`,
-`assert-xml`, `assert-deep-eq` / `assert-permutation` (items: quoted
-strings, numeric literals, `true()`/`false()`, `A to B` integer ranges,
-typed `xs:float`/`xs:double`/`xs:decimal`/`xs:integer`/`xs:boolean`/
-`xs:string` constructors, `[ … ]` array literals compared against the
-engine's dense-array carrier, `{}`/`[]` empty carriers, and one
-surrounding `( … )` sequence level), `assert-type` (`xs:string`,
-`xs:integer`/`double`/`float`/`decimal` with optional `*`, the
-canonical calendar lexicals `xs:date`, `xs:dateTime`,
-`xs:dateTimeStamp`, `xs:time`, `xs:gYear`, `xs:gYearMonth`,
-`xs:gMonth`, `xs:gMonthDay`, `xs:gDay`, `fn:dateTime-record` /
-`record(*)` via an `instance of` probe, `item()`, `function(*)` /
+`assert-xml` (canonicalized by re-parsing both sides and comparing
+the serialized element children, with the previous whitespace-folded
+string compare as fallback), `assert-deep-eq` / `assert-permutation`
+(items: quoted strings, numeric literals, `true()`/`false()`, `A to B`
+integer ranges, typed `xs:float`/`xs:double`/`xs:decimal`/
+`xs:integer`/`xs:boolean`/`xs:string` constructors, `[ … ]` array
+literals compared against the engine's dense-array carrier, `{}`/`[]`
+empty carriers, and one surrounding `( … )` sequence level),
+`assert-type` (`xs:string`, `xs:integer`/`double`/`float`/`decimal`
+with optional `*`, the canonical calendar lexicals `xs:date`,
+`xs:dateTime`, `xs:dateTimeStamp`, `xs:time`, `xs:gYear`,
+`xs:gYearMonth`, `xs:gMonth`, `xs:gMonthDay`, `xs:gDay`,
+`fn:dateTime-record` / `record(*)` via an `instance of` probe,
+`document-node(element(Q{uri}local))` via an `instance of` probe,
+`item()`, `function(*)` /
 `function(…) as …` for the focus-function signature), `assert` (XPath
 expression over `$result`, evaluated by wrapping the test query as
-`let $result := (q) return (assert)`, hoisting a leading `declare …;`
-prolog in front of the `let`), `all-of` (flattened), `any-of`, `not`,
-and `<error>` (a failed evaluation satisfies an error alternative —
-code-exact matching is the later channel, as in `test_qt3.cpp`).
+`let $result := (q) return ($result -> (assert))` — the pipeline binds
+the query result as the assertion's context value so bare unary
+lookups like `empty(?columns)` and `?get(1,1)` read `.`; a leading
+`declare …;` prolog is hoisted in front of the `let`), `all-of`
+(flattened), `any-of`, `not`, and `<error>` (a failed evaluation
+satisfies an error alternative — code-exact matching is the later
+channel, as in `test_qt3.cpp`).
 
 Environments: `staff` / `works` / `works-mod` ride their source document
 as context; `works-and-staff` binds `$works` / `$staff` as
@@ -172,7 +184,7 @@ widening the adopted set.
 | `FnGenerate` (`fn/generate`) | 16 | 14 | 2 | — |
 | `ForClause.member` | 48 | 43 | 5 | — |
 | `ForClause.map` | 65 | 63 | 0 | 2 |
-| `element-to-map` (`fn/element-to-map`) | 233 | 167 | 17 | 49 (37 specimen schema env + 12 assert-wrap) |
+| `element-to-map` (`fn/element-to-map`) | 233 | 168 | 16 | 49 (37 specimen schema env + 12 assert-wrap) |
 | `substring-before-last` | 29 | 29 | 0 | — |
 | `substring-after-last` | 29 | 29 | 0 | — |
 | `drop-while` | 18 | 18 | 0 | — |
@@ -186,9 +198,12 @@ widening the adopted set.
 | `parts-of-dateTime` | 20 | 20 | 0 | — |
 | `build-dateTime` | 91 | 90 | 0 | 1 (`map:build`) |
 | `ButWithExpr` | 28 | 25 | 3 | — |
-| **total** | **2297** | **2078** | **147** | **72** |
+| `parse-csv` | 124 | 124 | 0 | — |
+| `csv-to-xml` | 70 | 68 | 0 | 2 (specimen-schema env `csv-to-xml-schema`) |
+| `csv-doc` | 20 | 20 | 0 | — |
+| **total** | **2511** | **2291** | **146** | **74** |
 
-The 2297 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2511 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -197,8 +212,9 @@ assertion probes (12 assert-wrap + 5 assert-type over user-defined-type
 names), the two ForClause.map schema/dependency cases, 37 element-to-map
 cases carrying the `specimen` schema environment, 12 element-to-map
 `<assert>` cases whose wrapped query needs `jvalue($x)` / `$result//'@nr'`
-deep lookup (unknown to the parser), and `build-dateTime`'s
-`map:build()` case.
+deep lookup (unknown to the parser), `build-dateTime`'s `map:build()`
+case, and the two `csv-to-xml` specimen-schema cases
+(`csv-to-xml-202`/`-203`).
 
 XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
 `fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
@@ -639,6 +655,56 @@ lexical checks. Remaining gaps: `fn:jtree`/`fn:jvalue` (method-016),
 `fn:serialize.xml` options, `fn/matching-segments`,
 `fn/function-annotations`, `prod/TernaryConditionalExpr`, and
 `map:build`.
+
+Slice 26 additions (totals 2511 vendored / 2291 adopted / 146
+named-excluded / 74 other-skipped / 0 red; `test_qt4` 64/64,
+`test_xpath40` 97/97): the F&O 4.0 **CSV family** —
+**`fn:parse-csv`** (§17.5, 124/124), **`fn:csv-to-xml`** (§17.5.2,
+68/70: the two `csv-to-xml-schema` specimen-schema cases are
+env-skipped) and **`fn:csv-doc`** (§17.5.3, 20/20).
+(1) The CSV tokenizer implements the PR2746/PR2778/PR2962 option set:
+`separator` (single character, not CR/LF, distinct from the quote),
+`quote-character` (doubled-quote escapes, CR/CRLF normalized to LF
+inside quoted fields, quotes literal inside unquoted fields, text
+after a closing quote FOCV0001), `comment-marker` lines skipped,
+`trim-whitespace` (unquoted fields trimmed, quoted fields kept,
+whitespace-only rows collapse to empty rows and a trailing
+whitespace tail after the final delimiter is not a row), `header`
+(`true()` extracts and trims the first row and removes it from the
+data; an explicit string sequence is used untrimmed; `false()` keeps
+no columns), `select-columns` (ordered, duplicates, non-positive /
+out-of-range → empty field), `trim-rows` (pad/truncate to the header
+or first-row width), and the error codes FOCV0001 / FOCV0002 /
+XPTY0004 (obsolete `row-delimiter` / `column-names` and unknown
+options). The result map carries `columns` (empty sequence when
+none), `column-index` (non-empty names → first position, canonical key
+order), `rows` (a sequence of dense arrays), and `get` — a 2-argument
+function item over a new `\x03FB` builtin-closure carrier
+(`arity:name:payload`) dispatched by `xpath_call_builtin_fn`, resolving
+integer or named columns (unknown name FOCV0004, out-of-range "").
+(2) `fn:csv-to-xml` renders the same parse as a parentless document
+node `<csv xmlns="http://www.w3.org/2005/xpath-functions">` with
+`<columns>/<column>` (omitted when no column name is non-empty) and
+`<rows>/<row>/<field column="…">`; the constructed document is
+anchored on the source tree (`xq_anchor_on_source`). `fn:csv-doc`
+reads the resource relative to the static base URI (FOUT1170 when
+unreadable), decodes UTF-8 / UTF-16LE / UTF-16BE by BOM with UTF-8
+validation (FOUT1200), and returns the `parse-csv` map; `fn:unparsed-text`
+now resolves relative references against the static base URI too.
+Supporting engine work: `array:join`, `array:subarray`, multi-position
+`array:remove`; instance-of kind tests for `document-node()` /
+`document-node(element(...))` and `element(Q{uri}local)` EQName name
+tests (`node()` now admits document nodes); the parser distinguishes a
+`?` partial-application hole (bare `?` before `,`/`)`) from a unary
+lookup expression argument (`empty(?columns)`). Harness work: `<assert>`
+now binds the query result as the assertion context value through the
+pipeline operator (`let $result := (q) return ($result -> (assert))`),
+which adopts the previously excluded `element-to-map-101`
+(`element-to-map` 168/233, named exclusions 16); `assert-type` accepts
+`document-node(element(Q{uri}local))` via an `instance of` probe; and
+`assert-xml` compares canonicalized fragments (both sides re-parsed
+and re-serialized, falling back to the whitespace-folded string
+compare).
 
 ### P4 (XQuery 4.0) scoping note
 
