@@ -677,4 +677,75 @@ warning-clean for `-arch arm64`, `-arch x86_64` (SSE2) and
   attr-heavy), parallel wall-clock on an idle host, AVX2 hardware timing,
   direct-write merge, CLI `leptris xpath` over index/mmap.
 
+## Phase 8 — CLI over the index (`leptris xpath --index`)
+
+### Surface
+
+- `leptris xpath --index FILE EXPRESSION` evaluates the scalar query
+  subset directly over the structural index (`leptris_index_parse` with
+  `LEPTRIS_INDEX_BORROW_INPUT` over the CLI's file/stdin buffer — one
+  scan, no DOM, no second copy) and prints the result through the same
+  output formats:
+  - `//name`, the any-element wildcard (`//` + `*`) — node-sets,
+  - `count(//name)` — number,
+  - `string(//name)` / `string(//name[N])` — string,
+  - `contains(string(//name[N]), 'lit')` — boolean.
+  Anything outside the subset exits 2 with the supported forms; an
+  index parse failure (malformed input) exits 1.
+- `--index-threads N` (implies `--index`; 0/1 single-thread, max 16)
+  runs `leptris_index_parse_parallel`; the result is identical to the
+  single-thread index for every thread count.
+- `--count` / `--boolean` / `--format xml|json|text` / `--verbose`
+  behave as in the DOM path. Node-set elements are printed from the
+  index tables (`cli/index_output.c`): XML mirrors the DOM formatter's
+  pretty-print layout (indent 2, namespace URI/prefix then the element's
+  own declarations, text escaped for `< > &`, attributes for
+  `< > & " '`, comments/PIs/CDATA as in the DOM printer), JSON mirrors
+  `{"name","attributes","text","children"}`, TEXT mirrors the indented
+  tree — byte-identical output to `leptris xpath FILE EXPRESSION` for the
+  supported forms on plain and namespaced documents.
+- Names are matched as written (the index does not resolve namespaces),
+  so `//name` matches by qualified name regardless of namespace; on
+  namespaced documents the DOM path matches only no-namespace elements
+  for a plain name. `//` + `*` and `count(//name)` on no-namespace
+  documents are identical on both paths.
+
+### Measured — CLI end-to-end (Apple M1 Max, Release, host load ~30–60;
+### CPU-time min of 3 runs; file input, stdout to /dev/null)
+
+| file / query | DOM (ms) | `--index` (ms) | `--index-threads 4` (ms) |
+|---|---|---|---|
+| attrheavy_10mb.xml `count(//record)` | 16.7 | **10.3** | 21.7 |
+| attrheavy_10mb.xml `//record` | 210.7 | **125.7** | 130.2 |
+| attrheavy_10mb.xml `contains(string(//record[5]), 'x')` | 21.6 | **10.0** | 18.7 |
+| patent_1mb.xml `count(//patent)` | 2.7 | **2.2** | 2.7 |
+| patent_1mb.xml `//patent` | 22.1 | **7.4** | 7.9 |
+| textheavy_1mb.xml `count(//p)` | 2.8 | **2.1** | 2.5 |
+| textheavy_1mb.xml `//p` | 22.3 | **3.6** | 3.9 |
+
+`--index-threads 4` costs more than single-thread on these 1–10 MB
+inputs (parallel pre-scan + merge overhead on a loaded host); the
+threaded path is aimed at the 200 MB+ shapes (phases 3–4).
+
+### Printer fast paths (part of phase 8)
+
+- Attribute/text values are viewed raw and decoded only when a `&`,
+  `\r`, `\n` or `\t` is present (`ix_attr_view` / `ix_text_view`);
+  escaping writes span-by-span with `fwrite`; direct children come from
+  a 16-entry stack buffer (heap only when an element has more) built
+  from binary-searched tag/text/misc ranges. Before those, `//record` on
+  attrheavy_10mb ran 232 ms (slower than the DOM 211 ms); after,
+  125.7 ms.
+
+### Tests (phase 8)
+
+`test/cli/test_cli.cpp` +8 specs: `IndexMatchesDomNodeset` (XML/JSON/
+text byte parity for `//item`, the wildcard, `//empty`, `//nest`),
+`IndexMatchesDomScalars` (count/string/contains, `--count`, `--boolean`),
+`IndexThreadsMatchSingleThread` (0/1/4 threads identical; invalid counts
+exit 4), `IndexNamespacedWildcardMatchesDom`, `IndexRejectsUnsupportedExpression`,
+`IndexRejectsMalformedInput`, `IndexVerboseReportsIndex`,
+`IndexReadsFileInput` (the namespaced fixture via file input). All 12
+`CliXpath.*` tests pass.
+
 

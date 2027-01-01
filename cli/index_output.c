@@ -183,51 +183,109 @@ static void ix_decode_text(ix_buf* out, const char* s, size_t len, int is_cdata)
     }
 }
 
+/* Attribute value view: the raw bytes when no reference or literal
+ * whitespace needs normalizing (the common case), otherwise the decoded
+ * scratch copy. */
+static void ix_attr_view(const char* s, size_t len, ix_buf* scratch,
+                         const char** out, size_t* out_len) {
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '&' || ch == '\r' || ch == '\n' || ch == '\t') {
+            ix_decode_attr(scratch, s, len);
+            *out = scratch->data ? scratch->data : "";
+            *out_len = scratch->len;
+            return;
+        }
+    }
+    *out = s;
+    *out_len = len;
+}
+
+/* Text run view: the raw bytes unless a reference or literal CR needs
+ * decoding (CDATA content is always literal). */
+static void ix_text_view(const char* s, size_t len, int is_cdata,
+                         ix_buf* scratch, const char** out, size_t* out_len) {
+    if (!is_cdata) {
+        for (size_t i = 0; i < len; i++) {
+            if (s[i] == '&' || s[i] == '\r') {
+                ix_decode_text(scratch, s, len, 0);
+                *out = scratch->data ? scratch->data : "";
+                *out_len = scratch->len;
+                return;
+            }
+        }
+    }
+    *out = s;
+    *out_len = len;
+}
+
 /* ------------------------------------------------------------------------- */
-/* Escaping writers                                                          */
+/* Escaping writers (plain spans go out with one fwrite)                     */
 /* ------------------------------------------------------------------------- */
 
 static void ix_xml_escape_text(FILE* out, const char* s, size_t len) {
+    size_t start = 0;
     for (size_t i = 0; i < len; i++) {
+        const char* rep = NULL;
         switch (s[i]) {
-            case '<': fputs("&lt;", out); break;
-            case '>': fputs("&gt;", out); break;
-            case '&': fputs("&amp;", out); break;
-            default:  fputc(s[i], out); break;
+            case '<': rep = "&lt;"; break;
+            case '>': rep = "&gt;"; break;
+            case '&': rep = "&amp;"; break;
+            default: break;
+        }
+        if (rep) {
+            if (i > start) fwrite(s + start, 1, i - start, out);
+            fputs(rep, out);
+            start = i + 1;
         }
     }
+    if (len > start) fwrite(s + start, 1, len - start, out);
 }
 
 static void ix_xml_escape_attr(FILE* out, const char* s, size_t len) {
+    size_t start = 0;
     for (size_t i = 0; i < len; i++) {
+        const char* rep = NULL;
         switch (s[i]) {
-            case '<': fputs("&lt;", out); break;
-            case '>': fputs("&gt;", out); break;
-            case '&': fputs("&amp;", out); break;
-            case '"': fputs("&quot;", out); break;
-            case '\'': fputs("&apos;", out); break;
-            default:  fputc(s[i], out); break;
+            case '<': rep = "&lt;"; break;
+            case '>': rep = "&gt;"; break;
+            case '&': rep = "&amp;"; break;
+            case '"': rep = "&quot;"; break;
+            case '\'': rep = "&apos;"; break;
+            default: break;
+        }
+        if (rep) {
+            if (i > start) fwrite(s + start, 1, i - start, out);
+            fputs(rep, out);
+            start = i + 1;
         }
     }
+    if (len > start) fwrite(s + start, 1, len - start, out);
 }
 
 static void ix_json_escape(FILE* out, const char* s, size_t len) {
+    size_t start = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
+        const char* rep = NULL;
         switch (c) {
-            case '"':  fputs("\\\"", out); break;
-            case '\\': fputs("\\\\", out); break;
-            case '\b': fputs("\\b", out); break;
-            case '\f': fputs("\\f", out); break;
-            case '\n': fputs("\\n", out); break;
-            case '\r': fputs("\\r", out); break;
-            case '\t': fputs("\\t", out); break;
-            default:
-                if (c < 0x20) fprintf(out, "\\u%04x", (unsigned)c);
-                else fputc(c, out);
-                break;
+            case '"':  rep = "\\\""; break;
+            case '\\': rep = "\\\\"; break;
+            case '\b': rep = "\\b"; break;
+            case '\f': rep = "\\f"; break;
+            case '\n': rep = "\\n"; break;
+            case '\r': rep = "\\r"; break;
+            case '\t': rep = "\\t"; break;
+            default: break;
+        }
+        if (rep || c < 0x20) {
+            if (i > start) fwrite(s + start, 1, i - start, out);
+            if (rep) fputs(rep, out);
+            else fprintf(out, "\\u%04x", (unsigned)c);
+            start = i + 1;
         }
     }
+    if (len > start) fwrite(s + start, 1, len - start, out);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -299,21 +357,28 @@ static size_t ix_misc_lower_bound(const ix_ctx* c, uint32_t off) {
 }
 
 /* Collect the direct child nodes of tag (elements, text runs, misc) in
- * source order. Returns the count; *out is malloc'd (caller frees) or
- * NULL when there are no children. */
-static size_t ix_children(const ix_ctx* c, uint32_t tag, ix_child** out) {
-    *out = NULL;
+ * source order. Returns the count; *out points at `stack` when the
+ * children fit (scap entries), otherwise at a heap array the caller
+ * frees (compare *out != stack). */
+static size_t ix_children(const ix_ctx* c, uint32_t tag,
+                          ix_child* stack, size_t scap, ix_child** out) {
     const LeptrisIndexTag* t = &c->tags[tag];
     uint32_t start = t->open_off;
     uint32_t end = t->end_off;
-    size_t cap = 0, n = 0;
-    ix_child* v = NULL;
+    size_t cap = scap, n = 0;
+    ix_child* v = stack;
 
 #define IX_PUSH(CH) do { \
         if (n == cap) { \
             size_t nc = cap ? cap * 2 : 16; \
-            ix_child* nv = (ix_child*)realloc(v, nc * sizeof(ix_child)); \
-            if (!nv) { free(v); return 0; } \
+            ix_child* nv; \
+            if (v == stack) { \
+                nv = (ix_child*)malloc(nc * sizeof(ix_child)); \
+                if (nv) memcpy(nv, v, n * sizeof(ix_child)); \
+            } else { \
+                nv = (ix_child*)realloc(v, nc * sizeof(ix_child)); \
+            } \
+            if (!nv) { if (v != stack) free(v); *out = NULL; return 0; } \
             v = nv; \
             cap = nc; \
         } \
@@ -494,11 +559,13 @@ static void ix_xml_print_elem(const ix_ctx* c, uint32_t tag, int level,
         const char* an = c->buf + a[i].name_off;
         size_t anl = a[i].name_len;
         if (ix_is_xmlns_attr(an, anl)) continue;
-        ix_decode_attr(scratch, c->buf + a[i].value_off, a[i].value_len);
+        const char* v = NULL;
+        size_t vl = 0;
+        ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch, &v, &vl);
         fputc(' ', out);
         fwrite(an, 1, anl, out);
         fputs("=\"", out);
-        ix_xml_escape_attr(out, scratch->data ? scratch->data : "", scratch->len);
+        ix_xml_escape_attr(out, v, vl);
         fputc('"', out);
     }
 
@@ -524,22 +591,24 @@ static void ix_xml_print_elem(const ix_ctx* c, uint32_t tag, int level,
         const char* an = c->buf + a[i].name_off;
         size_t anl = a[i].name_len;
         if (!ix_is_xmlns_attr(an, anl)) continue;
-        ix_decode_attr(scratch, c->buf + a[i].value_off, a[i].value_len);
+        const char* v = NULL;
+        size_t vl = 0;
+        ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch, &v, &vl);
         fputs(" xmlns", out);
         if (anl > 5) {
             fputc(':', out);
             fwrite(an + 6, 1, anl - 6, out);
         }
         fputs("=\"", out);
-        fwrite(scratch->data ? scratch->data : "", 1, scratch->len, out);
+        fwrite(v, 1, vl, out);
         fputc('"', out);
     }
 
+    ix_child sbuf[16];
     ix_child* kids = NULL;
-    size_t nk = ix_children(c, tag, &kids);
+    size_t nk = ix_children(c, tag, sbuf, 16, &kids);
     if (nk == 0) {
         fputs("/>\n", out);
-        free(kids);
         return;
     }
     fputc('>', out);
@@ -557,9 +626,10 @@ static void ix_xml_print_elem(const ix_ctx* c, uint32_t tag, int level,
                 fwrite(c->buf + tx->off, 1, tx->len, out);
                 fputs("]]>", out);
             } else {
-                ix_decode_text(scratch, c->buf + tx->off, tx->len, 0);
-                ix_xml_escape_text(out, scratch->data ? scratch->data : "",
-                                   scratch->len);
+                const char* tv = NULL;
+                size_t tl = 0;
+                ix_text_view(c->buf + tx->off, tx->len, 0, scratch, &tv, &tl);
+                ix_xml_escape_text(out, tv, tl);
             }
         } else {
             const LeptrisIndexMisc* mi = &c->miscs[ch->idx];
@@ -591,7 +661,7 @@ static void ix_xml_print_elem(const ix_ctx* c, uint32_t tag, int level,
     fputs("</", out);
     fwrite(lname, 1, llen, out);
     fputs(">\n", out);
-    free(kids);
+    if (kids != sbuf) free(kids);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -626,8 +696,11 @@ static void ix_json_print_elem(const ix_ctx* c, uint32_t tag, ix_buf* scratch,
             fputc('"', out);
             ix_json_escape(out, an, anl);
             fputs("\":\"", out);
-            ix_decode_attr(scratch, c->buf + a[i].value_off, a[i].value_len);
-            ix_json_escape(out, scratch->data ? scratch->data : "", scratch->len);
+            const char* v = NULL;
+            size_t vl = 0;
+            ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch,
+                         &v, &vl);
+            ix_json_escape(out, v, vl);
             fputs("\"", out);
         }
         fputc('}', out);
@@ -643,8 +716,9 @@ static void ix_json_print_elem(const ix_ctx* c, uint32_t tag, ix_buf* scratch,
     }
     leptris_free_string(tv);
 
+    ix_child sbuf[16];
     ix_child* kids = NULL;
-    size_t nk = ix_children(c, tag, &kids);
+    size_t nk = ix_children(c, tag, sbuf, 16, &kids);
     if (nk > 0) {
         fputs(",\"children\":[", out);
         int first = 1;
@@ -658,7 +732,7 @@ static void ix_json_print_elem(const ix_ctx* c, uint32_t tag, ix_buf* scratch,
     }
 
     fputc('}', out);
-    free(kids);
+    if (kids != sbuf) free(kids);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -691,9 +765,12 @@ static void ix_text_print_elem(const ix_ctx* c, uint32_t tag, int level,
             first_attr = 0;
             fwrite(an, 1, anl, out);
             fputc('=', out);
-            ix_decode_attr(scratch, c->buf + a[i].value_off, a[i].value_len);
+            const char* v = NULL;
+            size_t vl = 0;
+            ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch,
+                         &v, &vl);
             fputs("\"", out);
-            fwrite(scratch->data ? scratch->data : "", 1, scratch->len, out);
+            fwrite(v, 1, vl, out);
             fputc('"', out);
         }
         fputc('}', out);
@@ -708,13 +785,14 @@ static void ix_text_print_elem(const ix_ctx* c, uint32_t tag, int level,
     leptris_free_string(tv);
     fputc('\n', out);
 
+    ix_child sbuf[16];
     ix_child* kids = NULL;
-    size_t nk = ix_children(c, tag, &kids);
+    size_t nk = ix_children(c, tag, sbuf, 16, &kids);
     for (size_t i = 0; i < nk; i++) {
         if (kids[i].kind == 0)
             ix_text_print_elem(c, kids[i].idx, level + 1, scratch, out);
     }
-    free(kids);
+    if (kids != sbuf) free(kids);
 }
 
 /* ------------------------------------------------------------------------- */
