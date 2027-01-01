@@ -14,7 +14,10 @@
  *      definitions fail with a diagnostic naming the variable.
  *   4. Absolute paths evaluated with an exsl:node-set(RTF) /
  *      copy-of fragment DOCUMENT node as context resolve against the
- *      fragment's own document root, not the transform source tree. */
+ *      fragment's own document root, not the transform source tree.
+ *   5. A nested RTF variable inside an RTF variable whose content
+ *      calls a named template emitting several sibling nodes must
+ *      terminate and keep the correct sibling order (§11.1 capture). */
 #include <gtest/gtest.h>
 extern "C" {
 #include "leptris.h"
@@ -888,4 +891,43 @@ TEST(XsltVarSemantics, AbsolutePathFromRtfElementContext) {
     EXPECT_NE(got.find("<n>frag</n>"), std::string::npos) << got;
     EXPECT_NE(got.find("<m>frag</m>"), std::string::npos) << got;
     EXPECT_NE(got.find("<k>1</k>"), std::string::npos) << got;
+}
+
+/* =====================================================================
+ * 5. Nested RTF variable whose content calls a named template emitting
+ *    multiple sibling nodes (Metanorma $table/$colwidths pattern).
+ *    Regression: the inner capture's sibling tail leaked into the outer
+ *    fragment append chain and looped forever. Oracle-verified against
+ *    xsltproc (libxslt) on /tmp/r1.xsl, /tmp/r2.xsl.
+ * ===================================================================== */
+TEST(XsltVarSemantics, NestedRtfVariableTemplateMultiSiblingTerm) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " version='1.0'>"
+        "<xsl:output method='xml'/>"
+        "<xsl:template match='/'>"
+        "<out><xsl:variable name='outer'><A/>"
+        "<xsl:variable name='c'><xsl:call-template name='f'/></xsl:variable>"
+        "<B/><xsl:copy-of select='$c'/><C/></xsl:variable>"
+        "<xsl:copy-of select='$outer'/></out></xsl:template>"
+        "<xsl:template name='f'><p>x</p><column width='1'/></xsl:template>"
+        "</xsl:stylesheet>",
+        "<x/>");
+    EXPECT_EQ(got, "<out><A/><B/><p>x</p><column width=\"1\"/><C/></out>");
+}
+
+TEST(XsltVarSemantics, NestedRtfVariableTemplateTwoSiblings) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " version='1.0'>"
+        "<xsl:output method='xml'/>"
+        "<xsl:template match='/'>"
+        "<out><xsl:variable name='outer'><A/>"
+        "<xsl:variable name='c'><xsl:call-template name='f'/></xsl:variable>"
+        "<B/><xsl:copy-of select='$c'/><C/></xsl:variable>"
+        "<xsl:copy-of select='$outer'/></out></xsl:template>"
+        "<xsl:template name='f'><p>x</p><q/></xsl:template>"
+        "</xsl:stylesheet>",
+        "<x/>");
+    EXPECT_EQ(got, "<out><A/><B/><p>x</p><q/><C/></out>");
 }
