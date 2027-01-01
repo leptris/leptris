@@ -1,4 +1,4 @@
-/* benchmarks/dom/bench_zerocopy_text.c — SOTA #2053: the zero-copy
+/* benchmarks/dom/bench_zerocopy_text.c — #2053: the zero-copy
  * text lever verdict. The parser's text lanes carve borrowed views
  * out of the doc-owned buffer (TODO 115, direct-parse round 8); the
  * copy lane exists for entity-laden spans.

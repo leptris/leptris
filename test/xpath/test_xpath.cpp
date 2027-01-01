@@ -3059,7 +3059,7 @@ TEST(XPathAttributeTerminal, RelativeAndFilteredShapes) {
     leptris_document_free(doc);
 }
 
-/* SOTA C1 (nightly 43848591647, crash-0478c5c2, fuzz_xslt): a union
+/* hardening C1 (nightly 43848591647, crash-0478c5c2, fuzz_xslt): a union
  * whose LEFT side is a path applied to a non-node atom ("0//i")
  * crashed evaluate_operator — the non-nodeset-head branch in
  * evaluate_location_path returned a NODESET-typed result with a NULL
@@ -3091,7 +3091,7 @@ TEST(XPathUnion, NumberHeadLeftSideYieldsEmptyNodeset) {
     leptris_document_free(doc);
 }
 
-/* SOTA C1 (nightly 43980029629, crash-b865a005, fuzz_xslt): a dynamic
+/* hardening C1 (nightly 43980029629, crash-b865a005, fuzz_xslt): a dynamic
  * call whose callee expression yields a nodeset of NON-text nodes
  * ("node()()" — every node matches) crashed evaluate_operator: the
  * dyn-call fetch blind-cast nodes[0] to XPathTextNode* and read its
@@ -3121,7 +3121,7 @@ TEST(XPathDynCall, NonTextCalleeRefusesWithoutCrash) {
     leptris_document_free(doc);
 }
 
-/* SOTA C1 (nightly 44085294402, crash-cd79e090, fuzz_xslt): the
+/* hardening C1 (nightly 44085294402, crash-cd79e090, fuzz_xslt): the
  * XQuery binding producers (for / switch / HOF params) appended raw
  * DOCUMENT nodes into nodesets flagged owns_synthetic_text=1 — the
  * flag lied. When a predicate later DROPPED such a member,
@@ -3198,7 +3198,7 @@ TEST(XPathDispose, SwitchNodeCaseDropMustNotFreeDocumentText) {
     leptris_document_free(doc);
 }
 
-/* SOTA C1 (nightly 49812592929, crash-1feb8269, fuzz_xpath): a
+/* hardening C1 (nightly 49812592929, crash-1feb8269, fuzz_xpath): a
  * recover-parsed document whose DTD entity expansion exhausts the
  * parse arena made the pool spill an attribute page into an extension
  * block far outside the int32 range. direct_parse stored

@@ -141,7 +141,7 @@
 
 ### Changed
 
-- `docs/MISSION-PLAN.md` and `TODO.SOTA.md` record the SOTA-2027 wave
+- `docs/MISSION-PLAN.md` and `TODO.ROADMAP.md` record the 2027 roadmap wave
   (#2616); structural-index API docs; README compliance section;
   QT4/QT3/XSD suite pins and adoption tables updated.
 
@@ -2168,7 +2168,7 @@ XSD 1.0: **1044/1056 (98.9%)**. XSD 1.1: **1984/2206 (89.9%)** — driving to 10
 
 - RELAX NG: a `combine="choice"`/`combine="interleave"` merge wraps each merged body in an implicit group (Jing §4.10) — the branch is the body's whole sibling chain, not its first element. Multi-element bodies under a combined define no longer reject everything after the first element (the openmath3.rng OMBIND shape — OM3 documents rejected OMBVAR/OMA after the head OMS) (leptris#2088, leptris#2089).
 
-### Memory safety (SOTA C1, fuzz-lane findings 8–11)
+### Memory safety (hardening C1, fuzz-lane findings 8–11)
 
 - XPath synthetic nodes (attribute/namespace/text) are shared by value across nodesets, sequences, and variable bindings; no set owns them exclusively. Disposing one no longer frees the struct under its other holders: the node parks (a defined-dead sentinel + thread-local graveyard drained at cleanup) instead (nightly 44085294402).
 - Five binding producers (simple-map, sequence, for loop-var, HOF params, switch cases) flagged result sets eagerly and appended raw document nodes — a predicate drop then disposed a document-owned text node. Ownership flags now assert facts and transfer with owned members (leptris#2083).
@@ -2189,9 +2189,9 @@ The fuzz-lane's memory-safety wave plus the OpenMath2 RELAX NG
 conformance wave — seven fixes in two days, every one from a
 standalone-reproducible input.
 
-- **xpath: the bytecode compiled from the wrong cache graph** (SOTA C1 finding 6, the last edge). Same expression text can hold different parses in different cache records — a compiled handle may carry the graveyard's graph (its insert pinned a pre-eviction parse) while the live slot holds a fresher one. The eval path compiled bytecode from the handle's graph but stored it under the expression key, so the slot's later holders ran bytecode whose constants pointed into a graph only the old handle kept alive, and the handle's teardown freed it under them. The bytecode now compiles from **the slot's own graph**; the crash regime went from 90-seconds-to-UAF to 2.2M clean runs.
-- **xslt: the dispatch key lists dedupe their templates** (SOTA C1 finding 7). `match="…|t|…|t"` names the same leaf twice; every alternative appended the same template to the same dispatch key, running `k->n` past the allocation (heap-buffer-overflow at stylesheet parse). Both append sites dedupe per key — which also stops a template dispatching twice per node.
-- **xpath: the union transfers ownership per side** (SOTA C1 finding 8). The union concatenated one leg when the other operand was empty but gated the #514 ownership transfer on both legs — a carrier nodeset unioned with an empty operand left the result sharing an owned node the owning operand freed at cleanup. The transfer is per side.
+- **xpath: the bytecode compiled from the wrong cache graph** (hardening C1 finding 6, the last edge). Same expression text can hold different parses in different cache records — a compiled handle may carry the graveyard's graph (its insert pinned a pre-eviction parse) while the live slot holds a fresher one. The eval path compiled bytecode from the handle's graph but stored it under the expression key, so the slot's later holders ran bytecode whose constants pointed into a graph only the old handle kept alive, and the handle's teardown freed it under them. The bytecode now compiles from **the slot's own graph**; the crash regime went from 90-seconds-to-UAF to 2.2M clean runs.
+- **xslt: the dispatch key lists dedupe their templates** (hardening C1 finding 7). `match="…|t|…|t"` names the same leaf twice; every alternative appended the same template to the same dispatch key, running `k->n` past the allocation (heap-buffer-overflow at stylesheet parse). Both append sites dedupe per key — which also stops a template dispatching twice per node.
+- **xpath: the union transfers ownership per side** (hardening C1 finding 8). The union concatenated one leg when the other operand was empty but gated the #514 ownership transfer on both legs — a carrier nodeset unioned with an empty operand left the result sharing an owned node the owning operand freed at cleanup. The transfer is per side.
 - **rng: wrapper bodies match as implicit groups** (#2078). `optional`/`zeroOrMore`/`oneOrMore` matched only their first child; the XML form flattens multi-child wrapper bodies as siblings (Jing §4.10) — openmath2.rng's OMATP `(a,b)+` rejected `<a/><b/>` while claiming to expect `b`. The three wrappers walk the whole child chain; `oneOrMore` repeats it whole.
 - **rng: a choice of attributes selects exactly one branch as a set** (#2079). Per-attribute existence over the union of branches admitted `dec` AND `hex` together on OMF while the required pass demanded both. The attribute walkers carry a selection map (one branch per attr-choice, refs expanded, bounded search); a branch walks as a single node — the choice's children are siblings, and the old list walk crossed branches.
 - **rng: `<data>` content lexes through the XSD builtin library** (#2080). `data_lexical_ok` handled only `integer`; base64Binary validated `not-base64!!!`. Known XSD types route through the engine's builtin lexers — one shared lexical space with the XSD validator (base64 padding/remainder rules, hex even-length; unknown types stay permissive per the RNG fallback contract).
@@ -2236,7 +2236,7 @@ The fuzz-lane's finding-6 wave: the nightly's grammar-aware generator drove into
 
 ### Performance
 
-- **the B3 pipeline scoreboard shapes stand in-repo** (#2055, closes the SOTA B3 acceptance). Four whole-pipeline shapes — metanorma-compile, config-validation, feed-normalization, extract-transform — each a fixed committed corpus plus a fixed operation script (parse → query → mutate → serialize), measured with interleaved-median against libxml2 AND pugixml in one binary that rides the Benchmark workflow's three legs on every train. Every rig runs the same script — reads included — and gates on its own structural checks. First published rows: **0.195–0.386x of libxml2 (~2.6–5.1x faster) on every shape**; the pugixml rows land at 2.04–2.76x, the measured conformance floor. The zero-copy text lever verdict is recorded too (#2053): the parser's borrowed-text face beats the forced-copy face on both contested rows — **parse 2.66x, walk+read 2.39x** — closing the re-proposal loop with numbers.
+- **the B3 pipeline scoreboard shapes stand in-repo** (#2055, closes the B3 acceptance). Four whole-pipeline shapes — metanorma-compile, config-validation, feed-normalization, extract-transform — each a fixed committed corpus plus a fixed operation script (parse → query → mutate → serialize), measured with interleaved-median against libxml2 AND pugixml in one binary that rides the Benchmark workflow's three legs on every train. Every rig runs the same script — reads included — and gates on its own structural checks. First published rows: **0.195–0.386x of libxml2 (~2.6–5.1x faster) on every shape**; the pugixml rows land at 2.04–2.76x, the measured conformance floor. The zero-copy text lever verdict is recorded too (#2053): the parser's borrowed-text face beats the forced-copy face on both contested rows — **parse 2.66x, walk+read 2.39x** — closing the re-proposal loop with numbers.
 
 ### CI
 

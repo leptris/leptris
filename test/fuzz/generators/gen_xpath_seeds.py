@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grammar-aware XPath/XQuery seed generator (SOTA C1 #2051). The
+"""Grammar-aware XPath/XQuery seed generator (hardening C1 #2051). The
 xpath_corpus's hand-written seeds are five lines; mutation explores
 expression STRUCTURE from them slowly. This generator composes
 expressions across the grammar: axis steps with predicates, function

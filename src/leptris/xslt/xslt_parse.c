@@ -1203,7 +1203,7 @@ static void add_template(SheetParser* sp, LeptrisElement e) {
         for (size_t i = 0; i < nalt; i++) {
             char* trimmed = alts[i];
             while (*trimmed == ' ') trimmed++;
-            /* the fuzzer (SOTA C1, leak-f4fb611c) caught both
+            /* the fuzzer (hardening C1, leak-f4fb611c) caught both
              * continues leaking the part string: an empty
              * alternative ("a| |b" — the 1-byte "") and the
              * pattern-calloc failure each skipped the loop tail's

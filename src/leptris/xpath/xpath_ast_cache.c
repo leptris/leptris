@@ -97,7 +97,7 @@ static xpath_ast_cache_entry* g_graveyard;  /* guarded by g_cache_mutex */
  * leptris_xpath_compiled_eval. Every access locks. */
 static leptris_mutex_t g_cache_mutex = LEPTRIS_MUTEX_INIT;
 
-/* SOTA C1 finding 6: the FN-carrier adoption registry. A closure
+/* hardening C1 finding 6: the FN-carrier adoption registry. A closure
  * body adopted by xpath_ast_cache_adopt is flagged `adopted` (its
  * subtree skips ast_node_free) and listed here for the PROCESS
  * lifetime — the carrier embedding its address may be invoked at
@@ -448,7 +448,7 @@ void xpath_ast_cache_release(XPathASTNode* ast) {
     LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
 }
 
-/* SOTA C1 finding 6, part 3: adopt a closure body for the FN
+/* hardening C1 finding 6, part 3: adopt a closure body for the FN
  * carrier. Marks the subtree `adopted` (ast_node_free skips it) and
  * lists it in g_adopted, so the carrier's embedded address stays
  * valid no matter when its enclosing compiled expression dies.

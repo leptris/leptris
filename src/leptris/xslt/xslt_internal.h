@@ -679,7 +679,7 @@ typedef struct xslt_exec {
      * resolves candidates against THIS rule's import rank). */
     const XsltTemplate* current_template;
 
-    /* Recursion fence (SOTA C1, nightly 44278536885): template
+    /* Recursion fence (hardening C1, nightly 44278536885): template
      * invocations in flight. apply-templates select="." identity
      * loops recurse unbounded and die on the C stack — the engine
      * fails the transform cleanly past the fence instead. */
@@ -765,7 +765,7 @@ typedef struct xslt_exec {
     void* avt_cache;
 
     /* xslt_exec.c: TRANSIENT compiled expressions promoted to
-     * exec-lifetime (finding 6, SOTA C1). The FN carrier's body is
+     * exec-lifetime (finding 6, hardening C1). The FN carrier's body is
      * borrowed from its enclosing compiled expression — the carrier
      * may survive in a variable binding past the borrowing expr's
      * natural scope (op_evaluate's dynamic compile, the

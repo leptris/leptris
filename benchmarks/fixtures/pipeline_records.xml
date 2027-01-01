@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- B3 fixed corpus (SOTA #2055): the extract-transform shape. -->
+<!-- B3 fixed corpus (#2055): the extract-transform shape. -->
 <records>
     <record id="r1" status="active" amount="878.93">noloje</record>
     <record id="r2" status="active" amount="32.45">dibutu</record>

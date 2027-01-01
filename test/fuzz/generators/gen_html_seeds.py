@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grammar-aware HTML seed generator (SOTA C1 #2051): documents that
+"""Grammar-aware HTML seed generator (hardening C1 #2051): documents that
 anchor the tokenizer's STATE SPACE — foreign content (SVG/MATH with
 integration points), CDATA-ish surprises, self-closing tags, weird
 names, implied end tags, attributes with odd spellings, comments/

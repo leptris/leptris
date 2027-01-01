@@ -3889,9 +3889,9 @@ TEST(RngIncludeNs, CombineAcrossIncludesInheritsNs) {
     remove(main_path);
 }
 
-/* ---- SOTA 2027 RELAX NG conformance gaps (leptris#2634) --------- */
+/* ---- 2027 RELAX NG conformance gaps (leptris#2634) --------- */
 
-TEST(RngSota2027, WhitespaceCollapseForDataTokenAndValue) {
+TEST(Rng2027Conformance, WhitespaceCollapseForDataTokenAndValue) {
     EXPECT_EQ(validates(
         "<start><element name='test'><data type='token'>"
         "<param name='pattern'>[a-z]+</param></data></element></start>",
@@ -3908,7 +3908,7 @@ TEST(RngSota2027, WhitespaceCollapseForDataTokenAndValue) {
         "<card><preferredFormat>  html  </preferredFormat></card>"), 1);
 }
 
-TEST(RngSota2027, ListAttributeAndRepeatedGroupValidation) {
+TEST(Rng2027Conformance, ListAttributeAndRepeatedGroupValidation) {
     const char* attr_list =
         "<start><element name='number'><attribute name='val'><list>"
         "<oneOrMore><choice><value>1</value><value>2</value>"
@@ -3925,7 +3925,7 @@ TEST(RngSota2027, ListAttributeAndRepeatedGroupValidation) {
     EXPECT_EQ(validates(pair_list, "<path>1.2 3.4 5 6 7 8</path>"), 1);
 }
 
-TEST(RngSota2027, ExternalRefBarePatternRoot) {
+TEST(Rng2027Conformance, ExternalRefBarePatternRoot) {
     const char* pat = "leptris_rng_ext_pattern.rng";
     const char* main = "leptris_rng_ext_main.rng";
     const char pat_xml[] =
@@ -3957,7 +3957,7 @@ TEST(RngSota2027, ExternalRefBarePatternRoot) {
     remove(pat); remove(main);
 }
 
-TEST(RngSota2027, NestedGrammarWithParentRefAndInclude) {
+TEST(Rng2027Conformance, NestedGrammarWithParentRefAndInclude) {
     const char* table = "leptris_rng_nested_table.rng";
     const char* main = "leptris_rng_nested_main.rng";
     const char table_xml[] =
@@ -3999,7 +3999,7 @@ TEST(RngSota2027, NestedGrammarWithParentRefAndInclude) {
     remove(table); remove(main);
 }
 
-TEST(RngSota2027, IncludeOverrideDivAndStartCombine) {
+TEST(Rng2027Conformance, IncludeOverrideDivAndStartCombine) {
     const char* inc = "leptris_rng_div_inc.rng";
     const char* main = "leptris_rng_div_main.rng";
     const char inc_xml[] =
@@ -4026,7 +4026,7 @@ TEST(RngSota2027, IncludeOverrideDivAndStartCombine) {
     remove(inc); remove(main);
 }
 
-TEST(RngSota2027, SchemaValidityErrorsRejected) {
+TEST(Rng2027Conformance, SchemaValidityErrorsRejected) {
     EXPECT_EQ(validates(
         "<start><element name='x'/></start>", "<x/>"), -1);
     EXPECT_EQ(validates(
@@ -4048,7 +4048,7 @@ TEST(RngSota2027, SchemaValidityErrorsRejected) {
         "<b/>"), -1);
 }
 
-TEST(RngSota2027, InterleaveRefSequenceBranchPauses) {
+TEST(Rng2027Conformance, InterleaveRefSequenceBranchPauses) {
     EXPECT_EQ(validates(
         "<start><element name='disk'>"
         "<attribute name='type'><value>file</value></attribute>"

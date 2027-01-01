@@ -682,7 +682,7 @@ typedef struct xpath_text_node {
     struct leptris_element* owner;           /* Parent element */
 } XPathTextNode;
 
-/* Disposed-synthetic parking (SOTA C1, nightly 44085294402): the
+/* Disposed-synthetic parking (hardening C1, nightly 44085294402): the
  * XPath-side heap nodes (LeptrisAttributeNode / LeptrisNamespaceNode
  * / XPathTextNode) are SHARED by value across nodesets, sequences and
  * variable bindings — no single set owns them exclusively, so a
@@ -812,7 +812,7 @@ typedef struct xpath_ast_node {
     uint16_t local_hash;
     uint8_t local_hash_set;
 
-    /* SOTA C1 finding 6: OWNED by the FN-carrier adoption registry
+    /* hardening C1 finding 6: OWNED by the FN-carrier adoption registry
      * (xpath_ast_cache_adopt) — a closure body whose carrier can
      * outlive the enclosing compiled expression. ast_node_free
      * returns immediately on adopted subtrees; the registry holds
@@ -831,7 +831,7 @@ typedef struct xpath_parser {
     int depth;                   /* Expression nesting fence — the
                                   * parse_* chain recurses per '(' '['
                                   * '!' and dies on the C stack past
-                                  * the fence (SOTA C1, nightly
+                                  * the fence (hardening C1, nightly
                                   * 44278536885 family). */
 } XPathParser;
 

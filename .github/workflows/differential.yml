@@ -1,6 +1,6 @@
 name: differential
 
-# TODO.SOTA A6 / Gate D3 — binding universality proof.
+# TODO.ROADMAP A6 / Gate D3 — binding universality proof.
 # One curated corpus through the ruby / python / wasm / rust bindings;
 # the four runners' outputs must be byte-identical. See
 # test/differential/README.md.
