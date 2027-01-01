@@ -62,12 +62,17 @@ typedef struct leptris_element_index_attr_bucket {
      * buckets serve attr-equals ones. */
     size_t* match_positions;
 
-    /* Per-value breakdown for [@attr='value'] predicates. Linear scan
-     * is fine — the number of distinct values per attr is typically
-     * small. */
+    /* Per-value breakdown for [@attr='value'] predicates. Built
+     * LAZILY on the first value lookup for this attribute (see
+     * leptris_element_index_ensure_attr_values): most documents never
+     * run a value predicate, and copying one string + three arrays per
+     * distinct attribute value made the eager build cost ~500 B/element
+     * on id-heavy documents (PDF/A profile: 4.2 GB RSS, minutes inside
+     * index build). */
     LeptrisElementIndexAttrValue* values;
     size_t value_count;
     size_t value_capacity;
+    int values_built;            /* values[] reflects matches[] */
 } LeptrisElementIndexAttrBucket;
 
 typedef struct leptris_element_index {
@@ -128,8 +133,29 @@ const LeptrisElementIndexAttrBucket* leptris_element_index_lookup_attr(
     const LeptrisElementIndex* idx, const char* attr_name);
 
 /* Within an attribute bucket, look up elements matching a specific
- * value. Returns NULL if no element has that attr=value combination. */
+ * value. Returns NULL if no element has that attr=value combination.
+ * Callers must call leptris_element_index_ensure_attr_values(bucket)
+ * first: the per-value breakdown is built lazily. */
 const LeptrisElementIndexAttrValue* leptris_element_index_attr_lookup_value(
     const LeptrisElementIndexAttrBucket* bucket, const char* value);
+
+/* Build the per-value breakdown for one attribute-name bucket from its
+ * (matches, match_positions) pairs. Idempotent; O(count of the attr) +
+ * O(unique values). The bucket stays owned by the index (the const is a
+ * caller-side read-only view; the lazy build mutates it in place). */
+void leptris_element_index_ensure_attr_values(
+    const LeptrisElementIndexAttrBucket* bucket);
+
+/* Axis-query build gate. Returns 1 when the element index should be
+ * built for the next descendant/attribute axis query. Counts axis
+ * queries seen at the document's CURRENT mutation_version: any DOM
+ * mutation (which invalidates the cached index) restarts the count, so
+ *
+ *   - a stable document builds the index on the Nth query as before;
+ *   - a document mutated between queries (append-fragment + eval loops)
+ *     never rebuilds the whole index per query — each query walks
+ *     instead of paying an O(N) build every iteration (the pre-fix
+ *     behaviour was O(N) per query → quadratic over the loop). */
+int leptris_element_index_should_build(struct leptris_document* doc);
 
 #endif /* LEPTRIS_DOM_ELEMENT_INDEX_H */

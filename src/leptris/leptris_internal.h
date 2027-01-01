@@ -399,7 +399,13 @@ struct leptris_document {
      * recovers — the first query walks directly and only repeat
      * queries pay for the index. NULL until then. */
     struct leptris_element_index* element_index;
-    unsigned axis_query_count;  /* axis queries seen without an index */
+    unsigned axis_query_count;  /* axis queries seen at axis_mutation_version
+                                 * without an index (reset on mutation) */
+    unsigned axis_mutation_version; /* mutation_version of the current
+                                     * axis_query_count run; a mismatch
+                                     * restarts the build threshold so a
+                                     * mutate+query loop never rebuilds
+                                     * the whole index per query */
 /* The subtree index amortizes only when a document takes MORE axis
  * queries than the build costs (~2 whole-tree walks, TODO 190
  * profile). Parse-then-query-once-or-thrice workloads (serialbench's

@@ -8,6 +8,7 @@
  * next_sibling links the iterative descendant_walk uses. */
 #include "element_index.h"
 #include "element.h"
+#include "../common/port.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,16 +42,41 @@ typedef struct {
     size_t count;
 } IndexKeyTable;
 
+/* Word-wise byte-span hash folded into h (8 bytes per step + tail).
+ * The old byte-at-a-time FNV-1a dominated the build profile
+ * (~379 samples in index_key_hash on the PDF/A document). */
+static uint64_t index_hash_bytes(uint64_t h, const char* s, size_t n) {
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, s, 8);
+        h ^= w;
+        h *= 1099511628211ull;
+        h ^= h >> 29;
+        s += 8;
+        n -= 8;
+    }
+    if (n > 0) {
+        uint64_t w = 0;
+        memcpy(&w, s, n);
+        h ^= w;
+        h *= 1099511628211ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
 static size_t index_key_hash(const char* s1, size_t l1,
                              const char* s2, size_t l2) {
-    /* uint64 accumulator: size_t is 32-bit on wasm32/ILP32 and the
-     * 64-bit constants would truncate (the multiply lane collapses).
-     * Fold once at the return. */
+    /* uint64 accumulator: size_t is 32-bit on wasm32/ILP32. Fold once
+     * at the return. */
     uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < l1; i++) { h ^= (unsigned char)s1[i]; h *= 1099511628211ull; }
-    for (size_t i = 0; i < l2; i++) { h ^= (unsigned char)s2[i]; h *= 1099511628211ull; }
-    h ^= l1; h *= 1099511628211ull;
-    h ^= h >> 32;
+    h = index_hash_bytes(h, s1, l1);
+    h = index_hash_bytes(h, s2, l2);
+    h ^= (uint64_t)l1 * 0x9e3779b97f4a7c15ull;
+    h ^= (uint64_t)l2 << 32;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
     return (size_t)h;
 }
 
@@ -114,15 +140,17 @@ static int index_key_table_put(IndexKeyTable* t, const char* s1, size_t l1,
     return 0;
 }
 
-/* Recursive preorder walk. Appends each element to all_elements and
- * to the appropriate name bucket. */
-static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
-                       IndexKeyTable* pair_keys, LeptrisElement elem) {
-    if (!elem) return;
-
-    size_t me = idx->all_count;
-    idx->all_elements[idx->all_count++] = elem;
-
+/* One element's bucket work: element-name bucket + attribute-NAME
+ * buckets (matches + match_positions only). Attribute-VALUE buckets
+ * are built lazily by leptris_element_index_ensure_attr_values on the
+ * first [@attr='value'] lookup: copying one string + three arrays per
+ * distinct value made the eager build cost ~500 B/element on
+ * id-heavy documents and dominated the PDF/A profile's index build.
+ * Returns 0 on success, -1 when a bucket could not grow (the caller
+ * skips that element's subtree, matching the old early return). */
+static int index_node(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
+                      IndexKeyTable* attr_keys, LeptrisElement elem,
+                      size_t me) {
     /* Name bucket. */
     const char* name = leptris_element_get_name(elem);
     if (name) {
@@ -134,7 +162,7 @@ static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
             if (idx->bucket_count >= idx->bucket_capacity) {
                 if (grow_ptr_array((void**)&idx->buckets,
                                     &idx->bucket_capacity,
-                                    sizeof(LeptrisElementIndexBucket)) != 0) return;
+                                    sizeof(LeptrisElementIndexBucket)) != 0) return -1;
             }
             bucket = &idx->buckets[idx->bucket_count];
             bucket->name = strdup(name);
@@ -160,7 +188,7 @@ static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
             if (!gm || !gp) {
                 if (gm) bucket->matches = gm;
                 if (gp) bucket->match_positions = gp;
-                return;
+                return -1;
             }
             bucket->matches = gm;
             bucket->match_positions = gp;
@@ -171,14 +199,13 @@ static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
         bucket->count++;
     }
 
-    /* Attribute buckets (TODO 133). */
+    /* Attribute-NAME buckets (TODO 133). Values are NOT tabulated here. */
     struct leptris_attribute* attr = leptris_element_get_first_attribute(elem);
     while (attr) {
         LeptrisStringView nv = attr->name_view;
-        LeptrisStringView vv = leptris_attr_value_sv(attr);
         if (nv.length > 0 && nv.data) {
             LeptrisElementIndexAttrBucket* abucket = NULL;
-            size_t ai = index_key_table_get(pair_keys, nv.data, nv.length,
+            size_t ai = index_key_table_get(attr_keys, nv.data, nv.length,
                                             NULL, 0);
             if (ai != (size_t)-1) abucket = &idx->attr_buckets[ai];
             if (!abucket) {
@@ -197,7 +224,7 @@ static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
                 }
                 abucket->attr_name_len = nv.length;
                 if (abucket->attr_name) {
-                    index_key_table_put(pair_keys, abucket->attr_name,
+                    index_key_table_put(attr_keys, abucket->attr_name,
                                         nv.length, NULL, 0,
                                         idx->attr_bucket_count);
                 }
@@ -209,6 +236,7 @@ static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
                 abucket->values = NULL;
                 abucket->value_count = 0;
                 abucket->value_capacity = 0;
+                abucket->values_built = 0;
             }
             if (abucket->count >= abucket->capacity) {
                 /* Lockstep growth: one capacity, two arrays. */
@@ -229,84 +257,91 @@ static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
             abucket->matches[abucket->count] = elem;
             abucket->match_positions[abucket->count] = me;
             abucket->count++;
-
-            if (vv.length > 0 && vv.data) {
-                LeptrisElementIndexAttrValue* vbucket = NULL;
-                size_t vi = index_key_table_get(pair_keys,
-                                                abucket->attr_name, nv.length,
-                                                vv.data, vv.length);
-                if (vi != (size_t)-1) vbucket = &abucket->values[vi];
-                if (!vbucket) {
-                    if (abucket->value_count >= abucket->value_capacity) {
-                        if (grow_ptr_array((void**)&abucket->values,
-                                            &abucket->value_capacity,
-                                            sizeof(LeptrisElementIndexAttrValue)) != 0) {
-                            attr = leptris_attr_next(attr); continue;
-                        }
-                    }
-                    vbucket = &abucket->values[abucket->value_count];
-                    vbucket->value = (char*)malloc(vv.length + 1);
-                    if (vbucket->value) {
-                        memcpy(vbucket->value, vv.data, vv.length);
-                        vbucket->value[vv.length] = '\0';
-                    }
-                    vbucket->value_len = vv.length;
-                    if (abucket->attr_name && vbucket->value) {
-                        index_key_table_put(pair_keys, abucket->attr_name,
-                                            nv.length, vbucket->value,
-                                            vv.length, abucket->value_count);
-                    }
-                    abucket->value_count++;
-                    vbucket->matches = NULL;
-                    vbucket->count = 0;
-                    vbucket->capacity = 0;
-                    vbucket->match_positions = NULL;
-                }
-                if (vbucket->count >= vbucket->capacity) {
-                    /* Lockstep growth: one capacity, two arrays. */
-                    size_t new_cap = (vbucket->capacity == 0) ? 8 : vbucket->capacity * 2;
-                    LeptrisElement* gm = (LeptrisElement*)realloc(
-                        vbucket->matches, new_cap * sizeof(LeptrisElement));
-                    size_t* gp = (size_t*)realloc(
-                        vbucket->match_positions, new_cap * sizeof(size_t));
-                    if (!gm || !gp) {
-                        if (gm) vbucket->matches = gm;
-                        if (gp) vbucket->match_positions = gp;
-                        attr = leptris_attr_next(attr); continue;
-                    }
-                    vbucket->matches = gm;
-                    vbucket->match_positions = gp;
-                    vbucket->capacity = new_cap;
-                }
-                vbucket->matches[vbucket->count] = elem;
-                vbucket->match_positions[vbucket->count] = me;
-                vbucket->count++;
-            }
         }
         attr = leptris_attr_next(attr);
     }
-
-    LeptrisElement child = leptris_element_get_first_child(elem);
-    while (child) {
-        index_walk(idx, name_keys, pair_keys, child);
-        child = leptris_element_get_next_sibling(child);
-    }
-
-    /* Subtree interval close (TODO 192): all children walked, so
-     * the subtree covers [me, all_count - 1] in preorder. */
-    idx->subtree_end[me] = idx->all_count - 1;
+    return 0;
 }
 
-/* Count elements in the tree (for initial allocation). */
-static size_t count_elements(LeptrisElement elem) {
-    if (!elem) return 0;
-    size_t n = 1;
-    LeptrisElement child = leptris_element_get_first_child(elem);
-    while (child) {
-        n += count_elements(child);
-        child = leptris_element_get_next_sibling(child);
+/* Iterative preorder walk (explicit stack of open ancestors).
+ * Appends each element to all_elements and to the name/attr-name
+ * buckets; subtree_end[me] closes when the element's frame pops.
+ * Preorder, match order and positions are identical to the previous
+ * recursive walk, without per-element C recursion. */
+typedef struct {
+    size_t me;                  /* preorder position of the open element */
+    LeptrisElement next_child;  /* next child to visit, or NULL */
+} IndexWalkFrame;
+
+static void index_walk(LeptrisElementIndex* idx, IndexKeyTable* name_keys,
+                       IndexKeyTable* attr_keys, LeptrisElement root) {
+    if (!root) return;
+    size_t me = idx->all_count;
+    idx->all_elements[idx->all_count++] = root;
+    if (index_node(idx, name_keys, attr_keys, root, me) != 0) return;
+
+    size_t cap = 64, sp = 0;
+    IndexWalkFrame* stack = (IndexWalkFrame*)malloc(cap * sizeof(*stack));
+    if (!stack) {
+        /* OOM: close the root's interval and report a root-only index
+         * (same class of OOM-degraded build as the early returns above). */
+        idx->subtree_end[me] = idx->all_count - 1;
+        return;
     }
-    return n;
+    stack[sp].me = me;
+    stack[sp].next_child = leptris_element_get_first_child(root);
+    sp++;
+
+    while (sp > 0) {
+        IndexWalkFrame* fr = &stack[sp - 1];
+        if (fr->next_child) {
+            LeptrisElement child = fr->next_child;
+            fr->next_child = leptris_element_get_next_sibling(child);
+            size_t cme = idx->all_count;
+            idx->all_elements[idx->all_count++] = child;
+            if (index_node(idx, name_keys, attr_keys, child, cme) == 0) {
+                if (sp == cap) {
+                    size_t ncap = cap * 2;
+                    IndexWalkFrame* ns = (IndexWalkFrame*)realloc(
+                        stack, ncap * sizeof(*stack));
+                    if (ns) { stack = ns; cap = ncap; }
+                }
+                if (sp < cap) {
+                    stack[sp].me = cme;
+                    stack[sp].next_child =
+                        leptris_element_get_first_child(child);
+                    sp++;
+                }
+            }
+        } else {
+            /* Subtree interval close (TODO 192): all children walked,
+             * so the subtree covers [me, all_count - 1] in preorder. */
+            idx->subtree_end[fr->me] = idx->all_count - 1;
+            sp--;
+        }
+    }
+    free(stack);
+}
+
+/* Count elements in the tree (for initial allocation). Iterative via
+ * parent pointers so a deeply nested document does not recurse per
+ * level. */
+static size_t count_elements(LeptrisElement root) {
+    if (!root) return 0;
+    size_t n = 0;
+    LeptrisElement e = root;
+    for (;;) {
+        n++;
+        LeptrisElement c = leptris_element_get_first_child(e);
+        if (c) { e = c; continue; }
+        for (;;) {
+            if (e == root) return n;
+            LeptrisElement sib = leptris_element_get_next_sibling(e);
+            if (sib) { e = sib; break; }
+            e = leptris_element_parent(e);
+            if (!e) return n;
+        }
+    }
 }
 
 LeptrisElementIndex* leptris_element_index_build(struct leptris_document* doc) {
@@ -335,11 +370,142 @@ LeptrisElementIndex* leptris_element_index_build(struct leptris_document* doc) {
     idx->all_count = 0;
 
     IndexKeyTable name_keys = {0};
-    IndexKeyTable pair_keys = {0};
-    index_walk(idx, &name_keys, &pair_keys, root);
+    IndexKeyTable attr_keys = {0};
+    index_walk(idx, &name_keys, &attr_keys, root);
     index_key_table_free(&name_keys);
-    index_key_table_free(&pair_keys);
+    index_key_table_free(&attr_keys);
     return idx;
+}
+
+/* Axis-query build gate: count axis queries at the document's current
+ * mutation_version. A mutation (which invalidates the cached index)
+ * restarts the count, so a mutate+query loop never pays an O(N) index
+ * build on every iteration; a stable document still builds on the
+ * LEPTRIS_ELEMENT_INDEX_MIN_QUERIES-th query. */
+int leptris_element_index_should_build(struct leptris_document* doc) {
+    if (!doc) return 0;
+    if (doc->axis_mutation_version != doc->mutation_version) {
+        doc->axis_mutation_version = doc->mutation_version;
+        doc->axis_query_count = 0;
+    }
+    if (doc->axis_query_count < (unsigned)-1) doc->axis_query_count++;
+    return doc->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES;
+}
+
+/* Serializes the lazy per-value build: concurrent evaluators on one
+ * document can race on the first [@attr='value'] lookup. The
+ * values_built flag is set LAST under the lock (double-checked), so
+ * the unlocked fast-path read only observes a fully built bucket. */
+static leptris_mutex_t g_attr_values_mutex = LEPTRIS_MUTEX_INIT;
+
+/* Lazy per-value breakdown for one attribute-name bucket: walk the
+ * bucket's (matches, match_positions) pairs once, group by attribute
+ * value into abucket->values. O(attributes with this name). Mirrors
+ * the eager build's value buckets exactly (non-empty values only;
+ * every attribute occurrence in walk order, duplicates included). */
+static void build_attr_values(LeptrisElementIndexAttrBucket* bucket) {
+    if (!bucket->attr_name || bucket->count == 0 || !bucket->matches) {
+        bucket->values_built = 1;
+        return;
+    }
+
+    const char* attr_name = bucket->attr_name;
+    size_t attr_name_len = bucket->attr_name_len;
+    IndexKeyTable value_keys = {0};
+
+    LeptrisElement prev = NULL;
+    size_t occ = 0;
+    for (size_t i = 0; i < bucket->count; i++) {
+        LeptrisElement elem = bucket->matches[i];
+        if (!elem) { prev = NULL; continue; }
+        if (i > 0 && elem == prev) {
+            occ++;
+        } else {
+            occ = 0;
+            prev = elem;
+        }
+        /* The occ-th attribute named attr_name on elem (duplicate
+         * attribute names can exist on lax parses; the old eager build
+         * visited every occurrence in attribute order). */
+        struct leptris_attribute* attr =
+            leptris_element_get_first_attribute(elem);
+        size_t seen = 0;
+        while (attr) {
+            LeptrisStringView nv = attr->name_view;
+            if (nv.length == attr_name_len && nv.data &&
+                memcmp(nv.data, attr_name, attr_name_len) == 0) {
+                if (seen == occ) break;
+                seen++;
+            }
+            attr = leptris_attr_next(attr);
+        }
+        if (!attr) continue;
+        LeptrisStringView vv = leptris_attr_value_sv(attr);
+        if (vv.length == 0 || !vv.data) continue;   /* name bucket only */
+
+        LeptrisElementIndexAttrValue* vbucket = NULL;
+        size_t vi = index_key_table_get(&value_keys, vv.data, vv.length,
+                                        NULL, 0);
+        if (vi != (size_t)-1) vbucket = &bucket->values[vi];
+        if (!vbucket) {
+            if (bucket->value_count >= bucket->value_capacity) {
+                if (grow_ptr_array((void**)&bucket->values,
+                                    &bucket->value_capacity,
+                                    sizeof(LeptrisElementIndexAttrValue)) != 0)
+                    continue;
+            }
+            vbucket = &bucket->values[bucket->value_count];
+            vbucket->value = (char*)malloc(vv.length + 1);
+            if (vbucket->value) {
+                memcpy(vbucket->value, vv.data, vv.length);
+                vbucket->value[vv.length] = '\0';
+            }
+            vbucket->value_len = vv.length;
+            if (vbucket->value) {
+                index_key_table_put(&value_keys, vbucket->value, vv.length,
+                                    NULL, 0, bucket->value_count);
+            }
+            bucket->value_count++;
+            vbucket->matches = NULL;
+            vbucket->count = 0;
+            vbucket->capacity = 0;
+            vbucket->match_positions = NULL;
+        }
+        if (vbucket->count >= vbucket->capacity) {
+            size_t new_cap = (vbucket->capacity == 0) ? 8 : vbucket->capacity * 2;
+            LeptrisElement* gm = (LeptrisElement*)realloc(
+                vbucket->matches, new_cap * sizeof(LeptrisElement));
+            size_t* gp = (size_t*)realloc(
+                vbucket->match_positions, new_cap * sizeof(size_t));
+            if (!gm || !gp) {
+                if (gm) vbucket->matches = gm;
+                if (gp) vbucket->match_positions = gp;
+                continue;
+            }
+            vbucket->matches = gm;
+            vbucket->match_positions = gp;
+            vbucket->capacity = new_cap;
+        }
+        vbucket->matches[vbucket->count] = elem;
+        vbucket->match_positions[vbucket->count] =
+            bucket->match_positions ? bucket->match_positions[i] : 0;
+        vbucket->count++;
+    }
+    index_key_table_free(&value_keys);
+    bucket->values_built = 1;
+}
+
+void leptris_element_index_ensure_attr_values(
+        const LeptrisElementIndexAttrBucket* cbucket) {
+    if (!cbucket) return;
+    /* The bucket is owned by the index; the const in the signature is
+     * the caller-side read-only view (the lazy build mutates in place). */
+    LeptrisElementIndexAttrBucket* bucket =
+        (LeptrisElementIndexAttrBucket*)(uintptr_t)cbucket;
+    if (bucket->values_built) return;
+    LEPTRIS_MUTEX_LOCK(&g_attr_values_mutex);
+    if (!bucket->values_built) build_attr_values(bucket);
+    LEPTRIS_MUTEX_UNLOCK(&g_attr_values_mutex);
 }
 
 void leptris_element_index_free(LeptrisElementIndex* idx) {
