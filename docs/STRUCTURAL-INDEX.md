@@ -784,4 +784,220 @@ exit 4), `IndexNamespacedWildcardMatchesDom`, `IndexRejectsUnsupportedExpression
 `IndexReadsFileInput` (the namespaced fixture via file input). All 12
 `CliXpath.*` tests pass.
 
+---
+
+## Phase 9 — scalar Name class scan, SWAR quote-candidate validation, long-name equality
+
+(Branch `feat/simdxml-p7`; phases 7–8 had already landed on `main`.)
+
+### Diagnosis
+
+The generated `-O3` assembly of `idx_scan_range` on the phase-8 build
+pinned three issues:
+
+- **The phase-8 SWAR 8-byte name prefix compiled to ~45 instructions.**
+  LLVM SLP-vectorized the 64-bit lane adds/subtracts of
+  `idx_name_nonmask` into `add.2d` / `eor.16b` pairs with the vector
+  constants reloaded from the stack at every open tag. The 16/32-byte
+  SIMD block classifier that took over for names > 8 bytes added a
+  second setup + mask reduction + vector→GPR move for names that are
+  mostly 2–15 bytes in the target shapes.
+- **Correctness bug in the phase-7 fast attribute scanner (shipped on
+  `main`):** the SWAR zero-mask's borrow out of the opening-quote lane
+  raises the *next* lane when that byte XORs to 1 — with q = `'"'`, the
+  byte `'#'` (`0x22 ^ 0x23 == 0x01`) directly after the opening quote
+  got a spurious "closing quote" flag. `fill="#000"` in
+  `tiger_69kb.svg` made the index parse fail with `LEPTRIS_ERROR_PARSE`
+  on main (tiger was absent from the phase-7/8 measured tables). The
+  short step, the short-name/long-value arm and the long step all
+  cleared the lowest flag with `m &= m - 1` and then trusted the next
+  flag.
+- **Correctness bug in `idx_memeq` (long names):** for spans ≥ 8 bytes
+  it compared only the first and last 8 bytes, so for names > 16 bytes
+  the middle bytes were never compared: a mismatched close tag
+  differing in bytes 8..n-9 was accepted and two distinct element
+  names were interned as one.
+
+### Levers
+
+- **Scalar 256-table name scan** (`idx_scan_name_end`): a plain loop
+  over `idx_name_class256` (bit 1 = NameChar, bytes ≥ 0x80 included —
+  exactly `idx_name_char`). Replaces the SWAR prefix + SIMD block
+  classifier; `idx_swar_between` / `idx_name_nonmask` are gone. Used at
+  element names (index + stream scanners), generic attribute names and
+  end-tag-adjacent positions.
+- **SWAR quote-candidate validation** (`idx_swar_quote_off`): every
+  flagged byte of a zero-mask is confirmed against the quote byte
+  before acceptance (the lowest flag of a fresh mask is still exact;
+  the loop only iterates for spurious borrow-smeared lanes, i.e. a
+  value starting with `'#'`). Applied after the opening-quote clear in
+  the phase-7 short and long fast steps and in the long step's "short
+  step would have taken it" guard.
+- **`idx_memeq` middle-byte loop** for spans > 16 bytes (first/last 8
+  bytes still short-circuit; the loop runs only for n > 16).
+
+### Measured — parse-only (CPU-time medians/min, ms; base = phase-8 main
+### `579e12a5` vs this branch, interleaved process pairs, 5 cycles;
+### Apple M5 Max, 18 cores, host load ~13–16 during the run; ratios are
+### same-session, absolute numbers drift with load)
+
+| shape | tool | base med / min | phase-9 med / min | change |
+|---|---|---|---|---|
+| tiger_69kb.svg | `leptris_index` | **error** (parse fail) | **0.0206 / 0.0204** | fixed |
+| tiger_69kb.svg | `leptris_index_borrow` | **error** (parse fail) | **0.0194 / 0.0192** | fixed |
+| patent_1mb.xml | `leptris_index` | 0.1703 / 0.1685 | **0.1364 / 0.1343** | −20 % |
+| patent_1mb.xml | `leptris_index_borrow` | 0.1551 / 0.1540 | **0.1195 / 0.1182** | −23 % |
+| attrheavy_1mb.xml | `leptris_index` | 0.3873 / 0.3849 | **0.3452 / 0.3404** | −11 % |
+| attrheavy_1mb.xml | `leptris_index_borrow` | 0.3689 / 0.3638 | **0.3293 / 0.3271** | −11 % |
+| attrheavy_10mb.xml | `leptris_index` | 3.8373 / 3.8073 | **3.4532 / 3.4261** | −10 % |
+| attrheavy_10mb.xml | `leptris_index_borrow` | 3.6925 / 3.6843 | **3.2952 / 3.2905** | −11 % |
+| textheavy_1mb.xml | `leptris_index` | 0.0494 / 0.0476 | **0.0420 / 0.0395** | −15 % |
+| textheavy_1mb.xml | `leptris_index_borrow` | 0.0378 / 0.0344 | **0.0289 / 0.0260** | −23 % |
+| pubmed_like_195mb.xml | `leptris_index` | 76.52 / 73.92 | **67.40 / 65.39** | −12 % |
+| pubmed_like_195mb.xml | `leptris_index_borrow` | 73.28 / 71.62 | **66.50 / 63.61** | −9 % |
+| dblp_like_256mb.xml | `leptris_index` | 161.91 / 159.70 | **119.04 / 116.51** | −26 % |
+| dblp_like_256mb.xml | `leptris_index_borrow` | 155.76 / 152.03 | **113.13 / 110.67** | −27 % |
+
+Sustained medians (M5 Max): attrheavy_1mb borrow **3.19 GB/s**
+(attrheavy_10mb 3.18), pubmed_like borrow **3.08 GB/s**, dblp_like
+borrow **2.37 GB/s**, patent 8.8 GB/s, tiger 3.7 GB/s, textheavy
+36 GB/s.
+
+### Measured — query end-to-end (CPU-time medians, ms; same session, 4 cycles)
+
+| shape, expression | tool | base med | phase-9 med | change |
+|---|---|---|---|---|
+| pubmed `count(//MeshHeading)` | `leptris_index` | 74.41 | **68.06** | −9 % |
+| pubmed `count(//MeshHeading)` | `leptris_index_stream` | 75.53 | **48.24** | **−36 %** |
+| pubmed `contains(string(//MeshHeading[1]), 'x')` | `leptris_index_stream` | 0.0013 | 0.0009 | early stop |
+| dblp `count(//article)` | `leptris_index` | 171.39 | **132.70** | −23 % |
+| dblp `count(//article)` | `leptris_index_stream` | 141.64 | **85.23** | **−40 %** |
+| attrheavy_10mb `count(//record)` | `leptris_index` | 4.05 | 3.73 | −8 % |
+| attrheavy_10mb `count(//record)` | `leptris_index_stream` | 8.76 | **3.88** | **−56 %** |
+| attrheavy_1mb `count(//record)` | `leptris_index_stream` | 0.883 | **0.397** | **−55 %** |
+
+The streaming scalar pushdown wins most because it has no table stores
+to hide the per-element name scan: `count(//record)` on attrheavy_10mb
+dropped from 8.76 to 3.88 ms (2.7 GB/s validated scan).
+
+### Parallel parse (4 threads) — wall-clock verification
+
+`bench_simdxml parse` (CPU med / wall med, ms; same loaded host, 3 cycles):
+
+| shape | tool | base wall / cpu | phase-9 wall / cpu |
+|---|---|---|---|
+| pubmed_like_195mb | `leptris_index` (1 thread) | 73.42 / 73.40 | **67.34 / 67.15** |
+| pubmed_like_195mb | `leptris_index_par` (4 threads) | 77.94 / 130.34 | 79.87 / 126.94 |
+| dblp_like_256mb | `leptris_index` (1 thread) | 163.05 / 160.91 | **118.98 / 118.92** |
+| dblp_like_256mb | `leptris_index_par` (4 threads) | 160.28 / 269.93 | 147.67 / 228.82 |
+
+The chunked parallel path is still slower in wall time than the
+single-thread scan on this shared host (prescan + merge + contention):
+the parse speedups shrink the chunk work while the pre-scan/merge cost
+is unchanged. The 4-thread pubmed wall (79.9 ms) is under the ≤88 ms
+issue target on this machine, but the single-thread row is faster; an
+idle multi-core host and a direct-write/oracle merge remain the honest
+way to measure and improve that row.
+
+### Footprint
+
+`bench_simdxml index`: core **16.00 B/tag** on every shape
+(`sizeof(LeptrisIndexTag)` asserted); side tables, name counts, root
+and buffer sizes are unchanged from phase 8 (tiger: 430 tags, 1,785
+attrs, 494 texts, 3 names, 313.21 B/tag total; pubmed_like: 107.80
+total; dblp_like: 69.86 total).
+
+### Correctness verification
+
+- The new `index.c` produces **byte-identical tables** to phase-8 main
+  (tag/attr/text/misc/name records + attribute/text value bytes +
+  stream-eval results hashed) on attrheavy_1mb/10mb, patent_1mb,
+  textheavy_1mb, pubmed_like_195mb and dblp_like_256mb. tiger_69kb.svg
+  parses on the new build (430 tags / 1,785 attrs / 494 texts) and
+  failed with `LEPTRIS_ERROR_PARSE` on main.
+- Fixed repros pinned in tests: `fill="#0"` after a preceding attribute
+  (short step), `key="#0123456789abcdefghij"` (short-name/long-value
+  arm), `version="#0123456789abcdefghij"` (long step), and the tiger
+  document via the CLI; 17..32-byte names differing only in bytes
+  8..n-9 are rejected as a close-tag mismatch, stream-rejected, interned
+  as distinct names, and deterministic under parallel 2/4/8 threads.
+
+### Measured and rejected (phase 9)
+
+- **Block-mask attribute classifier** (the phase 5–8 "next lever"):
+  three variants, all slower on this NEON host than the phase-7
+  per-attribute SWAR chain (same-session interleaved):
+  - 32-byte window with quote + `=` + suspect masks (6 NEON mask
+    extractions per block): attrheavy_1mb 0.365 → **0.465 ms (+27 %)**,
+    pubmed +6 %, dblp +4 %, patent +3 %.
+  - quote-only mask + scalar fused name scan + single any-suspect
+    reduction, out of line: attrheavy 0.362 → **0.402 ms (+11 %)**,
+    pubmed +3 %, dblp +1 %. The NEON mask extraction is `vaddv` pairs
+    + `fmov` vector→GPR (≈8 instructions and ~5-cycle latency per
+    16-byte mask); on x86 the same idea gets one `pmovmskb` per mask,
+    but it is not timed on AVX2 hardware here.
+  - Reason recorded so it is not repeated: on NEON the block mask's
+    vector→GPR reduction sits on the per-attribute critical path and
+    loses to scalar SWAR, whose masks stay in GPRs.
+- **2-char attribute-name shortcut** (`((w0 >> 16) & 0xFFFF) == 0x223D`,
+  the record shape's `id=`/`a0=`): attrheavy_1mb −6 % (0.329 → 0.310)
+  but dblp +5 %, pubmed +2 %, patent +1 % (6 cycles) — a net
+  regression on the large shapes; rejected.
+- **Inline-key recent-name cache** (`key_lo/key_hi/off/len/id1`, 32 B
+  slots, 32/64/128 slots): pubmed +2–4 %, dblp +3–7 % vs the phase-8
+  arrays. 64 slots lifts the pubmed ring hit rate 70.7 → 83.2 %
+  (128 slots: patent 88.8 → 99.8 %), so the hit path was not the
+  problem; old arrays with 64/128 slots were neutral (≤1 %). Kept
+  32-slot arrays.
+- **Scalar 16-byte prefix + SIMD name tail**: within noise of pure
+  scalar on small shapes, 1–2 % slower on pubmed/dblp (per-tag bound
+  check); pure scalar kept.
+- **Scalar extension of `idx_find_lt`** after the 8-byte SWAR prefix
+  (scan to pos+24 before the SIMD loop): dblp +9 %, pubmed +6 %,
+  patent +11 %, textheavy +7 %; the 16-byte SIMD path is cheaper than
+  the scalar bytes for short text runs.
+- **Cold-path `NOINLINE`** (`idx_grow`, `idx_grow_proj`, `idx_project`,
+  `idx_find_seq`, `idx_scan_doctype`, `idx_name_rehash`): neutral on
+  pubmed/attrheavy, dblp +3 %, patent +2 %.
+- **`NOINLINE idx_fast_attr_run`**: neutral to slightly worse
+  (pubmed +0.5 %, dblp +0.5 %) — the call/callee-save cost offsets the
+  cleaner frame.
+
+### Tests added (phase 9, `test/index/test_index.cpp`, 28 → 30)
+
+`HashAfterOpeningQuoteValue`: explicit regressions (`<g id="g2"
+fill="#0"/>`, long `key`/`version` starting with `#`, single-quoted,
+`#&`), plus a sweep of name lengths 1..14 × value lengths 1..30 with
+values starting `#` (and `&` / tab / LF / CR right after it, both quote
+styles), asserting exact name/value/flags on every attribute.
+`LongNameMiddleMismatchRejected`: lengths 17..32 with names identical
+in the first/last 8 bytes and different middle bytes — close-tag
+mismatch rejected by the index and stream scanners, matching close
+accepted, distinct names interned separately (identical names
+deduplicate), and a >64 KiB document of those names parallel(2/4/8)
+byte-identical to single-thread via `expect_same_index`.
+`test_index` 30/30, `test_parser` 128/128, `test_abi` 18/18,
+`test_descriptor` 61/61, `test_capabilities` 4/4, `test_xpath` 121/121,
+`test_xsd11_conformance` 1/1; `index.c` warning-clean for `-arch arm64`,
+`-arch x86_64` (SSE2) and `-arch x86_64 -mavx2`.
+
+### Remaining toward #2611
+
+- attrheavy_1mb: 0.329 ms borrow (3.2 GB/s) vs the ≤210 µs / 4.7 GB/s
+  target; the per-attribute control chain and 24 B record fill remain
+  the floor. A block-mask design would need a cheaper NEON↔GPR path
+  (or an AVX2-only fast path timed on x86 hardware).
+- tiger_69kb: 19.4 µs borrow (20.6 µs copy) vs the ≤19 µs target —
+  at the target boundary on this M5 host, and the base build could not
+  parse it at all.
+- 4-thread wall-clock: parallel is still slower than single-thread on
+  this shared host (prescan + merge); idle-host numbers and a
+  direct-write merge remain.
+- DBLP 5.1 GB `//article`: 113 ms per 256 MB parse borrow extrapolates
+  to ~2.3 s of parse for 5.1 GB before query output; end-to-end on the
+  real 5.1 GB file not re-run here.
+- AVX2 hardware timing (cross-compile only), CLI `leptris xpath` over
+  mmap (phase 8 CLI rides the same index parse and benefits from the
+  parse speedups automatically).
+
 

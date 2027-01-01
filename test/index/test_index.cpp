@@ -1396,4 +1396,202 @@ TEST(StructuralIndex, FastAttributeScannerRejectsInvalidNames) {
     expect_parse_error("<r abc=\"1\"=\"2\"/>");
 }
 
+/* Phase 9: a '#' directly after an opening quote was taken as the
+ * closing quote by the SWAR quote mask (the borrow out of the opening
+ * quote's zero lane raises the next lane when that byte xors to 1:
+ * '"' ^ '#' == 0x01). Every fast attribute path (16-byte short step,
+ * short-name/long-value arm, 32-byte long step) and the generic loop
+ * must record the exact value and flags — including the concrete
+ * regressions `<g id="g2" fill="#0"/>` and a long `version="#..."`. */
+TEST(StructuralIndex, HashAfterOpeningQuoteValue) {
+    /* Explicit regression shapes (previously LEPTRIS_ERROR_PARSE). */
+    {
+        LeptrisIndex* ix = parse_ok("<svg><g id=\"g2\" fill=\"#0\"/></svg>");
+        ASSERT_NE(ix, nullptr);
+        size_t na = 0;
+        const LeptrisIndexAttr* a = leptris_index_element_attrs(ix, 1, &na);
+        ASSERT_EQ(na, 2u);
+        EXPECT_EQ(view(ix, a[1].name_off, a[1].name_len), "fill");
+        EXPECT_EQ(view(ix, a[1].value_off, a[1].value_len), "#0");
+        EXPECT_EQ(a[1].flags, 0u);
+        leptris_index_free(ix);
+    }
+    const char* tail_cases[] = {
+        "<r a=\"1\" fill=\"#000\" b=\"2\"/>",
+        "<r a=\"1\" key=\"#0123456789abcdefghij\"/>",
+        "<r a=\"1\" version=\"#0123456789abcdefghij\"/>",
+        "<r a=\"1\" fill=\"#&x\" b=\"2\"/>",
+        "<r a=\"1\" fill='#0' b=\"2\"/>",
+    };
+    for (const char* doc : tail_cases) {
+        LeptrisIndex* ix = parse_ok(doc);
+        ASSERT_NE(ix, nullptr) << doc;
+        leptris_index_free(ix);
+    }
+
+    /* Sweep: value starts with '#' (and a few with '&' / tab / newline
+     * after it), every short/long name length 1..14 and value length
+     * 1..30, both quote styles, so the opening quote falls at every word
+     * position in the 16- and 32-byte windows. Each element has a
+     * leading `id="0"` attribute so the fast attribute run is active. */
+    struct Rec {
+        std::string name;
+        std::string value;
+        char quote;
+    };
+    std::vector<Rec> recs;
+    const int vlens[] = {1, 2, 3, 5, 8, 10, 13, 16, 17, 20, 26, 30};
+    for (int nlen = 1; nlen <= 14; nlen++) {
+        for (int vlen : vlens) {
+            Rec r;
+            r.name = std::string((size_t)nlen, 'a');
+            r.value = "#" + std::string((size_t)(vlen - 1), 'v');
+            r.quote = '"';
+            recs.push_back(r);
+            if (vlen % 3 == 0) {
+                r.value[(size_t)(vlen - 1)] = '&';
+                recs.push_back(r);
+            }
+        }
+    }
+    /* Flag bytes right after the '#' in short and long windows. */
+    for (int nlen = 1; nlen <= 14; nlen++) {
+        for (char ch : {'\t', '\n', '\r'}) {
+            Rec r;
+            r.name = std::string((size_t)nlen, 'b');
+            r.value = "#";
+            r.value += ch;
+            r.value += "xyz";
+            r.quote = '"';
+            recs.push_back(r);
+        }
+        Rec sq;
+        sq.name = std::string((size_t)nlen, 'c');
+        sq.value = "#single";
+        sq.quote = '\'';
+        recs.push_back(sq);
+    }
+    std::string xml = "<root>";
+    for (const Rec& r : recs) {
+        xml += "<e id=\"0\" ";
+        xml += r.name;
+        xml += "=";
+        xml += r.quote;
+        xml += r.value;
+        xml += r.quote;
+        xml += "/>";
+    }
+    xml += "</root>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(ix), recs.size() + 1);
+    for (size_t i = 0; i < recs.size(); i++) {
+        size_t na = 0;
+        const LeptrisIndexAttr* a =
+            leptris_index_element_attrs(ix, (uint32_t)(i + 1), &na);
+        ASSERT_EQ(na, 2u) << i;
+        EXPECT_EQ(view(ix, a[0].name_off, a[0].name_len), "id") << i;
+        EXPECT_EQ(view(ix, a[0].value_off, a[0].value_len), "0") << i;
+        EXPECT_EQ(view(ix, a[1].name_off, a[1].name_len), recs[i].name)
+            << i;
+        EXPECT_EQ(view(ix, a[1].value_off, a[1].value_len), recs[i].value)
+            << i;
+        EXPECT_EQ(a[1].flags, expected_attr_flags(recs[i].value)) << i;
+    }
+    leptris_index_free(ix);
+}
+
+/* Phase 9: idx_memeq compared only the first and last 8 bytes for spans
+ * >= 8, so names > 16 bytes that differed only in the middle compared
+ * equal — a mismatched close tag was accepted and two distinct element
+ * names were interned as one. Every middle byte of lengths 17..32 must
+ * distinguish names; parallel stays deterministic. */
+TEST(StructuralIndex, LongNameMiddleMismatchRejected) {
+    auto mk = [](int n, char mid) {
+        std::string s((size_t)n, 'b');
+        s[0] = 'n';                           /* NameStartChar */
+        for (int i = 8; i + 8 < n; i++) s[(size_t)i] = mid;
+        return s;
+    };
+    LeptrisIndexValue v;
+    for (int n = 17; n <= 32; n++) {
+        const std::string a = mk(n, 'X');
+        const std::string b = mk(n, 'Y');
+        const std::string bad = "<r><" + a + "></" + b + "></r>";
+        expect_parse_error(bad);
+        std::memset(&v, 0, sizeof v);
+        EXPECT_EQ(leptris_index_stream_eval(bad.data(), bad.size(),
+                                            ("count(//" + a + ")").c_str(),
+                                            &v),
+                  LEPTRIS_ERROR_PARSE)
+            << "len=" << n;
+        const std::string ok = "<r><" + a + "></" + a + "></r>";
+        LeptrisIndex* ix = parse_ok(ok);
+        ASSERT_NE(ix, nullptr) << "len=" << n;
+        ASSERT_EQ(leptris_index_tag_count(ix), 2u);
+        EXPECT_EQ(tag_name(ix, 1), a) << "len=" << n;
+        EXPECT_EQ(leptris_index_tags(ix)[0].end_off,
+                  (uint32_t)ok.size()) << "len=" << n;
+        leptris_index_free(ix);
+    }
+
+    /* Distinct names sharing the first and last 8 bytes stay distinct
+     * in the name table, and identical long names still deduplicate. */
+    std::string body;
+    for (int n = 17; n <= 32; n++) {
+        const std::string a = mk(n, 'X');
+        const std::string b = mk(n, 'Y');
+        body += "<" + a + "/><" + b + "/><" + a + "/>";
+    }
+    const std::string xml = "<r>" + body + "</r>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    size_t nn = 0;
+    leptris_index_names(ix, &nn);
+    EXPECT_EQ(nn, 1u + 2u * 16u);
+    const LeptrisIndexTag* t = leptris_index_tags(ix);
+    size_t ti = 1;
+    for (int n = 17; n <= 32; n++) {
+        const std::string a = mk(n, 'X');
+        const std::string b = mk(n, 'Y');
+        EXPECT_EQ(tag_name(ix, (uint32_t)ti), a);
+        EXPECT_EQ(tag_name(ix, (uint32_t)(ti + 1)), b);
+        EXPECT_EQ(tag_name(ix, (uint32_t)(ti + 2)), a);
+        EXPECT_NE(t[ti].name_id, t[ti + 1].name_id);
+        EXPECT_EQ(t[ti].name_id, t[ti + 2].name_id);
+        ti += 3;
+    }
+    leptris_index_free(ix);
+
+    /* Parallel determinism on a > 64 KiB document of long middle-bearing
+     * names, including the same long names spread across chunks. */
+    std::string big = "<r>";
+    for (int rep = 0; rep < 100; rep++) {
+        for (int n = 17; n <= 32; n++) {
+            big += "<" + mk(n, 'X') + " a=\"1\"/><" + mk(n, 'Y') + "/>";
+        }
+        big += "<" + mk(24, 'Z') + ">t</" + mk(24, 'Z') + ">";
+    }
+    big += "</r>";
+    ASSERT_GT(big.size(), 64u * 1024u);
+    LeptrisIndex* single = parse_ok(big);
+    ASSERT_NE(single, nullptr);
+    size_t bn = 0;
+    leptris_index_names(single, &bn);
+    EXPECT_EQ(bn, 1u + 2u * 16u + 1u);
+    const unsigned threads[] = {2, 4, 8};
+    for (unsigned nt : threads) {
+        LeptrisIndex* par = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(big.data(), big.size(), 0, nt,
+                                               &par),
+                  LEPTRIS_OK)
+            << "threads=" << nt;
+        ASSERT_NE(par, nullptr);
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(single, par))
+            << "threads=" << nt;
+        leptris_index_free(par);
+    }
+    leptris_index_free(single);
+}
+
 }  // namespace
