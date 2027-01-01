@@ -5117,25 +5117,142 @@ static struct leptris_xpath_result* fn_map_remove(XPathContext* ctx,
     return out;
 }
 
-/* map:merge: sequence of maps; on duplicate keys the LAST wins. */
+static struct leptris_xpath_result* fn40_err(XPathContext* ctx,
+                                             const char* code,
+                                             const char* msg);
+
+static void map_strlist_free(char** v, size_t n) {
+    if (!v) return;
+    for (size_t i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+
+/* map:merge 'duplicates':'combine' (F&O 4.0 §17.4.12): concatenate the
+ * two stored entry values as sequences.  A sequence-valued entry
+ * ("\x05"-framed) or a single raw value each become an item list; the
+ * combined list re-encodes with the sequence framing (["\x05" + framed
+ * escaped items], or the bare item when one value results). */
+static char* map_value_combine(const char* a, const char* b) {
+    char** ia = NULL;
+    char** ib = NULL;
+    size_t na = 0, nb = 0;
+    int sa = xpath_map_seq_items(a ? a : "", &ia, &na);
+    int sb = xpath_map_seq_items(b ? b : "", &ib, &nb);
+    char** va = NULL;
+    char** vb = NULL;
+    size_t nva = 0, nvb = 0;
+    if (sa) {
+        va = ia; nva = na;
+    } else {
+        va = (char**)calloc(1, sizeof(char*));
+        if (va) { va[0] = leptris_strdup(a ? a : ""); nva = 1; }
+    }
+    if (sb) {
+        vb = ib; nvb = nb;
+    } else {
+        vb = (char**)calloc(1, sizeof(char*));
+        if (vb) { vb[0] = leptris_strdup(b ? b : ""); nvb = 1; }
+    }
+    size_t tot = nva + nvb;
+    char* out = NULL;
+    if (tot == 0) {
+        out = map_encode_empty_seq();
+    } else if (tot == 1) {
+        out = leptris_strdup(nva ? va[0] : vb[0]);
+    } else {
+        char* buf = NULL;
+        size_t len = 0, cap = 0;
+        map_seq_append_raw(&buf, &len, &cap, "\x05", 1);
+        size_t pos = 0;
+        for (int pass = 0; pass < 2 && buf; pass++) {
+            char** vv = pass == 0 ? va : vb;
+            size_t nn = pass == 0 ? nva : nvb;
+            for (size_t j = 0; j < nn && buf; j++) {
+                pos++;
+                char idx[32];
+                int il = snprintf(idx, sizeof(idx), "\x0B%zu\x0C", pos);
+                map_seq_append_raw(&buf, &len, &cap, idx, (size_t)il);
+                map_seq_append_item(&buf, &len, &cap, vv[j] ? vv[j] : "",
+                                    vv[j] ? strlen(vv[j]) : 0);
+            }
+        }
+        out = buf ? buf : map_encode_empty_seq();
+    }
+    map_strlist_free(va, nva);
+    map_strlist_free(vb, nvb);
+    return out;
+}
+
+/* map:merge($maps, $options?) — F&O 4.0 §17.4.12: combine maps in
+ * order; the optional $options map's 'duplicates' selects use-first
+ * (the default for map:merge), use-last, combine, reject (FOJS0003),
+ * or use-any (= first); an unknown value is FOJS0005. */
 static struct leptris_xpath_result* fn_map_merge(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     MapEntries e = {0};
     map_entries_arg(ctx, args, 0, &e);
+    enum { MM_FIRST, MM_LAST, MM_COMBINE, MM_REJECT } mode = MM_FIRST;
+    if (n >= 2) {
+        MapEntries opt = {0};
+        map_entries_arg(ctx, args, 1, &opt);
+        for (size_t i = 0; i < opt.n; i++) {
+            if (strcmp(opt.k[i], "duplicates") != 0) continue;
+            const char* dv = opt.v[i] ? opt.v[i] : "";
+            if (strcmp(dv, "use-first") == 0 ||
+                strcmp(dv, "use-any") == 0) {
+                mode = MM_FIRST;
+            } else if (strcmp(dv, "use-last") == 0) {
+                mode = MM_LAST;
+            } else if (strcmp(dv, "combine") == 0) {
+                mode = MM_COMBINE;
+            } else if (strcmp(dv, "reject") == 0) {
+                mode = MM_REJECT;
+            } else {
+                map_entries_free(&opt);
+                map_entries_free(&e);
+                return fn40_err(ctx, "FOJS0005",
+                                "map:merge: invalid value for duplicates option");
+            }
+        }
+        map_entries_free(&opt);
+    }
+
     MapEntries dst;
     memset(&dst, 0, sizeof(dst));
-    for (size_t i = 0; i < e.n; i++) {
-        int last = 1;
-        for (size_t j = i + 1; j < e.n; j++)
-            if (strcmp(e.k[i], e.k[j]) == 0) { last = 0; break; }
-        if (last)
-            map_entries_push(&dst, e.k[i], strlen(e.k[i]),
-                             e.v[i], strlen(e.v[i]));
+    int ok = 1;
+    for (size_t i = 0; i < e.n && ok; i++) {
+        size_t found = (size_t)-1;
+        for (size_t j = 0; j < dst.n; j++)
+            if (strcmp(dst.k[j], e.k[i]) == 0) { found = j; break; }
+        if (found == (size_t)-1) {
+            map_entries_push(&dst, e.k[i], strlen(e.k[i]), e.v[i],
+                             strlen(e.v[i]));
+            continue;
+        }
+        switch (mode) {
+        case MM_FIRST:
+            break;
+        case MM_LAST:
+            free(dst.v[found]);
+            dst.v[found] = leptris_strdup(e.v[i] ? e.v[i] : "");
+            break;
+        case MM_COMBINE: {
+            char* merged = map_value_combine(dst.v[found], e.v[i]);
+            if (merged) { free(dst.v[found]); dst.v[found] = merged; }
+            break;
+        }
+        case MM_REJECT:
+            ok = 0;
+            break;
+        }
     }
     map_entries_free(&e);
+    if (!ok) {
+        map_entries_free(&dst);
+        return fn40_err(ctx, "FOJS0003", "map:merge: duplicate key");
+    }
     struct leptris_xpath_result* out = xpath_map_value(&dst);
     map_entries_free(&dst);
-    (void)n;
     return out;
 }
 
@@ -15257,7 +15374,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "map:contains", fn_map_contains, 2, 2);
     xpath_function_registry_register(registry, "map:put", fn_map_put, 3, 3);
     xpath_function_registry_register(registry, "map:remove", fn_map_remove, 2, 2);
-    xpath_function_registry_register(registry, "map:merge", fn_map_merge, 1, 1);
+    xpath_function_registry_register(registry, "map:merge", fn_map_merge, 1, 2);
     /* Arrays (08C) — canonical array: prefix, over the map repr. */
     xpath_function_registry_register(registry, "array:size", fn_map_size, 1, 1);
     xpath_function_registry_register(registry, "array:get", fn_array_get, 2, 2);

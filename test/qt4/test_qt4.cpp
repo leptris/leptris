@@ -1841,27 +1841,28 @@ TEST(Qt4Subset, ChoiceItemType) {
 }
 
 /* fn:generate — 16 cases: bounded eager generation (cap 256 items),
- * 9 adopt. Named exclusions:
- *   generate-02 — fn:random-number-generator() (fn: namespace) is not
- *     implemented in this slice;
+ * 11 adopt. generate-06 adopts now that a predicate whose value is
+ * xs:numeric+ selects the positions equal to any of its values
+ * (`[1 to 10]`, XPath 4.0 §4.2.2 predicate truth value). generate-12
+ * adopts now that map:merge takes the 4.0 options form
+ * ({'duplicates':'combine'} concatenates values as sequences).
+ * Named exclusions:
+ *   generate-02 — fn:random-number-generator() carries only 'number';
+ *     its 'next'/'permute' function-item closures are not modelled;
  *   generate-03 — the array-producing focus action `fn{[?2, ?1+?2]}`
  *     does not receive the array carrier as its context item;
  *   generate-04 — `generate($node, fn{..}) ! name()`: walking up into
  *     the document node (the 5th item, name "") is not produced;
- *   generate-06 — `generate(...)[1 to 10]` relies on a numeric-range
- *     predicate over a non-sequence value (`(1,12,…)[1 to 2]` keeps
- *     every item — pre-existing positional-predicate semantics);
  *   generate-08 — `=> subsequence(10, 20)` over the generated element
  *     items raises XPTY0004 in the arrow/subsequence argument path;
- *   generate-12 — map-accumulating action `map:merge(($map, …),
- *     {'duplicates':'combine'})` (map:merge options form);
- *   generate-13 — `(generate(…) ! (., .+1)) => subsequence(1, 9)`
- *     fails to parse (arrow target over a parenthesised `!` body). */
+ *   generate-13 — `(generate(…) ! (., .+1)) => subsequence(1, 9)`: the
+ *     bare `.` inside the parenthesised map body yields an empty item
+ *     (mapping-focus edge: `(1,2) ! (., 9)` gives an empty first item
+ *     while `(1,2) ! (.+0, 9)` works). */
 TEST(Qt4Subset, FnGenerate) {
-    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 9, {},
+    run_test_set("fn/generate.xml", kCtxEnvs, kParamEnvs, 11, {},
                  {"generate-02", "generate-03", "generate-04",
-                  "generate-06", "generate-08", "generate-12",
-                  "generate-13"});
+                  "generate-08", "generate-13"});
 }
 
 /* prod/ForClause.member — 48 cases: XPath 4.0 `for member $m in E`
@@ -1907,9 +1908,11 @@ TEST(Qt4Subset, ForClauseMap) {
  * name-format / escape-names / liberal options and the 14.6.3 type
  * inference. 37 cases carry the specimen schema environment (skipped,
  * env-unsupported); of the 184 run, 167 adopt. Named exclusions:
- *   element-to-map-101 — `?chap?section?*?para` needs XPath 4.0
- *     lookup across a sequence of maps (`?k` applied to every member);
- *     the engine's postfix lookup sees only the first item;
+ *   element-to-map-101 — the lookup chain `?chap?section?*?para` now
+ *     evaluates correctly (sequence lookup is implemented), but the
+ *     case's `<assert>` body uses a bare unary lookup (`?chap`) whose
+ *     context item is expected to be `$result` — the runner's wrapped
+ *     assertion evaluates with the document node as context item;
  *   element-to-map-507 — `?a?1?1 instance of xs:integer`: decoded map
  *     values are synthetic text (xs:string) in the scalar carrier —
  *     the XDM type of a map value is not preserved;

@@ -134,7 +134,7 @@ widening the adopted set.
 | `all-equal` | 35 | 35 | 0 | — |
 | `all-different` | 35 | 35 | 0 | — |
 | `duplicate-values` | 128 | 122 | 6 | — |
-| `partition` | 25 | 23 | 2 | — |
+| `partition` | 25 | 25 | 0 | — |
 | `slice` | 104 | 104 | 0 | — |
 | `trim-space` | 49 | 43 | 6 | — |
 | `distinct-ordered-nodes` | 10 | 7 | 3 | — |
@@ -155,11 +155,11 @@ widening the adopted set.
 | `EnumerationType` | 35 | 32 | 3 | — |
 | `RecordType` | 23 | 19 | 4 | — |
 | `ChoiceItemType` | 50 | 22 | 10 | 18 |
-| `FnGenerate` (`fn/generate`) | 16 | 9 | 7 | — |
+| `FnGenerate` (`fn/generate`) | 16 | 11 | 5 | — |
 | `ForClause.member` | 48 | 42 | 6 | — |
-| `ForClause.map` | 65 | 60 | 3 | 2 |
+| `ForClause.map` | 65 | 61 | 2 | 2 |
 | `element-to-map` (`fn/element-to-map`) | 233 | 167 | 17 | 49 (37 specimen schema env + 12 assert-wrap) |
-| **total** | **1904** | **1686** | **146** | **72** |
+| **total** | **1904** | **1691** | **141** | **72** |
 
 The 1904 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
@@ -400,6 +400,37 @@ value` (ForClause.member 42/48, ForClause.map 60/65) with the distinct
 `\x03LST` array carrier; **`fn:element-to-map` + `fn:element-to-map-plan`**
 (§14.6, 167/233 — see the table note above for the 17 named exclusions
 and the escaped-plan decoder notes).
+
+Slice 19 additions (totals 1904 vendored / 1691 adopted / 141
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 48/48,
+`test_xpath40` 79/79):
+(1) **Byte-stuffed nested-aggregate carriers** — an aggregate carrier
+stored in another aggregate's entry is escaped with ESC `\x0E`
+(`\x02`→`\x0E0`, `\x01`→`\x0E1`, `\x0E`→`\x0EE`), a bijection at any
+nesting depth, so maps/arrays nested three or more deep round-trip
+(`for-map-complex-002` adopts); element-to-map's plan reader unescapes
+one level and parses the raw carrier form.
+(2) **Fold accumulators keep array/map items** — `fold-left` /
+`fold-right` returning an array or map carrier return the aggregate
+item instead of expanding its members into a sequence
+(`partition-100` adopts; deep-equal compares entry values across
+marked/plain atoms, nested carriers recursively and sequence-valued
+entries item-wise).
+(3) **XPath 4.0 lookup over sequences** (§4.14.3: a non-singleton left
+operand maps the lookup over every item and concatenates —
+`?a?b?*?c` chains and `generate(...)?number`); `element-to-map-101`
+evaluates the chain correctly but stays named-excluded: its `<assert>`
+uses a bare unary lookup (`?chap`) whose context item the qt4tests
+assertion contract sets to `$result`, while the runner's wrapped
+assertion evaluates with the document node as context item.
+(4) **XPath 4.0 predicate truth value** (§4.2.2, gated on
+`LEPTRIS_XQUERY_XPATH40`): a predicate result that is `xs:numeric+`
+selects the positions equal to any of its values — `[1 to 10]`
+(`generate-06` adopts); a numeric-first mixed sequence sets FORG0006.
+(5) **`map:merge($maps, $options)`** (§17.4.12): `duplicates` =
+`use-first` (default) / `use-last` / `combine` (concatenates values as
+sequences) / `reject` (FOJS0003) / `use-any`; an unknown value is
+FOJS0005 (`generate-12` adopts).
 
 ## Widening
 

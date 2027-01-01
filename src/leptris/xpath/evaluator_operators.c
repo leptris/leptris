@@ -5156,6 +5156,82 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     if (op == XPATH_OP_LOOKUP) {
         struct leptris_xpath_result* v = evaluate_expr(ctx, ast->children[0]);
         if (!v) return NULL;
+        /* XPath 4.0 §4.14.3: when the left operand is not a singleton,
+         * the lookup maps over every item (for $v in $V return $v?KS)
+         * and concatenates the results — so `generate(...)?number` and
+         * chains over sequences of maps/arrays work. */
+        if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value &&
+            v->value.nodeset_value->count > 1) {
+            XPathNodeSet* mns = v->value.nodeset_value;
+            int is_wild = ast->value && strcmp(ast->value, "*") == 0;
+            size_t klen = ast->value ? strlen(ast->value) : 0;
+            XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
+            if (!out) { xpath_result_free_ctx(ctx, v); return NULL; }
+            out->owns_synthetic_text = 1;
+            out->is_sequence = 1;
+            for (size_t i = 0; i < mns->count; i++) {
+                void* nd = mns->nodes[i];
+                if (!nd || XPATH_NODE_TYPE(nd) != LEPTRIS_NODE_TEXT)
+                    continue;
+                const char* cont = ((XPathTextNode*)nd)->content;
+                if (!cont || !xpath_carrier_is_agg(cont)) continue;
+                const char* p = cont + 4;
+                while (*p == '\x02') {
+                    const char* ke = strchr(p + 1, '\x01');
+                    if (!ke) break;
+                    const char* ve = ke + 1;
+                    const char* en = ve;
+                    while (*en && *en != '\x02') en++;
+                    size_t kl = (size_t)(ke - (p + 1));
+                    size_t vl = (size_t)(en - ve);
+                    int want = is_wild ||
+                        (ast->value && kl == klen &&
+                         memcmp(p + 1, ast->value, kl) == 0);
+                    if (want) {
+                        char* buf = LEPTRIS_ALLOC_N(char, vl + 1);
+                        if (buf) {
+                            memcpy(buf, ve, vl);
+                            buf[vl] = '\0';
+                            xpath_agg_unescape_inplace(buf);
+                            if (buf[0] == '\x05') {
+                                /* sequence-valued entry: emit its items */
+                                char** its = NULL;
+                                size_t in = 0;
+                                if (xpath_map_seq_items(buf, &its, &in)) {
+                                    for (size_t q = 0; q < in; q++) {
+                                        void* cn =
+                                            xpath_carrier_node_of(its[q]);
+                                        if (cn) {
+                                            xpath_nodeset_add(out,
+                                                              (LeptrisNode*)cn);
+                                        } else {
+                                            XPathTextNode* tn = synth_text(
+                                                its[q] ? its[q] : "",
+                                                its[q] ? strlen(its[q]) : 0);
+                                            if (tn) xpath_nodeset_add(out, tn);
+                                        }
+                                        free(its[q]);
+                                    }
+                                    free(its);
+                                }
+                            } else {
+                                XPathTextNode* tn =
+                                    synth_text(buf, strlen(buf));
+                                if (tn) xpath_nodeset_add(out, tn);
+                            }
+                            free(buf);
+                        }
+                    }
+                    p = en;
+                }
+            }
+            xpath_result_free_ctx(ctx, v);
+            struct leptris_xpath_result* mr =
+                xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+            if (!mr) { xpath_nodeset_free_ctx(ctx, out); return NULL; }
+            mr->value.nodeset_value = out;
+            return mr;
+        }
         if (ast->value && strcmp(ast->value, "*") == 0) {
             /* XPath 4.0 wildcard lookup ?*: every value of a map /
              * every member of an array (the dense-array carrier's

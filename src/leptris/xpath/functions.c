@@ -1113,6 +1113,57 @@ static void de_atom_unmark(const char** s, size_t* n) {
 
 static int de_map_equal(const char* a, const char* b,
                         const leptris_collation* coll);
+static int de_entry_value_eq(const char* va, size_t la,
+                             const char* vb, size_t lb,
+                             const leptris_collation* coll);
+
+/* Sequence-valued map entries ("\x05"-framed item lists, or a plain
+ * single value) compare as sequences: same item count and each item
+ * equal under the atom rules (marked vs plain, numeric spellings). */
+static int de_seq_items_eq(const char* va, size_t la,
+                           const char* vb, size_t lb,
+                           const leptris_collation* coll) {
+    char* ca = (char*)malloc(la + 1);
+    char* cb = (char*)malloc(lb + 1);
+    int eq = 0;
+    if (ca && cb) {
+        memcpy(ca, va, la); ca[la] = '\0';
+        memcpy(cb, vb, lb); cb[lb] = '\0';
+        char** ia = NULL;
+        char** ib = NULL;
+        size_t na = 0, nb = 0;
+        int sa = (ca[0] == '\x05') ? xpath_map_seq_items(ca, &ia, &na) : 0;
+        int sb = (cb[0] == '\x05') ? xpath_map_seq_items(cb, &ib, &nb) : 0;
+        if (!sa) {
+            ia = (char**)calloc(1, sizeof(char*));
+            if (ia) { ia[0] = leptris_strdup(ca); na = 1; sa = 1; }
+        }
+        if (!sb) {
+            ib = (char**)calloc(1, sizeof(char*));
+            if (ib) { ib[0] = leptris_strdup(cb); nb = 1; sb = 1; }
+        }
+        if (sa && sb && na == nb) {
+            eq = 1;
+            for (size_t i = 0; i < na && eq; i++) {
+                eq = de_entry_value_eq(ia[i] ? ia[i] : "",
+                                       ia[i] ? strlen(ia[i]) : 0,
+                                       ib[i] ? ib[i] : "",
+                                       ib[i] ? strlen(ib[i]) : 0, coll);
+            }
+        }
+        if (ia) {
+            for (size_t i = 0; i < na; i++) free(ia[i]);
+            free(ia);
+        }
+        if (ib) {
+            for (size_t i = 0; i < nb; i++) free(ib[i]);
+            free(ib);
+        }
+    }
+    free(ca);
+    free(cb);
+    return eq;
+}
 
 /* Compare one map/array entry value (a slice of the carrier body):
  * byte equality first, then the semantic forms — the same atom may be
@@ -1123,6 +1174,10 @@ static int de_entry_value_eq(const char* va, size_t la,
                              const char* vb, size_t lb,
                              const leptris_collation* coll) {
     if (la == lb && memcmp(va, vb, la) == 0) return 1;
+    /* sequence-valued entries ("\x05"-framed or a plain single value
+     * standing for a one-item sequence) compare item-wise */
+    if (la > 0 && lb > 0 && (va[0] == '\x05' || vb[0] == '\x05'))
+        return de_seq_items_eq(va, la, vb, lb, coll);
     /* nested aggregate carriers (escaped one level): unescape + recurse */
     if (la >= 4 && lb >= 4 && va[0] == '\x03' && vb[0] == '\x03' &&
         (va[1] == 'M' || va[1] == 'L') && va[1] == vb[1] &&
