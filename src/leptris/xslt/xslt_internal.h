@@ -489,6 +489,10 @@ typedef struct xslt_keydef {
                                    matches every document node with
                                    it. */
     LeptrisXPathCompiled use;
+    /* §5.3/§12.2: in-scope namespace bindings of the xsl:key
+     * declaration — the @match pattern's prefixed QName node tests
+     * resolve through these (NULL when no prefixes are declared). */
+    LeptrisXPathNsSet ns;
     struct xslt_keydef* next;
 } XsltKeyDef;
 

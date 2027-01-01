@@ -5301,3 +5301,58 @@ TEST(XsltFull, ParentAxisPredicatesFromTextContext) {
     EXPECT_NE(out2.find("<h>0</h>"), std::string::npos) << "out=" << out2;
     EXPECT_NE(out2.find("<i>1</i>"), std::string::npos) << "out=" << out2;
 }
+
+/* xsl:key @match with a PREFIXED QName node test (arrolio t1p
+ * report): the key index matched candidates with a NULL namespace
+ * context, so step_nodetest_at returned -1 and the general ladder
+ * had no bindings for the prefix — key() answered empty for prefixed
+ * QName patterns on namespaced documents. The @match prefix resolves
+ * through the xsl:key element's in-scope bindings (§5.3, §12.2).
+ * Oracle: xsltproc /tmp/leptris-key-repro.xsl /tmp/leptris-key-repro.xml
+ * -> c1=2 c2=1. */
+TEST(XsltFull, KeyMatchPrefixedQName) {
+    std::string sheet = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:mn='https://www.metanorma.org/ns/standoc' version='1.0'>"
+        "<xsl:key name='k' match='mn:fn' use='@reference'/>"
+        "<xsl:template match='/'>"
+        "<out><c1><xsl:value-of select=\"count(key('k','1'))\"/></c1>"
+        "<c2><xsl:value-of select=\"count(key('k','2'))\"/></c2></out>"
+        "</xsl:template></xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << "stylesheet failed to compile";
+    const char* src =
+        "<metanorma xmlns='https://www.metanorma.org/ns/standoc'>"
+        "<sections><clause><fn reference='1'>a</fn><fn reference='1'>b</fn>"
+        "<fn reference='2'>c</fn></clause></sections></metanorma>";
+    LeptrisDocument d = leptris_parse_string(src, strlen(src), nullptr);
+    ASSERT_NE(d, nullptr);
+    char* out = leptris_xslt_apply_string(x, d);
+    std::string got = out ? out : "(null)";
+    leptris_free_string(out);
+    leptris_document_free(d);
+    leptris_xslt_free(x);
+    EXPECT_NE(got.find("<c1>2</c1>"), std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<c2>1</c2>"), std::string::npos) << "out=" << got;
+
+    /* Prefixed document element spelling, same namespace URI. */
+    std::string sheet2 = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:m='urn:test:m' version='1.0'>"
+        "<xsl:key name='k2' match='m:item' use='@id'/>"
+        "<xsl:template match='/'>"
+        "<o><xsl:value-of select=\"count(key('k2','x'))\"/></o>"
+        "</xsl:template></xsl:stylesheet>";
+    LeptrisXslt x2 = leptris_xslt_parse(sheet2.c_str(), sheet2.size());
+    ASSERT_NE(x2, nullptr);
+    const char* src2 = "<r xmlns:m='urn:test:m'><m:item id='x'/><m:item id='y'/>"
+                       "<m:item id='x'/></r>";
+    LeptrisDocument d2 = leptris_parse_string(src2, strlen(src2), nullptr);
+    ASSERT_NE(d2, nullptr);
+    char* out2 = leptris_xslt_apply_string(x2, d2);
+    std::string got2 = out2 ? out2 : "(null)";
+    leptris_free_string(out2);
+    leptris_document_free(d2);
+    leptris_xslt_free(x2);
+    /* LRE carries the in-scope xmlns:m declaration, so check the
+     * element's text content rather than a bare <o> spelling. */
+    EXPECT_NE(got2.find(">2</o>"), std::string::npos) << "out=" << got2;
+}
