@@ -3421,7 +3421,7 @@ static int pattern_matches_nodekind(const XsltPattern* p,
 /* §5.2: every node kind matches through the FULL pattern ladder —
  * position predicates included. The old kind-only shortcut made
  * match="text()[2]" fire for every text node (libxslt bug-182). */
-static const XsltTemplate* xslt_select_template(
+const XsltTemplate* xslt_select_template(
         XsltExec* ex, LeptrisElement node, const char* mode,
         int min_rank) {
     const XsltTemplate* best = NULL;
@@ -5202,6 +5202,19 @@ static void register_ops(void) {
     g_ops[XSLT_INSTR_FUNC_RESULT] = op_func_result;
     xslt_ops_ready_store(1);
     LEPTRIS_MUTEX_UNLOCK(&g_ops_mutex);
+}
+
+/* ---- xslt_stream.c hooks (#2684): share the result-side stream
+ * emitters, the AVT evaluator and the template selector with the
+ * streamed walker. ---- */
+char* xslt_eval_avt(XsltExec* ex, const char* tmpl, LeptrisElement node) {
+    return eval_avt(ex, tmpl, node);
+}
+void xslt_stream_emit_text(struct SerializeBuffer* b, const char* t) {
+    stream_emit_text(b, t);
+}
+void xslt_stream_emit_attr_value(struct SerializeBuffer* b, const char* t) {
+    stream_emit_attr_value(b, t);
 }
 
 /* ---- Public transform ---- */
