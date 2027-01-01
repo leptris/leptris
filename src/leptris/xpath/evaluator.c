@@ -212,6 +212,8 @@ void xpath_context_init(XPathContext* context,
     /* #2612: the default collation is per-eval — stale stack bytes
      * must not leak a previous query's collation URI */
     context->xquery_default_collation = NULL;
+    /* #2612: decimal-format declarations are per-eval */
+    context->xquery_decimal_formats = NULL;
     context->xquery_assert_root = NULL;
     /* #2277: same per-eval discipline — the CTA root mode must not
      * leak into an ordinary query sharing the storage */

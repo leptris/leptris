@@ -248,4 +248,38 @@ XPathFunctionRegistry* xpath_function_registry_get_standard(void);
  */
 void xpath_function_registry_init_standard(XPathFunctionRegistry* registry);
 
+/* XQuery `declare decimal-format` definitions (#2612): the resolved
+ * properties of one format, owned by the XQuery evaluation that
+ * declared it. `name == NULL` is the default decimal format; named
+ * formats carry their expanded QName (uri + local). */
+typedef struct LeptrisXpDecimalFormat {
+    char* name;      /* lexical QName, NULL for the default format */
+    char* uri;
+    char* local;
+    char* decimal_sep;
+    char* grouping_sep;
+    char* nan;
+    char* infinity;
+    char* percent;
+    char* per_mille;
+    char* exponent_sep;
+    char* decimal_marker;
+    char* grouping_marker;
+    char* percent_marker;
+    char* per_mille_marker;
+    char* exponent_marker;
+    char zero_digit;
+    char minus_sign;
+    char digit;
+    char pattern_sep;
+    struct LeptrisXpDecimalFormat* next;
+} LeptrisXpDecimalFormat;
+
+void leptris_xp_decimal_format_free(LeptrisXpDecimalFormat* list);
+
+/* Pre-bound XQuery namespace prefixes (xml, local, fn, xs, math, map,
+ * array, err) — the fallback resolver shared by decimal-format
+ * declarations and fn:format-number's format-name lookup (#2612). */
+const char* leptris_xquery_prebound_ns(const char* prefix, size_t len);
+
 #endif /* XPATH_FUNCTIONS_H */

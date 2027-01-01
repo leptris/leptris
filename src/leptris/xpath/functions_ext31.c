@@ -9985,8 +9985,11 @@ static struct leptris_xpath_result* fn_random_number_generator(
 }
 
 /* #691: fn:format-number outside XSLT — the shared JDK pattern
- * core under the DEFAULT decimal format (named decimal formats
- * need the xsl:decimal-format context the XSLT bridge supplies). */
+ * core. #2612: the 2-argument form uses the query's `declare default
+ * decimal-format` (else the built-in default); the 3-argument form
+ * resolves its QName against the query's `declare decimal-format`
+ * declarations (FODF1280 when unknown) and enforces the strict
+ * picture grammar (FODF1310 on an invalid picture). */
 static struct leptris_xpath_result* fn_format_number_plain(
         XPathContext* ctx, XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* v = xpath_evaluate(ctx, args[0]);
@@ -9994,13 +9997,63 @@ static struct leptris_xpath_result* fn_format_number_plain(
     double num = leptris_xpath_result_number(v);
     leptris_xpath_result_free(v);
     char* pat = re_str_arg(ctx, args, 1);
-    char* out_s = pat ? leptris_format_number_core(num, pat,
-                          leptris_format_number_default()) : NULL;
+    if (!pat) return NULL;
+    char* key = (n >= 3) ? re_str_arg(ctx, args, 2) : NULL;
+    if (n >= 3 && !key) { free(pat); return NULL; }
+    const LeptrisXpDecimalFormat* list =
+        (const LeptrisXpDecimalFormat*)ctx->xquery_decimal_formats;
+    const LeptrisXpDecimalFormat* df = NULL;
+    if (n >= 3) {
+        const char* colon = strchr(key, ':');
+        const char* uri = "";
+        const char* local = key;
+        if (colon) {
+            size_t pl = (size_t)(colon - key);
+            const char* r = xpath_expr_prefix_uri(ctx, key, pl);
+            if (!r) r = leptris_xquery_prebound_ns(key, pl);
+            if (!r) { free(pat); free(key); return NULL; }
+            uri = r;
+            local = colon + 1;
+        }
+        for (const LeptrisXpDecimalFormat* d = list; d; d = d->next) {
+            if (!d->name || !d->uri || !d->local) continue;
+            if (strcmp(d->uri, uri) == 0 && strcmp(d->local, local) == 0) {
+                df = d;
+                break;
+            }
+        }
+        if (!df) { free(pat); free(key); return NULL; } /* FODF1280 */
+    } else {
+        for (const LeptrisXpDecimalFormat* d = list; d; d = d->next)
+            if (!d->name) { df = d; break; }
+    }
+    static const char PM_UTF8[] = "\xE2\x80\xB0";
+    LeptrisNumFormatSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.strict = 1;
+    spec.decimal_sep = df ? df->decimal_sep : ".";
+    spec.grouping_sep = df ? df->grouping_sep : ",";
+    spec.nan = df ? df->nan : "NaN";
+    spec.infinity = df ? df->infinity : "Infinity";
+    spec.zero_digit = df ? df->zero_digit : '0';
+    spec.minus_sign = df ? df->minus_sign : '-';
+    spec.percent = df ? df->percent : "%";
+    spec.per_mille = df ? df->per_mille : PM_UTF8;
+    spec.exponent_sep = df ? df->exponent_sep : "e";
+    spec.decimal_marker = df ? df->decimal_marker : ".";
+    spec.grouping_marker = df ? df->grouping_marker : ",";
+    spec.percent_marker = df ? df->percent_marker : "%";
+    spec.per_mille_marker = df ? df->per_mille_marker : PM_UTF8;
+    spec.exponent_marker = df ? df->exponent_marker : "e";
+    spec.digit = df ? df->digit : '#';
+    spec.pattern_sep = df ? df->pattern_sep : ';';
+    char* out_s = leptris_format_number_core(num, pat, &spec);
     free(pat);
+    free(key);
+    if (!out_s) return NULL; /* FODF1310: invalid picture */
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(out_s); return NULL; }
-    out->value.string_value = out_s ? out_s : leptris_strdup("");
-    (void)n;
+    out->value.string_value = out_s;
     return out;
 }
 

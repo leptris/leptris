@@ -1130,6 +1130,12 @@ typedef struct xpath_context {
      * untyped/host parses see zero change. */
     const void* doc_types;
 
+    /* XQuery `declare decimal-format` definitions (#2612): the
+     * resolved format list (LeptrisXpDecimalFormat*) owned by the
+     * XQuery evaluation; NULL when the query declares none. Borrowed
+     * by fn:format-number. */
+    const void* xquery_decimal_formats;
+
     /* XQuery `declare base-uri` — the query's static base URI
      * (#2183): fn:doc resolves a relative URI against it (the XSD
      * assertion lane anchors the schema document's directory).
