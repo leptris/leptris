@@ -22,6 +22,17 @@
  * Static helpers are prefixed idx_ so the amalgamated single-TU build
  * has no name collisions. */
 
+/* glibc hides MAP_ANONYMOUS under -std=c99 (__STRICT_ANSI__), and the
+ * build's _POSIX_C_SOURCE=200809L puts Apple's headers in strict mode;
+ * restore the BSD/POSIX names before any system include (same pattern
+ * as memory/arena.c). */
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include "../../include/leptris/index/index.h"
 #include "../common/port.h"
 #include <stdlib.h>
@@ -63,6 +74,58 @@
 #  define IDX_PTHREADS 1
 #endif
 
+/* Large table-allocation backend (phase 12). The parallel parse builds
+ * one table set per part and frees each part's tables as its slice is
+ * copied into the destination; on macOS malloc keeps freed large blocks
+ * in the process RSS, so the transient peak stayed ~2x the tables
+ * (17.0 GB on the 5.1 GB shape). For parallel inputs at or above
+ * IDX_BIG_ALLOC_INPUT_MIN, each part's table allocations at or above
+ * IDX_BIG_ALLOC_MIN are mmap/VirtualAlloc-backed so releasing a part
+ * actually returns its pages (and the copy phase munmaps consumed
+ * prefixes). Smaller inputs keep malloc: its page reuse avoids fresh
+ * zero-page faults on repeated in-process parses. Within a part the
+ * backend is chosen by the byte size alone, so a free with the array's
+ * capacity-sized bytes always matches the allocator that created it.
+ * Stands down under ASAN (the malloc path keeps redzones/leak checks)
+ * and on targets without mmap. */
+#define IDX_BIG_ALLOC_MIN (1u * 1024u * 1024u)
+/* Only parallel parses of inputs at or above this size use the mmap
+ * backend for their part tables: that is where the 2x transient table
+ * peak exceeds a gigabyte. Smaller inputs keep malloc's page reuse (no
+ * fresh zero-page faulting on repeated in-process parses). */
+#define IDX_BIG_ALLOC_INPUT_MIN (1024u * 1024u * 1024u)
+#if defined(_WIN32)
+#  define IDX_HAS_BIG_MMAP 0 /* handled below with VirtualAlloc */
+#  define IDX_HAS_WIN_BIG 1
+#elif defined(__unix__) || defined(__APPLE__) || defined(__MACH__)
+#  if defined(__EMSCRIPTEN__) || defined(__wasm__) || defined(__wasm32__) || \
+      defined(__wasm64__)
+#    define IDX_HAS_BIG_MMAP 0
+#  elif defined(__has_feature)
+#    if __has_feature(address_sanitizer)
+#      define IDX_HAS_BIG_MMAP 0
+#    else
+#      define IDX_HAS_BIG_MMAP 1
+#    endif
+#  elif defined(__SANITIZE_ADDRESS__)
+#    define IDX_HAS_BIG_MMAP 0
+#  else
+#    define IDX_HAS_BIG_MMAP 1
+#  endif
+#else
+#  define IDX_HAS_BIG_MMAP 0
+#endif
+#if !defined(IDX_HAS_WIN_BIG)
+#  define IDX_HAS_WIN_BIG 0
+#endif
+#if defined(IDX_HAS_BIG_MMAP) && IDX_HAS_BIG_MMAP
+#  include <sys/mman.h>
+#  include <unistd.h>
+#  if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#    define MAP_ANONYMOUS MAP_ANON
+#  endif
+#endif
+
 #ifdef __cplusplus
 #error "index.c is C99"
 #endif
@@ -70,6 +133,97 @@
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(LeptrisIndexTag) == 16, "LeptrisIndexTag must stay 16 bytes");
 #endif
+
+/* Large table-allocation backend (phase 12): see the block above.
+ * bytes is the array's capacity-sized byte count, identical at alloc,
+ * grow and free so the backend choice (mmap/VirtualAlloc vs malloc) is
+ * always reproducible from the size alone. */
+static void* idx_alloc_bytes(size_t bytes) {
+    if (bytes == 0) return NULL;
+#if IDX_HAS_WIN_BIG
+    if (bytes >= IDX_BIG_ALLOC_MIN)
+        return VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE,
+                            PAGE_READWRITE);
+#elif defined(IDX_HAS_BIG_MMAP) && IDX_HAS_BIG_MMAP
+    if (bytes >= IDX_BIG_ALLOC_MIN) {
+        void* p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return p == MAP_FAILED ? NULL : p;
+    }
+#endif
+    return malloc(bytes);
+}
+
+static void idx_free_bytes(void* p, size_t bytes) {
+    if (!p) return;
+#if IDX_HAS_WIN_BIG
+    if (bytes >= IDX_BIG_ALLOC_MIN) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        return;
+    }
+#elif defined(IDX_HAS_BIG_MMAP) && IDX_HAS_BIG_MMAP
+    if (bytes >= IDX_BIG_ALLOC_MIN) {
+        munmap(p, bytes);
+        return;
+    }
+#else
+    (void)bytes;
+#endif
+    free(p);
+}
+
+#if defined(IDX_HAS_BIG_MMAP) && IDX_HAS_BIG_MMAP
+/* Release source pages a merge copy has already consumed (phase 12).
+ * The part tables are mmap-backed, so munmapping a consumed page-aligned
+ * prefix returns those pages to the OS immediately (macOS keeps
+ * madvise/freed large blocks in the process RSS). Released in 4 MiB
+ * batches; the final partial page (and any unconsumed tail) is unmapped
+ * by the table free. munmap over an already-unmapped prefix is harmless
+ * (verified on macOS and Linux). */
+static inline void idx_release_prefix(void* base, size_t cap_bytes,
+                                      size_t* released, size_t upto) {
+    size_t pagesz, end;
+    if (cap_bytes < IDX_BIG_ALLOC_MIN) return;
+    if (upto < *released + (4u * 1024u * 1024u)) return;
+    pagesz = (size_t)sysconf(_SC_PAGESIZE);
+    if (pagesz == 0) return;
+    end = upto & ~(pagesz - 1u);
+    if (end > *released) {
+        munmap((char*)base + *released, end - *released);
+        *released = end;
+    }
+}
+#else
+static inline void idx_release_prefix(void* base, size_t cap_bytes,
+                                      size_t* released, size_t upto) {
+    (void)base;
+    (void)cap_bytes;
+    (void)released;
+    (void)upto;
+}
+#endif
+
+static void* idx_realloc_bytes(void* p, size_t old_bytes, size_t new_bytes) {
+    if (new_bytes == 0) {
+        idx_free_bytes(p, old_bytes);
+        return NULL;
+    }
+    if (!p) return idx_alloc_bytes(new_bytes);
+#if IDX_HAS_WIN_BIG || (defined(IDX_HAS_BIG_MMAP) && IDX_HAS_BIG_MMAP)
+    if (old_bytes < IDX_BIG_ALLOC_MIN && new_bytes < IDX_BIG_ALLOC_MIN)
+        return realloc(p, new_bytes);
+    {
+        void* np = idx_alloc_bytes(new_bytes);
+        if (!np) return NULL;
+        memcpy(np, p, old_bytes < new_bytes ? old_bytes : new_bytes);
+        idx_free_bytes(p, old_bytes);
+        return np;
+    }
+#else
+    (void)old_bytes;
+    return realloc(p, new_bytes);
+#endif
+}
 
 /* Narrow inputs (<= 4 GiB - 256, the historical ceiling) keep absolute
  * uint32 table offsets. Segmented inputs above it are cut into canonical
@@ -148,6 +302,8 @@ struct leptris_index {
      * segment being scanned and the full document length, used by the
      * scanner's growth projection. */
     size_t scan_off, scan_total;
+    int big_alloc;          /* parallel parts: table arrays use the big
+                             * mmap allocator so early release returns pages */
 };
 
 /* ------------------------------------------------------------------ */
@@ -458,6 +614,20 @@ static inline long idx_swar_quote_off(uint64_t dm, const char* p,
     }
     return -1;
 }
+
+/* Phase 12: register-only variant of idx_swar_quote_off: confirms the
+ * flagged bytes against the already-loaded 8-byte word instead of
+ * reloading from the buffer, keeping the closing-quote check off the
+ * memory-load critical path. */
+static inline long idx_swar_quote_word_off(uint64_t dm, uint64_t w,
+                                           unsigned char q) {
+    while (dm) {
+        long off = (long)(LEPTRIS_CTZ64(dm) >> 3);
+        if ((unsigned char)((w >> (off * 8)) & 0xFFu) == q) return off;
+        dm &= dm - 1;
+    }
+    return -1;
+}
 static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
                            size_t len, size_t pos, unsigned char q,
                            size_t* ve, uint32_t* flags) {
@@ -656,9 +826,76 @@ static LEPTRIS_ALWAYS_INLINE int idx_fast_name_ok(unsigned eq, uint64_t w0) {
     return 1;
 }
 
+/* Phase 12: suspect check ('&' or a byte < 0x20) over the 16-byte
+ * short-attribute window. Kept in GPR SWAR: a NEON compare + vmaxvq +
+ * fmov per attribute measured slower on PubMed/DBLP-shaped streams
+ * (vector->GPR reduction latency every attribute) and also cost the
+ * exact-row path register pressure; the GPR mask overlaps the rest of
+ * the short step. */
+static LEPTRIS_ALWAYS_INLINE int idx_fast_attr_suspect16(uint64_t w0,
+                                                         uint64_t w1) {
+    const uint64_t amp = 0x26ULL * IDX_SWAR_ONES;
+    const uint64_t sp20 = 0x20ULL * IDX_SWAR_ONES;
+    return (IDX_SWAR_ZEROMASK(w0 ^ amp) |
+            ((w0 - sp20) & ~w0 & IDX_SWAR_HIGHS) |
+            IDX_SWAR_ZEROMASK(w1 ^ amp) |
+            ((w1 - sp20) & ~w1 & IDX_SWAR_HIGHS)) != 0;
+}
+
+/* Closing quote of a short attribute whose opening quote bit is the
+ * lowest '"' flag in qm0 (the w0 zero-mask) and whose value starts at
+ * vs. Clears the opening quote and returns the closing quote offset
+ * (relative to the name start) in *rel_out. A candidate exactly at vs
+ * is the only one that can be a borrow artifact ('#' after the opening
+ * quote, including a run of consecutive '#' bytes), so only that
+ * candidate is confirmed against the register words; every later lowest
+ * flag is a genuine quote. Returns 0 when no closing quote is in the
+ * 16-byte window. */
+static LEPTRIS_ALWAYS_INLINE int idx_short_close_quote(uint64_t w0,
+                            uint64_t w1, uint64_t qm0, size_t vs,
+                            size_t* rel_out) {
+    uint64_t dm0 = qm0 & (qm0 - 1);
+    size_t rel;
+    if (dm0) {
+        rel = (size_t)(LEPTRIS_CTZ64(dm0) >> 3);
+        if (rel == vs) {
+            long r0 = idx_swar_quote_word_off(dm0, w0, '"');
+            if (r0 >= 0) {
+                rel = (size_t)r0;
+            } else {
+                uint64_t dm1 =
+                    IDX_SWAR_ZEROMASK(w1 ^ (0x22ULL * IDX_SWAR_ONES));
+                long r1 = dm1 ? idx_swar_quote_word_off(dm1, w1, '"') : -1;
+                if (r1 < 0) return 0;
+                rel = 8 + (size_t)r1;
+            }
+        }
+    } else {
+        uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ (0x22ULL * IDX_SWAR_ONES));
+        if (!dm1) return 0;
+        rel = 8 + (size_t)(LEPTRIS_CTZ64(dm1) >> 3);
+        if (rel == vs) {
+            long r1 = idx_swar_quote_word_off(dm1, w1, '"');
+            if (r1 < 0) return 0;
+            rel = 8 + (size_t)r1;
+        }
+    }
+    *rel_out = rel;
+    return 1;
+}
+
 /* Short-attribute step: name 1..6 chars, double-quoted value closing in
  * the 16-byte window at the name. Fills *a, sets *pnext, returns 1;
- * returns 0 (nothing written) on any mismatch. */
+ * returns 0 (nothing written) on any mismatch.
+ *
+ * Phase 12: the '='/opening-quote/closing-quote masks are derived in
+ * parallel from the two loaded words (the opening-quote position no
+ * longer waits for the '='-derived variable shift), the opening quote is
+ * matched by comparing the first '"' position with eq+1, and the
+ * closing-quote confirmation is decided from the words in registers.
+ * A 2-character-name template (`ab="`) bypasses the '='/quote position
+ * derivation entirely; it covers the record/table row shapes where every
+ * attribute is `aN="..."` / `id="..."`. */
 static LEPTRIS_ALWAYS_INLINE int idx_fast_attr_short(uint32_t tagidx,
                             const char* buf, size_t len, size_t p,
                             LeptrisIndexAttr* a, size_t* pnext) {
@@ -667,42 +904,66 @@ static LEPTRIS_ALWAYS_INLINE int idx_fast_attr_short(uint32_t tagidx,
     uint64_t w0, w1;
     memcpy(&w0, buf + as, 8);
     memcpy(&w1, buf + as + 8, 8);
-    if (!(idx_name_class256[(unsigned)(w0 & 0xFFu)] & 0x01u)) return 0;
-    /* First '=' in the first word ends the name (bytes [0, eq)). */
-    uint64_t eqm = IDX_SWAR_ZEROMASK(w0 ^ (0x3DULL * IDX_SWAR_ONES));
-    if (!eqm) return 0;
-    unsigned eq = (unsigned)(LEPTRIS_CTZ64(eqm) >> 3);
-    if (eq > 6) return 0;                /* name length 1..6 */
-    /* Fast path handles double-quoted values only; a single-quoted value
-     * (or ws after '=') falls back to the generic loop. */
-    if (((w0 >> ((eq + 1) * 8)) & 0xFFu) != '"') return 0;
-    if (!idx_fast_name_ok(eq, w0)) return 0;
-    size_t vs = eq + 2;                  /* value start, relative to as */
-    /* Closing double quote: the opening quote at eq+1 is the lowest '"'
-     * bit in the first word (names and '=' are never '"'), so clearing
-     * it leaves the closing quote when that is in w0; the second word's
-     * '"' mask otherwise. The mask constant is fixed, so this chain does
-     * not depend on the opening-quote byte. */
-    uint64_t dm0 = IDX_SWAR_ZEROMASK(w0 ^ (0x22ULL * IDX_SWAR_ONES));
-    dm0 &= dm0 - 1;
-    size_t rel;
-    long r0 = idx_swar_quote_off(dm0, buf + as, '"');
-    if (r0 >= 0) {
-        rel = (size_t)r0;
+    unsigned eq;
+    size_t vs, rel;
+    if (((w0 >> 16) & 0xFFFFu) == 0x223Du) {
+        /* Two-character name directly followed by '="' (bytes 2..3):
+         * skip the '=' and opening-quote position masks. Bytes 0..1 are
+         * still validated as a name (no quote can hide there). */
+        if (!(idx_name_class256[(unsigned)(w0 & 0xFFu)] & 0x01u) ||
+            !(idx_name_class256[(unsigned)((w0 >> 8) & 0xFFu)] & 0x02u))
+            return 0;
+        eq = 2;
+        vs = 4;
+#if defined(IDX_SIMD_NEON)
+        /* Exact 16-byte row shape: ` name="<10 bytes>"` with the closing
+         * quote at byte 14 (record/table rows). One 16-byte vector load
+         * verifies "exactly two quotes" (bytes 3 and 14, so none inside
+         * the value) and the suspect flags; the SWAR closing-quote scan
+         * is skipped entirely. */
+        if (((w1 >> 48) & 0xFFu) == '"') {
+            uint8x16_t c = vld1q_u8((const uint8_t*)(buf + as));
+            uint8x16_t qv = vceqq_u8(c, vdupq_n_u8('"'));
+            if (vaddlvq_u8(qv) == (uint16_t)(2u * 255u)) {
+                uint32_t fl = 0;
+                uint8x16_t sv = vorrq_u8(vceqq_u8(c, vdupq_n_u8('&')),
+                                         vcltq_u8(c, vdupq_n_u8(0x20)));
+                if (vmaxvq_u8(sv))
+                    fl = idx_attr_flags_span(buf + as + 4, 10);
+                a->owner = tagidx;
+                a->name_off = (uint32_t)as;
+                a->name_len = 2;
+                a->value_off = (uint32_t)(as + 4);
+                a->value_len = 10;
+                a->flags = fl;
+                *pnext = as + 15;
+                return 1;
+            }
+        }
+#endif
+        uint64_t qm0 = IDX_SWAR_ZEROMASK(w0 ^ (0x22ULL * IDX_SWAR_ONES));
+        if (!idx_short_close_quote(w0, w1, qm0, vs, &rel)) return 0;
     } else {
-        uint64_t dm1 = IDX_SWAR_ZEROMASK(w1 ^ (0x22ULL * IDX_SWAR_ONES));
-        long r1 = idx_swar_quote_off(dm1, buf + as + 8, '"');
-        if (r1 < 0) return 0;
-        rel = 8 + (size_t)r1;
+        if (!(idx_name_class256[(unsigned)(w0 & 0xFFu)] & 0x01u)) return 0;
+        /* First '=' in the first word ends the name (bytes [0, eq)). The
+         * lowest flag of a fresh zero-mask is always genuine. */
+        uint64_t eqm = IDX_SWAR_ZEROMASK(w0 ^ (0x3DULL * IDX_SWAR_ONES));
+        if (!eqm) return 0;
+        eq = (unsigned)(LEPTRIS_CTZ64(eqm) >> 3);
+        if (eq > 6) return 0;            /* name length 1..6 */
+        /* Double-quoted values only, with the opening quote directly
+         * after '=': the first quote in the window (names and '=' are
+         * never quotes) must sit at eq+1. */
+        uint64_t qm0 = IDX_SWAR_ZEROMASK(w0 ^ (0x22ULL * IDX_SWAR_ONES));
+        if (!qm0) return 0;
+        if ((unsigned)(LEPTRIS_CTZ64(qm0) >> 3) != eq + 1) return 0;
+        if (!idx_fast_name_ok(eq, w0)) return 0;
+        vs = (size_t)eq + 2;             /* value start, relative to as */
+        if (!idx_short_close_quote(w0, w1, qm0, vs, &rel)) return 0;
     }
     uint32_t fl = 0;
-    const uint64_t amp = 0x26ULL * IDX_SWAR_ONES;
-    const uint64_t sp20 = 0x20ULL * IDX_SWAR_ONES;
-    uint64_t s = IDX_SWAR_ZEROMASK(w0 ^ amp) |
-                 ((w0 - sp20) & ~w0 & IDX_SWAR_HIGHS) |
-                 IDX_SWAR_ZEROMASK(w1 ^ amp) |
-                 ((w1 - sp20) & ~w1 & IDX_SWAR_HIGHS);
-    if (s) fl = idx_attr_flags_span(buf + as + vs, rel - vs);
+    if (idx_fast_attr_suspect16(w0, w1))
+        fl = idx_attr_flags_span(buf + as + vs, rel - vs);
     a->owner = tagidx;
     a->name_off = (uint32_t)as;
     a->name_len = eq;
@@ -736,7 +997,8 @@ static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
     else return 0;
     if (eq > 14) return 0;
     const uint64_t dq = 0x22ULL * IDX_SWAR_ONES;
-    size_t rel;
+    size_t rel = 0;
+    int beyond = 0;          /* closing quote past the 32-byte window */
     if (eq <= 6) {
         /* Short name whose value runs past the 16-byte window: the short
          * step already checked name and quote; the closing quote is in
@@ -756,8 +1018,11 @@ static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
         } else {
             uint64_t dm3 = IDX_SWAR_ZEROMASK(w3 ^ dq);
             long r3 = idx_swar_quote_off(dm3, buf + as + 24, '"');
-            if (r3 < 0) return 0;
-            rel = 24 + (size_t)r3;
+            if (r3 < 0) {
+                beyond = 1;
+            } else {
+                rel = 24 + (size_t)r3;
+            }
         }
     } else {
         /* 7..14-char name: '=' at eq, opening quote at eq+1 (in w1;
@@ -790,12 +1055,33 @@ static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
             } else {
                 uint64_t dm3 = IDX_SWAR_ZEROMASK(w3 ^ dq);
                 long r3 = idx_swar_quote_off(dm3, buf + as + 24, '"');
-                if (r3 < 0) return 0;
-                rel = 24 + (size_t)r3;
+                if (r3 < 0) {
+                    beyond = 1;
+                } else {
+                    rel = 24 + (size_t)r3;
+                }
             }
         }
     }
     size_t vs = eq + 2;                  /* value start, relative to as */
+    if (beyond) {
+        /* Phase 12: value closes past the 32-byte window (SVG `d`,
+         * `transform`, long text attributes). Continue with the quoted
+         * value scanner instead of bouncing back to the generic loop,
+         * which re-scanned the name and repeated the short/long probes. */
+        size_t ve = 0;
+        uint32_t afl = 0;
+        size_t vstart = as + vs;
+        if (!idx_scan_quoted(buf, len, vstart, '"', &ve, &afl)) return 0;
+        a->owner = tagidx;
+        a->name_off = (uint32_t)as;
+        a->name_len = eq;
+        a->value_off = (uint32_t)vstart;
+        a->value_len = (uint32_t)(ve - vstart);
+        a->flags = afl;
+        *pnext = ve + 1;
+        return 1;
+    }
     uint32_t fl = 0;
     const uint64_t amp = 0x26ULL * IDX_SWAR_ONES;
     const uint64_t sp20 = 0x20ULL * IDX_SWAR_ONES;
@@ -818,7 +1104,13 @@ static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
     return 1;
 }
 
-static LEPTRIS_ALWAYS_INLINE size_t idx_fast_attr_run(LeptrisIndex* ix,
+/* Phase 12: the run is split into a tight short-only loop (no call on
+ * its back edge, so the constants stay in registers and the short step
+ * needs no spills) and an outer loop that hands long attributes to the
+ * out-of-line long step. The previous single loop interleaved the long
+ * call with the short step, forcing the compiler to spill/rematerialize
+ * loop invariants on every short attribute. */
+static LEPTRIS_ALWAYS_INLINE size_t idx_fast_attr_short_run(LeptrisIndex* ix,
                             uint32_t tagidx, const char* buf, size_t len,
                             size_t pos) {
     LeptrisIndexAttr* a = ix->attrs + ix->nattrs;
@@ -826,19 +1118,32 @@ static LEPTRIS_ALWAYS_INLINE size_t idx_fast_attr_run(LeptrisIndex* ix,
     size_t p = pos;
     while (len - p >= 17 && a < aend && buf[p] == ' ') {
         size_t np;
-        if (idx_fast_attr_short(tagidx, buf, len, p, a, &np)) {
-            a++;
-            p = np;
-            continue;
-        }
-        if (len - p >= 33 && idx_fast_attr_long(tagidx, buf, len, p, a, &np)) {
-            a++;
-            p = np;
-            continue;
+        if (!idx_fast_attr_short(tagidx, buf, len, p, a, &np)) break;
+        a++;
+        p = np;
+    }
+    ix->nattrs = (size_t)(a - ix->attrs);
+    return p;
+}
+
+static LEPTRIS_ALWAYS_INLINE size_t idx_fast_attr_run(LeptrisIndex* ix,
+                            uint32_t tagidx, const char* buf, size_t len,
+                            size_t pos) {
+    size_t p = pos;
+    for (;;) {
+        size_t n1 = idx_fast_attr_short_run(ix, tagidx, buf, len, p);
+        if (n1 != p) p = n1;
+        if (len - p >= 33 && buf[p] == ' ' && ix->nattrs < ix->cattrs) {
+            size_t np;
+            LeptrisIndexAttr* a = &ix->attrs[ix->nattrs];
+            if (idx_fast_attr_long(tagidx, buf, len, p, a, &np)) {
+                ix->nattrs++;
+                p = np;
+                continue;
+            }
         }
         break;
     }
-    ix->nattrs = (size_t)(a - ix->attrs);
     return p;
 }
 
@@ -874,7 +1179,7 @@ static inline size_t idx_project(size_t need, size_t rel_pos, size_t rel_len) {
  * doubling target, larger when `est` is (the projection replaces
  * several future doublings with one allocation). */
 static int idx_grow_proj(void** arr, size_t* cap, size_t need, size_t elem,
-                         size_t est) {
+                         size_t est, int big) {
     if (need <= *cap) return 1;
     size_t ncap = *cap ? *cap : 16;
     while (ncap < need) {
@@ -883,7 +1188,8 @@ static int idx_grow_proj(void** arr, size_t* cap, size_t need, size_t elem,
     }
     if (est > ncap && est <= ((size_t)-1) / elem) ncap = est;
     if (ncap > ((size_t)-1) / elem) return 0;
-    void* p = realloc(*arr, ncap * elem);
+    void* p = big ? idx_realloc_bytes(*arr, *cap * elem, ncap * elem)
+                  : realloc(*arr, ncap * elem);
     if (!p) return 0;
     *arr = p;
     *cap = ncap;
@@ -1329,7 +1635,8 @@ static LEPTRIS_ALWAYS_INLINE LeptrisStatus idx_scan_range(
                                        ix->scan_off + (pos - start), \
                                        ix->scan_total)) \
          : idx_grow_proj((void**)(arr), (cap), (need), (elem), \
-                         idx_project((need), pos - start, rlen)))
+                         idx_project((need), pos - start, rlen), \
+                         ix->big_alloc))
 #define IDX_ENSURE_TAGS() do { \
     if (ix->ntags == ix->ctags && \
         !IDX_GROW_(&ix->tags, &ix->ctags, ix->ntags + 1, \
@@ -1902,13 +2209,26 @@ static DWORD WINAPI idx_part_main(LPVOID arg) {
 }
 #endif
 
+static void idx_free_part_tables(LeptrisIndex* part);
+
 static void idx_free_parts(LeptrisIndex** parts, unsigned nparts) {
     for (unsigned i = 0; i < nparts; i++) {
         if (parts[i]) {
+            /* Parts use the big (mmap/VirtualAlloc) table allocator; free
+             * the tables through it before the generic teardown. */
+            idx_free_part_tables(parts[i]);
             parts[i]->buf_owned = 0;   /* dst owns the shared buffer */
             leptris_index_free(parts[i]);
         }
     }
+}
+
+/* Free one part table array through the allocator that created it (the
+ * big mmap backend for large parallel inputs, malloc otherwise). */
+static void idx_free_part_table(LeptrisIndex* part, void* p, size_t bytes) {
+    if (!p) return;
+    if (part->big_alloc) idx_free_bytes(p, bytes);
+    else free(p);
 }
 
 /* Release a part's table arrays as soon as its destination copy is done
@@ -1918,16 +2238,16 @@ static void idx_free_parts(LeptrisIndex** parts, unsigned nparts) {
  * idx_free_parts (NULL pointers are no-ops there). */
 static void idx_free_part_tables(LeptrisIndex* part) {
     if (!part) return;
-    free(part->tags);
+    idx_free_part_table(part, part->tags, part->ctags * sizeof(LeptrisIndexTag));
     part->tags = NULL;
     part->ntags = part->ctags = 0;
-    free(part->attrs);
+    idx_free_part_table(part, part->attrs, part->cattrs * sizeof(LeptrisIndexAttr));
     part->attrs = NULL;
     part->nattrs = part->cattrs = 0;
-    free(part->texts);
+    idx_free_part_table(part, part->texts, part->ctexts * sizeof(LeptrisIndexText));
     part->texts = NULL;
     part->ntexts = part->ctexts = 0;
-    free(part->miscs);
+    idx_free_part_table(part, part->miscs, part->cmiscs * sizeof(LeptrisIndexMisc));
     part->miscs = NULL;
     part->nmiscs = part->cmiscs = 0;
     free(part->names);
@@ -2159,42 +2479,87 @@ static void idx_count_texts_part(IdxMergeCtx* c, unsigned p, int* ok) {
 }
 
 /* Copy + resolve one part's tables into the destination arrays. */
+/* Copy loops release a part's consumed source pages every batch of
+ * records (idx_release_prefix then munmaps 4 MiB-aligned chunks). */
+#define IDX_COPY_BATCH 4096u
+
 static int idx_copy_part(IdxMergeCtx* c, unsigned p) {
     LeptrisIndex* dst = c->dst;
     const LeptrisIndex* part = c->parts[p];
     const IdxPartMeta* m = &c->meta[p];
     size_t base = m->base;
 
-    for (size_t t = 0; t < part->ntags; t++) {
-        const LeptrisIndexTag* s = &part->tags[t];
-        LeptrisIndexTag* d = &dst->tags[base + t];
-        uint32_t par;
-        if (!idx_resolve_ref(s->parent, m, 1, &par)) return 0;
-        if (par == LEPTRIS_INDEX_NONE && base + t != 0) return 0;
-        d->name_id = m->nmap ? m->nmap[s->name_id] : 0;
-        d->parent = par;
-        d->open_off = s->open_off;
-        d->end_off = s->end_off;
+    {
+        size_t released = 0;
+        size_t capb = part->ctags * sizeof(LeptrisIndexTag);
+        for (size_t t0 = 0; t0 < part->ntags; t0 += IDX_COPY_BATCH) {
+            size_t t1 = t0 + IDX_COPY_BATCH;
+            if (t1 > part->ntags) t1 = part->ntags;
+            for (size_t t = t0; t < t1; t++) {
+                const LeptrisIndexTag* s = &part->tags[t];
+                LeptrisIndexTag* d = &dst->tags[base + t];
+                uint32_t par;
+                if (!idx_resolve_ref(s->parent, m, 1, &par)) return 0;
+                if (par == LEPTRIS_INDEX_NONE && base + t != 0) return 0;
+                d->name_id = m->nmap ? m->nmap[s->name_id] : 0;
+                d->parent = par;
+                d->open_off = s->open_off;
+                d->end_off = s->end_off;
+            }
+            if (part->big_alloc)
+                idx_release_prefix((void*)part->tags, capb, &released,
+                                   t1 * sizeof(LeptrisIndexTag));
+        }
+        idx_free_part_table((LeptrisIndex*)part, (void*)part->tags, capb);
+        ((LeptrisIndex*)part)->tags = NULL;
+        ((LeptrisIndex*)part)->ctags = 0;
     }
-    for (size_t a = 0; a < part->nattrs; a++) {
-        const LeptrisIndexAttr* s = &part->attrs[a];
-        LeptrisIndexAttr* d = &dst->attrs[m->attr_dst + a];
-        if (s->owner >= part->ntags) return 0;
-        *d = *s;
-        d->owner = (uint32_t)(base + s->owner);
+    {
+        size_t released = 0;
+        size_t capb = part->cattrs * sizeof(LeptrisIndexAttr);
+        for (size_t a0 = 0; a0 < part->nattrs; a0 += IDX_COPY_BATCH) {
+            size_t a1 = a0 + IDX_COPY_BATCH;
+            if (a1 > part->nattrs) a1 = part->nattrs;
+            for (size_t a = a0; a < a1; a++) {
+                const LeptrisIndexAttr* s = &part->attrs[a];
+                LeptrisIndexAttr* d = &dst->attrs[m->attr_dst + a];
+                if (s->owner >= part->ntags) return 0;
+                *d = *s;
+                d->owner = (uint32_t)(base + s->owner);
+            }
+            if (part->big_alloc)
+                idx_release_prefix((void*)part->attrs, capb, &released,
+                                   a1 * sizeof(LeptrisIndexAttr));
+        }
+        idx_free_part_table((LeptrisIndex*)part, (void*)part->attrs, capb);
+        ((LeptrisIndex*)part)->attrs = NULL;
+        ((LeptrisIndex*)part)->cattrs = 0;
     }
     {
         const LeptrisIndexText* xs = part->texts;
         LeptrisIndexText* xd = dst->texts + m->text_dst;
-        for (size_t i = 0; i < part->ntexts; i++) {
-            const LeptrisIndexText* s = &xs[i];
-            uint32_t o;
-            if (!idx_resolve_ref(s->owner, m, 1, &o)) return 0;
-            if (o == LEPTRIS_INDEX_NONE) continue;   /* doc-level: dropped */
-            *xd = *s;
-            xd->owner = o;
-            xd++;
+        size_t released = 0;
+        size_t capb = part->ctexts * sizeof(LeptrisIndexText);
+        for (size_t i0 = 0; i0 < part->ntexts; i0 += IDX_COPY_BATCH) {
+            size_t i1 = i0 + IDX_COPY_BATCH;
+            if (i1 > part->ntexts) i1 = part->ntexts;
+            for (size_t i = i0; i < i1; i++) {
+                const LeptrisIndexText* s = &xs[i];
+                uint32_t o;
+                if (!idx_resolve_ref(s->owner, m, 1, &o)) return 0;
+                if (o != LEPTRIS_INDEX_NONE) {   /* doc-level: dropped */
+                    *xd = *s;
+                    xd->owner = o;
+                    xd++;
+                }
+            }
+            if (part->big_alloc)
+                idx_release_prefix((void*)part->texts, capb, &released,
+                                   i1 * sizeof(LeptrisIndexText));
         }
+        idx_free_part_table((LeptrisIndex*)part, (void*)part->texts, capb);
+        ((LeptrisIndex*)part)->texts = NULL;
+        ((LeptrisIndex*)part)->ctexts = 0;
     }
     for (size_t i = 0; i < part->nmiscs; i++) {
         const LeptrisIndexMisc* s = &part->miscs[i];
@@ -2352,40 +2717,81 @@ static int idx_seg_copy_part(IdxMergeCtx* c, unsigned p) {
     size_t base = m->base;
     size_t seg = m->seg;
 
-    for (size_t t = 0; t < part->ntags; t++) {
-        const LeptrisIndexTag* s = &part->tags[t];
-        LeptrisIndexTag* d = &dst->tags[base + t];
-        uint32_t par;
-        if (!idx_resolve_ref(s->parent, m, 1, &par)) return 0;
-        if (par == LEPTRIS_INDEX_NONE && base + t != 0) return 0;
-        d->name_id = m->nmap ? m->nmap[s->name_id] : 0;
-        d->parent = par;
-        d->open_off = s->open_off;
-        d->end_off = s->end_off;
-        dst->tag_end_seg[base + t] = (uint8_t)seg;
+    {
+        size_t released = 0;
+        size_t capb = part->ctags * sizeof(LeptrisIndexTag);
+        for (size_t t0 = 0; t0 < part->ntags; t0 += IDX_COPY_BATCH) {
+            size_t t1 = t0 + IDX_COPY_BATCH;
+            if (t1 > part->ntags) t1 = part->ntags;
+            for (size_t t = t0; t < t1; t++) {
+                const LeptrisIndexTag* s = &part->tags[t];
+                LeptrisIndexTag* d = &dst->tags[base + t];
+                uint32_t par;
+                if (!idx_resolve_ref(s->parent, m, 1, &par)) return 0;
+                if (par == LEPTRIS_INDEX_NONE && base + t != 0) return 0;
+                d->name_id = m->nmap ? m->nmap[s->name_id] : 0;
+                d->parent = par;
+                d->open_off = s->open_off;
+                d->end_off = s->end_off;
+                dst->tag_end_seg[base + t] = (uint8_t)seg;
+            }
+            if (part->big_alloc)
+                idx_release_prefix((void*)part->tags, capb, &released,
+                                   t1 * sizeof(LeptrisIndexTag));
+        }
+        idx_free_part_table((LeptrisIndex*)part, (void*)part->tags, capb);
+        ((LeptrisIndex*)part)->tags = NULL;
+        ((LeptrisIndex*)part)->ctags = 0;
     }
-    for (size_t a = 0; a < part->nattrs; a++) {
-        const LeptrisIndexAttr* s = &part->attrs[a];
-        LeptrisIndexAttr* d = &dst->attrs[m->attr_dst + a];
-        if (s->owner >= part->ntags) return 0;
-        *d = *s;
-        d->owner = (uint32_t)(base + s->owner);
+    {
+        size_t released = 0;
+        size_t capb = part->cattrs * sizeof(LeptrisIndexAttr);
+        for (size_t a0 = 0; a0 < part->nattrs; a0 += IDX_COPY_BATCH) {
+            size_t a1 = a0 + IDX_COPY_BATCH;
+            if (a1 > part->nattrs) a1 = part->nattrs;
+            for (size_t a = a0; a < a1; a++) {
+                const LeptrisIndexAttr* s = &part->attrs[a];
+                LeptrisIndexAttr* d = &dst->attrs[m->attr_dst + a];
+                if (s->owner >= part->ntags) return 0;
+                *d = *s;
+                d->owner = (uint32_t)(base + s->owner);
+            }
+            if (part->big_alloc)
+                idx_release_prefix((void*)part->attrs, capb, &released,
+                                   a1 * sizeof(LeptrisIndexAttr));
+        }
+        idx_free_part_table((LeptrisIndex*)part, (void*)part->attrs, capb);
+        ((LeptrisIndex*)part)->attrs = NULL;
+        ((LeptrisIndex*)part)->cattrs = 0;
     }
     {
         const LeptrisIndexText* xs = part->texts;
         LeptrisIndexText* xd = dst->texts + m->text_dst;
         size_t oi = m->text_dst;
-        for (size_t i = 0; i < part->ntexts; i++) {
-            const LeptrisIndexText* s = &xs[i];
-            uint32_t o;
-            if (!idx_resolve_ref(s->owner, m, 1, &o)) return 0;
-            if (o == LEPTRIS_INDEX_NONE) continue;   /* doc-level: dropped */
-            *xd = *s;
-            xd->owner = o;
-            dst->text_seg[oi] = (uint8_t)seg;
-            xd++;
-            oi++;
+        size_t released = 0;
+        size_t capb = part->ctexts * sizeof(LeptrisIndexText);
+        for (size_t i0 = 0; i0 < part->ntexts; i0 += IDX_COPY_BATCH) {
+            size_t i1 = i0 + IDX_COPY_BATCH;
+            if (i1 > part->ntexts) i1 = part->ntexts;
+            for (size_t i = i0; i < i1; i++) {
+                const LeptrisIndexText* s = &xs[i];
+                uint32_t o;
+                if (!idx_resolve_ref(s->owner, m, 1, &o)) return 0;
+                if (o != LEPTRIS_INDEX_NONE) {   /* doc-level: dropped */
+                    *xd = *s;
+                    xd->owner = o;
+                    dst->text_seg[oi] = (uint8_t)seg;
+                    xd++;
+                    oi++;
+                }
+            }
+            if (part->big_alloc)
+                idx_release_prefix((void*)part->texts, capb, &released,
+                                   i1 * sizeof(LeptrisIndexText));
         }
+        idx_free_part_table((LeptrisIndex*)part, (void*)part->texts, capb);
+        ((LeptrisIndex*)part)->texts = NULL;
+        ((LeptrisIndex*)part)->ctexts = 0;
     }
     for (size_t i = 0; i < part->nmiscs; i++) {
         const LeptrisIndexMisc* s = &part->miscs[i];
@@ -2555,6 +2961,7 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
         part->buf_len = len;
         part->buf_owned = 0;
         part->root = LEPTRIS_INDEX_NONE;
+        part->big_alloc = len >= IDX_BIG_ALLOC_INPUT_MIN;
         parts[i] = part;
         jobs[i].start = (i == 0) ? 0 : bounds[i - 1];
         jobs[i].end = (i == nparts - 1) ? len : bounds[i];
@@ -3404,6 +3811,7 @@ static LeptrisStatus idx_parse_segmented(const char* xml, size_t len,
             part->buf_len = sl;
             part->buf_owned = 0;
             part->root = LEPTRIS_INDEX_NONE;
+            part->big_alloc = len >= IDX_BIG_ALLOC_INPUT_MIN;
             parts[i] = part;
             jobs[i].start = 0;
             jobs[i].end = sl;
