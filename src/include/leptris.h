@@ -3663,6 +3663,25 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse_file(const char* path);
 LEPTRIS_API void leptris_xslt_free(LeptrisXslt xslt);
 
 /**
+ * Check whether a compiled stylesheet is streamable (XSLT 3.0 §19)
+ *
+ * Runs the static grounded-expression check (#2684) over every
+ * template rule in a mode declared `streamable="yes"` and the global
+ * variables. A stylesheet with no streamable mode declarations always
+ * passes. On a violation `errbuf` receives a diagnostic of the form
+ * "XTSE3430: <reason> at xsl:<instruction>/@<attr> (<expr>)".
+ *
+ * @param xslt Compiled stylesheet
+ * @param errbuf Optional diagnostic buffer (may be NULL)
+ * @param errcap Capacity of errbuf in bytes
+ * @return LEPTRIS_OK when streamable, LEPTRIS_ERROR_XPATH when a
+ *         grounded-expression violation (XTSE3430) is found,
+ *         LEPTRIS_ERROR_NULL_ARG when xslt is NULL
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_check_streamable(
+    LeptrisXslt xslt, char* errbuf, size_t errcap);
+
+/**
  * Apply a compiled stylesheet to a document
  *
  * @param xslt Compiled stylesheet (from leptris_xslt_parse)

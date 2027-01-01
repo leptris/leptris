@@ -28,6 +28,8 @@ struct leptris_xslt {
     /* XSLT-scoped extension function registrations (#2686):
      * owned here; compiled->host_fns borrows it. */
     XsltHostFns host_reg;
+    LeptrisElement sheet_root;    /* the stylesheet element actually
+                                     compiled (root or §2.7 embedded) */
 };
 /* §2.7 Embedding Stylesheets: when the document root is not an
  * xsl:stylesheet, resolve the xml-stylesheet PI's href="#id"
@@ -80,13 +82,32 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
     if (!stylesheet_xml || length == 0) return NULL;
     LeptrisDocument doc = leptris_parse_string(stylesheet_xml, length, NULL);
     if (!doc) return NULL;
-    XsltStylesheet* sheet = xslt_stylesheet_parse(doc);
+    LeptrisElement root = leptris_document_root(doc);
+    XsltStylesheet* sheet = xslt_stylesheet_parse_root(doc, root);
     if (!sheet) {
         /* §2.7: try the xml-stylesheet PI embedding route. */
         LeptrisElement embed = resolve_embedded_root(doc);
-        if (embed) sheet = xslt_stylesheet_parse_root(doc, embed);
+        if (embed) {
+            root = embed;
+            sheet = xslt_stylesheet_parse_root(doc, embed);
+        }
     }
     if (!sheet) { leptris_document_free(doc); return NULL; }
+    /* #2684: XTSE3430 grounded-expression static check for templates
+     * and globals in streamable modes; the diagnostic rides the
+     * thread-local last-error channel (leptris_last_error). */
+    {
+        char gerr[256];
+        gerr[0] = 0;
+        if (xslt_grounded_check(sheet, doc, root, gerr, sizeof(gerr)) != 0) {
+            leptris_set_error(LEPTRIS_ERROR_XPATH,
+                              gerr[0] ? gerr
+                                      : "XTSE3430: stylesheet is not streamable");
+            xslt_stylesheet_free(sheet);
+            leptris_document_free(doc);
+            return NULL;
+        }
+    }
     struct leptris_xslt* x =
         (struct leptris_xslt*)calloc(1, sizeof(*x));
     if (!x) {
@@ -97,7 +118,29 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
     x->sheet_doc = doc;
     x->compiled = sheet;
     sheet->host_fns = &x->host_reg;   /* borrowed (#2686) */
+    x->sheet_root = root;
     return x;
+}
+
+/* #2684: re-run the streamability grounded-expression check on a
+ * compiled stylesheet, returning the XTSE3430 diagnostic in errbuf.
+ * (leptris_xslt_parse already enforces the check, so a handle that
+ * came from it answers LEPTRIS_OK; the entry also serves callers that
+ * want the verdict/diagnostic without applying the sheet.) */
+LEPTRIS_API LeptrisStatus leptris_xslt_check_streamable(
+        LeptrisXslt xslt, char* errbuf, size_t errcap) {
+    if (errbuf && errcap) errbuf[0] = 0;
+    if (!xslt) return LEPTRIS_ERROR_NULL_ARG;
+    LeptrisElement root = xslt->sheet_root
+        ? xslt->sheet_root : leptris_document_root(xslt->sheet_doc);
+    char gerr[256];
+    gerr[0] = 0;
+    if (xslt_grounded_check(xslt->compiled, xslt->sheet_doc, root, gerr,
+                            sizeof(gerr)) != 0) {
+        if (errbuf && errcap) snprintf(errbuf, errcap, "%s", gerr);
+        return LEPTRIS_ERROR_XPATH;
+    }
+    return LEPTRIS_OK;
 }
 
 
