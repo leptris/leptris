@@ -1828,10 +1828,7 @@ static char* xp40_template_expand(XPathContext* ctx,
             char* s = get_node_text(ns->nodes[i]);
             if (!s) s = leptris_strdup("");
             if (xpath_carrier_is_agg(s)) {
-                char** mem = NULL;
-                size_t mn = 0;
-                if (!xpath_carrier_is_array(s) ||
-                    !xpath_array_members_of(s, &mem, &mn)) {
+                if (!xpath_carrier_is_array(s)) {
                     free(s);
                     for (size_t k = 0; k < nparts; k++) free(parts[k]);
                     free(parts);
@@ -1841,26 +1838,31 @@ static char* xp40_template_expand(XPathContext* ctx,
                              "maps cannot be atomized");
                     return NULL;
                 }
+                /* Array item: its string value is the space-joined
+                 * member string values (type marks stripped, nested
+                 * sequences expanded). */
+                char* flat = xpath_array_string_value(s);
                 free(s);
-                for (size_t j = 0; j < mn; j++) {
-                    if (nparts == pcap) {
-                        size_t nc = pcap ? pcap * 2 : 8;
-                        char** grown =
-                            (char**)realloc(parts, nc * sizeof(char*));
-                        if (!grown) {
-                            for (size_t k = 0; k < mn; k++) free(mem[k]);
-                            free(mem);
-                            for (size_t k = 0; k < nparts; k++)
-                                free(parts[k]);
-                            free(parts);
-                            return NULL;
-                        }
-                        parts = grown;
-                        pcap = nc;
-                    }
-                    parts[nparts++] = mem[j] ? mem[j] : leptris_strdup("");
+                if (!flat) {
+                    for (size_t k = 0; k < nparts; k++) free(parts[k]);
+                    free(parts);
+                    return NULL;
                 }
-                free(mem);
+                if (nparts == pcap) {
+                    size_t nc = pcap ? pcap * 2 : 8;
+                    char** grown =
+                        (char**)realloc(parts, nc * sizeof(char*));
+                    if (!grown) {
+                        free(flat);
+                        for (size_t k = 0; k < nparts; k++)
+                            free(parts[k]);
+                        free(parts);
+                        return NULL;
+                    }
+                    parts = grown;
+                    pcap = nc;
+                }
+                parts[nparts++] = flat;
                 continue;
             }
             if (nparts == pcap) {
@@ -2437,6 +2439,51 @@ static int xp40_item_matches_base(const Xp40Item* it, const char* base) {
         }
         return 1;
     }
+    if (strncmp(base, "array(", 6) == 0 && strcmp(base, "array(*)") != 0) {
+        /* typed array(T) (XQuery 4.0 destructuring let `as` / instance
+         * of): the array carrier's every member sequence matches T. */
+        if (!(it->kind == 0 && it->raw &&
+              xpath_carrier_is_array(it->raw)))
+            return 0;
+        size_t bl = strlen(base);
+        if (bl < 8 || base[bl - 1] != ')') return 0;
+        char mtype[512];
+        size_t ml = bl - 7;
+        if (ml >= sizeof(mtype)) return 0;
+        memcpy(mtype, base + 6, ml);
+        mtype[ml] = '\0';
+        {
+            size_t a = 0, b = ml;
+            while (a < b && mtype[a] == ' ') a++;
+            while (b > a && mtype[b - 1] == ' ') b--;
+            memmove(mtype, mtype + a, b - a);
+            mtype[b - a] = '\0';
+        }
+        char** ks = NULL;
+        char** vs = NULL;
+        size_t n = 0;
+        if (!xpath_agg_entries_raw(it->raw, &ks, &vs, &n)) return 0;
+        int ok = 1;
+        for (size_t i = 0; i < n && ok; i++) {
+            Xp40Item* vitems = NULL;
+            size_t vinn = 0;
+            char* varena = NULL;
+            if (xp40_items_from_raw(vs[i], &vitems, &vinn, &varena)) {
+                ok = xp40_seqtype_matches_items(vitems, vinn, mtype);
+                free(vitems);
+                free(varena);
+            } else {
+                ok = 0;
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            free(ks[i]);
+            free(vs[i]);
+        }
+        free(ks);
+        free(vs);
+        return ok;
+    }
     if (strcmp(base, "array(*)") == 0 || strcmp(base, "map(*)") == 0) {
         /* XPath 4.0 map(*) / array(*): the carrier magic decides
          * (#2612 slice 17 — maps "\x03MAP", arrays "\x03LST"; the old
@@ -2892,6 +2939,584 @@ int xpath_result_matches_sequence_type(struct leptris_xpath_result* v,
                                        const char* ty) {
     if (!v || !ty || !*ty) return 0;
     return xp40_result_matches_type(v, ty);
+}
+
+/* ---- XQuery 4.0 `let … as` type checks and destructuring bindings
+ * (#2612 slice 29) ----
+ *
+ * Shared by the XQuery FLWOR clause evaluator (xquery.c) and the
+ * XPath expression-level LET. `pat_vars` encodes the pattern entries
+ * as '\x01'-joined "name\x02type" (type canonical, may be empty). */
+
+static void xp_let_set_error(XPathContext* ctx, const char* code,
+                             const char* msg) {
+    if (!ctx) return;
+    snprintf(ctx->error_code, sizeof(ctx->error_code), "%s", code);
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s", msg);
+}
+
+int xpath_let_check_type(XPathContext* ctx, const char* type,
+                         struct leptris_xpath_result* v) {
+    if (!type || !*type) return 1;
+    if (v && xp40_result_matches_type(v, type)) return 1;
+    /* Function-conversion atomization: node items convert to their
+     * string values when the declared type is an atomic / enum /
+     * choice type (`let $x as enum("a","d") := parse-xml('<_>d</_>')`). */
+    if (v && v->type == XPATH_RESULT_NODESET && v->value.nodeset_value) {
+        XPathNodeSet* ns = v->value.nodeset_value;
+        int any_real = 0;
+        for (size_t i = 0; i < ns->count; i++) {
+            void* nd = ns->nodes[i];
+            int ty = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+            if (ty >= 0 && ty != (int)LEPTRIS_NODE_TEXT) {
+                any_real = 1;
+                break;
+            }
+        }
+        if (any_real) {
+            XPathNodeSet* conv = xpath_nodeset_new();
+            if (conv) {
+                int made = 0;
+                for (size_t i = 0; i < ns->count; i++) {
+                    void* nd = ns->nodes[i];
+                    if (!nd) continue;
+                    char* s = get_node_text(nd);
+                    XPathTextNode* tn = xpath_synth_text(
+                        s ? s : "", s ? strlen(s) : 0);
+                    free(s);
+                    if (tn) {
+                        xpath_nodeset_add(conv, tn);
+                        made = 1;
+                    }
+                }
+                conv->owns_synthetic_text = made;
+                conv->is_sequence = 1;
+                struct leptris_xpath_result* cr =
+                    xpath_result_new(XPATH_RESULT_NODESET);
+                int ok = 0;
+                if (cr) {
+                    cr->value.nodeset_value = conv;
+                    ok = xp40_result_matches_type(cr, type);
+                    xpath_result_free(cr);
+                } else {
+                    xpath_nodeset_free(conv);
+                }
+                if (ok) return 1;
+            }
+        }
+    }
+    if (ctx) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "let binding does not match declared type %s", type);
+        xp_let_set_error(ctx, "XPTY0004", msg);
+    }
+    return 0;
+}
+
+/* Clone one member of a source nodeset into a pattern binding result. */
+static void xp_let_add_member(XPathNodeSet* dst, void* nd, int* made_synth) {
+    if (!nd) return;
+    int ty = (int)XPATH_NODE_TYPE(nd);
+    if (ty == (int)LEPTRIS_NODE_TEXT) {
+        const char* c = ((XPathTextNode*)nd)->content;
+        XPathTextNode* tn =
+            xpath_synth_text(c ? c : "", c ? strlen(c) : 0);
+        if (tn) xpath_nodeset_add(dst, tn);
+        *made_synth = 1;
+    } else if (ty == (int)LEPTRIS_NODE_ATTRIBUTE) {
+        LeptrisAttributeNode* a = (LeptrisAttributeNode*)nd;
+        LeptrisAttributeNode* c = LEPTRIS_ALLOC(LeptrisAttributeNode);
+        if (c) {
+            memset(c, 0, sizeof(*c));
+            c->node_type = LEPTRIS_NODE_ATTRIBUTE;
+            c->name = a->name ? leptris_strdup(a->name) : NULL;
+            c->value = a->value ? leptris_strdup(a->value) : NULL;
+            c->namespace_uri = a->namespace_uri
+                                   ? leptris_strdup(a->namespace_uri)
+                                   : NULL;
+            c->owner = a->owner;
+            xpath_nodeset_add(dst, c);
+            dst->owns_attributes = 1;
+        }
+    } else if (ty == (int)LEPTRIS_NODE_NAMESPACE) {
+        LeptrisNamespaceNode* ns = (LeptrisNamespaceNode*)nd;
+        LeptrisNamespaceNode* c = LEPTRIS_ALLOC(LeptrisNamespaceNode);
+        if (c) {
+            memset(c, 0, sizeof(*c));
+            c->node_type = LEPTRIS_NODE_NAMESPACE;
+            c->prefix = ns->prefix ? leptris_strdup(ns->prefix) : NULL;
+            c->uri = ns->uri ? leptris_strdup(ns->uri) : NULL;
+            c->owner = ns->owner;
+            xpath_nodeset_add(dst, c);
+            dst->owns_namespaces = 1;
+        }
+    } else {
+        xpath_nodeset_add(dst, nd);
+    }
+}
+
+static struct leptris_xpath_result* xp_let_ns_result(XPathNodeSet* ns) {
+    struct leptris_xpath_result* r =
+        xpath_result_new(XPATH_RESULT_NODESET);
+    if (!r) {
+        xpath_nodeset_free(ns);
+        return NULL;
+    }
+    r->value.nodeset_value = ns;
+    return r;
+}
+
+static char* xp_let_dup_span(const char* a, const char* b) {
+    size_t n = (size_t)(b - a);
+    char* s = (char*)malloc(n + 1);
+    if (!s) return NULL;
+    if (n) memcpy(s, a, n);
+    s[n] = '\0';
+    return s;
+}
+
+/* Bind a result value to a variable as a nodeset (scalars become one
+ * marked synthetic text member, mirroring the FLWOR xq_bind). Records
+ * the variable name in the caller's cleanup list. */
+static int xp_let_bind_result(XPathContext* ctx, const char* name,
+                              struct leptris_xpath_result* v,
+                              char*** names_out, size_t* n_out,
+                              size_t* cap_out) {
+    if (!v || !name) return 0;
+    XPathNodeSet* ns = NULL;
+    if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value) {
+        ns = xpath_nodeset_deep_copy(v->value.nodeset_value);
+    } else {
+        ns = xpath_nodeset_new();
+        if (ns) {
+            ns->owns_synthetic_text = 1;
+            if (v->type == XPATH_RESULT_NUMBER) {
+                char* s = xpath_to_string(v);
+                size_t sl = s ? strlen(s) : 0;
+                char* marked = (char*)malloc(sl + 3);
+                if (marked) {
+                    marked[0] = '\x03';
+                    marked[1] =
+                        (v->atomic_type &&
+                         strcmp(v->atomic_type, "xs:float") == 0)
+                            ? 'F'
+                        : (v->atomic_type &&
+                           strcmp(v->atomic_type, "xs:decimal") == 0)
+                            ? 'D'
+                        : (v->atomic_type &&
+                           strcmp(v->atomic_type, "xs:double") == 0)
+                            ? 'O' : 'N';
+                    if (sl) memcpy(marked + 2, s, sl);
+                    marked[2 + sl] = 0;
+                    XPathTextNode* tn =
+                        xpath_synth_text(marked, sl + 2);
+                    free(marked);
+                    if (tn) xpath_nodeset_add(ns, tn);
+                }
+                free(s);
+            } else if (v->type == XPATH_RESULT_BOOLEAN) {
+                const char* bm = v->value.boolean_value
+                                     ? "\x03" "Bt"
+                                     : "\x03" "Bf";
+                XPathTextNode* tn = xpath_synth_text(bm, 3);
+                if (tn) xpath_nodeset_add(ns, tn);
+            } else {
+                char* s = xpath_to_string(v);
+                XPathTextNode* tn = xpath_synth_text(
+                    s ? s : "", s ? strlen(s) : 0);
+                free(s);
+                if (tn) xpath_nodeset_add(ns, tn);
+            }
+        }
+    }
+    if (!ns) return 0;
+    XPathVariable* var = xpath_variable_set_add(
+        (XPathVariableSet*)ctx->variable_set, name,
+        XPATH_VAR_TYPE_NODE_SET);
+    if (!var) {
+        xpath_nodeset_free(ns);
+        return 0;
+    }
+    xpath_variable_set_nodeset(var, ns);
+    int seen = 0;
+    for (size_t i = 0; i < *n_out; i++)
+        if (strcmp((*names_out)[i], name) == 0) {
+            seen = 1;
+            break;
+        }
+    if (!seen) {
+        if (*n_out == *cap_out) {
+            size_t nc = *cap_out ? *cap_out * 2 : 8;
+            char** grown = (char**)realloc(*names_out,
+                                           nc * sizeof(char*));
+            if (!grown) return 1;
+            *names_out = grown;
+            *cap_out = nc;
+        }
+        char* copy = leptris_strdup(name);
+        if (copy) (*names_out)[(*n_out)++] = copy;
+    }
+    return 1;
+}
+
+void xpath_let_pattern_free_names(char** names, size_t n) {
+    if (!names) return;
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+}
+
+/* Raw aggregate carrier held by a single-item result, when it is the
+ * requested kind. NULL otherwise. */
+static char* xp_let_result_carrier(struct leptris_xpath_result* v,
+                                   int want_array) {
+    if (!v) return NULL;
+    const char* c = NULL;
+    if (v->type == XPATH_RESULT_NODESET && v->value.nodeset_value &&
+        v->value.nodeset_value->count == 1) {
+        void* nd = v->value.nodeset_value->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT)
+            c = ((XPathTextNode*)nd)->content;
+    } else if (v->type == XPATH_RESULT_STRING) {
+        c = v->value.string_value;
+    }
+    if (!c || c[0] != '\x03') return NULL;
+    if (want_array ? !xpath_carrier_is_array(c)
+                   : !xpath_carrier_is_map(c))
+        return NULL;
+    return leptris_strdup(c);
+}
+
+/* Sequence destructuring of a nodeset RHS. */
+static int xp_let_destructure_seq(XPathContext* ctx,
+                                  char** names, char** types, size_t nv,
+                                  struct leptris_xpath_result* v,
+                                  char*** bound, size_t* nbound,
+                                  size_t* bcap) {
+    XPathNodeSet* src =
+        (v->type == XPATH_RESULT_NODESET) ? v->value.nodeset_value : NULL;
+    if (src) {
+        size_t cnt = src->count;
+        if (cnt == 1 && src->nodes[0] &&
+            (int)XPATH_NODE_TYPE(src->nodes[0]) ==
+                (int)LEPTRIS_NODE_TEXT) {
+            const char* cc =
+                ((XPathTextNode*)src->nodes[0])->content;
+            if (cc && cc[0] == '\x03' && cc[1] == 'E' && cc[2] == 0)
+                cnt = 0;
+        }
+        for (size_t i = 0; i < nv; i++) {
+            size_t start = i;
+            size_t end = (i + 1 == nv) ? cnt : i + 1;
+            if (start > cnt) start = cnt;
+            if (end > cnt) end = cnt;
+            XPathNodeSet* ns = xpath_nodeset_new();
+            if (!ns) return 0;
+            int made = 0;
+            for (size_t j = start; j < end; j++)
+                xp_let_add_member(ns, src->nodes[j], &made);
+            ns->owns_synthetic_text = made;
+            ns->is_sequence = 1;
+            struct leptris_xpath_result* sr = xp_let_ns_result(ns);
+            int ok = sr != NULL;
+            if (ok && types[i] && types[i][0] &&
+                !xpath_let_check_type(ctx, types[i], sr))
+                ok = 0;
+            if (ok)
+                ok = xp_let_bind_result(ctx, names[i], sr, bound,
+                                        nbound, bcap);
+            if (sr) xpath_result_free(sr);
+            if (!ok) return 0;
+        }
+        return 1;
+    }
+    /* Scalar RHS: item 0 only. */
+    for (size_t i = 0; i < nv; i++) {
+        if (i == 0) {
+            int ok = 1;
+            if (types[0] && types[0][0] &&
+                !xpath_let_check_type(ctx, types[0], v))
+                ok = 0;
+            if (ok)
+                ok = xp_let_bind_result(ctx, names[0], v, bound,
+                                        nbound, bcap);
+            if (!ok) return 0;
+        } else {
+            XPathNodeSet* ns = xpath_nodeset_new();
+            if (!ns) return 0;
+            ns->is_sequence = 1;
+            struct leptris_xpath_result* sr = xp_let_ns_result(ns);
+            int ok = sr != NULL;
+            if (ok && types[i] && types[i][0] &&
+                !xpath_let_check_type(ctx, types[i], sr))
+                ok = 0;
+            if (ok)
+                ok = xp_let_bind_result(ctx, names[i], sr, bound,
+                                        nbound, bcap);
+            if (sr) xpath_result_free(sr);
+            if (!ok) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Flatten a single array item result into a sequence result of its
+ * member items (XQuery 4.0 sequence-pattern declared-type coercion:
+ * `let $($x, $y, $z) as xs:integer* := [3, 4, 5]`). NULL when the
+ * value is not an array. */
+static struct leptris_xpath_result* xp_let_flatten_array(
+        struct leptris_xpath_result* v) {
+    char* raw = xp_let_result_carrier(v, 1);
+    if (!raw) return NULL;
+    char** keys = NULL;
+    char** vals = NULL;
+    size_t ne = 0;
+    XPathNodeSet* flat = NULL;
+    if (xpath_agg_entries_raw(raw, &keys, &vals, &ne)) {
+        flat = xpath_nodeset_new();
+        if (flat) {
+            int made = 0;
+            for (size_t k = 0; k < ne; k++) {
+                struct leptris_xpath_result* vr =
+                    xpath_agg_value_result(vals[k]);
+                if (!vr) continue;
+                if (vr->type == XPATH_RESULT_NODESET &&
+                    vr->value.nodeset_value) {
+                    XPathNodeSet* mns = vr->value.nodeset_value;
+                    for (size_t j = 0; j < mns->count; j++)
+                        xp_let_add_member(flat, mns->nodes[j],
+                                          &made);
+                } else {
+                    char* s = xpath_to_string(vr);
+                    XPathTextNode* tn = xpath_synth_text(
+                        s ? s : "", s ? strlen(s) : 0);
+                    free(s);
+                    if (tn) {
+                        xpath_nodeset_add(flat, tn);
+                        made = 1;
+                    }
+                }
+                xpath_result_free(vr);
+            }
+            flat->owns_synthetic_text = made;
+            flat->is_sequence = 1;
+        }
+    }
+    for (size_t k = 0; k < ne; k++) {
+        free(keys ? keys[k] : NULL);
+        free(vals ? vals[k] : NULL);
+    }
+    free(keys);
+    free(vals);
+    free(raw);
+    if (!flat) return NULL;
+    return xp_let_ns_result(flat);
+}
+
+char** xpath_let_pattern_bind(XPathContext* ctx, int pat_kind,
+                              const char* pat_vars,
+                              const char* whole_type,
+                              struct leptris_xpath_result* v,
+                              size_t* n_out) {
+    if (n_out) *n_out = 0;
+    if (!ctx || !v || pat_kind < 1 || pat_kind > 3) return NULL;
+
+    /* Parse the pattern entries. */
+    size_t nv = 0;
+    for (const char* p = pat_vars ? pat_vars : ""; *p;) {
+        const char* e = strchr(p, '\x01');
+        nv++;
+        if (!e) break;
+        p = e + 1;
+    }
+    if (nv == 0) {
+        xp_let_set_error(ctx, "XPTY0004", "empty let pattern");
+        return NULL;
+    }
+    char** names = (char**)calloc(nv, sizeof(char*));
+    char** types = (char**)calloc(nv, sizeof(char*));
+    if (!names || !types) {
+        free(names);
+        free(types);
+        return NULL;
+    }
+    {
+        size_t i = 0;
+        const char* p = pat_vars;
+        while (i < nv && p && *p) {
+            const char* e = strchr(p, '\x01');
+            const char* end = e ? e : p + strlen(p);
+            const char* sep = (const char*)memchr(p, '\x02',
+                                                  (size_t)(end - p));
+            names[i] = xp_let_dup_span(p, sep ? sep : end);
+            types[i] = sep ? xp_let_dup_span(sep + 1, end) : NULL;
+            if (!names[i] || (sep && !types[i])) {
+                for (size_t k = 0; k <= i; k++) {
+                    free(names[k]);
+                    free(types[k]);
+                }
+                free(names);
+                free(types);
+                return NULL;
+            }
+            i++;
+            p = e ? e + 1 : NULL;
+        }
+    }
+
+    char** bound = NULL;
+    size_t nbound = 0, bcap = 0;
+    int ok = 0;
+
+    if (pat_kind == 1) {
+        struct leptris_xpath_result* use_v = v;
+        struct leptris_xpath_result* flat = NULL;
+        if (whole_type && whole_type[0]) {
+            if (!xpath_let_check_type(ctx, whole_type, v)) {
+                flat = xp_let_flatten_array(v);
+                if (flat &&
+                    xpath_let_check_type(ctx, whole_type, flat)) {
+                    use_v = flat;
+                } else {
+                    if (flat) xpath_result_free(flat);
+                    goto done;
+                }
+            }
+        }
+        ok = xp_let_destructure_seq(ctx, names, types, nv, use_v,
+                                    &bound, &nbound, &bcap);
+        if (flat) xpath_result_free(flat);
+    } else if (whole_type && whole_type[0] &&
+               !xpath_let_check_type(ctx, whole_type, v)) {
+        goto done;
+    } else if (pat_kind == 2) {
+        char* raw = xp_let_result_carrier(v, 1);
+        if (!raw) {
+            xp_let_set_error(ctx, "XPTY0004",
+                             "array pattern requires an array item");
+        } else {
+            char** keys = NULL;
+            char** vals = NULL;
+            size_t ne = 0;
+            if (!xpath_agg_entries_raw(raw, &keys, &vals, &ne)) {
+                xp_let_set_error(ctx, "XPTY0004",
+                                 "array pattern: malformed array");
+            } else {
+                ok = 1;
+                for (size_t i = 0; i < nv && ok; i++) {
+                    char want[32];
+                    snprintf(want, sizeof(want), "%zu", i + 1);
+                    size_t hit = (size_t)-1;
+                    for (size_t k = 0; k < ne; k++)
+                        if (keys[k] && strcmp(keys[k], want) == 0) {
+                            hit = k;
+                            break;
+                        }
+                    if (hit == (size_t)-1) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg),
+                                 "array pattern: index %zu out of bounds",
+                                 i + 1);
+                        xp_let_set_error(ctx, "FOAY0001", msg);
+                        ok = 0;
+                        break;
+                    }
+                    struct leptris_xpath_result* vr =
+                        xpath_agg_value_result(vals[hit]);
+                    if (!vr) {
+                        ok = 0;
+                        break;
+                    }
+                    if (types[i] && types[i][0] &&
+                        !xpath_let_check_type(ctx, types[i], vr))
+                        ok = 0;
+                    if (ok)
+                        ok = xp_let_bind_result(ctx, names[i], vr,
+                                                &bound, &nbound, &bcap);
+                    xpath_result_free(vr);
+                }
+            }
+            for (size_t k = 0; k < ne; k++) {
+                free(keys ? keys[k] : NULL);
+                free(vals ? vals[k] : NULL);
+            }
+            free(keys);
+            free(vals);
+            free(raw);
+        }
+    } else {
+        char* raw = xp_let_result_carrier(v, 0);
+        if (!raw) {
+            xp_let_set_error(ctx, "XPTY0004",
+                             "map pattern requires a map item");
+        } else {
+            char** keys = NULL;
+            char** vals = NULL;
+            size_t ne = 0;
+            if (!xpath_agg_entries_raw(raw, &keys, &vals, &ne)) {
+                xp_let_set_error(ctx, "XPTY0004",
+                                 "map pattern: malformed map");
+            } else {
+                ok = 1;
+                for (size_t i = 0; i < nv && ok; i++) {
+                    size_t hit = (size_t)-1;
+                    size_t nl = strlen(names[i]);
+                    for (size_t k = 0; k < ne; k++)
+                        if (keys[k] &&
+                            xpath_map_key_equal(keys[k], strlen(keys[k]),
+                                                names[i], nl)) {
+                            hit = k;
+                            break;
+                        }
+                    struct leptris_xpath_result* vr = NULL;
+                    if (hit != (size_t)-1) {
+                        vr = xpath_agg_value_result(vals[hit]);
+                    } else {
+                        XPathNodeSet* ns = xpath_nodeset_new();
+                        if (ns) {
+                            ns->is_sequence = 1;
+                            vr = xp_let_ns_result(ns);
+                        }
+                    }
+                    if (!vr) {
+                        ok = 0;
+                        break;
+                    }
+                    if (types[i] && types[i][0] &&
+                        !xpath_let_check_type(ctx, types[i], vr))
+                        ok = 0;
+                    if (ok)
+                        ok = xp_let_bind_result(ctx, names[i], vr,
+                                                &bound, &nbound, &bcap);
+                    xpath_result_free(vr);
+                }
+            }
+            for (size_t k = 0; k < ne; k++) {
+                free(keys ? keys[k] : NULL);
+                free(vals ? vals[k] : NULL);
+            }
+            free(keys);
+            free(vals);
+            free(raw);
+        }
+    }
+
+    done:;
+    for (size_t i = 0; i < nv; i++) {
+        free(names[i]);
+        free(types[i]);
+    }
+    free(names);
+    free(types);
+    if (!ok) {
+        for (size_t i = 0; i < nbound; i++)
+            xpath_variable_set_remove(
+                (XPathVariableSet*)ctx->variable_set, bound[i]);
+        xpath_let_pattern_free_names(bound, nbound);
+        return NULL;
+    }
+    if (n_out) *n_out = nbound;
+    return bound;
 }
 
 /* #2685 S5: schema-element(QName) / schema-attribute(QName) as an
@@ -4284,21 +4909,64 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         }
         XPathVariableSet* set = (XPathVariableSet*)ctx->variable_set;
 
-        /* Split the space-joined names. */
+        /* Binding entries are '\x1e'-joined:
+         *   plain:   "name" [\x1f type]
+         *   pattern: \x02 KIND whole-type \x1f pat-spec
+         * where KIND is '1' sequence / '2' array / '3' map and
+         * pat-spec is '\x01'-joined "name\x02type". */
+        typedef struct {
+            int pat_kind;            /* 0 plain; 1 seq; 2 arr; 3 map */
+            const char* name;
+            size_t name_len;
+            const char* type;
+            size_t type_len;
+            char* pat_vars;          /* owned (pattern) */
+            char* whole_type;        /* owned (pattern) */
+        } LetEntry;
         char** names = (char**)calloc(nbind, sizeof(char*));
         size_t* name_lens = (size_t*)calloc(nbind, sizeof(size_t));
-        if (!names || !name_lens) {
-            free(names); free(name_lens);
+        LetEntry* entries = (LetEntry*)calloc(nbind, sizeof(LetEntry));
+        if (!names || !name_lens || !entries) {
+            free(names); free(name_lens); free(entries);
             if (scratch) { ctx->variable_set = NULL;
                            xpath_variable_set_free(scratch); }
             return NULL;
         }
-        const char* p = ast->value;
-        for (size_t i = 0; i < nbind; i++) {
-            names[i] = (char*)p;
-            while (*p && *p != ' ') p++;
-            name_lens[i] = (size_t)(p - names[i]);
-            if (*p == ' ') p++;
+        {
+            const char* p = ast->value;
+            for (size_t i = 0; i < nbind; i++) {
+                const char* e = strchr(p, '\x1e');
+                if (!e) e = p + strlen(p);
+                if (e - p >= 2 && p[0] == '\x02' && p[1] >= '1' &&
+                    p[1] <= '3') {
+                    entries[i].pat_kind = p[1] - '0';
+                    const char* us = p + 2;
+                    const char* ue =
+                        (const char*)memchr(us, '\x1f',
+                                            (size_t)(e - us));
+                    const char* uend = ue ? ue : e;
+                    const char* ps = ue ? ue + 1 : e;
+                    entries[i].whole_type = xp_let_dup_span(us, uend);
+                    entries[i].pat_vars = xp_let_dup_span(ps, e);
+                    names[i] = NULL;
+                    name_lens[i] = 0;
+                } else {
+                    const char* ts =
+                        (const char*)memchr(p, '\x1f',
+                                            (size_t)(e - p));
+                    entries[i].pat_kind = 0;
+                    names[i] = (char*)p;
+                    name_lens[i] = ts ? (size_t)(ts - p)
+                                      : (size_t)(e - p);
+                    entries[i].name = p;
+                    entries[i].name_len = name_lens[i];
+                    if (ts) {
+                        entries[i].type = ts + 1;
+                        entries[i].type_len = (size_t)(e - (ts + 1));
+                    }
+                }
+                p = *e ? e + 1 : e;
+            }
         }
 
         typedef struct {
@@ -4308,10 +4976,16 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             int b;
             char* str;             /* owned strdup */
             XPathNodeSet* ns;      /* owned deep copy */
+            char** pnames;         /* pattern binding names */
+            size_t npnames;
         } LetSave;
         LetSave* saves = (LetSave*)calloc(nbind, sizeof(LetSave));
         if (!saves) {
-            free(names); free(name_lens);
+            for (size_t i = 0; i < nbind; i++) {
+                free(entries[i].pat_vars);
+                free(entries[i].whole_type);
+            }
+            free(names); free(name_lens); free(entries);
             if (scratch) { ctx->variable_set = NULL;
                            xpath_variable_set_free(scratch); }
             return NULL;
@@ -4322,15 +4996,49 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         struct leptris_xpath_result* body = NULL;
 
         for (; bound < nbind; bound++) {
-            /* Null-terminate the name over a stack copy. */
-            char name[128];
-            if (name_lens[bound] >= sizeof(name)) { failed = 1; break; }
-            memcpy(name, names[bound], name_lens[bound]);
-            name[name_lens[bound]] = '\0';
-
             struct leptris_xpath_result* v =
                 evaluate_expr(ctx, ast->children[bound]);
             if (!v) { failed = 1; break; }
+
+            if (entries[bound].pat_kind) {
+                size_t np = 0;
+                char** pn = xpath_let_pattern_bind(
+                    ctx, entries[bound].pat_kind,
+                    entries[bound].pat_vars,
+                    entries[bound].whole_type, v, &np);
+                xpath_result_free_ctx(ctx, v);
+                if (!pn) { failed = 1; break; }
+                saves[bound].pnames = pn;
+                saves[bound].npnames = np;
+                continue;
+            }
+
+            /* Null-terminate the name over a stack copy. */
+            char name[128];
+            if (name_lens[bound] >= sizeof(name)) {
+                xpath_result_free_ctx(ctx, v);
+                failed = 1;
+                break;
+            }
+            memcpy(name, names[bound], name_lens[bound]);
+            name[name_lens[bound]] = '\0';
+
+            if (entries[bound].type && entries[bound].type_len) {
+                char ty[1024];
+                if (entries[bound].type_len >= sizeof(ty)) {
+                    xpath_result_free_ctx(ctx, v);
+                    failed = 1;
+                    break;
+                }
+                memcpy(ty, entries[bound].type,
+                       entries[bound].type_len);
+                ty[entries[bound].type_len] = '\0';
+                if (!xpath_let_check_type(ctx, ty, v)) {
+                    xpath_result_free_ctx(ctx, v);
+                    failed = 1;
+                    break;
+                }
+            }
 
             /* Snapshot the shadowed binding (deep: remove frees). */
             XPathVariable* old = xpath_variable_set_get(set, name);
@@ -4405,6 +5113,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
 
         /* Unwind in reverse: drop our entry, restore the snapshot. */
         for (size_t j = bound; j-- > 0;) {
+            if (entries[j].pat_kind) {
+                for (size_t k = 0; k < saves[j].npnames; k++)
+                    xpath_variable_set_remove(set,
+                                              saves[j].pnames[k]);
+                xpath_let_pattern_free_names(saves[j].pnames,
+                                             saves[j].npnames);
+                saves[j].pnames = NULL;
+                continue;
+            }
             char name[128];
             if (name_lens[j] >= sizeof(name)) continue;
             memcpy(name, names[j], name_lens[j]);
@@ -4435,10 +5152,16 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         for (size_t j = 0; j < nbind; j++) {
             if (saves[j].str) free(saves[j].str);
             if (saves[j].ns) xpath_nodeset_free_ctx(ctx,saves[j].ns);
+            if (saves[j].pnames)
+                xpath_let_pattern_free_names(saves[j].pnames,
+                                             saves[j].npnames);
+            free(entries[j].pat_vars);
+            free(entries[j].whole_type);
         }
         free(saves);
         free(names);
         free(name_lens);
+        free(entries);
 
         if (scratch) {
             ctx->variable_set = NULL;

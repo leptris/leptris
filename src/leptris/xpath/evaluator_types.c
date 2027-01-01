@@ -5,6 +5,7 @@
  */
 
 #include "evaluator_internal.h"
+#include "xpath_carrier.h"
 #include "../leptris_internal.h"
 #include "../dom/element.h"
 #include "../dom/document_node.h"  /* For LeptrisElement structure */
@@ -17,6 +18,9 @@
 #include <string.h>
 #include <ctype.h>
 #include <limits.h>
+
+/* F&O array string value (functions_ext31.c). */
+char* xpath_array_string_value(const char* content);
 
 /* ============================================================================
  * Type Conversions (XPath 1.0 Spec Section 4)
@@ -533,7 +537,17 @@ char* xpath_to_string(struct leptris_xpath_result* result) {
             if (!nodeset || xpath_nodeset_count(nodeset) == 0) {
                 return leptris_strdup("");
             }
-            return get_node_text(xpath_nodeset_get(nodeset, 0));
+            void* first = xpath_nodeset_get(nodeset, 0);
+            if (first &&
+                (int)XPATH_NODE_TYPE(first) ==
+                    (int)LEPTRIS_NODE_TEXT) {
+                const char* c = ((XPathTextNode*)first)->content;
+                if (c && xpath_carrier_is_array(c)) {
+                    char* av = xpath_array_string_value(c);
+                    if (av) return av;
+                }
+            }
+            return get_node_text(first);
         }
         default:
             return leptris_strdup("");

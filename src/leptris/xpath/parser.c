@@ -640,6 +640,28 @@ static char* parse_sequence_type(XPathParser* parser) {
     return sequence_type_tail(parser, buf, len, sizeof(buf));
 }
 
+/* Canonicalize a standalone SequenceType text (see parser.h). Runs
+ * the same parse_sequence_type the type operators use, so the XQuery
+ * FLWOR `let … as` parser shares one spelling authority. */
+char* xpath_canonical_sequence_type(const char* text) {
+    if (!text) return NULL;
+    const char* p = text;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) return NULL;
+    XPathParser* parser = xpath_parser_new(p, strlen(p));
+    if (!parser) return NULL;
+    char* ty = parse_sequence_type(parser);
+    if (ty) {
+        XPathToken* t = current_token(parser);
+        if (t && t->type != TOK_EOF) {
+            free(ty);
+            ty = NULL;
+        }
+    }
+    xpath_parser_free(parser);
+    return ty;
+}
+
 /* XPath 4.0 / XQuery 4.0 TernaryConditionalExpr (#2612):
  *   TernaryConditionalExpr ::= OrExpr "??" ExprSingle "!!" ExprSingle
  * The condition is an OrExpr; both branches are ExprSingle, so a
@@ -4102,6 +4124,12 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
     XPathASTNode* ret = NULL;
     XPathToken* rt = current_token(parser);
     if (rt && rt->type == TOK_NCNAME && rt->value_len == 3 &&
+        memcmp(rt->value, "let", 3) == 0 && peek_token(parser, 1) &&
+        peek_token(parser, 1)->type == TOK_DOLLAR) {
+        /* Chained clause: `for A let $x := E return R` — the nested
+         * let is the return expression of the outer binding. */
+        ret = parse_let_expr(parser);
+    } else if (rt && rt->type == TOK_NCNAME && rt->value_len == 3 &&
         memcmp(rt->value, "for", 3) == 0) {
         /* Chained clause: `for A for B return R` — the nested clause
          * is the return expression of the outer binding (#2612). */
@@ -4360,41 +4388,185 @@ static XPathASTNode* parse_let_expr(XPathParser* parser) {
             goto fail;
         }
         advance_token(parser);
-        XPathToken* vt = current_token(parser);
-        if (!vt || (vt->type != TOK_NCNAME && vt->type != TOK_QNAME)) {
-            snprintf(parser->error_msg, sizeof(parser->error_msg),
-                     "Expected variable name in let");
-            goto fail;
-        }
-        char* var_name = token_to_string(vt);
-        if (!var_name) goto fail;
-        advance_token(parser);
 
-        if (!consume_token(parser, TOK_ASSIGN,
-                           "Expected ':=' in let binding")) {
-            free(var_name);
-            goto fail;
+        /* XQuery 4.0 destructuring pattern: $($x, $y) / $[$x, $y] /
+         * ${$x, $y} — each variable may carry `as SequenceType`, and
+         * the whole pattern a trailing `as SequenceType`. Binding
+         * entries are '\x1e'-joined; a plain entry is `name`
+         * [`\x1f` type], a pattern entry is `\x02` KIND whole-type
+         * `\x1f` pat_spec where pat_spec entries are '\x01'-joined
+         * `name\x02type`. The evaluator splits on the same encoding. */
+        char* entry = NULL;
+        size_t entry_len = 0;
+        int is_pattern = 0;
+        int pkind = 0;
+        XPathTokenType close_tok = TOK_RPAREN;
+        if (current_token_is(parser, TOK_LPAREN)) {
+            is_pattern = 1; pkind = 1; close_tok = TOK_RPAREN;
+        } else if (current_token_is(parser, TOK_LBRACKET)) {
+            is_pattern = 1; pkind = 2; close_tok = TOK_RBRACKET;
+        } else if (current_token_is(parser, TOK_LBRACE)) {
+            is_pattern = 1; pkind = 3; close_tok = TOK_RBRACE;
+        }
+        if (is_pattern) {
+            advance_token(parser);   /* opening delimiter */
+            if (current_token_is(parser, close_tok)) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Empty destructuring pattern in let");
+                goto fail;
+            }
+            char* pat_spec = NULL;
+            size_t ps_len = 0, ps_cap = 0;
+            for (;;) {
+                XPathToken* pd = current_token(parser);
+                if (!pd || pd->type != TOK_DOLLAR) {
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Expected '$' in let destructuring pattern");
+                    free(pat_spec);
+                    goto fail;
+                }
+                advance_token(parser);
+                XPathToken* pv = current_token(parser);
+                if (!pv || (pv->type != TOK_NCNAME &&
+                            pv->type != TOK_QNAME)) {
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Expected variable name in let pattern");
+                    free(pat_spec);
+                    goto fail;
+                }
+                char* pname = token_to_string(pv);
+                if (!pname) { free(pat_spec); goto fail; }
+                advance_token(parser);
+                char* ptype = NULL;
+                if (ncname_is(current_token(parser), "as", 2)) {
+                    advance_token(parser);
+                    ptype = parse_sequence_type(parser);
+                    if (!ptype) { free(pname); free(pat_spec); goto fail; }
+                }
+                size_t nlen = strlen(pname);
+                size_t tlen = ptype ? strlen(ptype) : 0;
+                size_t add = nlen + 1 + tlen + 2;
+                if (ps_len + add > ps_cap) {
+                    size_t cap = ps_cap ? ps_cap * 2 : 32;
+                    while (cap < ps_len + add) cap *= 2;
+                    char* grown = (char*)realloc(pat_spec, cap);
+                    if (!grown) {
+                        free(pname); free(ptype); free(pat_spec);
+                        goto fail;
+                    }
+                    pat_spec = grown;
+                    ps_cap = cap;
+                }
+                if (ps_len) pat_spec[ps_len++] = '\x01';
+                memcpy(pat_spec + ps_len, pname, nlen);
+                ps_len += nlen;
+                pat_spec[ps_len++] = '\x02';
+                if (tlen) {
+                    memcpy(pat_spec + ps_len, ptype, tlen);
+                    ps_len += tlen;
+                }
+                pat_spec[ps_len] = '\0';
+                free(pname); free(ptype);
+                if (current_token_is(parser, TOK_COMMA)) {
+                    advance_token(parser);
+                    continue;
+                }
+                break;
+            }
+            if (!current_token_is(parser, close_tok)) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected closing delimiter in let pattern");
+                free(pat_spec);
+                goto fail;
+            }
+            advance_token(parser);
+            char* whole_ty = NULL;
+            if (ncname_is(current_token(parser), "as", 2)) {
+                advance_token(parser);
+                whole_ty = parse_sequence_type(parser);
+                if (!whole_ty) { free(pat_spec); goto fail; }
+            }
+            if (!consume_token(parser, TOK_ASSIGN,
+                               "Expected ':=' in let binding")) {
+                free(pat_spec); free(whole_ty);
+                goto fail;
+            }
+            size_t wl = whole_ty ? strlen(whole_ty) : 0;
+            entry = (char*)malloc(4 + wl + 1 + ps_len + 1);
+            if (!entry) { free(pat_spec); free(whole_ty); goto fail; }
+            entry[entry_len++] = '\x02';
+            entry[entry_len++] = (char)('0' + pkind);
+            if (wl) {
+                memcpy(entry + entry_len, whole_ty, wl);
+                entry_len += wl;
+            }
+            entry[entry_len++] = '\x1f';
+            if (ps_len) {
+                memcpy(entry + entry_len, pat_spec, ps_len);
+                entry_len += ps_len;
+            }
+            entry[entry_len] = '\0';
+            free(pat_spec); free(whole_ty);
+        } else {
+            XPathToken* vt = current_token(parser);
+            if (!vt || (vt->type != TOK_NCNAME && vt->type != TOK_QNAME)) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected variable name in let");
+                goto fail;
+            }
+            char* var_name = token_to_string(vt);
+            if (!var_name) goto fail;
+            advance_token(parser);
+            char* vty = NULL;
+            if (ncname_is(current_token(parser), "as", 2)) {
+                advance_token(parser);
+                vty = parse_sequence_type(parser);
+                if (!vty) { free(var_name); goto fail; }
+            }
+            if (!consume_token(parser, TOK_ASSIGN,
+                               "Expected ':=' in let binding")) {
+                free(var_name); free(vty);
+                goto fail;
+            }
+            size_t vl = strlen(var_name);
+            size_t tl = vty ? strlen(vty) : 0;
+            entry = (char*)malloc(vl + 2 + tl + 1);
+            if (!entry) { free(var_name); free(vty); goto fail; }
+            memcpy(entry, var_name, vl);
+            entry_len = vl;
+            if (tl) {
+                entry[entry_len++] = '\x1f';
+                memcpy(entry + entry_len, vty, tl);
+                entry_len += tl;
+            }
+            entry[entry_len] = '\0';
+            free(var_name); free(vty);
         }
 
         XPathASTNode* val = parse_expr(parser);
-        if (!val) { free(var_name); goto fail; }
+        if (!val) { free(entry); goto fail; }
 
-        /* Space-join the binding names (names contain no spaces). */
-        size_t need = names_len + strlen(var_name) + 2;
-        if (need > names_cap) {
-            size_t cap = names_cap ? names_cap * 2 : 32;
-            while (cap < need) cap *= 2;
-            char* grown = (char*)realloc(names, cap);
-            if (!grown) { free(var_name); ast_node_free(val); goto fail; }
-            names = grown;
-            names_cap = cap;
+        /* Join the binding entries. */
+        {
+            size_t need = names_len + entry_len + 2;
+            if (need > names_cap) {
+                size_t cap = names_cap ? names_cap * 2 : 32;
+                while (cap < need) cap *= 2;
+                char* grown = (char*)realloc(names, cap);
+                if (!grown) {
+                    free(entry);
+                    ast_node_free(val);
+                    goto fail;
+                }
+                names = grown;
+                names_cap = cap;
+            }
+            if (names_len) names[names_len++] = '\x1e';
+            memcpy(names + names_len, entry, entry_len);
+            names_len += entry_len;
+            names[names_len] = '\0';
         }
-        if (names_len) names[names_len++] = ' ';
-        size_t vl = strlen(var_name);
-        memcpy(names + names_len, var_name, vl);
-        names_len += vl;
-        names[names_len] = '\0';
-        free(var_name);
+        free(entry);
 
         ast_node_add_child(node, val);
 

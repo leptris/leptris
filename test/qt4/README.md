@@ -194,7 +194,7 @@ widening the adopted set.
 | `partial-apply` | 20 | 19 | 1 | — |
 | `EnumerationType` | 35 | 32 | 3 | — |
 | `RecordType` | 23 | 19 | 4 | — |
-| `ChoiceItemType` | 50 | 23 | 10 | 17 |
+| `ChoiceItemType` | 50 | 25 | 16 | 9 |
 | `FnGenerate` (`fn/generate`) | 16 | 14 | 2 | — |
 | `ForClause.member` | 48 | 43 | 5 | — |
 | `ForClause.map` | 65 | 63 | 0 | 2 |
@@ -226,22 +226,29 @@ widening the adopted set.
 | `map/remove` | 20 | 18 | 2 | — |
 | `map/find` | 12 | 10 | 0 | 2 (env `json-files`) |
 | `DecimalFormatDecl` | 47 | 45 | 1 | 1 |
-| **total** | **2778** | **2549** | **153** | **76** |
+| `LetClause` | 189 | 158 | 14 | 17 |
+| **total** | **2967** | **2709** | **173** | **85** |
 
-The 2778 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2967 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
 `string-template-028` (`assert-type element(a)`), 17 ChoiceItemType
-assertion probes (12 assert-wrap + 5 assert-type over user-defined-type
-names), the two ForClause.map schema/dependency cases, 37 element-to-map
+assertion probes (slice 29 makes six of the twelve assert-wrap probes
+parse through the let `as` parser — three adopt, six are named
+excluded — leaving 4 assert-wrap + 5 assert-type over user-defined-type
+names as other-skipped), the two ForClause.map schema/dependency cases,
+37 element-to-map
 cases carrying the `specimen` schema environment, 12 element-to-map
 `<assert>` cases whose wrapped query needs `jvalue($x)` / `$result//'@nr'`
 deep lookup (unknown to the parser), the two `map/find` `json-files`
 environment cases (`map-find-101`/`-102`, an HTTP-URI `json-doc`
 resource), the two `csv-to-xml` specimen-schema cases
-(`csv-to-xml-202`/`-203`), and the dependency-gated `decimal-format-911err`
-(`XQ30 XQ31`). The four 500,000-entry map cases
+(`csv-to-xml-202`/`-203`), the dependency-gated `decimal-format-911err`
+(`XQ30 XQ31`), and 17 LetClause cases (15 dependency-gated to
+exact-version `XP..`/`XQ10 XQ30 XQ31` tests, `letexprwith-30`'s
+unsupported `assert-type`, and `K2-LetExprWithout-19`'s absent-context
+`empty` environment). The four 500,000-entry map cases
 (`map-items-014`, `map-entries-014`, `map-keys-014`, `map-remove-012`)
 are named-excluded along with the record-function-coercion case
 `map-keys-402`, the typed-boolean comparison `map-remove-021`, and
@@ -840,6 +847,68 @@ requires the pool to be spill-free and every inherited cursor inside
 the arena, and `dp_pl_multi_attr` hands back to the classic lane if
 attribute parsing itself spills; covered by
 `test_page_loop_spill.TinyDocGrowChainCursorsFallBack`.
+
+Slice 29 additions (totals 2967 vendored / 2709 adopted / 173
+named-excluded / 85 other-skipped / 0 red; `test_qt4` 76/76,
+`test_xpath40` 97/97): **`prod/LetClause`** — XQuery 4.0 destructuring
+`let` bindings, let-clause type enforcement and the no-space `:=`
+spelling (158/189 adopt; 14 named-excluded, 15 dependency-gated to
+exact-version `XQ10 XQ30 XQ31`/`XP20` tests, `letexprwith-30`
+unsupported assert-type and the absent-context `empty` environment).
+(1) **Destructuring patterns** `let $($x, $y) := E` (sequence:
+first variable takes item 1, each middle variable one item, the last
+takes the remaining sequence; a single variable binds the whole
+value), `let $[$x, $y] := A` (array: each variable takes its
+positional member, missing index FOAY0001, extras ignored) and
+`let ${$x, $y} := M` (map: each variable looks up the entry named by
+the variable's local name, absent key empty). Each variable may carry
+`as SequenceType`; the whole pattern may carry a trailing `as
+SequenceType` (validated before destructuring; a sequence pattern's
+declared type coerces an array RHS by flattening its members).
+Duplicate variable names rebind last-wins; empty patterns
+(`$()`, `$[]`, `${}`) are XPST0003; comments between `$` and the
+delimiter are accepted. The shared `xpath_let_pattern_bind` helper
+implements the binding for both the native XQuery FLWOR evaluator and
+the XPath expression-level LET (which also gains `let $x as
+SequenceType := E` and the `for … let … return` clause chain). The
+FLWOR snapshot/unbind/rebind tuples carry the pattern variables, so
+`where`/`order by`/nested clauses see them.
+(2) **Let type checks** — plain `let $x as T := E` and pattern
+variables enforce the sequence type (`xpath_let_check_type`, XPTY0004
+on cardinality/type mismatch; `xs:date` is checked lexically, since
+instance-of keeps the permissive date test) with node atomization for
+atomic/enum/choice targets. The `array(T)` sequence-type matcher (new
+in `xp40_item_matches_base`) validates array carriers member-wise;
+`xpath_canonical_sequence_type` canonicalizes raw `as` text for the
+FLWOR parser.
+(3) **Supporting engine fixes** — `$x:=1` no longer scans the `:=`
+colon into the QName variable name; XQuery comments `(: … :)` are
+actually recognized by the xquery scanner (the check was reversed);
+`scan_expr_segment` tracks `typeswitch … return` arms so a typeswitch
+in a binding initializer does not end the segment at an arm `return`;
+a depth-0 comma after a FLWOR `return` is rejected (the outer
+sequence's tail cannot see FLWOR variables — XPST0008 per
+K-LetExprWithout-1/let-seq-019); FLWOR returns preserve the 2-byte
+atomic type marks on synthetic text members so booleans stay falsy
+and `instance of xs:double+` probes see numeric items; array string
+values (`string([3,4,5])`, template interpolation) flatten their
+members without exposing marks; the harness assert-type understands
+`xs:double+` through the instance-of probe (the nine
+`let-*-007/011/012` cases now run and adopt via the new `array(T)`
+matcher) and assert-eq compares unquoted numeric constructor literals
+(`xs:float(1.1e0)`) numerically. Side effect: three ChoiceItemType
+coercion probes become runnable (`choice-type-157/158/161` adopt) and
+six are named-excluded (record-option selection / numeric subtype
+marks / function-type coercion). Named exclusions: LetExpr002/003/
+005/006 (arbitrary-precision integer/double lexical spelling),
+LetExpr010/014 (XQuery arithmetic type errors), LetExpr015 (decimal
+literal lexical retention), LetExpr018 (path over atomic value should
+raise XPTY0019), K2-LetExprWithout-1 (ctor cache element identity),
+K2-LetExprWithout-20 (`fn:distinct-values` over node sequences),
+xquery40keywords1 (keywords as unprefixed function names),
+let-map-016 (map-constructor conditional entry syntax), let-map-027
+(`record(*)` map-pattern suite-metadata semantics) and let-map-029
+(`declare record` declarations).
 
 ### P4 (XQuery 4.0) scoping note
 

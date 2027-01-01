@@ -399,6 +399,16 @@ static char* result_to_string(struct leptris_xpath_result* result) {
                 return leptris_strdup("");
             }
             void* first_node = xpath_nodeset_get(nodeset, 0);
+            if (first_node &&
+                (int)XPATH_NODE_TYPE(first_node) ==
+                    (int)LEPTRIS_NODE_TEXT) {
+                const char* c =
+                    ((XPathTextNode*)first_node)->content;
+                if (c && xpath_carrier_is_array(c)) {
+                    char* av = xpath_array_string_value(c);
+                    if (av) return av;
+                }
+            }
             return get_node_text(first_node);
         }
 

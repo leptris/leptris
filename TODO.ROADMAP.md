@@ -62,7 +62,7 @@ Everything below is the task board for those four proofs.
       xml:id, subset-apex in-scope namespaces) shipped 2027-01-01
       (PR #2631; `test_c14n` 78/78).
 - [ ] **QT4 4.0 (#2612)** — in progress: qt4tests harness + XPath 4.0 /
-      F&O 4.0 / XQuery 4.0 slices 1–27 merged (otherwise, string
+      F&O 4.0 / XQuery 4.0 slices 1–29 merged (otherwise, string
       templates, GNode comparisons, numeric literals, braced if, brace
       map, mapping arrow `=!>`, focus functions `fn{}`, pipeline `->`,
       keyword args, partial apply, EQName, `for member`/`for key-value`,
@@ -74,13 +74,16 @@ Everything below is the task board for those four proofs.
       `map:build`/`empty`/`entries`/`filter`/`find`/`items` +
       `keys`/`size`/`remove` hardening; slice 28: XQuery
       `declare [default] decimal-format` declarations + F&O 4.0
-      `fn:format-number` properties (`prod/DecimalFormatDecl`);
-      `test_qt4` 75 sets / 2778 vendored / 2549 adopted / 0 red;
+      `fn:format-number` properties (`prod/DecimalFormatDecl`); slice 29:
+      XQuery 4.0 destructuring `let` bindings (`$()`/`$[]`/`${}`
+      patterns, per-variable and whole-pattern `as SequenceType`) +
+      let-clause type enforcement + no-space `:=` (`prod/LetClause`);
+      `test_qt4` 76 sets / 2967 vendored / 2709 adopted / 0 red;
       `test_xpath40` 97/97). Pending: P4 XQuery 4.0 further cases, P5
       XSLT 4.0; remaining gaps named record/item type declarations,
       `fn:jtree`/`fn:jvalue`, `fn:matching-segments`,
       `fn:function-annotations`, `fn:serialize` options,
-      `prod/SequenceType`/`LetClause`/`ForClause`, unvendored `map/`
+      `prod/SequenceType`/`ForClause`, unvendored `map/`
       sets (`get`/`put`/`merge`/`contains`/`entry`/`for-each`).
 - [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–5:
       `LEPTRIS_PARSE_STRICT_WF` (PR #2627), XML 1.1 char rules + AVN

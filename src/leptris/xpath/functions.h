@@ -86,6 +86,21 @@ struct leptris_xpath_result* xpath_agg_value_result(const char* raw);
 /* Sequence-type check used by XQuery FLWOR `as` declarations. */
 int xpath_result_matches_sequence_type(struct leptris_xpath_result* v,
                                        const char* ty);
+/* XQuery 4.0 `let … as` type check and destructuring `let` pattern
+ * binding (#2612 slice 29): shared by the XQuery FLWOR evaluator and
+ * the XPath expression-level LET. `pat_kind`: 1 sequence, 2 array,
+ * 3 map. `pat_vars`: '\x01'-joined "name\x02type" entries. On success
+ * returns the malloc'd list of unique bound variable names (free with
+ * xpath_let_pattern_free_names); on failure sets the ctx error and
+ * returns NULL. */
+int xpath_let_check_type(XPathContext* ctx, const char* type,
+                         struct leptris_xpath_result* v);
+char** xpath_let_pattern_bind(XPathContext* ctx, int pat_kind,
+                              const char* pat_vars,
+                              const char* whole_type,
+                              struct leptris_xpath_result* v,
+                              size_t* n_out);
+void xpath_let_pattern_free_names(char** names, size_t n);
 /* fn:partial-apply carrier helpers (#2612 slice 13). */
 int xpath_partial_unpack(const char* cc, char** base_out, long** pos_out,
                          char*** val_out, size_t* n_out);

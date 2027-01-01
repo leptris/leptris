@@ -774,6 +774,7 @@ bool is_supported(const Assertion& a) {
         std::string t = trim_copy(a.text);
         return t == "xs:string" || t == "xs:integer" || t == "xs:integer*" ||
                t == "xs:double" || t == "xs:double*" ||
+               t == "xs:double+" ||
                t == "xs:float" || t == "xs:float*" ||
                t == "xs:decimal" || t == "xs:decimal*" ||
                t == "xs:string+" || t == "xs:NCName+" ||
@@ -1223,6 +1224,11 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
                         return strtod(lit.c_str(), NULL) ==
                                strtod(got.c_str(), NULL);
                 }
+                /* Unquoted numeric constructor literal:
+                 * `xs:float(1.1e0)` compares numerically. */
+                if (is_number(inner) && is_number(got))
+                    return strtod(inner.c_str(), NULL) ==
+                           strtod(got.c_str(), NULL);
             }
         }
     }
@@ -2062,8 +2068,10 @@ TEST(Qt4Subset, RecordType) {
 
 /* prod/ChoiceItemType — 50 cases: XPath 4.0 choice (T1 | T2 | …). 18
  * cases carry the user-defined-types schema environment (skipped,
- * env-unsupported); of the 32 run, 23 adopt (union-type-003 adopts
- * now that assert-type understands the calendar lexical type names —
+ * env-unsupported); 25 adopt (the let `as` parser change makes the
+ * choice coercion assertion probes runnable: choice-type-157/158/161
+ * adopt through let-type matching; union-type-003 adopts now that
+ * assert-type understands the calendar lexical type names —
  * `"2016-10-07" cast as (xs:dateTime | xs:date | xs:time)`). Named
  * exclusions:
  *   union-type-004 / -005 / -008 — declared functions with a choice
@@ -2074,14 +2082,22 @@ TEST(Qt4Subset, RecordType) {
  *     matcher resolves xs: names only);
  *   choice-type-150 / -151 / -152 — let-type coercion to a choice
  *     (xs:integer | xs:string): atomize/skip the document node;
+ *   choice-type-156 / -159 / -160 / -162 / -163 / -165 — let-type
+ *     coercion to a choice of records/numeric subtypes/function types
+ *     (record-option selection, xs:short/positiveInteger subtype
+ *     marks, node atomization, function-type coercion — value-model
+ *     P3; the type checker accepts the values but does not relabel
+ *     them);
  *   choice-type-164 / -166 / -167 — function-type parameter checks
  *     on inline functions declared as xs:integer/xs:decimal/double
  *     (builtin inline-fn annotations stay advisory). */
 TEST(Qt4Subset, ChoiceItemType) {
-    run_test_set("prod/ChoiceItemType.xml", kCtxEnvs, kParamEnvs, 23, {},
+    run_test_set("prod/ChoiceItemType.xml", kCtxEnvs, kParamEnvs, 25, {},
                  {"union-type-004", "union-type-005", "union-type-008",
                   "union-type-009", "choice-type-150", "choice-type-151",
-                  "choice-type-152", "choice-type-164", "choice-type-166",
+                  "choice-type-152", "choice-type-156", "choice-type-159",
+                  "choice-type-160", "choice-type-162", "choice-type-163",
+                  "choice-type-164", "choice-type-165", "choice-type-166",
                   "choice-type-167"});
 }
 
@@ -2470,4 +2486,46 @@ TEST(Qt4Subset, MapRemove) {
 TEST(Qt4Subset, ProdDecimalFormatDecl) {
     run_test_set("prod/DecimalFormatDecl.xml", kCtxEnvs, kParamEnvs, 45, {},
                  {"decimal-format-21"});
+}
+
+/* prod/LetClause — XQuery 4.0 destructuring let bindings (sequence
+ * `$($x, $y)`, array `$[$x, $y]`, map `${$x, $y}` patterns with
+ * per-variable and whole-pattern `as SequenceType` coercions) plus
+ * let-clause type enforcement and the no-space `:=` spelling.
+ * Engine work: the FLWOR `let` parser captures `as SequenceType`
+ * (canonicalized by xpath_canonical_sequence_type), destructuring
+ * patterns bind through the shared xpath_let_pattern_bind helper
+ * (sequence positional/rest, array positional with FOAY0001, map
+ * key lookup by variable name, per-variable and whole-pattern type
+ * checks with array flattening for a sequence pattern's declared
+ * type); the XPath expression-level LET mirrors the same syntax and
+ * the `for … let … return` chain parses; `:=` without spaces scans
+ * correctly after a variable name; FLWOR returns preserve the 2-byte
+ * atomic type marks (booleans stay falsy, `instance of xs:double+`
+ * probes see numeric items); array string values flatten their
+ * members without exposing type marks.
+ * Named exclusions:
+ *   LetExpr002/003/005/006 — arbitrary-precision integer/double
+ *     lexical spelling (double value model P3);
+ *   LetExpr010/014 — XQuery arithmetic type errors on sequence/string
+ *     operands (engine keeps XPath 1.0 numeric coercion);
+ *   LetExpr015 — decimal literal lexical retention (`2.0` vs the
+ *     XQuery string value `2`);
+ *   LetExpr018 — path step over an atomic value must raise XPTY0019;
+ *   K2-LetExprWithout-1 — the ctor cache reuses one anchored `<b/>`
+ *     element across FLWOR iterations, so `/.` dedups to one node;
+ *   K2-LetExprWithout-20 — fn:distinct-values over node sequences
+ *     yields pointer carriers instead of atomized values;
+ *   xquery40keywords1 — keywords as unprefixed function names in
+ *     `declare function` / calls (XQuery 4.0 grammar extension);
+ *   let-map-016 — map-constructor conditional entry syntax;
+ *   let-map-027 — `record(*)` map-pattern suite-metadata semantics;
+ *   let-map-029 — `declare record` declarations (deferred slice). */
+TEST(Qt4Subset, ProdLetClause) {
+    run_test_set("prod/LetClause.xml", kCtxEnvs, kParamEnvs, 158, {},
+                 {"LetExpr002", "LetExpr003", "LetExpr005", "LetExpr006",
+                  "LetExpr010", "LetExpr014", "LetExpr015", "LetExpr018",
+                  "K2-LetExprWithout-1", "K2-LetExprWithout-20",
+                  "xquery40keywords1", "let-map-016", "let-map-027",
+                  "let-map-029"});
 }
