@@ -158,15 +158,36 @@ widening the adopted set.
 | `FnGenerate` (`fn/generate`) | 16 | 9 | 7 | — |
 | `ForClause.member` | 48 | 42 | 6 | — |
 | `ForClause.map` | 65 | 60 | 3 | 2 |
-| **total** | **1671** | **1519** | **129** | **23** |
+| `element-to-map` (`fn/element-to-map`) | 233 | 167 | 17 | 49 (37 specimen schema env + 12 assert-wrap) |
+| **total** | **1904** | **1686** | **146** | **72** |
 
-The 1671 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 1904 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
 `string-template-028` (`assert-type element(a)`), 18 ChoiceItemType
-schema-environment cases and the two ForClause.map schema/dependency
-cases.
+schema-environment cases, the two ForClause.map schema/dependency
+cases, 37 element-to-map cases carrying the `specimen` schema
+environment, and 12 element-to-map `<assert>` cases whose wrapped query
+needs `jvalue($x)` / `$result//'@nr'` deep lookup (unknown to the
+parser).
+
+XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
+`fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
+layouts `empty`, `empty-plus`, `simple`, `simple-plus`, `list`,
+`list-plus`, `record`, `sequence`, `mixed`, `xml` (plus plan-only
+`error` / `deep-skip`), all options (`plan`, `attribute-marker`,
+`content-key`, `name-format` default/lexical/local/eqname,
+`escape-names` with the SQL/XML `_xHHHH_` decode + re-encode check,
+`liberal`), the 14.6.3 type inference (integer/decimal/double/boolean/
+string with leading-zero and INF/NaN rules), the attribute-marker
+reversion on child-element collision, `#content` de-duplication, and
+plan validation (every defect is XPTY0004). Plan records nest inside
+the options map through the escaped-carrier encoding; the reader
+decodes the escaped separator stream with record-field framing (the
+generic single-level escape cannot round-trip options→plan→record).
+Schema-based conversion (14.6.6) needs schema-validated trees and is
+not modelled.
 
 XPath 4.0 FLWOR bindings `for member $m in E`, `for key $k in E`,
 `for value $v in E` and `for key $k value $v in E` are implemented
@@ -367,6 +388,18 @@ an inline function comes back as the document node).
 Adopted deltas: `index-where` 22/22, `partition` 23/25;
 `test_xpath40` 71/71, `test_xquery` 77/77, `test_qt3` 62/62,
 `test_xpath` 119/119.
+
+Slices 16–18 additions (totals 1904 vendored / 1686 adopted / 146
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 48/48,
+`test_xpath40` 79/79): **P3 item types** `enum(…)`, `record(…)` and
+choice `(T1 | T2)`, enforced on inline-function annotations (adopted
+EnumerationType 32/35, RecordType 19/23, ChoiceItemType 22/50);
+`fn:generate` (bounded eager, 9/16); direct-constructor error
+propagation; `for member` / `for key` / `for value` / `for key …
+value` (ForClause.member 42/48, ForClause.map 60/65) with the distinct
+`\x03LST` array carrier; **`fn:element-to-map` + `fn:element-to-map-plan`**
+(§14.6, 167/233 — see the table note above for the 17 named exclusions
+and the escaped-plan decoder notes).
 
 ## Widening
 

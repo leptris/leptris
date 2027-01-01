@@ -1,0 +1,3249 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<test-set xmlns="http://www.w3.org/2010/09/qt-fots-catalog" name="fn-element-to-map" covers-40="PR1575 PR1906">
+   <description>Tests for the element-to-map() function</description>
+
+   
+   <environment name="specimen">
+      <schema uri="http://www.w3.org/XQueryTest/specimen" file="elements-to-map/specimen.xsd" xsd-version="1.1">
+         <description>A Schema with some nillable elements</description>
+         <created by="Michael Kay" on="2023-05-31"/>
+      </schema>
+   </environment>
+   
+   <dependency type="spec" value="XP40+ XQ40+"/>
+
+   <test-case name="element-to-map-001">
+      <description> Empty sequence </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2025-06-24" change="aligned with current spec"/>
+      <test>element-to-map(())</test>
+      <result>
+         <assert-empty/> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-002">
+      <description> Multiple elements </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map((parse-xml('<a/>')/a, parse-xml('<b/>')/b))]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-003">
+      <description> Namespaced elements: default name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/"/>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-004">
+      <description> Namespaced elements: default name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"/>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-005">
+      <description> Namespaced elements: EQName name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/"/>')/*, {'name-format': 'eqname'})]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-006">
+      <description> Namespaced elements: EQName name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"/>')/*, {'name-format': 'eqname'})]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-007">
+      <description> Namespaced elements: lexical name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/"/>')/*, {'name-format': 'lexical'})]]></test>
+      <result>
+         <assert-deep-eq>{"a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-008">
+      <description> Namespaced elements: lexical name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"/>')/*, {'name-format': 'lexical'})]]></test>
+      <result>
+         <assert-deep-eq>{"z:a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-009">
+      <description> Namespaced elements: local name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/"/>')/*, {'name-format': 'lexical'})]]></test>
+      <result>
+         <assert-deep-eq>{"a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-010">
+      <description> Namespaced elements: local name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"/>')/*, {'name-format': 'local'})]]></test>
+      <result>
+         <assert-deep-eq>{"a":""}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-011">
+      <description> Namespaced elements: default name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/"><b/></a>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"b":""}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-012">
+      <description> Namespaced elements: default name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"><z:b/></z:a>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"b":""}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-013">
+      <description> Namespaced elements: default name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"><b/></z:a>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"Q{}b":""}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-014">
+      <description> Namespaced elements: default name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/"><b xmlns="http://b.com/"/></a>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"Q{http://b.com/}b":""}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-015">
+      <description> Namespaced elements: default name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a><b xmlns="http://b.com/"/></a>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"Q{http://b.com/}b":""}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-016">
+      <description> Namespaced elements: default name-format with attributes</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/" b="BBB" z:c="CCC" xmlns:z="http://c.com/"/>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"@b":"BBB", "@Q{http://c.com/}c":"CCC"}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-017" covers-40="PR2449">
+      <description> Namespaced elements: xsi:type is dropped</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-01-22" change="qtspecs#1948"/>
+      <test><![CDATA[element-to-map(parse-xml('<a xmlns="http://a.com/" 
+            xsi:type="xs:integer"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema">2</a>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":2}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-018">
+      <description> Namespaced elements: attribute-marker</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(
+         parse-xml('<a xmlns="http://a.com/" b="BBB" z:c="CCC" xmlns:z="http://c.com/"/>')/*,
+         {'attribute-marker':'%%'})]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"%%b":"BBB", "%%Q{http://c.com/}c":"CCC"}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-019">
+      <description> Namespaced elements: attribute-marker</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(
+         parse-xml('<a xmlns="http://a.com/" b="BBB" z:c="CCC" xmlns:z="http://c.com/"/>')/*,
+         {'attribute-marker':''})]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"b":"BBB", "Q{http://c.com/}c":"CCC"}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-020">
+      <description> Namespaced elements: bad name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"/>')/*, {'name-format': 'bad'})]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-021">
+      <description> Namespaced elements: attribute-marker contains quotes</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(
+         parse-xml('<a xmlns="http://a.com/" b="BBB" z:c="CCC" xmlns:z="http://c.com/"/>')/*,
+         {'attribute-marker':'"'})]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":{"""b":"BBB", """Q{http://c.com/}c":"CCC"}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-022">
+      <description> Namespaced elements: bad name-format </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[element-to-map(parse-xml('<z:a xmlns:z="http://a.com/"/>')/*, {'name-format': 93.7})]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-023">
+      <description> Namespaced elements: attribute-marker is numeric</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-06-24" change="PR2688"/>
+      <test><![CDATA[element-to-map(
+         parse-xml('<a xmlns="http://a.com/" b="BBB" z:c="CCC" xmlns:z="http://c.com/"/>')/*,
+         {'attribute-marker':93.7})]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-024" covers-40="PR2688">
+      <description> Numeric elements - example from spec (corrected)</description>
+      <created by="Michael Kay" on="2026-06-06"/>
+      <test><![CDATA[element-to-map(
+         parse-xml('<dates>
+  <date><year>2023</year><month>03</month><day>20</day></date>
+  <date><year>2023</year><month>04</month><day>12</day></date>
+  <date><year>2023</year><month>05</month><day>30</day></date>
+</dates>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{ "dates": [ 
+            { "year": 2023, "month": "03", "day": 20 },
+            { "year": 2023, "month": "04", "day": 12 },
+            { "year": 2023, "month": "05", "day": 30 }
+            ] }
+         </assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-025" covers-40="PR2688">
+      <description> Numeric element list</description>
+      <created by="Michael Kay" on="2026-06-06"/>
+      <test><![CDATA[element-to-map(
+         parse-xml('<Dimensions>
+      <Dimension>11.3</Dimension>
+      <Dimension>1.6</Dimension>
+      <Dimension>18.1</Dimension>
+   </Dimensions>')/*)]]></test>
+      <result>
+         <assert-deep-eq>{ "Dimensions": [11.3, 1.6, 18.1] }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-026" covers-40="PR2675">
+      <description> Document node </description>
+      <created by="Michael Kay" on="2026-06-07"/>
+      <test><![CDATA[element-to-map(parse-xml('<a/>'))]]></test>
+      <result>
+         <assert-deep-eq>{ "a": "" }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-100">
+      <description> Layout XML</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $data := parse-xml('<p>lorem</p>')
+         return element-to-map($data/*, {'plan': {'p': {'layout':'xml'}}})]]></test>
+      <result>
+         <assert-deep-eq><![CDATA[{'p': '<p>lorem</p>'}]]></assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-101">
+      <description> Layout XML</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $data := parse-xml('
+           <chap nr="1">
+             <section nr="2"/>
+             <section nr="3">
+               <para>Some <i>mixed</i> <!--really?--> content</para>
+             </section>
+           </chap>')
+         return element-to-map($data/*, {'plan': {'para': {'layout':'xml'}}})]]></test>
+      <result>
+         <all-of>
+            <assert><![CDATA[?chap?section?*?para = '<para>Some <i>mixed</i> <!--really?--> content</para>']]></assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-102">
+      <description> Bad Layout option</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $data := parse-xml('<p>lorem</p>')
+         return element-to-map($data/*, {'plan': {'p': {'layout':'dramatic'}}})]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-103">
+      <description> Bad Layout option</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $data := parse-xml('<p>lorem</p>')
+         return element-to-map($data/*, {'plan': {'p': {'layout':current-date()}}})]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-104">
+      <description> Bad plan</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $data := parse-xml('<p>lorem</p>')
+         return element-to-map($data/*, {'plan': {'p': current-date()}})]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-105">
+      <description> Extra entries are allowed in the plan </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $data := parse-xml('<p>lorem</p>')
+         return element-to-map($data/*, {'plan': {'p': {'layout':'xml'}, '$$$': {'layout': 'xml'}}})]]></test>
+      <result>
+         <assert-deep-eq><![CDATA[{'p': '<p>lorem</p>'}]]></assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-106">
+      <description> Extra entries in an entry of the plan are rejected </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-09-18" change="PR2903"/>
+      <test><![CDATA[
+         let $data := parse-xml('<p>lorem</p>')
+         return element-to-map($data/*, {'plan': {'p': {'layout':'xml', 'colour': 'green'}}})]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+  
+
+   
+   
+  
+   
+   <test-case name="element-to-map-200">
+      <description> element node - implicit - empty</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a/>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":""}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-201">
+      <description> element node - implicit - empty - whitespace significant</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":" "}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-202">
+      <description> element node - implicit - empty - default namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xmlns="http://one.com/"/>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://one.com/}a":""}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-203">
+      <description> element node - implicit - empty - non-default namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<p:a xmlns:p="http://one.com/"/>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://one.com/}a":""}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-204">
+      <description> element node - implicit - nested</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b/></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"b":""}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-205">
+      <description> element node - implicit - nested same namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xmlns="http://one.com/"><b/></a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://one.com/}a":{"b":""}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-206">
+      <description> element node - implicit - nested same namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<p:a xmlns:p="http://one.com/"><p:b/></p:a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://one.com/}a":{"b":""}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-207">
+      <description> element node - implicit - nested different namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xmlns="http://one.com/"><b xmlns=""/></a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://one.com/}a":{"Q{}b":""}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-208">
+      <description> element node - implicit - nested different namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<p:a xmlns:p="http://one.com/"><b/></p:a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://one.com/}a":{"Q{}b":""}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-209">
+      <description> element node - implicit - nested different namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><p:b xmlns:p="http://two.com/"/></a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"Q{http://two.com/}b":""}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-210" covers-40="PR3099">
+      <description> element node - implicit - empty-plus</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a x="1" y="2"/>')/a)
+      ]]></test>
+      <result>
+         <any-of>
+            <assert-deep-eq>{"a":{"@x":1,"@y":2}}</assert-deep-eq> 
+            <assert-deep-eq>{"a":{"@y":2,"@x":1}}</assert-deep-eq>  
+         </any-of>           
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-211">
+      <description> element node - implicit - simple</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>babel</a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":"babel"}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-212">
+      <description> element node - implicit - simple - whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":" "}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-213">
+      <description> parentless element node </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test><![CDATA[
+         element-to-map(<a>x</a>)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":"x"}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-214">
+      <description> parentless element node in namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test><![CDATA[
+         element-to-map(<a xmlns="http://a.com/">x</a>)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://a.com/}a":"x"}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   
+   <test-case name="element-to-map-220">
+      <description> element node - implicit - simple plus</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz">babel</a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz","#content":"babel"}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-221" covers-40="PR3099">
+      <description> element node - implicit - simple plus</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz" x="22">babel</a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz","@x":22,"#content":"babel"}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-222" covers-40="PR3099">
+      <description> element node - implicit - simple plus - whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz" x="22"> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz","@x":22,"#content":" "}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-223">
+      <description> element node - implicit - simple plus - nested</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="aa"><b id="bb">bertie</b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"aa","b":{"@id":"bb","#content":"bertie"}}}</assert-deep-eq>  
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-224">
+      <description> element node - implicit - simple plus - nested, different namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="aa"><b id="bb" xmlns="http://bertie.com/">bertie</b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"aa","Q{http://bertie.com/}b":{"@id":"bb","#content":"bertie"}}}</assert-deep-eq>  
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-225" covers-40="PR3099">
+      <description> element node - implicit - simple plus - attribute in namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz" p:x="true" xmlns:p="http://p.com/">babel</a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz","@Q{http://p.com/}x":true(),"#content":"babel"}}</assert-deep-eq>  
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-226" covers-40="PR2666">
+      <description> element node - implicit - simple plus - customize #content key</description>
+      <created by="Michael Kay" on="2026-05-26"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz">babel</a>')/a, {'content-key': '%content'})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz","%content":"babel"}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-227" covers-40="PR2666">
+      <description> element node - implicit - simple plus - customized content-key causing conflict</description>
+      <created by="Michael Kay" on="2026-05-26"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz">babel</a>')/a, {'content-key': '@id'})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz","#@id":"babel"}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-230">
+      <description> element node - implicit - list-plus</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz"><b/><b/></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz","b":["",""]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-231">
+      <description> element node - implicit - list-plus</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:id="zz"><b>xxx</b><b>yyy</b><b>zzz</b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@xml:id":"zz","b":["xxx","yyy","zzz"]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-232">
+      <description> element node - implicit - list-plus</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:id="zz"><b><p/></b><b><q/></b><b><r/></b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@xml:id":"zz","b":[{"p":""},{"q":""},{"r":""}]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-233">
+      <description> element node - implicit - list-plus - whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:id="zz"><b> <p/> </b><b> <q/> </b><b> <r/> </b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@xml:id":"zz","b":[{"p":""},{"q":""},{"r":""}]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-234">
+      <description> element node - implicit - list-plus - same namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xmlns="http://one.com/" xml:id="zz"><b><p/></b><b><q/></b><b><r/></b></a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://one.com/}a":{"@xml:id":"zz","b":[{"p":""},{"q":""},{"r":""}]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-235">
+      <description> element node - implicit - list-plus - different namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:id="zz"><b xmlns="http://one.com/"><p/></b><b xmlns="http://one.com/"><q/></b><b xmlns="http://one.com/"><r/></b></a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@xml:id":"zz","Q{http://one.com/}b":[{"p":""},{"q":""},{"r":""}]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-236">
+      <description> element node - implicit - list-plus - different namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xmlns="http://zero.com/" xml:id="zz"><b xmlns="http://one.com/"><p/></b><b xmlns="http://one.com/"><q/></b><b xmlns="http://one.com/"><r/></b></a>')/*:a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://zero.com/}a":{"@xml:id":"zz","Q{http://one.com/}b":[{"p":""},{"q":""},{"r":""}]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-240">
+      <description> element node - implicit - record</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:id="zz"><p/><q/><r/></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@xml:id":"zz","p":"","q":"","r":""}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-241">
+      <description> element node - implicit - record - whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:id="zz"> <p/> <q/> <r/> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@xml:id":"zz","p":"","q":"","r":""}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-242">
+      <description> element node - implicit - record - namespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:id="zz"> <p/> <z:q xmlns:z="http://z.com/" z:id="cow"/> <r/> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@xml:id":"zz","p":"","Q{http://z.com/}q":{"@Q{http://z.com/}id":"cow"},"r":""}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-250">
+      <description> element node - implicit - sequence</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><head/><p/><p/><p/></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"head":""},{"p":""},{"p":""},{"p":""}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-251">
+      <description> element node - implicit - sequence - with attributes and content</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a diff="chg"><head/><p>Intro</p><p/><p/></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"@diff":"chg"},{"head":""},{"p":"Intro"},{"p":""},{"p":""}]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-252">
+      <description> element node - implicit - sequence - with whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a diff="chg"> <head/> <p>Intro</p> <p/> <p/> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"@diff":"chg"},{"head":""},{"p":"Intro"},{"p":""},{"p":""}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-260">
+      <description> element node - implicit - mixed</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><head/><p/><p/><p/>The end</a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"head":""},{"p":""},{"p":""},{"p":""},"The end"]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-261">
+      <description> element node - implicit - mixed - with attributes and content</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a diff="chg"><head/>The beginning<p>Intro</p><p/><p/></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"@diff":"chg"},{"head":""},"The beginning",{"p":"Intro"},{"p":""},{"p":""}]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-262">
+      <description> element node - implicit - mixed - with whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a diff="chg"> <head/> <p>Intro</p> The middle <p/> <p/> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"@diff":"chg"}," ",{"head":""}," ",{"p":"Intro"}," The middle ",{"p":""}," ",{"p":""}," "]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-263">
+      <description> element node - implicit - mixed - with comment</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><head>Title</head><!--lets start--><p>Intro</p><p>Outtro</p><!--the end--></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"head":"Title"},{"#comment":"lets start"},{"p":"Intro"},{"p":"Outtro"},{"#comment":"the end"}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-264">
+      <description> element node - implicit - mixed - with comments and whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a> <head>Title</head> Lets start <p>Intro</p> <p>Outtro</p> <!--the end--> </a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[" ",{"head":"Title"}," Lets start ",{"p":"Intro"}," ",{"p":"Outtro"}," ",{"#comment":"the end"}," "]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-270">
+      <description> element node - implicit - list</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b/><b/></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":["",""]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-271">
+      <description> element node - implicit - list</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b>xxx</b><b>yyy</b><b>zzz</b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":["xxx","yyy","zzz"]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-272">
+      <description> element node - implicit - list</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b><p/></b><b><q/></b><b><r/></b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"p":""},{"q":""},{"r":""}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-273">
+      <description> element node - implicit - list - whitespace</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b> <p/> </b><b> <q/> </b><b> <r/> </b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"p":""},{"q":""},{"r":""}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-274" covers-40="PR3099">
+      <description> element node - implicit - list - complex children</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b nr="1"><p>One</p></b><b nr="2"><p>Two</p></b><b nr="3"><p>Three</p></b></a>')/a)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"@nr":1,"p":"One"},{"@nr":2,"p":"Two"},{"@nr":3,"p":"Three"}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-275" covers-40="PR3099">
+      <description> element node - implicit - list - xs:double</description>
+      <created by="Michael Kay" on="2026-12-03"/>
+      <modified by="Christian Gruen" on="2026-12-08" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b nr="1.0e0"><p>One</p></b><b nr="2.0e0"><p>Two</p></b><b nr="3.0e0"><p>Three</p></b></a>')/a)
+      ]]></test>
+      <result>
+         <assert>every $v in $result//'@nr' satisfies jvalue($v) instance of xs:double</assert> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-276" covers-40="PR3099">
+      <description> element node - implicit - list - xs:decimal</description>
+      <created by="Michael Kay" on="2026-12-03"/>
+      <modified by="Christian Gruen" on="2026-12-08" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b nr="1.2"><p>One</p></b><b nr="2.2"><p>Two</p></b><b nr="3.2"><p>Three</p></b></a>')/a)
+      ]]></test>
+      <result>
+         <assert>every $v in $result//'@nr' satisfies jvalue($v) instance of xs:decimal</assert> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-277" covers-40="PR3099">
+      <description> element node - implicit - list - NaN, INF</description>
+      <created by="Michael Kay" on="2026-12-03"/>
+      <modified by="Christian Gruen" on="2026-12-08" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b nr="NaN"><p>One</p></b><b nr="INF"><p>Two</p></b><b nr="-INF"><p>Three</p></b></a>')/a)
+      ]]></test>
+      <result>
+         <assert>every $v in $result//'@nr' satisfies jvalue($v) instance of xs:untypedAtomic</assert> 
+      </result>
+   </test-case>
+   
+   
+   
+ 
+   
+   <test-case name="element-to-map-300">
+      <description> element node - schema-based - empty</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:Empty/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}Empty":""}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-301">
+      <description> element node - schema-based - empty content, schema allows attributes, but there are none</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-302">
+      <description> element node - schema-based - empty content, with a boolean attribute</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus test="true"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"@test":true()}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-303">
+      <description> element node - schema-based - empty content, with a numeric attribute</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus num="42"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"@num":42}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-304">
+      <description> element node - schema-based - empty content, with a list-valued attribute</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus list="42 43 44"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"@list":[42,43,44]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-305">
+      <description> element node - schema-based - empty content, with a singleton list-valued attribute</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus list="1234"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"@list":[1234]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-306">
+      <description> element node - schema-based - empty content, with an empty list-valued attribute</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus list=""/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"@list":[]}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-307">
+      <description> element node - schema-based - empty content, nilled</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus list="" xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"@list":[], "#content": xs:QName("fn:null")}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-308" covers-40="PR2666">
+      <description> element node - schema-based - empty content, nilled</description>
+      <created by="Michael Kay" on="2026-05-26"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus list="" xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in, {'content-key': '.'})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"@list":[], ".": xs:QName("fn:null")}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-309" covers-40="PR2666">
+      <description> element node - schema-based - empty content, nilled, conflicting generated names</description>
+      <created by="Michael Kay" on="2026-05-26"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:EmptyPlus list="" xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in, {'content-key': 'list', 'attribute-marker': ''})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}EmptyPlus":{"list":[], "#list": xs:QName("fn:null")}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-310">
+      <description> element node - schema-based - simple content, numeric</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:Number>5</c:Number>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}Number":5}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-311">
+      <description> element node - schema-based - simple content, boolean</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:Boolean>0</c:Boolean>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}Boolean":false()}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-312">
+      <description> element node - schema-based - simple content, date</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:Date>2023-05-31</c:Date>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}Date": xs:date("2023-05-31")}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-313">
+      <description> element node - schema-based - simple content, list of numbers</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:ListOfNumbers>33 32 31</c:ListOfNumbers>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}ListOfNumbers":[33,32,31]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-314">
+      <description> element node - schema-based - simple content, singleton list of numbers</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:ListOfNumbers>33</c:ListOfNumbers>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}ListOfNumbers":[33]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-315">
+      <description> element node - schema-based - simple content, empty list of numbers</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:ListOfNumbers></c:ListOfNumbers>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}ListOfNumbers":[]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-316">
+      <description> element node - schema-based - simple typed content, plus attributes </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:BooleanPlus num="3" test="0">1</c:BooleanPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}BooleanPlus":{"@num":3,"@test":false(),"#content":true()}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-317">
+      <description> element node - schema-based - simple typed content, plus attributes, nilled </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:BooleanPlus num="3" test="0" xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://www.w3.org/XQueryTest/specimen}BooleanPlus": 
+            { "@num": 3,
+              "@test": false(),
+              "#content": xs:QName("fn:null")}
+            }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-318">
+      <description> element node - schema-based - simple typed content, plus attributes, @xsi:nil attribute is dropped </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:BooleanPlus num="3" test="0" xsi:nil="0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">1</c:BooleanPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}BooleanPlus":{"@num":3,"@test":false(),"#content":true()}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-320">
+      <description> element node - schema-based - list layout - whitespace dropped</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:ListPlus num="5">
+                                        <c:DatePlus num="1">2000-01-01</c:DatePlus>
+                                        <c:DatePlus num="2">2000-01-02</c:DatePlus>
+                                        <c:DatePlus num="3">2000-01-03</c:DatePlus></c:ListPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://www.w3.org/XQueryTest/specimen}ListPlus":
+            { "@num":5,
+              "DatePlus": [ {"@num": 1, "#content": xs:date("2000-01-01")},
+                            {"@num": 2, "#content": xs:date("2000-01-02")},
+                            {"@num": 3, "#content": xs:date("2000-01-03")}
+                          ]
+            }}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-321">
+      <description> element node - schema-based - list layout - singleton</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:ListPlus num="3">
+                                        <c:DatePlus num="1">2000-01-01</c:DatePlus>
+                                     </c:ListPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://www.w3.org/XQueryTest/specimen}ListPlus":
+            {"@num": 3, 
+             "DatePlus": [ { "@num": 1, "#content": xs:date("2000-01-01")} ] }}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-322">
+      <description> element node - schema-based - list layout - empty</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:ListPlus num="3" test="0"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://www.w3.org/XQueryTest/specimen}ListPlus": 
+            {"@num": 3e0,
+             "@test": false(),
+             "DatePlus":[]
+            }}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-330">
+      <description> element node - schema-based - record layout, no attributes, no repeats, whitespace </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:RecordPlus>
+                                       <c:Boolean>1</c:Boolean>
+                                       <c:Number>2</c:Number>
+                                       <c:Date>1966-07-03</c:Date>
+                                     </c:RecordPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{
+            "Q{http://www.w3.org/XQueryTest/specimen}RecordPlus":
+              {"Boolean":true(),
+               "Number":2,
+               "Date": xs:date("1966-07-03")}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-331">
+      <description> element node - schema-based - record layout, attributes, no repeats, whitespace </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:RecordPlus test="1">
+                                       <c:Boolean>1</c:Boolean>
+                                       <c:Number>2</c:Number>
+                                       <c:Date>1966-07-03</c:Date>
+                                     </c:RecordPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}RecordPlus":
+            { "@test": true(), "Boolean": true(), "Number": 2, "Date": xs:date("1966-07-03") }
+          }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-334">
+      <description> element node - schema-based - record layout, nilled, no attributes </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:RecordPlus xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}RecordPlus":{"#content":()}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-335">
+      <description> element node - schema-based - record layout, nilled, with attributes </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:RecordPlus num="42" xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}RecordPlus":{"@num":42,"#content":()}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-336">
+      <description> element node - schema-based - record layout, empty, not nilled, attributes </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:RecordPlus num="42" xsi:nil="0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}RecordPlus":{"@num":42}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-337">
+      <description> element node - schema-based - record layout, empty, not nilled, no attributes </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:RecordPlus xsi:nil="0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}RecordPlus":{}}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-340">
+      <description> element node - schema-based - sequence layout, no attributes, whitespace </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:Sequence>
+                                       <c:Boolean>1</c:Boolean>
+                                       <c:Number>2</c:Number>
+                                       <c:Date>1966-07-03</c:Date>
+                                     </c:Sequence>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}Sequence":[
+            {"Boolean": true()},
+            {"Number": 2},
+            {"Date": xs:date("1966-07-03")}]
+         }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-341">
+      <description> element node - schema-based - sequence layout, attributes, whitespace </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:SequencePlus num="42">
+                                       <c:BooleanPlus>1</c:BooleanPlus>
+                                       <c:NumberPlus>2</c:NumberPlus>
+                                       <c:DatePlus>1966-07-03</c:DatePlus>
+                                     </c:SequencePlus>}
+         return element-to-map($in, {'content-key': '#'})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}SequencePlus":
+            [{"@num": 42},
+             {"BooleanPlus": {"#": true()}},
+             {"NumberPlus": {"#": 2}},
+             {"DatePlus": {"#": xs:date("1966-07-03")}}
+            ]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-342">
+      <description> element node - schema-based - sequence layout, nilled </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:SequencePlus num="42" xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"Q{http://www.w3.org/XQueryTest/specimen}SequencePlus":
+            [ {"@num": 42}, 
+              {"#content": xs:QName("fn:null")} ]
+         }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-350">
+      <description> element node - schema-based - mixed layout, whitespace, no attributes </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:Mixed>A can of <c:Number>2</c:Number>  <c:Date>1966-07-03</c:Date> worms</c:Mixed>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{
+            "Q{http://www.w3.org/XQueryTest/specimen}Mixed":
+               [ "A can of ", {"Number": 2}, "  " , {"Date": xs:date("1966-07-03")}, " worms" ]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-351">
+      <description> element node - schema-based - mixed layout, whitespace, attributes </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:MixedPlus test="0">A can of <c:Number>2</c:Number>  <c:Date>1966-07-03</c:Date> worms</c:MixedPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{
+            "Q{http://www.w3.org/XQueryTest/specimen}MixedPlus":
+              [ {"@test": false()}, "A can of ", {"Number": 2}, "  ", {"Date": xs:date("1966-07-03")}, " worms"]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-352">
+      <description> element node - schema-based - mixed layout, whitespace, attributes, nilled </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:MixedPlus test="0" xsi:nil="1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{
+            "Q{http://www.w3.org/XQueryTest/specimen}MixedPlus":[
+              {"@test":false()}, 
+              {"#content": xs:QName("fn:null")}
+            ]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-353">
+      <description> element node - schema-based - mixed layout, whitespace, attributes, not nilled </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:MixedPlus test="0" xsi:nil="0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            >A can of <c:Number>2</c:Number>  <c:Date>1966-07-03</c:Date> worms</c:MixedPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{
+            "Q{http://www.w3.org/XQueryTest/specimen}MixedPlus":
+              [ {"@test":false()},
+                "A can of ",
+                {"Number":2},
+                "  ",
+                {"Date": xs:date("1966-07-03")},
+                " worms" ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-354">
+      <description> element node - schema-based - mixed layout, whitespace, attributes, comments and PIs </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         declare boundary-space preserve;
+         let $in := validate strict {<c:MixedPlus test="0">A can of <!--many-->  <c:Date>1966-07-03</c:Date> <?pi worms?></c:MixedPlus>}
+         return element-to-map($in)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{
+            "Q{http://www.w3.org/XQueryTest/specimen}MixedPlus":
+            [ {"@test":false()},
+              "A can of ",
+              {"#comment":"many"},
+              "  ",
+              {"Date":xs:date("1966-07-03")},
+              " ",
+              {"#processing-instruction":{"#target":"pi","#data":"worms"}}
+            ]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-400">
+      <description> element node - explicit - selects empty layout though not empty</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="3"/>')/a, {'plan': {'a': {'layout': 'empty'}}})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":""}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-401">
+      <description> element node - explicit - selects empty layout though not empty; fallback uses record layout</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-01-22" change="qtspecs#1948"/>
+      <modified by="Christian Gruen" on="2026-06-23" change="PR2688"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="3"><b/></a>')/a, {'plan': {'a': {'layout': 'empty'},
+                                                                     '*': {'layout': 'record'},
+                                                                     '@id': {'type': 'integer'}
+                                                                     }})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":3, "b":{}}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-402">
+      <description> element node - explicit - selects empty-plus layout though there are no attributes</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a/>')/a, {'plan': {'a': {'layout': 'empty-plus'}}})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-403">
+      <description> element node - explicit - selects empty-plus layout though there are children</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b/></a>')/a, {'plan' : {'a': {'layout': 'empty-plus'}}})
+      ]]></test>
+      <result>
+         <!--<assert-deep-eq>{"a":{}}</assert-deep-eq>  --> 
+         <error code="FOJS0008"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-410">
+      <description> element node - explicit - selects simple layout though there is mixed content</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>The <i>short</i> introduction</a>')/a, {'plan': {'a': {'layout':'simple'}}})
+      ]]></test>
+      <result>
+         <!--<assert-deep-eq>{"a":"The short introduction"}</assert-deep-eq>     -->
+         <error code="FOJS0008"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-411">
+      <description> element node - explicit - selects simple-plus layout though there are no attributes</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>The short introduction</a>')/a, {'plan': {'a': {'layout':'simple-plus'}}})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"#content":"The short introduction"}}</assert-deep-eq>     
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-412">
+      <description> element node - schema-based - request simple layout, but content cannot be atomized.
+      Fall back to using the string value.</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-10-03" change="add schema dependencies"/>
+      <environment ref="specimen"/>
+      <dependency type="spec" value="XQ40+"/>
+      <dependency type="xsd-version" value="1.1"/>
+      <dependency type="feature" value="schemaImport"/>
+      <dependency type="feature" value="schemaValidation"/>
+      <test><![CDATA[
+         import schema namespace c="http://www.w3.org/XQueryTest/specimen";
+         let $in := validate strict {<c:Sequence><c:Boolean>1</c:Boolean><c:Number>2</c:Number></c:Sequence>}
+         return element-to-map($in, 
+                                 map{'plan': { 'Q{http://www.w3.org/XQueryTest/specimen}Sequence': {'layout': 'simple'},
+                                               '*': {'layout': 'record'}
+                                             },
+                                     'name-format': 'local'}
+                                )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Sequence": {"Boolean": true(), "Number": 2 }}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-420">
+      <description> element node - request list format though element names are inconsistent. </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2025-05-27" change="child key added"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz"><b/><b/><c/></a>')/a,
+           {'plan':{'a':{'layout':'list','child':'a'}}})
+      ]]></test>
+      <result>
+         <!--<assert-deep-eq><![CDATA[{"a":'<a id="zz"><b/><b/><c/></a>'}]]></assert-deep-eq> -->
+         <error code="FOJS0008"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-420a">
+      <description> element node - missing child key. </description>
+      <created by="Christian Gruen" on="2025-05-27"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz"><b/><b/><c/></a>')/a,{'plan':{'a':{'layout':'list'}}})
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-421">
+      <description> element node - request list format though there are text node children. </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2025-05-27" change="child key added"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz"><b/>rhubarb<b/></a>')/a,
+           {'plan': {'a': {'layout':'list','child':'a'}}})
+      ]]></test>
+      <result>
+         <!--<assert-deep-eq><![CDATA[{"a":'<a id="zz"><b/>rhubarb<b/></a>'}]]></assert-deep-eq> -->
+         <error code="FOJS0008"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-422">
+      <description> element node - request list format though there are attributes. Drop the attributes. </description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2025-05-27" change="child key added"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz"><b>one</b><b>two</b></a>')/a,
+           {'plan': {'a': {'layout':'list','child':'b'}}})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":["one","two"]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-430">
+      <description> element node - select record format though element names repeat</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a id="zz"><b>x</b><b>y</b><c/></a>')/a, 
+                          {'plan': {'a': {'layout':'record'}}}
+                         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "a":{ "@id": "zz", "b": ["x", "y"], "c": "" } }</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-431">
+      <description> element node - select record layout though element names repeat, nested</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(
+            parse-xml('<a id="zz"><b><p/></b><b><p/><p/></b></a>')/a, 
+            map{'plan': { 'a': {'layout':'record'},
+                          'b': {'layout':'record'}}
+               })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":{"@id":"zz",
+                          "b":[{"p":""}, 
+                               {"p":["",""]}] }}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-440">
+      <description> element node - select mixed/simple layout though there is no non-whitespace text</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b> </b> <b>_</b></a>')/a, {'plan':{'a':{'layout':'mixed'},
+                                                                          'b':{'layout':'simple'}}})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"b":" "}," ",{"b":"_"}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-500">
+      <description> element node - uniform across empty and empty-plus elements</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b/><b id="x"/><b/><c/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"b":{}},{"b":{"@id":"x"}},{"b":{}},{"c":""}]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-501">
+      <description> element node - uniform across simple and empty-plus elements</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b>-</b><b id="x"/><b>+</b><c/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"b":{"#content":"-"}},{"b":{"@id":"x","#content":""}},{"b":{"#content":"+"}},{"c":""}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-502">
+      <description> element node - uniform across list and single-child and empty elements</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b></b><b><i/><i/><i/></b><b><i/></b></a>')
+         return element-to-map($in/a, 
+                               {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[[],["","",""],[""]]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-503">
+      <description> element node - uniform across lists with different child elements</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b></b><b><j/><j/><j/></b><b><i/></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[ [], [{"j":""},{"j":""},{"j":""}], [{"i":""}] ]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-504">
+      <description> element node - uniform across list and list-plus elements</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="x"></b><b><i/><i/><i/></b><b><i/></b><c/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"b":{"@id":"x","i":[]}},{"b":{"i":["","",""]}},{"b":{"i":[""]}},{"c":""}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-505">
+      <description> element node - uniform across list and record elements</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><i/><j/><k/></b><b><i>A</i><i>B</i><i>C</i></b><c/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[{"b": [{"i":""},{"j":""},{"k":""}]},
+                               {"b": [{"i":"A"}, {"i":"B"}, {"i":"C"}]},
+                               {"c":""}]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-506">
+      <description> element node - uniform across list and mixed elements</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><i/><j/>zzz<k/></b><b><i/><i/><i/></b><c/></a>')
+         return element-to-map(
+             $in/a, 
+             {'plan':element-to-map-plan($in)}
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{
+            "a": [
+               {"b": [ {"i":""}, {"j":""}, "zzz", {"k":""} ] },
+               {"b": [ {"i":""}, {"i":""}, {"i":""} ] },
+               {"c": ""}
+            ]}</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-507">
+      <description> element node - uniform across single-child and list elements</description>
+      <created by="Michael Kay" on="2025-02-09"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><i>1</i></b><b><i>2</i><i>3</i></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert-deep-eq>{"a":[[1], [2,3]]}</assert-deep-eq>
+            <assert>?a?1?1 instance of xs:integer</assert>
+            <assert>?a?2?1 instance of xs:integer</assert>
+            <assert>?a?2?2 instance of xs:integer</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-508">
+      <description> element node - uniform across single-child and list elements</description>
+      <created by="Michael Kay" on="2025-02-09"/>
+      <test><![CDATA[
+         let $in1 := parse-xml('<a><b><i>1</i></b><b><i>2</i></b></a>')/a
+         let $in2 := parse-xml('<a><b><i>2</i><i>3</i></b></a>')/a
+         let $plan := element-to-map-plan(($in1, $in2))
+         return (element-to-map($in1, {'plan':$plan}),
+                 element-to-map($in2, {'plan':$plan}))
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":[[1],[2]]}, {"a":[[2,3]]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-509">
+      <description> element node - explicit error</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b></b><b><j/><j/><j/></b><b><i/></b></a>')
+         return element-to-map($in/a, {'plan':{'i': {'layout':'error'}}})
+      ]]></test>
+      <result>
+         <error code="FOJS0008"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-510">
+      <description> element node - explicit deep-skip</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b/><c/><d/><e/></a>')
+         return element-to-map($in/a, {'plan':{
+                                          'a': {'layout': 'record'},
+                                          'd': {'layout': 'deep-skip'}
+                                          }})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a": {'b':"", 'c':"", 'e':""}}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-511">
+      <description> element node - explicit - selects simple layout though there is mixed content - fallback mixed</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <modified by="Christian Gruen" on="2026-01-22" change="qtspecs#1948"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>The <i>short</i> introduction</a>')/a, 
+                        {'plan': {'a': {'layout':'simple'},
+                                  '*': {'layout':'mixed'}
+                                  }})
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a":["The ",{"i":["short"]}," introduction"]}</assert-deep-eq> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-512">
+      <description> element node - explicit - selects simple layout though there is mixed content - fallback xml</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>The <i>short</i> introduction</a>')/a, 
+                        {'plan': {'a': {'layout':'simple'},
+                                  '*': {'layout':'xml'}
+                                  }})
+      ]]></test>
+      <result>
+         <assert-deep-eq><![CDATA[{"a":"<a>The <i>short</i> introduction</a>"}]]></assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-513">
+      <description> element node - explicit - selects simple layout though there is mixed content - fallback deep-skip</description>
+      <created by="Michael Kay" on="2024-11-16"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>The <i>short</i> introduction</a>')/a, 
+                        {'plan': {'a': {'layout':'simple'},
+                                  '*': {'layout':'deep-skip'}
+                                  }})
+      ]]></test>
+      <result>
+         <assert-empty/> 
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-550" covers-40="PR2688">
+      <description> All attributes integer - use integer type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="23"/><b id=" 0 "/><b id=" -17"/><b id="+29"/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//"@id") = 4</assert>
+            <assert>every $x in $result//"@id" satisfies jvalue($x) instance of xs:integer</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-551" covers-40="PR2688">
+      <description> A leading zero inhibits use of integer type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <modified by="Christian Gruen" on="2026-08-31" change="leading zero selects type string"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="023"/><b id=" 0 "/><b id=" -17"/><b id="+29"/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//"@id") = 4</assert>
+            <assert>every $x in $result//"@id" satisfies jvalue($x) instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-552" covers-40="PR2688">
+      <description> All attributes decimal - use decimal type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="23.1"/><b id=" 0 "/><b id=" -17.2"/><b id="+29"/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//"@id") = 4</assert>
+            <assert>every $x in $result//"@id" satisfies jvalue($x) instance of xs:decimal</assert>
+            <assert>some $x in $result//"@id" satisfies not(jvalue($x) instance of xs:integer)</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-553" covers-40="PR2688">
+      <description> All attributes double - use decimal type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="23.1"/><b id=" 1e0 "/><b id=" -17.2"/><b id="+29"/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//"@id") = 4</assert>
+            <assert>every $x in $result//"@id" satisfies jvalue($x) instance of xs:double</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-554" covers-40="PR2688">
+      <description> NaN inhibits use of xs:double type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <modified by="Christian Gruen" on="2026-08-31" change="untyped content is untypedAtomic"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="23.1"/><b id=" 1e0 "/><b id=" NaN"/><b id="+29"/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//"@id") = 4</assert>
+            <assert>every $x in $result//"@id" satisfies jvalue($x) instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-555" covers-40="PR2688">
+      <description> INF inhibits use of xs:double type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <modified by="Christian Gruen" on="2026-08-31" change="untyped content is untypedAtomic"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="23.1"/><b id=" 1e0 "/><b id=" -INF"/><b id="+29"/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//"@id") = 4</assert>
+            <assert>every $x in $result//"@id" satisfies jvalue($x) instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-556" covers-40="PR2688">
+      <description> All attributes are xs:boolean</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b id="true"/><b id=" false "/><b id=" 0"/><b id=" 1"/></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//"@id") = 4</assert>
+            <assert>every $x in $result//"@id" satisfies jvalue($x) instance of xs:boolean</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-557" covers-40="PR2688">
+      <description> All elements integer - use integer type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>23</id></b><b><id>+8</id></b><b><id> -10 </id></b><b><id> 1234</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert>every $x in $result//b/id satisfies jvalue($x) instance of xs:integer</assert>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-558" covers-40="PR2688">
+      <description> A leading zero inhibits use of integer type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <modified by="Christian Gruen" on="2026-08-31" change="leading zero selects type string"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>23</id></b><b><id>+8</id></b><b><id> -10 </id></b><b><id>01234</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <assert>every $x in $result//b/id satisfies jvalue($x) instance of xs:untypedAtomic</assert>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-559" covers-40="PR2688">
+      <description> All elements decimal - use decimal type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>23</id></b><b><id>+8.22</id></b><b><id> -10 </id></b><b><id> 1234</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//id) = 4</assert>
+            <assert>every $x in $result//id satisfies jvalue($x) instance of xs:decimal</assert>
+            <assert>some $x in $result//id satisfies not(jvalue($x) instance of xs:integer)</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-560" covers-40="PR2688">
+      <description> All elements double - use decimal type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>23</id></b><b><id>+8.22e10</id></b><b><id> -10 </id></b><b><id> 1234</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//id) = 4</assert>
+            <assert>every $x in $result//id satisfies jvalue($x) instance of xs:double</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-561" covers-40="PR2688">
+      <description> NaN inhibits use of xs:double type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <modified by="Christian Gruen" on="2026-08-31" change="untyped content is untypedAtomic"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>23</id></b><b><id>+8.22e10</id></b><b><id>NaN</id></b><b><id> 1234</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//id) = 4</assert>
+            <assert>every $x in $result//id satisfies jvalue($x) instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-562" covers-40="PR2688">
+      <description> INF inhibits use of xs:double type</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <modified by="Christian Gruen" on="2026-08-31" change="untyped content is untypedAtomic"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>23</id></b><b><id>+8.22e10</id></b><b><id>INF</id></b><b><id> 1234</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//id) = 4</assert>
+            <assert>every $x in $result//id satisfies jvalue($x) instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-563" covers-40="PR2688">
+      <description> All elements are xs:boolean</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>0 </id></b><b><id>1 </id></b><b><id> true </id></b><b><id> false</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//id) = 4</assert>
+            <assert>every $x in $result//id satisfies jvalue($x) instance of xs:boolean</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-564" covers-40="PR2688">
+      <description> All elements are zero or one - treated as xs:integer</description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>0 </id></b><b><id>1 </id></b><b><id> 0 </id></b><b><id> 1</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//id) = 4</assert>
+            <assert>every $x in $result//id satisfies jvalue($x) instance of xs:integer</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-565" covers-40="PR2688">
+      <description> Signed zero or one is not a boolean </description>
+      <created by="Michael Kay" on="2026-08-29"/>
+      <modified by="Christian Gruen" on="2026-08-31" change="untyped content is untypedAtomic"/>
+      <test><![CDATA[
+         let $in := parse-xml('<a><b><id>0 </id></b><b><id>true </id></b><b><id> 0 </id></b><b><id> +1</id></b></a>')
+         return element-to-map($in/a, {'plan':element-to-map-plan($in)})
+      ]]></test>
+      <result>
+         <all-of>
+            <assert>count($result//id) = 4</assert>
+            <assert>every $x in $result//id satisfies jvalue($x) instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-566" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a>x</a>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <error code="FOJS0010"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-567" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a>x</a>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'type': 'integer' } }, 'liberal': false() }
+         )
+      ]]></test>
+      <result>
+         <error code="FOJS0010"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-568" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a>x</a>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'type': 'integer' } }, 'liberal': true() }
+         )
+      ]]></test>
+      <result>
+         <all-of>
+            <assert-deep-eq>{ "a": "x" }</assert-deep-eq>
+            <assert>$result?a instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-569" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a/>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "a": "" }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-570" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a> </a>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "a": " " }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-571" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a>10</a>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'type': 'string' } } }
+         )
+      ]]></test>
+      <result>
+         <all-of>
+            <assert-deep-eq>{ "a": "10" }</assert-deep-eq>
+            <assert>$result?a instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-572" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a b="x"/>')/a,
+             { 'plan': { '@b': { 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <error code="FOJS0010"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-573" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a b="x"/>')/a,
+             { 'plan': { '@b': { 'type': 'integer' } }, 'liberal': true() }
+         )
+      ]]></test>
+      <result>
+         <all-of>
+            <assert-deep-eq>{ "a": { "@b": "x" } }</assert-deep-eq>
+            <assert>$result?a?('@b') instance of xs:untypedAtomic</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-574" covers-40="PR2797 PR3132">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <modified by="Christian Gruen" on="2026-12-16" change="PR3132"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a b="10"/>')/a,
+             { 'plan': { '@b': { 'type': () } } }
+         )
+      ]]></test>
+      <result>
+         <all-of>
+            <assert-deep-eq>{ "a": { "@b": 10 } }</assert-deep-eq>
+            <assert>$result?a?('@b') instance of xs:integer</assert>
+         </all-of>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-575" covers-40="PR2797 PR3132">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <modified by="Christian Gruen" on="2026-12-16" change="PR3132"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a b="10"/>')/a,
+             { 'plan': { '@b': { } } }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "a": { "@b": 10 } }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-576" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a><b>x</b></a>')/a,
+             { 'plan': { 'a': { 'layout': 'record' },
+                         'b': { 'layout': 'simple', 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <error code="FOJS0010"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-577" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a><b>x</b></a>')/a,
+             { 'plan': { '*': { 'layout': 'xml' },
+                         'a': { 'layout': 'record' },
+                         'b': { 'layout': 'simple', 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <error code="FOJS0010"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-578" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a><b>1</b><b>x</b></a>')/a,
+             { 'plan': { 'a': { 'layout': 'list', 'child': 'b' },
+                         'b': { 'layout': 'simple', 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <error code="FOJS0010"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-579" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a>x</a>')/a,
+             { 'plan': { 'a': { 'layout': 'record', 'type': 'string' } } }
+         )
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-580" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-08"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a>x</a>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'type': 'boolean' } }, 'liberal': 'yes' }
+         )
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-581" covers-40="PR2797">
+      <description>Prescribed content types and the liberal option.</description>
+      <created by="Christian Gruen" on="2026-09-11"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<a b=""/>')/a,
+             { 'plan': { '@b': { 'type': 'integer' } } }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "a": { "@b": "" } }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-582">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<b xmlns="http://u.com/">text<c>x</c></b>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}b": [ "text", { "c": "x" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-583">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<b xmlns="http://u.com/"><c/><d/><c/></b>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}b": [ { "c": "" }, { "d": "" }, { "c": "" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-584">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<b xmlns="http://u.com/">text<c xmlns="">x</c></b>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}b": [ "text", { "Q{}c": "x" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-585">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<b xmlns="http://u.com/">text<c xmlns="http://v.com/">x</c></b>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}b": [ "text", { "Q{http://v.com/}c": "x" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-586">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xmlns="http://u.com/">t<b>u<c>x</c></b></a>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}a": [ "t", { "b": [ "u", { "c": "x" } ] } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-587">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b xmlns="http://u.com/">text<c>x</c></b></a>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "a": { "Q{http://u.com/}b": [ "text", { "c": "x" } ] } }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-588" covers-40="PR3099">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<list xmlns="http://u.com/" id="1"><item>a</item><item>b</item></list>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}list": { "@id": 1, "item": [ "a", "b" ] } }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-589">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xmlns="http://u.com/"><b><c>1</c><c>2</c></b></a>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}a": { "b": [ 1, 2 ] } }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-590">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<b xmlns="http://u.com/"><c/><d/><c/></b>')/*,
+             { 'name-format': 'eqname' }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}b": [ { "Q{http://u.com/}c": "" }, { "Q{http://u.com/}d": "" }, { "Q{http://u.com/}c": "" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-591">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<b xmlns="http://u.com/"><c/><d/><c/></b>')/*,
+             { 'name-format': 'local' }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "b": [ { "c": "" }, { "d": "" }, { "c": "" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-592">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         element-to-map(
+             parse-xml('<p:b xmlns:p="http://u.com/">t<p:c>x</p:c></p:b>')/*,
+             { 'name-format': 'lexical' }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "p:b": [ "t", { "p:c": "x" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-593" covers-40="PR3099">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml(
+             '<b xmlns="http://u.com/" xmlns:p="http://p.com/" x="1" p:y="2">t<c/></b>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ "Q{http://u.com/}b": [ { "@x": 1 }, { "@Q{http://p.com/}y": 2 }, "t", { "c": "" } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-594">
+      <description>Names of namespaced elements in nested content.</description>
+      <created by="Christian Gruen" on="2026-09-15"/>
+      <test><![CDATA[
+         let $e := parse-xml('<b xmlns="http://u.com/">text<c>x</c><c xmlns="">y</c></b>')/*
+         return deep-equal(map-to-element(element-to-map($e)), $e)
+      ]]></test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-595" covers-40="PR2903">
+      <description>Errors in the conversion plan.</description>
+      <created by="Christian Gruen" on="2026-09-18"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>1</a>')/a,
+             { 'plan': { 'a': { 'layout': 'simple', 'x': 1 }, '*': { 'layout': 'xml' } } })
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-596" covers-40="PR2903">
+      <description>Errors in the conversion plan.</description>
+      <created by="Christian Gruen" on="2026-09-18"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a x="1"/>')/a,
+             { 'plan': { '@x': { 'type': 'integer', 'layout': 'simple' } } })
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-597" covers-40="PR2903">
+      <description>Entries with invalid keys in the conversion plan are ignored.</description>
+      <created by="Christian Gruen" on="2026-09-18"/>
+      <modified by="Christian Gruen" on="2026-10-23" change="Use a valid plan entry, see qt4tests#490"/>
+      <test><![CDATA[
+         let $e := parse-xml('<a>1</a>')/a
+         return deep-equal(
+             element-to-map($e, { 'plan': { 'xml:a': { 'layout': 'xml' } } }),
+             element-to-map($e)
+         )
+      ]]></test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-598" covers-40="PR2903">
+      <description>Errors in the conversion plan.</description>
+      <created by="Christian Gruen" on="2026-09-18"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b/><b/></a>')/a,
+             { 'plan': { 'a': { 'layout': 'list', 'child': 'xml:b' } } })
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-599" covers-40="PR2903">
+      <description>Errors in the conversion plan.</description>
+      <created by="Christian Gruen" on="2026-09-18"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a><b/></a>')/a,
+             { 'plan': { 'a': { 'layout': 'record', 'type': 'integer' }, '*': { 'layout': 'xml' } } })
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+   <test-case name="element-to-map-600" covers-40="PR2903">
+      <description>Errors in the conversion plan, entry for an absent element.</description>
+      <created by="Christian Gruen" on="2026-10-23"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>1</a>')/a,
+             { 'plan': { 'b': { 'layout': 'unknown' } } })
+      ]]></test>
+      <result>
+         <error code="XPTY0004"/>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-700" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<first_x0020_name>Jane</first_x0020_name>')/*,
+             { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'first name': 'Jane' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-701" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<r><_x_>x</_x_></r>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'r': { '': 'x' } }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-702" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x005F_xb/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a_xb': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-703" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x0F0000_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a' || codepoints-to-string(983040): '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-704" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<r><a_x12_b/><a_x0020/><a_x00200_/></r>')/*,
+             { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'r': { 'a_x12_b': '', 'a_x0020': '', 'a_x00200_': '' } }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-705" covers-40="PR2931 PR3099">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a x_x0020_y="1"/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a': { '@x y': 1 } }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-706" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<first_x0020_name/>')/*)
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'first_x0020_name': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-707" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Michael Kay" on="2026-12-03" change="invalid escapes should not be decoded"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x0000_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a_x0000_":""}</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-708" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Michael Kay" on="2026-12-03" change="invalid escapes should not be decoded"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_xD800_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a_xD800_":""}</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-709" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<p:a_x0020_b xmlns:p="http://p"/>')/*,
+             { 'name-format': 'lexical', 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'p:a b': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-710" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x0020_b xmlns="http://u/"/>')/*,
+             { 'name-format': 'eqname', 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'Q{http://u/}a b': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-711" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x003A_b/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a:b': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-712" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         let $e := parse-xml('<a_x0020_b c_x003A_d="1"><_x0031_/></a_x0020_b>')/*
+         let $o := { 'escape-names': true() }
+         return deep-equal($e, map-to-element(element-to-map($e, $o), $o))
+      ]]></test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-713" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x0020_b_x0020_c/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a b c': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-714" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Christian Gruen" on="2026-12-03" change="non-canonical names are retained, see issue #540"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<_x0031__x0032_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ '_x0031__x0032_': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-715" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x_b/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a_x_b': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-716" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<_x005F_x_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ '_x_': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-717" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Michael Kay" on="2026-12-03" change="invalid escapes should not be decoded"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x110000_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a_x110000_":""}</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-718" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Michael Kay" on="2026-12-03" change="invalid escapes should not be decoded"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_xFFFE_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{"a_xFFFE_":""}</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-719" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Christian Gruen" on="2026-12-03" change="non-canonical names are retained, see issue #540"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x01D11E_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a_x01D11E_': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-720" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_X0020_/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a_X0020_': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-721" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<p:_x_ xmlns:p="http://p"/>')/*,
+             { 'name-format': 'lexical', 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'p:': '' }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-722" covers-40="PR2931 PR3099">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <modified by="Michael Kay" on="2026-12-03" change="PR3099"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a xml:a_x0020_b="1"/>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a': { '@xml:a b': 1 } }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-723" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x0020_b xmlns="http://u/"><c_x0020_d/></a_x0020_b>')/*,
+             { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'Q{http://u/}a b': { 'c d': '' } }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-724" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a_x0020_b/>')/*,
+             { 'escape-names': true(), 'plan': { 'a_x0020_b': { 'layout': 'xml' } } })
+      ]]></test>
+      <result>
+         <assert-deep-eq><![CDATA[{ 'a b': '<a_x0020_b/>' }]]></assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-725" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>t<b_x0020_c/></a>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a': [ 't', { 'b c': '' } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-726" covers-40="PR2931">
+      <description>Escaping of names.</description>
+      <created by="Christian Gruen" on="2026-10-13"/>
+      <test><![CDATA[
+         let $e := parse-xml('<a_x0020_b><c_x0020_d>1</c_x0020_d><c_x0020_d>2</c_x0020_d></a_x0020_b>')/*
+         let $o := { 'escape-names': true(), 'plan': element-to-map-plan($e) }
+         return deep-equal($e, map-to-element(element-to-map($e, $o), $o))
+      ]]></test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-727" covers-40="PR2931">
+      <description>
+         Escaping of names. 
+         A name is only decoded if it is exactly the name that the encoding rules would produce 
+         for the resulting key; otherwise, it is retained unchanged. For example, _x0041_ is not decoded, 
+         as the key "A" would be written as A.
+      </description>
+      <created by="Michael Kay" on="2026-12-03"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<_x0041_>xx</_x0041_>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ '_x0041_': 'xx' }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-728" covers-40="PR2931">
+      <description>
+         Escaping of names. 
+         A name is only decoded if it is exactly the name that the encoding rules would produce 
+         for the resulting key; otherwise, it is retained unchanged. For example, _x0041_ is not decoded, 
+         as the key "A" would be written as A.
+      </description>
+      <created by="Michael Kay" on="2026-12-03"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<_x0020__x0041_>xx</_x0020__x0041_>')/*, { 'escape-names': true() })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ '_x0020__x0041_': 'xx' }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-729" covers-40="PR2931">
+      <description>Escaping of names. Applies to local part of name only.
+      </description>
+      <created by="Michael Kay" on="2026-12-03"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<_x0041_:fred xmlns:_x0041_="a.uri">xx</_x0041_:fred>')/*, 
+                       { 'escape-names': true(), 'name-format': 'lexical' })
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ '_x0041_:fred': 'xx' }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   <test-case name="element-to-map-730" covers-40="PR2931">
+      <description>Escaping of names: partially non-canonical escapes are not decoded.</description>
+      <created by="Christian Gruen" on="2026-12-03"/>
+      <test><![CDATA[
+         element-to-map(
+           parse-xml('<r><a_x0020_b_x0062_/><a_x002a_/><a_x0041_/><a_x00000A_/><a_x0062__xD800_/></r>')/*,
+           { 'escape-names': true() }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'r': {
+           'a_x0020_b_x0062_': '', 'a_x002a_': '', 'a_x0041_': '', 'a_x00000A_': '', 'a_x0062__xD800_': ''
+         } }</assert-deep-eq>
+      </result>
+   </test-case>
+   
+   
+  
+   
+   
+   
+   <test-case name="element-to-map-740" covers-40="PR3099">
+      <description>Attributes and text in the mixed layout.</description>
+      <created by="Christian Gruen" on="2026-12-04"/>
+      <test><![CDATA[
+         element-to-map(
+           parse-xml('<a x="1" y="2">t<b/></a>')/a,
+           { 'plan': { 'a': { 'layout': 'mixed' }, '@y': { 'type': 'skip' } } }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a': [ { '@x': 1 }, 't', { 'b': '' } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-741" covers-40="PR3099">
+      <description>Attributes and text in the mixed layout.</description>
+      <created by="Christian Gruen" on="2026-12-04"/>
+      <test><![CDATA[
+         element-to-map(
+           parse-xml('<a x="1">t<b/></a>')/a,
+           { 'plan': { 'a': { 'layout': 'mixed' }, '@x': { 'type': 'string' } } }
+         )?a?1?('@x') instance of xs:untypedAtomic
+      ]]></test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-742">
+      <description>Attributes and text in the mixed layout.</description>
+      <created by="Christian Gruen" on="2026-12-04"/>
+      <test><![CDATA[
+         element-to-map(parse-xml('<a>t<b/></a>')/a)?a?1 instance of xs:untypedAtomic 
+      ]]></test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-743">
+      <description>Attributes and text in the mixed layout.</description>
+      <created by="Christian Gruen" on="2026-12-04"/>
+      <test><![CDATA[
+         map:get(
+           element-to-map(parse-xml('<a>t<?pi data?><b/></a>')/a)?a?2,
+           '#processing-instruction'
+         )?('#target') instance of xs:NCName
+      ]]></test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+
+   <test-case name="element-to-map-744" covers-40="PR2707">
+      <description>Attributes and text in the mixed layout.</description>
+      <created by="Christian Gruen" on="2026-12-04"/>
+      <modified by="Michael Kay" on="2026-12-16" change="no leading '@' in attribute name"/>
+      <test><![CDATA[
+         element-to-map(
+           parse-xml('<a x="1">t<x/></a>')/a,
+           { 'attribute-marker': '' }
+         )
+      ]]></test>
+      <result>
+         <assert-deep-eq>{ 'a': [ { 'x': 1 }, 't', { 'x': '' } ] }</assert-deep-eq>
+      </result>
+   </test-case>
+
+</test-set>
+   
+
+ 

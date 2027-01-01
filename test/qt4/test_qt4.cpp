@@ -1901,3 +1901,39 @@ TEST(Qt4Subset, ForClauseMap) {
                  {"for-map-key-019", "for-map-value-019",
                   "for-map-complex-002"});
 }
+
+/* fn/element-to-map — 233 cases: XPath 4.0 element-to-map layouts
+ * (empty, empty-plus, simple, simple-plus, list, list-plus, record,
+ * sequence, mixed, xml, error, deep-skip), conversion plans
+ * (element-to-map-plan included), attribute-marker / content-key /
+ * name-format / escape-names / liberal options and the 14.6.3 type
+ * inference. 37 cases carry the specimen schema environment (skipped,
+ * env-unsupported); of the 184 run, 167 adopt. Named exclusions:
+ *   element-to-map-101 — `?chap?section?*?para` needs XPath 4.0
+ *     lookup across a sequence of maps (`?k` applied to every member);
+ *     the engine's postfix lookup sees only the first item;
+ *   element-to-map-507 — `?a?1?1 instance of xs:integer`: decoded map
+ *     values are synthetic text (xs:string) in the scalar carrier —
+ *     the XDM type of a map value is not preserved;
+ *   element-to-map-559..-565 — assertions use `jvalue($x)` and the
+ *     `$result//id` descendant lookup over maps/arrays (neither is
+ *     implemented);
+ *   element-to-map-568 / -571 / -741 / -742 / -743 — `$result?a
+ *     instance of xs:untypedAtomic` / `xs:NCName`: decoded map values
+ *     are xs:string synthetic text (type-preserving map values are a
+ *     carrier limitation, same as 507);
+ *   element-to-map-594 / -712 / -726 — round-trip through the
+ *     `map-to-element()` inverse function (not implemented). */
+TEST(Qt4Subset, FnElementToMap) {
+    run_test_set(
+        "fn/element-to-map.xml", kCtxEnvs, kParamEnvs, 167, {},
+        {"element-to-map-101", "element-to-map-507",
+         "element-to-map-559", "element-to-map-560",
+         "element-to-map-561", "element-to-map-562",
+         "element-to-map-563", "element-to-map-564",
+         "element-to-map-565", "element-to-map-568",
+         "element-to-map-571", "element-to-map-594",
+         "element-to-map-712", "element-to-map-726",
+         "element-to-map-741", "element-to-map-742",
+         "element-to-map-743"});
+}
