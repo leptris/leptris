@@ -193,7 +193,7 @@ static void ctor_array_markup_into(CtorBuf* b, const char* item,
 static char* ctor_array_markup(const char* content) {
     char** mem = NULL;
     size_t mn = 0;
-    if (!content || strncmp(content, "\x03MAP", 4) != 0) return NULL;
+    if (!content || !xpath_carrier_is_array(content)) return NULL;
     if (!xpath_array_members_of(content, &mem, &mn)) return NULL;
     CtorBuf b = {0};
     int prev_atomic = 0;
@@ -220,7 +220,7 @@ static void ctor_array_markup_into(CtorBuf* b, const char* item,
             return;
         }
     }
-    if (item[0] == '\x03' && strncmp(item, "\x03MAP", 4) == 0) {
+    if (item[0] == '\x03' && xpath_carrier_is_array(item)) {
         char* m = ctor_array_markup(item);
         if (m) {
             ctor_buf_add(b, m, strlen(m));
@@ -245,7 +245,7 @@ static void ctor_array_markup_into(CtorBuf* b, const char* item,
      * Adjacent atomic items join with a single space (XQuery 4.0
      * §4.7.3 enclosed-expression text-node construction). */
     const char* s = item;
-    if (s[0] == '\x03' && s[1] && strncmp(s, "\x03MAP", 4) != 0 &&
+    if (s[0] == '\x03' && s[1] && !xpath_carrier_is_agg(s) &&
         strncmp(s, "\x03SEQ", 4) != 0 && s[1] != 'P')
         s += 2;
     if (*prev_atomic) ctor_buf_add(b, " ", 1);
@@ -336,8 +336,30 @@ static void seq_out_add_text(XPathNodeSet* out, XPathTextNode* tn) {
 void* xpath_map_builder_new(void);
 void xpath_map_builder_add(void* b, const char* k, const char* v);
 struct leptris_xpath_result* xpath_map_builder_finish(void* b);
+/* Array carrier builder (#2612 slice 17): "\x03LST" magic. */
+void* xpath_array_builder_new(void);
+void xpath_array_builder_add(void* b, const char* k, const char* v);
+struct leptris_xpath_result* xpath_array_builder_finish(void* b);
+extern char* xpath_map_encode_value(struct leptris_xpath_result* vr);
 char* xpath_map_lookup_result(struct leptris_xpath_result* r,
                               const char* key);
+
+/* Escape aggregate entry separators for a value nested inside another
+ * aggregate entry (#2612 slice 17): \x02 -> \x0E, \x01 -> \x0F. */
+static char* xo_escape_agg_value(const char* raw) {
+    if (!raw) return leptris_strdup("");
+    if (!strchr(raw, '\x02') && !strchr(raw, '\x01'))
+        return leptris_strdup(raw);
+    size_t n = strlen(raw);
+    char* out = (char*)malloc(n + 1);
+    if (!out) return leptris_strdup("");
+    for (size_t i = 0; i < n; i++) {
+        char c = raw[i];
+        out[i] = c == '\x02' ? '\x0E' : c == '\x01' ? '\x0F' : c;
+    }
+    out[n] = '\0';
+    return out;
+}
 
 /* Full-lifetime copy of a nodeset: pointers are shared for document
  * nodes, but synthetic text members are DEEP-copied when the source
@@ -1040,13 +1062,15 @@ int leptris_atom_seq_eq_n(const char* a, const char* b, int nan_equal) {
              : (a[0] == '\x03' && a[1] == 'F') ? 'F'
              : (a[0] == '\x03' && a[1] == 'D') ? 'D'
              : (a[0] == '\x03' && a[1] == 'B') ? 'B'
-             : (a[0] == '\x03' && a[1] && a[1] != 'A' && a[1] != 'M')
+             : (a[0] == '\x03' && a[1] && a[1] != 'A' && a[1] != 'M' &&
+               a[1] != 'L')
                    ? a[1] : 0;
     int kb = (b[0] == '\x03' && (b[1] == 'N' || b[1] == 'O')) ? 'N'
              : (b[0] == '\x03' && b[1] == 'F') ? 'F'
              : (b[0] == '\x03' && b[1] == 'D') ? 'D'
              : (b[0] == '\x03' && b[1] == 'B') ? 'B'
-             : (b[0] == '\x03' && b[1] && b[1] != 'A' && b[1] != 'M')
+             : (b[0] == '\x03' && b[1] && b[1] != 'A' && b[1] != 'M' &&
+               b[1] != 'L')
                    ? b[1] : 0;
     if (!ka != !kb) return 0;
     if (ka == 'B' && kb == 'B') return strcmp(a + 2, b + 2) == 0;
@@ -1527,10 +1551,11 @@ static char* xp40_template_expand(XPathContext* ctx,
         for (size_t i = 0; i < cnt; i++) {
             char* s = get_node_text(ns->nodes[i]);
             if (!s) s = leptris_strdup("");
-            if (s[0] == '\x03' && strncmp(s, "\x03MAP", 4) == 0) {
+            if (xpath_carrier_is_agg(s)) {
                 char** mem = NULL;
                 size_t mn = 0;
-                if (!xpath_array_members_of(s, &mem, &mn)) {
+                if (!xpath_carrier_is_array(s) ||
+                    !xpath_array_members_of(s, &mem, &mn)) {
                     free(s);
                     for (size_t k = 0; k < nparts; k++) free(parts[k]);
                     free(parts);
@@ -2090,21 +2115,14 @@ static int xp40_item_matches_base(const Xp40Item* it, const char* base) {
         return 1;
     }
     if (strcmp(base, "array(*)") == 0 || strcmp(base, "map(*)") == 0) {
-        int is_carrier =
-            it->kind == 0 && it->raw && strncmp(it->raw, "\x03MAP", 4) == 0;
-        int dense_nonempty = 0;
-        if (is_carrier) {
-            char** am = NULL;
-            size_t an = 0;
-            if (xpath_array_members_of(it->raw, &am, &an) && an >= 1)
-                dense_nonempty = 1;
-            if (am) {
-                for (size_t q = 0; q < an; q++) free(am[q]);
-                free(am);
-            }
-        }
-        return base[0] == 'a' ? (is_carrier && dense_nonempty)
-                              : (is_carrier && !dense_nonempty);
+        /* XPath 4.0 map(*) / array(*): the carrier magic decides
+         * (#2612 slice 17 — maps "\x03MAP", arrays "\x03LST"; the old
+         * dense-nonempty heuristic could not tell empty [] from
+         * map{} and misread dense-keyed maps as arrays). */
+        const char* raw = (it->kind == 0) ? it->raw : NULL;
+        if (!raw || raw[0] != '\x03') return 0;
+        return base[0] == 'a' ? xpath_carrier_is_array(raw)
+                              : xpath_carrier_is_map(raw);
     }
     if (strcmp(base, "xs:numeric") == 0) return it->kind == 1;
     {
@@ -2113,7 +2131,7 @@ static int xp40_item_matches_base(const Xp40Item* it, const char* base) {
          * the empty-sequence marker, not an xs:date carrier. */
         const char* atext = it->raw ? it->raw : "";
         if (atext[0] == '\x03' && atext[1] && atext[2] &&
-            strncmp(atext, "\x03MAP", 4) != 0 &&
+            !xpath_carrier_is_agg(atext) &&
             strncmp(atext, "\x03SEQ", 4) != 0)
             atext += 2;
         int is_string_ty = strcmp(base, "xs:string") == 0 ||
@@ -2544,6 +2562,14 @@ static int xp40_result_matches_type(struct leptris_xpath_result* v,
     return ok;
 }
 
+/* #2612 slice 17: exported sequence-type check for XQuery FLWOR `as`
+ * declarations (for member/key/value type declarations). */
+int xpath_result_matches_sequence_type(struct leptris_xpath_result* v,
+                                       const char* ty) {
+    if (!v || !ty || !*ty) return 0;
+    return xp40_result_matches_type(v, ty);
+}
+
 /* cast/castable target forbidden by the spec (XPST0080): map(*),
  * array(*), function types — checked recursively over a choice. */
 static int xp40_cast_target_forbidden(const char* base) {
@@ -2571,6 +2597,227 @@ static int xp40_cast_target_forbidden(const char* base) {
         return f;
     }
     return 0;
+}
+
+/* XPath 4.0 `for member / key / value` in the expression-level FOR
+ * operator (#2612 slice 17). Header encoding is for_encode_binding's
+ * (parser.c): "\x02{m|k|v|K}" names. Domain items must be arrays
+ * (member) or maps (key / value / key…value); members / keys /
+ * values bind in stored order and `at $p` counts continuously. */
+static struct leptris_xpath_result* xp40_for_member_eval(
+        XPathContext* ctx, XPathASTNode* ast) {
+    const char* hdr = ast->value;
+    if (!hdr || hdr[0] != '\x02' || !hdr[1]) return NULL;
+    char kindc = hdr[1];
+    int kind = kindc == 'm' ? 3 : kindc == 'k' ? 4 :
+               kindc == 'v' ? 5 : 6;
+    const char* p = hdr + 2;
+    const char* e = p;
+    while (*e && *e != '\x01' && *e != '\x04') e++;
+    char* var = (char*)malloc((size_t)(e - p) + 1);
+    if (!var) return NULL;
+    memcpy(var, p, (size_t)(e - p));
+    var[(size_t)(e - p)] = '\0';
+    char* var2 = NULL;
+    if (kind == 6 && *e == '\x04') {
+        p = e + 1;
+        e = p;
+        while (*e && *e != '\x01') e++;
+        var2 = (char*)malloc((size_t)(e - p) + 1);
+        if (!var2) {
+            free(var);
+            return NULL;
+        }
+        memcpy(var2, p, (size_t)(e - p));
+        var2[(size_t)(e - p)] = '\0';
+    }
+    const char* pos_var = (*e == '\x01' && e[1]) ? e + 1 : NULL;
+
+    XPathVariableSet* scratch = NULL;
+    if (!ctx->variable_set) {
+        scratch = xpath_variable_set_new();
+        if (!scratch) {
+            free(var);
+            free(var2);
+            return NULL;
+        }
+        ctx->variable_set = scratch;
+    }
+    struct leptris_xpath_result* domain =
+        evaluate_expr(ctx, ast->children[0]);
+    if (!domain) {
+        if (scratch) {
+            ctx->variable_set = NULL;
+            xpath_variable_set_free(scratch);
+        }
+        free(var);
+        free(var2);
+        return NULL;
+    }
+    XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
+    if (!out) {
+        xpath_result_free_ctx(ctx, domain);
+        if (scratch) {
+            ctx->variable_set = NULL;
+            xpath_variable_set_free(scratch);
+        }
+        free(var);
+        free(var2);
+        return NULL;
+    }
+    out->owns_synthetic_text = 1;
+    out->is_sequence = 1;
+    int is_member = (kind == 3);
+    int ok = 1;
+    size_t pos = 0;
+    XPathNodeSet* dns = (domain->type == XPATH_RESULT_NODESET)
+        ? domain->value.nodeset_value : NULL;
+    size_t items_n = dns ? dns->count : 1;
+    for (size_t i = 0; i < items_n && ok; i++) {
+        char* raw = dns ? get_node_text(dns->nodes[i])
+                        : xpath_to_string(domain);
+        int is_arr = raw && xpath_carrier_is_array(raw);
+        int is_map = raw && xpath_carrier_is_map(raw);
+        if ((is_member && !is_arr) || (!is_member && !is_map)) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     is_member ? "for member: item is not an array"
+                               : "for key/value: item is not a map");
+            free(raw);
+            ok = 0;
+            break;
+        }
+        char** keys = NULL;
+        char** vals = NULL;
+        size_t n = 0;
+        if (!xpath_agg_entries_raw(raw, &keys, &vals, &n)) {
+            free(raw);
+            ok = 0;
+            break;
+        }
+        free(raw);
+        for (size_t j = 0; j < n && ok; j++) {
+            pos++;
+            int bound = 1;
+            struct leptris_xpath_result* r1 =
+                (kind == 3 || kind == 5)
+                    ? xpath_agg_value_result(vals[j])
+                    : xpath_text_item_result(keys[j]);
+            struct leptris_xpath_result* r2 =
+                (kind == 6) ? xpath_agg_value_result(vals[j]) : NULL;
+            if (!r1 || (kind == 6 && !r2)) {
+                bound = 0;
+            } else {
+                XPathNodeSet* ns1 = r1->value.nodeset_value;
+                r1->value.nodeset_value = NULL;
+                xpath_result_free(r1);
+                r1 = NULL;
+                XPathVariable* v1 = xpath_variable_set_add(
+                    (XPathVariableSet*)ctx->variable_set, var,
+                    XPATH_VAR_TYPE_NODE_SET);
+                if (!v1) {
+                    xpath_nodeset_free(ns1);
+                    bound = 0;
+                } else {
+                    xpath_variable_set_nodeset(v1, ns1);
+                }
+                if (bound && kind == 6) {
+                    XPathNodeSet* ns2 = r2->value.nodeset_value;
+                    r2->value.nodeset_value = NULL;
+                    xpath_result_free(r2);
+                    r2 = NULL;
+                    XPathVariable* v2 = xpath_variable_set_add(
+                        (XPathVariableSet*)ctx->variable_set, var2,
+                        XPATH_VAR_TYPE_NODE_SET);
+                    if (!v2) {
+                        xpath_nodeset_free(ns2);
+                        bound = 0;
+                    } else {
+                        xpath_variable_set_nodeset(v2, ns2);
+                    }
+                }
+            }
+            if (r1) xpath_result_free(r1);
+            if (r2) xpath_result_free(r2);
+            if (bound && pos_var) {
+                char nb[32];
+                int nl = snprintf(nb, sizeof(nb), "\x03N%zu", pos);
+                XPathNodeSet* pone = xpath_nodeset_new_ctx(ctx);
+                if (pone) {
+                    pone->owns_synthetic_text = 1;
+                    XPathTextNode* ptn = synth_text(nb, (size_t)nl);
+                    if (ptn) xpath_nodeset_add(pone, ptn);
+                    XPathVariable* pv = xpath_variable_set_add(
+                        (XPathVariableSet*)ctx->variable_set, pos_var,
+                        XPATH_VAR_TYPE_NODE_SET);
+                    if (pv) xpath_variable_set_nodeset(pv, pone);
+                    else xpath_nodeset_free_ctx(ctx, pone);
+                }
+            }
+            if (bound) {
+                struct leptris_xpath_result* item =
+                    evaluate_expr(ctx, ast->children[1]);
+                if (!item) {
+                    ok = 0;
+                } else {
+                    if (item->type == XPATH_RESULT_NODESET &&
+                        item->value.nodeset_value) {
+                        XPathNodeSet* sq = item->value.nodeset_value;
+                        for (size_t si = 0; si < sq->count; si++) {
+                            if ((int)XPATH_NODE_TYPE(sq->nodes[si]) ==
+                                (int)LEPTRIS_NODE_TYPE_ELEMENT) {
+                                xpath_nodeset_add(out, sq->nodes[si]);
+                                continue;
+                            }
+                            char* piece = get_node_text(sq->nodes[si]);
+                            XPathTextNode* tn = synth_text(
+                                piece ? piece : "",
+                                piece ? strlen(piece) : 0);
+                            free(piece);
+                            if (tn) xpath_nodeset_add(out, tn);
+                        }
+                    } else {
+                        char* piece = xpath_to_string(item);
+                        XPathTextNode* tn = synth_text(
+                            piece ? piece : "", piece ? strlen(piece) : 0);
+                        free(piece);
+                        if (tn) xpath_nodeset_add(out, tn);
+                    }
+                    xpath_result_free_ctx(ctx, item);
+                }
+            }
+            if (pos_var)
+                xpath_variable_set_remove(ctx->variable_set, pos_var);
+            if (var2)
+                xpath_variable_set_remove(ctx->variable_set, var2);
+            xpath_variable_set_remove(ctx->variable_set, var);
+        }
+        for (size_t j = 0; j < n; j++) {
+            free(keys ? keys[j] : NULL);
+            free(vals ? vals[j] : NULL);
+        }
+        free(keys);
+        free(vals);
+    }
+    xpath_result_free_ctx(ctx, domain);
+    free(var);
+    free(var2);
+    if (scratch) {
+        ctx->variable_set = NULL;
+        xpath_variable_set_free(scratch);
+    }
+    if (!ok) {
+        xpath_nodeset_free_ctx(ctx, out);
+        return NULL;
+    }
+    struct leptris_xpath_result* res =
+        xpath_result_new_ctx(ctx, XPATH_RESULT_NODESET);
+    if (!res) {
+        xpath_nodeset_free_ctx(ctx, out);
+        return NULL;
+    }
+    res->value.nodeset_value = out;
+    return res;
 }
 
 struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
@@ -2749,6 +2996,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
      * join space-separated (the sequence's string form). */
     if (op == XPATH_OP_FOR) {
         if (ast->child_count < 2 || !ast->value) return NULL;
+        /* XPath 4.0 member/key/value bindings (#2612 slice 17). */
+        if (ast->value[0] == '\x02')
+            return xp40_for_member_eval(ctx, ast);
+        const char* for_hdr = ast->value;
+        int for_allow_empty = 0;
+        if (for_hdr[0] == '\x05') {
+            for_allow_empty = 1;
+            for_hdr++;
+        }
         /* order-by keys ride as key,NUMBER-flag pairs after the
          * return child (expression-level for) */
         typedef struct { char** keys; XPathTextNode* tn; } ObItem;
@@ -2793,16 +3049,16 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 ? domain->value.nodeset_value : NULL;
         size_t n = ns ? ns->count : 1;
         /* ->value may carry "var\x01pos" (XQuery `for $x at $p`). */
-        const char* pos_sep = strchr(ast->value, '\x01');
+        const char* pos_sep = strchr(for_hdr, '\x01');
         char var_buf[128];
         if (pos_sep) {
-            size_t vl = (size_t)(pos_sep - ast->value);
+            size_t vl = (size_t)(pos_sep - for_hdr);
             if (vl >= sizeof(var_buf)) vl = sizeof(var_buf) - 1;
-            memcpy(var_buf, ast->value, vl);
+            memcpy(var_buf, for_hdr, vl);
             var_buf[vl] = 0;
         }
         const char* loop_var =
-            pos_sep ? var_buf : ast->value;
+            pos_sep ? var_buf : for_hdr;
         const char* pos_var = pos_sep ? pos_sep + 1 : NULL;
         /* Shadowed bindings (XQuery scoping): the loop var may
          * already be bound by an outer for/let or a function
@@ -2873,6 +3129,44 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             break;
                     }
                     xpath_variable_set_remove(ctx->variable_set, pos_var);
+                }
+            }
+        }
+        if (for_allow_empty && n == 0) {
+            /* `for $x allowing empty in ()` binds once to the empty
+             * sequence (#2612 slice 17). */
+            XPathVariable* avar = xpath_variable_set_add(
+                ctx->variable_set, loop_var, XPATH_VAR_TYPE_NODE_SET);
+            if (avar) {
+                XPathNodeSet* en = xpath_nodeset_new_ctx(ctx);
+                if (en) {
+                    en->owns_synthetic_text = 1;
+                    xpath_variable_set_nodeset(avar, en);
+                    struct leptris_xpath_result* item =
+                        evaluate_expr(ctx, ast->children[1]);
+                    if (item) {
+                        if (item->type == XPATH_RESULT_NODESET &&
+                            item->value.nodeset_value) {
+                            XPathNodeSet* sq = item->value.nodeset_value;
+                            for (size_t si = 0; si < sq->count; si++) {
+                                char* piece =
+                                    get_node_text(sq->nodes[si]);
+                                XPathTextNode* tn = synth_text(
+                                    piece ? piece : "",
+                                    piece ? strlen(piece) : 0);
+                                free(piece);
+                                if (tn) xpath_nodeset_add(out, tn);
+                            }
+                        } else {
+                            char* piece = xpath_to_string(item);
+                            XPathTextNode* tn = synth_text(
+                                piece ? piece : "",
+                                piece ? strlen(piece) : 0);
+                            free(piece);
+                            if (tn) xpath_nodeset_add(out, tn);
+                        }
+                        xpath_result_free_ctx(ctx, item);
+                    }
                 }
             }
         }
@@ -4233,8 +4527,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         (int)XPATH_NODE_TYPE(mnode) ==
                             (int)LEPTRIS_NODE_TEXT &&
                         ((XPathTextNode*)mnode)->content &&
-                        strncmp(((XPathTextNode*)mnode)->content,
-                                "\x03MAP", 4) == 0)
+                        xpath_carrier_is_array(
+                            ((XPathTextNode*)mnode)->content))
                         t = ctor_array_markup(
                             ((XPathTextNode*)mnode)->content);
                     if (!t) t = ctor_member_markup(mnode);
@@ -4631,6 +4925,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         /* Comma-separated ctor bodies arrive as SEQUENCE nodes —
          * flatten one level so attribute/content children are seen
          * directly. */
+        int prev_atomic = 0;
         for (size_t i = child_start; i < ast->child_count; i++) {
             XPathASTNode* c = ast->children[i];
             size_t item_n = 1;
@@ -4662,19 +4957,34 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                      m++) {
                     void* mnode = v->value.nodeset_value->nodes[m];
                     char* t = NULL;
+                    int was_array_flatten = 0;
                     if (mnode &&
                         (int)XPATH_NODE_TYPE(mnode) ==
                             (int)LEPTRIS_NODE_TEXT &&
                         ((XPathTextNode*)mnode)->content &&
-                        strncmp(((XPathTextNode*)mnode)->content,
-                                "\x03MAP", 4) == 0)
+                        xpath_carrier_is_array(
+                            ((XPathTextNode*)mnode)->content)) {
                         /* XQuery 4.0 enclosed expression: arrays are
                          * flattened with array:flatten() before the
                          * content construction (partition-021). */
                         t = ctor_array_markup(
                             ((XPathTextNode*)mnode)->content);
+                        was_array_flatten = 1;
+                    }
                     if (!t) t = ctor_member_markup(mnode);
                     if (!t) continue;
+                    /* XQuery 4.0 §4.7.3: adjacent atomic items in an
+                     * enclosed expression are separated by one space
+                     * (XP40 mode only). */
+                    int is_atomic_item =
+                        ctx->xpath40 && !was_array_flatten &&
+                        mnode &&
+                        (int)XPATH_NODE_TYPE(mnode) ==
+                            (int)LEPTRIS_NODE_TEXT;
+                    if (is_atomic_item && prev_atomic) {
+                        while (len + 2 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); if (!buf) return NULL; }
+                        buf[len++] = ' ';
+                    }
                     for (const char* q = t; *q; q++) {
                         while (len + 8 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); if (!buf) return NULL; }
                         if (escape && *q == '&') { memcpy(buf + len, "&amp;", 5); len += 5; }
@@ -4682,11 +4992,23 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         else buf[len++] = *q;
                     }
                     buf[len] = 0;
+                    prev_atomic = is_atomic_item;
                     free(t);
                 }
             } else {
                 char* t = xpath_to_string(v);
                 if (t) {
+                    /* A `text { … }` constructor is a text node, not
+                     * an atomic value: no separator space is inserted
+                     * beside it (XQuery 4.0 §4.7.3 separates adjacent
+                     * atomic VALUES only). */
+                    int is_text_item = ci->type == XPATH_AST_OPERATOR &&
+                        (XPathOperatorType)ci->number_value ==
+                            XPATH_OP_TEXT_CTOR;
+                    if (ctx->xpath40 && prev_atomic && !is_text_item) {
+                        while (len + 2 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); if (!buf) return NULL; }
+                        buf[len++] = ' ';
+                    }
                     for (const char* q = t; *q; q++) {
                         while (len + 8 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); if (!buf) return NULL; }
                         if (escape && *q == '&') { memcpy(buf + len, "&amp;", 5); len += 5; }
@@ -4694,6 +5016,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         else buf[len++] = *q;
                     }
                     buf[len] = 0;
+                    if (ctx->xpath40) prev_atomic = is_text_item ? 0 : 1;
                     free(t);
                 }
             }
@@ -4839,8 +5162,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 v->value.nodeset_value->count > 0) {
                 XPathTextNode* tn = (XPathTextNode*)
                     v->value.nodeset_value->nodes[0];
-                if (tn && tn->content &&
-                    strncmp(tn->content, "\x03MAP", 4) == 0) {
+                if (tn && tn->content && xpath_carrier_is_agg(tn->content)) {
                     wns = xpath_nodeset_new_ctx(ctx);
                     if (wns) {
                         wns->owns_synthetic_text = 1;
@@ -4896,8 +5218,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         /* A stored nested aggregate ("MAP...") returns as a
          * CARRIER nodeset member so the next lookup in a chain
          * decodes it (#692). */
-        if (val[0] == '\x03' && val[1] == 'M' && val[2] == 'A' &&
-            val[3] == 'P') {
+        if (xpath_carrier_is_agg(val)) {
             for (char* q = val; *q; q++) {
                 if (*q == '\x0E') *q = '\x02';
                 else if (*q == '\x0F') *q = '\x01';
@@ -4935,7 +5256,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
     /* XQuery 3.0 `array { E1, E2, ... }`: members are the ITEMS of
      * every content expression, in order (#692 §3.10.3). */
     if (op == XPATH_OP_ARRAY_OF) {
-        void* b = xpath_map_builder_new();
+        void* b = xpath_array_builder_new();
         if (!b) return NULL;
         size_t idx = 1;
         for (size_t c = 0; c < ast->child_count; c++) {
@@ -4946,38 +5267,45 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 content->value.nodeset_value) {
                 XPathNodeSet* ns = content->value.nodeset_value;
                 for (size_t i = 0; i < ns->count; i++) {
-                    char* v = get_node_text(ns->nodes[i]);
+                    char* raw = get_node_text(ns->nodes[i]);
+                    char* v = xo_escape_agg_value(raw);
+                    free(raw);
                     char key[24];
                     snprintf(key, sizeof(key), "%zu", idx++);
-                    xpath_map_builder_add(b, key, v ? v : "");
+                    xpath_array_builder_add(b, key, v ? v : "");
                     free(v);
                 }
             } else {
-                char* v = xpath_to_string(content);
+                char* v = xpath_map_encode_value(content);
                 char key[24];
                 snprintf(key, sizeof(key), "%zu", idx++);
-                xpath_map_builder_add(b, key, v ? v : "");
+                xpath_array_builder_add(b, key, v ? v : "");
                 free(v);
             }
             xpath_result_free_ctx(ctx,content);
         }
-        return xpath_map_builder_finish(b);
+        return xpath_array_builder_finish(b);
     }
 
     if (op == XPATH_OP_ARRAY_CONSTRUCTOR) {
-        void* b = xpath_map_builder_new();
+        void* b = xpath_array_builder_new();
         if (!b) return NULL;
         for (size_t i = 0; i < ast->child_count; i++) {
             struct leptris_xpath_result* vr =
                 evaluate_expr(ctx, ast->children[i]);
-            char* v = vr ? xpath_to_string(vr) : NULL;
+            /* Sequence-valued members ride the shared value encoding
+             * (#2612 slice 17): single atoms keep their raw lexical
+             * (numeric marks included), multi-item / empty members the
+             * "\x05"-framed sequence, nested aggregates the escaped
+             * carrier — `for member` decodes all three. */
+            char* v = vr ? xpath_map_encode_value(vr) : NULL;
             if (vr) xpath_result_free_ctx(ctx,vr);
             char key[24];
             snprintf(key, sizeof(key), "%zu", i + 1);
-            xpath_map_builder_add(b, key, v ? v : "");
+            xpath_array_builder_add(b, key, v ? v : "");
             free(v);
         }
-        return xpath_map_builder_finish(b);
+        return xpath_array_builder_finish(b);
     }
 
     /* 3.1 map constructor `map { k: v, ... }` (TODO.xslt-full/08):
@@ -5539,27 +5867,10 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         m = tag == 4;
                     } else if (strcmp(base, "array(*)") == 0 ||
                                strcmp(base, "map(*)") == 0) {
-                        /* XPath 3.1 map(*) / array(*): the dense-array
-                         * carrier ("\x03MAP" + positional entries) is an
-                         * array when it decodes densely with at least one
-                         * member; any other "\x03MAP" carrier (string or
-                         * non-positional keys) is a map. */
-                        int is_carrier =
-                            mc && strncmp(mc, "\x03MAP", 4) == 0;
-                        int dense_nonempty = 0;
-                        if (is_carrier) {
-                            char** am = NULL;
-                            size_t an = 0;
-                            if (xpath_array_members_of(mc, &am, &an) &&
-                                an >= 1)
-                                dense_nonempty = 1;
-                            if (am) {
-                                for (size_t q = 0; q < an; q++) free(am[q]);
-                                free(am);
-                            }
-                        }
-                        m = base[0] == 'a' ? (is_carrier && dense_nonempty)
-                                           : (is_carrier && !dense_nonempty);
+                        /* XPath 4.0 map(*) / array(*): carrier magic
+                         * decides (#2612 slice 17). */
+                        m = base[0] == 'a' ? xpath_carrier_is_array(mc)
+                                           : xpath_carrier_is_map(mc);
                     } else if (is_string_ty) {
                         m = tag == (int)LEPTRIS_NODE_TEXT && !is_num_member;
                     } else if (is_bool_ty) {
@@ -7164,7 +7475,7 @@ struct leptris_xpath_result* xpath_call_function_item(
         free(val);
         return out;
     }
-    if (strncmp(cc, "\x03" "MAP", 4) == 0) {
+    if (xpath_carrier_is_array(cc)) {
         /* A dense array as a function item: one integer argument
          * selects the member at that position (#2612 slice 13). */
         if (argc != 1 || !argv || !argv[0]) {
@@ -7174,7 +7485,8 @@ struct leptris_xpath_result* xpath_call_function_item(
             return NULL;
         }
         const char* a = argv[0];
-        if (a[0] == '\x03' && a[1] && a[1] != 'A' && a[1] != 'M') a += 2;
+        if (a[0] == '\x03' && a[1] && a[1] != 'A' && a[1] != 'M' &&
+            a[1] != 'L') a += 2;
         char* end = NULL;
         long idx = strtol(a, &end, 10);
         if (end == a || *end != '\0' || idx < 1) {
@@ -7274,7 +7586,7 @@ struct leptris_xpath_result* xpath_call_function_item(
                             continue;
                         }
                         if (mv && mv[0] == '\x03' && mv[1] &&
-                            mv[1] != 'A' && mv[1] != 'M')
+                            mv[1] != 'A' && mv[1] != 'M' && mv[1] != 'L')
                             mv += 2;
                         kids[j].value = (char*)mv;
                         karr[j] = &kids[j];

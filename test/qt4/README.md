@@ -152,13 +152,31 @@ widening the adopted set.
 | `parse-uri` | 76 | 76 | 0 | — |
 | `build-uri` | 58 | 57 | 1 | — |
 | `partial-apply` | 20 | 19 | 1 | — |
-| **total** | **1434** | **1335** | **96** | **3** |
+| `EnumerationType` | 35 | 32 | 3 | — |
+| `RecordType` | 23 | 19 | 4 | — |
+| `ChoiceItemType` | 50 | 22 | 10 | 18 |
+| `FnGenerate` (`fn/generate`) | 16 | 9 | 7 | — |
+| `ForClause.member` | 48 | 42 | 6 | — |
+| `ForClause.map` | 65 | 60 | 3 | 2 |
+| **total** | **1671** | **1519** | **129** | **23** |
 
-The 1434 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 1671 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
-dependency-gated cases (`precedes-415`, `follows-415`) and
-`string-template-028` (`assert-type element(a)`).
+dependency-gated cases (`precedes-415`, `follows-415`),
+`string-template-028` (`assert-type element(a)`), 18 ChoiceItemType
+schema-environment cases and the two ForClause.map schema/dependency
+cases.
+
+XPath 4.0 FLWOR bindings `for member $m in E`, `for key $k in E`,
+`for value $v in E` and `for key $k value $v in E` are implemented
+(both the XQuery clause path and the XPath expression-level FOR, in
+XQuery 4.0 and direct-constructor bodies; `at $p` positions count
+continuously across the domain; `allowing empty` remains a regular
+`for` modifier). Arrays ride the `\x03LST` carrier (maps keep
+`\x03MAP`), array members preserve sequence structure via the shared
+value encoding, `array:filter`/`array:for-each` return arrays, and
+`map:size`/`array:size` raise XPTY0004 on a non-aggregate argument.
 
 Deferred cases are listed with rationale next to each `TEST(Qt4Subset,
 …)` in `test_qt4.cpp`. They are XPath/XQuery 4.0 features not yet

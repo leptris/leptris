@@ -25,6 +25,23 @@ static inline void* xpath_carrier_node_of(const char* s) {
     return (void*)(uintptr_t)strtoull(s + 2, NULL, 16);
 }
 
+/* Aggregate carrier magics (#2612 slice 17): maps ride "\x03MAP" and
+ * arrays "\x03LST" (list — the 2-byte marker classes \x03A/\x03M are
+ * already taken by attribute/map recognizers). Both share the
+ * "\x02"key"\x01"value entry encoding after the 4-byte magic, so the
+ * body offset stays 4 and only the recognition guard differs. */
+static inline int xpath_carrier_is_map(const char* c) {
+    return c && strncmp(c, "\x03MAP", 4) == 0;
+}
+
+static inline int xpath_carrier_is_array(const char* c) {
+    return c && strncmp(c, "\x03LST", 4) == 0;
+}
+
+static inline int xpath_carrier_is_agg(const char* c) {
+    return xpath_carrier_is_map(c) || xpath_carrier_is_array(c);
+}
+
 #ifdef __cplusplus
 }
 #endif

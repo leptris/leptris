@@ -46,11 +46,24 @@ int xpath_seq_members_of(const char* content, char*** out, size_t* out_n);
 void* xpath_map_builder_new(void);
 void xpath_map_builder_add(void* b, const char* k, const char* v);
 struct leptris_xpath_result* xpath_map_builder_finish(void* b);
+/* Array carrier builder (#2612 slice 17): "\x03LST" magic, same entry
+ * encoding as maps ("\x02"key"\x01"value). */
+void* xpath_array_builder_new(void);
+void xpath_array_builder_add(void* b, const char* k, const char* v);
+struct leptris_xpath_result* xpath_array_builder_finish(void* b);
 /* Sequence-valued map entries (#2612 slice 13): "\x05"-marked value
  * encoding shared by the map constructor and the map:* combiners. */
 char* xpath_map_encode_value(struct leptris_xpath_result* vr);
 int xpath_map_seq_items(const char* raw, char*** items, size_t* n);
 struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw);
+/* FLWOR for member / key / value helpers (#2612 slice 17). */
+int xpath_agg_entries_raw(const char* carrier, char*** keys_out,
+                          char*** vals_out, size_t* n_out);
+struct leptris_xpath_result* xpath_text_item_result(const char* raw);
+struct leptris_xpath_result* xpath_agg_value_result(const char* raw);
+/* Sequence-type check used by XQuery FLWOR `as` declarations. */
+int xpath_result_matches_sequence_type(struct leptris_xpath_result* v,
+                                       const char* ty);
 /* fn:partial-apply carrier helpers (#2612 slice 13). */
 int xpath_partial_unpack(const char* cc, char** base_out, long** pos_out,
                          char*** val_out, size_t* n_out);

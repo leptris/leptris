@@ -460,11 +460,13 @@ bool deep_parse_seq(const std::string& in, std::vector<DeepItem>* out) {
     return true;
 }
 
-/* Dense-array carrier decode: "\x03MAP" then per entry "\x02<key>\x01<value>".
- * Entry keys are decimal positions; a value runs to the next "\x02<digits>\x01"
- * (or the end).  An empty array is the bare "\x03MAP" marker. */
+/* Dense-array carrier decode: "\x03LST" (arrays; maps keep "\x03MAP",
+ * #2612 slice 17) then per entry "\x02<key>\x01<value>". Entry keys
+ * are decimal positions; a value runs to the next "\x02<digits>\x01"
+ * (or the end).  An empty array is the bare "\x03LST" marker. */
 bool decode_carrier(const std::string& s, std::vector<std::string>* vals) {
-    if (s.size() < 4 || s.compare(0, 4, "\x03MAP") != 0) return false;
+    if (s.size() < 4 || (s.compare(0, 4, "\x03MAP") != 0 &&
+                         s.compare(0, 4, "\x03LST") != 0)) return false;
     size_t i = 4;
     while (i < s.size()) {
         if (s[i] != '\x02') return false;
@@ -515,6 +517,16 @@ std::string strip_marker_for_deep(const std::string& v) {
 
 bool deep_item_eq(const DeepItem& e, const std::string& eng);
 
+/* Nested aggregate values are escaped by the outer entry encoding
+ * (\x02 -> \x0E, \x01 -> \x0F, #2612 slice 17); undo before decode. */
+std::string unescape_agg_value(const std::string& v) {
+    std::string out;
+    out.reserve(v.size());
+    for (char c : v)
+        out += c == '\x0E' ? '\x02' : c == '\x0F' ? '\x01' : c;
+    return out;
+}
+
 bool deep_array_eq(const DeepItem& e, const std::string& eng) {
     std::vector<std::string> vals;
     if (!decode_carrier(eng, &vals)) return false;
@@ -522,7 +534,8 @@ bool deep_array_eq(const DeepItem& e, const std::string& eng) {
     for (size_t i = 0; i < e.elems.size(); i++) {
         const DeepItem& ex = e.elems[i];
         if (ex.kind == 3) {
-            if (!deep_array_eq(ex, vals[i])) return false;
+            if (!deep_array_eq(ex, unescape_agg_value(vals[i])))
+                return false;
             continue;
         }
         std::string sv = strip_marker_for_deep(vals[i]);
@@ -1849,4 +1862,42 @@ TEST(Qt4Subset, FnGenerate) {
                  {"generate-02", "generate-03", "generate-04",
                   "generate-06", "generate-08", "generate-12",
                   "generate-13"});
+}
+
+/* prod/ForClause.member — 48 cases: XPath 4.0 `for member $m in E`
+ * over arrays (array members in positional order, `at $p` positional
+ * binding, `as` annotations accepted-and-ignored in the value model).
+ * 42 adopt. Named exclusions:
+ *   for-member-005 / -021 — comma-separated for bindings inside a
+ *     direct element constructor `<e>{ for …, member … }</e>` (the
+ *     XPath-parsed ctor context folds comma bindings to an empty
+ *     result — pre-existing, same for regular `for` bindings);
+ *   for-member-010 — `$b + 1` with $b bound to an array must raise
+ *     FOTY0013; the engine's numeric coercion returns NaN;
+ *   for-member-023 — `order by` on a member binding inside an
+ *     XPath-parsed direct constructor is not applied (order-by sort
+ *     rides only the XQuery clause path);
+ *   for-member-029 / -030 — `as array(xs:integer)` must reject a
+ *     string member '8' (string/integer members share one lexical in
+ *     the value-level carrier) and `array(xs:integer+)` cardinality
+ *     (FLWOR `as` declarations are accepted and ignored). */
+TEST(Qt4Subset, ForClauseMember) {
+    run_test_set("prod/ForClause.member.xml", kCtxEnvs, kParamEnvs, 42, {},
+                 {"for-member-005", "for-member-010", "for-member-021",
+                  "for-member-023", "for-member-029", "for-member-030"});
+}
+
+/* prod/ForClause.map — 65 cases: XPath 4.0 `for key $k in E`,
+ * `for value $v in E` and `for key $k value $v in E` over maps.
+ * 2 env/schema-skipped; 60 adopt. Named exclusions:
+ *   for-map-key-019 / -value-019 — `as node()` must reject the
+ *     atomic key/value (FLWOR `as` declarations are accepted and
+ *     ignored in the value model);
+ *   for-map-complex-002 — 4-level nested map values: the single-level
+ *     escape of nested aggregate carriers cannot nest three deep
+ *     (the inner escape bytes are unescaped prematurely on decode). */
+TEST(Qt4Subset, ForClauseMap) {
+    run_test_set("prod/ForClause.map.xml", kCtxEnvs, kParamEnvs, 60, {},
+                 {"for-map-key-019", "for-map-value-019",
+                  "for-map-complex-002"});
 }
