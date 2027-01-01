@@ -1095,4 +1095,566 @@ TEST(StrictWf, ValidityConstraintsAreNotWellFormednessErrors) {
         "<!DOCTYPE r [<!ATTLIST r x NOTATION (g) #IMPLIED>]><r x=\"g\"/>");
 }
 
+/* ------------------------------------------------------------------ */
+/* Entity replacement text: Namespaces / QName / duplicate rules — S5  */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, RejectsNamespaceViolationsInEntityReplacementText) {
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<p:x/>\">]><r>&e;</r>", "p:x",
+        "unbound namespace prefix 'p' on element");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x p:a='1'/>\">]><r>&e;</r>", "p:a=",
+        "unbound namespace prefix 'p' on attribute");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<a:b:c/>\">]><r>&e;</r>", "a:b:c",
+        "element name 'a:b:c' is not a valid QName");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x a:b:c='1'/>\">]><r>&e;</r>", "a:b:c",
+        "attribute name 'a:b:c' is not a valid QName");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x xmlns:xmlns='urn:y'/>\">]><r>&e;</r>",
+        "xmlns:xmlns", "xmlns prefix cannot be declared");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p=''/>\">]><r>&e;</r>", "xmlns:p",
+        "cannot be bound to the empty URI");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x xmlns:xml='urn:y'/>\">]><r>&e;</r>",
+        "xmlns:xml",
+        "xml prefix can only be bound to the XML namespace URI");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<xmlns:x/>\">]><r>&e;</r>", "xmlns:x",
+        "xmlns prefix cannot be used on an element");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p='urn:x' xmlns:q='urn:x' "
+        "p:a='1' q:a='2'/>\">]><r>&e;</r>",
+        "q:a=", "duplicate attribute: expanded name collides with 'p:a'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x p:a='1' q:a='2'/>\">]>"
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"urn:x\">&e;</r>",
+        "q:a=", "duplicate attribute: expanded name collides with 'p:a'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p='urn:x' "
+        "xmlns:q='&#117;rn:x' p:a='1' q:a='2'/>\">]><r>&e;</r>",
+        "q:a=", "duplicate attribute: expanded name collides with 'p:a'");
+}
+
+TEST(StrictWf, EntityReplacementNamespaceScopeAndIsolation) {
+    /* Outer in-scope bindings apply inside replacement text. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"<p:x/>\">]><r xmlns:p=\"urn:x\">&e;</r>");
+    /* Declarations inside replacement text supply its own prefixes. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"<p:x xmlns:p='urn:x'/>\">]><r>&e;</r>");
+    /* A declaration inside replacement text does not leak to the document. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p='urn:x'/>\">]>"
+        "<r>&e;<p:y/></r>",
+        "p:y", "unbound namespace prefix 'p' on element");
+    /* Same entity validates per reference scope: bound here... */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"<p:x/>\">]>"
+        "<r><a xmlns:p=\"urn:x\">&e;</a></r>");
+    /* ...and fails when referenced where its prefix is unbound. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<p:x/>\">]>"
+        "<r><a xmlns:p=\"urn:x\">&e;</a><b>&e;</b></r>",
+        "p:x", "unbound namespace prefix 'p' on element");
+    /* Unused entity declarations are not namespace-validated. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"<p:x/>\"><!ENTITY f \"<a:b:c/>\">]><r/>");
+}
+
+TEST(StrictWf, EntityReplacementNestedAndComposedMarkup) {
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY i \"<p:y/>\"><!ENTITY o \"<x>&i;</x>\">]>"
+        "<r>&o;</r>",
+        "p:y", "unbound namespace prefix 'p' on element");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY i \"<p:y/>\"><!ENTITY o \"<x>&i;</x>\">]>"
+        "<r xmlns:p=\"urn:x\">&o;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY i \"<p:y xmlns:p='urn:x'/>\">"
+        "<!ENTITY o \"<x>&i;</x>\">]><r>&o;</r>");
+    /* Character-reference-composed markup is content too. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#60;p:x/>\">]><r>&e;</r>", "p:x",
+        "unbound namespace prefix 'p' on element");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&#60;x xmlns:p='urn:x'/>\">]>"
+        "<r>&e;</r>");
+    /* Multiple top-level elements are a well-formed replacement chunk. */
+    expect_strict_ok("<!DOCTYPE r [<!ENTITY e \"<a/><b/>\">]><r>&e;</r>");
+}
+
+TEST(StrictWf, EntityReplacementAttributeWellFormedness) {
+    /* WFC: No External Entity References applies inside replacement markup. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">"
+        "<!ENTITY e \"<x b='&ext;'/>\">]><r>&e;</r>",
+        "&ext;", "attribute value references external entity 'ext'");
+    /* WFC: No < in Attribute Values reaches nested replacement text. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY b \"&#60;\">"
+        "<!ENTITY e \"<x b='&b;'/>\">]><r>&e;</r>",
+        "&b;",
+        "entity 'b' referenced in an attribute value must not contain '<'");
+    /* Attribute values inside replacement text keep resolving refs. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY v \"ok\">"
+        "<!ENTITY e \"<x b='&v;'/>\">]><r>&e;</r>");
+}
+
+TEST(StrictWf, EntityReplacementXml11PrefixUndeclaration) {
+    const std::string d = "<?xml version=\"1.1\"?>";
+    expect_strict_ok(
+        d + "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p=''><y/></x>\">]>"
+            "<r xmlns:p=\"urn:x\">&e;</r>");
+    expect_strict_fail(
+        d + "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p=''><p:y/></x>\">]>"
+            "<r xmlns:p=\"urn:x\">&e;</r>",
+        "p:y", "unbound namespace prefix 'p' on element");
+    expect_strict_fail(
+        d + "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p=''/><p:y/>\">]>"
+            "<r>&e;</r>",
+        "p:y", "unbound namespace prefix 'p' on element");
+    /* The undeclaration is scoped to <x>: a sibling inside the same
+     * replacement chunk sees the outer binding again. */
+    expect_strict_ok(
+        d + "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p=''/><p:y/>\">]>"
+            "<r xmlns:p=\"urn:x\">&e;</r>");
+    /* Under XML 1.0 the empty prefix declaration is illegal in a
+     * replacement chunk too. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<x xmlns:p=''/>\">]><r>&e;</r>",
+        "xmlns:p", "cannot be bound to the empty URI");
+}
+
+/* ------------------------------------------------------------------ */
+/* Reference legality in decoded replacement text — slice 5            */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, RejectsIllegalCharRefsFormedInEntityReplacement) {
+    /* &#38;#1; builds the character reference "&#1;" in the replacement
+     * text; resolved at use it targets U+0001 — WFC: Legal Character. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#1;\">]><r>&e;</r>", "&#38;#1;",
+        "character reference to an illegal XML character U+0001");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#1;\">]><r a=\"&e;\"/>", "&#38;#1;",
+        "character reference to an illegal XML character U+0001");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#x0;\">]><r a=\"&e;\"/>", "&#38;#x0;",
+        "character reference to an illegal XML character U+0000");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#xD800;\">]><r>&e;</r>",
+        "&#38;#xD800;",
+        "character reference to an illegal XML character U+D800");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#xFFFE;\">]><r a=\"&e;\"/>",
+        "&#38;#xFFFE;",
+        "character reference to an illegal XML character U+FFFE");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#x110000;\">]><r a=\"&e;\"/>",
+        "&#38;#x110000;",
+        "character reference to an out-of-range code point");
+    /* Nested entity: the malformed target is in the innermost value. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY b \"&#38;#1;\"><!ENTITY a \"&b;\">]>"
+        "<r a=\"&a;\"/>",
+        "&#38;#1;",
+        "character reference to an illegal XML character U+0001");
+    /* XML 1.1 restricted characters ARE legal character-reference
+     * targets, including when the reference is composed this way. */
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#38;#x1;\">]>"
+        "<r>&e;</r>");
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#38;#x1;\">]>"
+        "<r a=\"&e;\"/>");
+    /* XML 1.1 still rejects NUL. */
+    expect_strict_fail(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#38;#0;\">]>"
+        "<r a=\"&e;\"/>",
+        "&#38;#0;",
+        "character reference to an illegal XML character U+0000");
+    /* An unreferenced declaration's composed ref is never resolved. */
+    expect_strict_ok("<!DOCTYPE r [<!ENTITY e \"&#38;#1;\">]><r/>");
+}
+
+TEST(StrictWf, RejectsMalformedRefsFromEntityReplacement) {
+    /* A malformed character reference composed by &#38; is resolved at
+     * use in both content and attribute values. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#foo;\">]><r a=\"&e;\"/>",
+        "&#38;#foo;", "malformed character reference");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#foo;\">]><r>&e;</r>",
+        "&#38;#foo;", "malformed character reference");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#65\">]><r a=\"&e;\"/>",
+        "&#38;#65", "malformed character reference");
+    /* Uppercase X is not the hexadecimal prefix. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#X41;\">]><r a=\"&e;\"/>",
+        "&#38;#X41;", "hexadecimal prefix must be lowercase 'x'");
+    /* A bare ampersand or a non-Name reference formed in replacement
+     * text is a malformed entity reference. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38; b\">]><r a=\"&e;\"/>",
+        "&#38; b", "malformed entity reference");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38; b\">]><r>&e;</r>",
+        "&#38; b", "malformed entity reference");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;1;\">]><r a=\"&e;\"/>",
+        "&#38;1;", "malformed entity reference");
+    /* Double-escaping that stays legal: "&#60;" is a valid character
+     * reference in the replacement text. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#60;\">]><r a=\"&e;\"/>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#60;\">]><r>&e;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;amp;\">]><r a=\"&e;\"/>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;amp;\">]><r>&e;</r>");
+}
+
+TEST(StrictWf, RejectsUppercaseHexPrefixCharacterReferences) {
+    expect_strict_fail("<r>&#X41;</r>", "&#X41;",
+                       "hexadecimal prefix must be lowercase 'x'");
+    expect_strict_fail("<r a=\"&#X41;\"/>", "&#X41;",
+                       "hexadecimal prefix must be lowercase 'x'");
+    expect_strict_fail("<r xmlns:p=\"urn:&#X78;\"/>", "&#X78;",
+                       "hexadecimal prefix must be lowercase 'x'");
+    /* Inside replacement text the reference is recognized when used. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#X41;\">]><r>&e;</r>",
+        "&#38;#X41;", "hexadecimal prefix must be lowercase 'x'");
+    /* Lowercase x remains accepted; uppercase hex digits are valid. */
+    expect_strict_ok("<r>&#x41;&#xAB;</r>");
+}
+
+/* ------------------------------------------------------------------ */
+/* WFC: Legal Character in DTD literals — slice 5                      */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, RejectsIllegalCharRefsInDtdLiterals) {
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#1;\">]><r/>", "&#1;",
+        "character reference to an illegal XML character U+0001");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#x0;\">]><r/>", "&#x0;",
+        "character reference to an illegal XML character U+0000");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#xD800;\">]><r/>", "&#xD800;",
+        "character reference to an illegal XML character U+D800");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#xFFFE;\">]><r/>", "&#xFFFE;",
+        "character reference to an illegal XML character U+FFFE");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#x110000;\">]><r/>", "&#x110000;",
+        "character reference to an out-of-range code point");
+    /* Parameter entity value. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY % pe \"&#1;\">]><r/>", "&#1;",
+        "character reference to an illegal XML character U+0001");
+    /* Non-binding duplicate declaration still has an EntityValue literal. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"x\"><!ENTITY e \"&#1;\">]><r/>", "&#1;",
+        "character reference to an illegal XML character U+0001");
+    /* ATTLIST default values (plain and #FIXED). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"&#8;\">]><r/>", "&#8;",
+        "character reference to an illegal XML character U+0008");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA #FIXED \"&#x1F;\">]><r/>",
+        "&#x1F;", "character reference to an illegal XML character U+001F");
+    /* XML 1.1: illegal targets stay rejected. */
+    expect_strict_fail(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#x0;\">]><r/>",
+        "&#x0;", "character reference to an illegal XML character U+0000");
+    expect_strict_fail(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ATTLIST r a CDATA "
+        "\"&#xD800;\">]><r/>",
+        "&#xD800;", "character reference to an illegal XML character U+D800");
+    /* Malformed character references in DTD literals. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#foo;\">]><r/>", "&#foo;",
+        "malformed character reference");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#65\">]><r/>", "&#65",
+        "malformed character reference");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#X41;\">]><r/>", "&#X41;",
+        "hexadecimal prefix must be lowercase 'x'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"&#X41;\">]><r/>", "&#X41;",
+        "hexadecimal prefix must be lowercase 'x'");
+}
+
+TEST(StrictWf, Xml11RestrictedCharRefsAllowedInDtdLiterals) {
+    /* XML 1.1 §2.2: restricted characters may appear as character
+     * references — in EntityValue and ATTLIST default literals. */
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#x1;\">]><r/>");
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#x1;\">]>"
+        "<r>&e;</r>");
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#x9F;\">]>"
+        "<r>&e;</r>");
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ATTLIST r a CDATA \"&#x1;\">]>"
+        "<r/>");
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ATTLIST r a CDATA \"&#x1;\">]>"
+        "<r a=\"v\"/>");
+    /* XML 1.0 legal Char targets in DTD literals stay accepted. */
+    expect_strict_ok("<!DOCTYPE r [<!ENTITY e \"&#x7F;\">]><r/>");
+    expect_strict_ok("<!DOCTYPE r [<!ENTITY e \"&#x9F;\">]><r/>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"&#x7F;\">]><r/>");
+    /* XML 1.1 restricted character reference in an entity used as an
+     * attribute value and in content. */
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><!DOCTYPE r [<!ENTITY e \"&#x9F;\">]>"
+        "<r a=\"&e;\">&e;</r>");
+    /* A restricted character reference in an EntityValue with XML 1.0
+     * still fails (pinned by the test above). */
+}
+
+TEST(StrictWf, Xml11LiteralRestrictedCharsRejectedInDtdLiterals) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    expect_strict_fail(
+        decl + std::string("<!DOCTYPE r [<!ENTITY e \"") + "\x01" + "\">]><r/>",
+        "\x01",
+        "restricted XML 1.1 character U+0001 must be a character reference");
+    expect_strict_fail(
+        decl + std::string("<!DOCTYPE r [<!ATTLIST r a CDATA \"") + "\x7F" +
+            "\">]><r/>",
+        "\x7F",
+        "restricted XML 1.1 character U+007F must be a character reference");
+    expect_strict_fail(
+        decl + std::string("<!DOCTYPE r SYSTEM \"a") + "\x01" + "b\"><r/>",
+        "\x01",
+        "restricted XML 1.1 character U+0001 must be a character reference");
+    /* XML 1.0 DTD literals reject C0 controls too. */
+    expect_strict_fail(
+        std::string("<!DOCTYPE r [<!ENTITY e \"") + "\x01" + "\">]><r/>",
+        "\x01", "invalid XML character U+0001");
+    /* SystemLiteral is not a reference context: "&#1;" is literal text. */
+    expect_strict_ok("<!DOCTYPE r SYSTEM \"a&#1;b\"><r/>");
+    expect_strict_ok(decl + "<!DOCTYPE r SYSTEM \"a&#1;b\"><r/>");
+    /* XML 1.1 literal NEL is a legal (non-restricted) character. */
+    expect_strict_ok(decl + std::string("<!DOCTYPE r [<!ENTITY e \"a") +
+                     "\xC2\x85" + "b\">]><r/>");
+}
+
+/* ------------------------------------------------------------------ */
+/* Namespace value normalization through replacement text — slice 5    */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, NamespaceValueNormalizesReplacementTextRecursively) {
+    /* A reference composed by &#38; is expanded recursively (§3.3.3). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ns \"urn:x\"><!ENTITY a \"&#38;ns;\">]>"
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"&a;\" p:k=\"1\" q:k=\"2\"/>",
+        "q:k=", "duplicate attribute");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY ns \"urn:y\"><!ENTITY a \"&#38;ns;\">]>"
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"&a;\" p:k=\"1\" q:k=\"2\"/>");
+    /* A character reference inside replacement text is recognized. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&#38;#117;rn:x\">]>"
+        "<r xmlns:p=\"urn:x\" xmlns:q=\"&a;\" p:k=\"1\" q:k=\"2\"/>",
+        "q:k=", "duplicate attribute");
+    /* Reserved URI reached through a composed/nested entity chain. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY x \"&#38;#110;amespace\">"
+        "<!ENTITY u \"http://www.w3.org/XML/1998/&x;\">]>"
+        "<r xmlns:p=\"&u;\"/>",
+        "xmlns:p",
+        "the XML namespace URI can only be bound to the xml prefix");
+    /* A character reference in an entity value becomes a replacement
+     * text character, so literal whitespace rules apply to it... */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"a&#x9;b\">]>"
+        "<r xmlns:p=\"a b\" xmlns:q=\"&e;\" p:k=\"1\" q:k=\"2\"/>",
+        "q:k=", "duplicate attribute");
+    /* ...while double-escaping keeps it a character reference appended
+     * verbatim (TAB survives) — colliding with a direct &#x9; value. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"a&#38;#x9;b\">]>"
+        "<r xmlns:p=\"a&#x9;b\" xmlns:q=\"&e;\" p:k=\"1\" q:k=\"2\"/>",
+        "q:k=", "duplicate attribute");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"a&#38;#x9;b\">]>"
+        "<r xmlns:p=\"a b\" xmlns:q=\"&e;\" p:k=\"1\" q:k=\"2\"/>");
+    /* XML 1.1: literal NEL in replacement text is a line end (SP) ... */
+    const std::string d11 = "<?xml version=\"1.1\"?>";
+    const std::string nel = "\xC2\x85";
+    expect_strict_fail(
+        d11 + "<!DOCTYPE r [<!ENTITY e \"a" + nel + "b\">]>"
+        "<r xmlns:p=\"a b\" xmlns:q=\"&e;\" p:k=\"1\" q:k=\"2\"/>",
+        "q:k=", "duplicate attribute");
+    /* ...while a character reference to NEL stays U+0085, single or
+     * double escaped. */
+    expect_strict_ok(
+        d11 + "<!DOCTYPE r [<!ENTITY e \"a&#x85;b\">]>"
+        "<r xmlns:p=\"a b\" xmlns:q=\"&e;\" p:k=\"1\" q:k=\"2\"/>");
+    expect_strict_ok(
+        d11 + "<!DOCTYPE r [<!ENTITY e \"a&#38;#x85;b\">]>"
+        "<r xmlns:p=\"a b\" xmlns:q=\"&e;\" p:k=\"1\" q:k=\"2\"/>");
+}
+
+/* ------------------------------------------------------------------ */
+/* Character-range boundaries — XML 1.0 vs 1.1                         */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, Xml11RestrictedCharacterBoundaries) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    /* Restricted literals across each range boundary. */
+    expect_strict_fail(
+        decl + std::string("<r>") + "\x08" + "</r>", "\x08",
+        "restricted XML 1.1 character U+0008 must be a character reference");
+    expect_strict_fail(
+        decl + std::string("<r>") + "\x0C" + "</r>", "\x0C",
+        "restricted XML 1.1 character U+000C must be a character reference");
+    expect_strict_fail(
+        decl + std::string("<r>") + "\x0E" + "</r>", "\x0E",
+        "restricted XML 1.1 character U+000E must be a character reference");
+    expect_strict_fail(
+        decl + std::string("<r>") + "\xC2\x84" + "</r>", "\xC2\x84",
+        "restricted XML 1.1 character U+0084 must be a character reference");
+    expect_strict_fail(
+        decl + std::string("<r>") + "\xC2\x9F" + "</r>", "\xC2\x9F",
+        "restricted XML 1.1 character U+009F must be a character reference");
+    /* Boundaries outside RestrictedChar are ordinary XML 1.1 chars:
+     * TAB/LF/CR, NEL U+0085, LS U+2028, NBSP U+00A0. */
+    expect_strict_ok(decl + "<r>\t\r\n</r>");
+    expect_strict_ok(decl + std::string("<r>") + "\xC2\x85" + "</r>");
+    expect_strict_ok(decl + std::string("<r>") + "\xE2\x80\xA8" + "</r>");
+    expect_strict_ok(decl + std::string("<r>") + "\xC2\xA0" + "</r>");
+    /* Every restricted code point is a legal character-reference target
+     * in XML 1.1. */
+    expect_strict_ok(decl + "<r>&#x1;&#x8;&#xB;&#xC;&#xE;&#x1F;"
+                           "&#x7F;&#x84;&#x85;&#x86;&#x9F;</r>");
+    expect_strict_ok(decl + "<r a=\"&#x1;&#x7F;&#x9F;\"/>");
+    /* Not-a-Char targets stay illegal in XML 1.1. */
+    expect_strict_fail(
+        decl + "<r>&#x0;</r>", "&#x0;",
+        "character reference to an illegal XML character U+0000");
+    expect_strict_fail(
+        decl + "<r>&#xDFFF;</r>", "&#xDFFF;",
+        "character reference to an illegal XML character U+DFFF");
+    expect_strict_fail(
+        decl + "<r>&#xFFFF;</r>", "&#xFFFF;",
+        "character reference to an illegal XML character U+FFFF");
+}
+
+TEST(StrictWf, Xml10AndXml11CharBoundaries) {
+    /* XML 1.0 full Char range boundary checks. */
+    expect_strict_ok("<r>\t\r\n</r>");
+    expect_strict_ok(
+        std::string("<r>") + "\x7F\xC2\x84\xC2\x85\xC2\x86\xC2\x9F" + "</r>");
+    expect_strict_ok(std::string("<r>") + "\xC2\xA0" + "</r>");
+    expect_strict_fail(std::string("<r>") + "\x0B" + "</r>", "\x0B",
+                       "invalid XML character U+000B");
+    expect_strict_fail(std::string("<r>") + "\x0C" + "</r>", "\x0C",
+                       "invalid XML character U+000C");
+    expect_strict_fail(std::string("<r>") + "\x1F" + "</r>", "\x1F",
+                       "invalid XML character U+001F");
+    /* U+0020 and U+FFFD are Char; U+FFFE/U+FFFF are not. */
+    expect_strict_ok("<r> &#xFFFD;</r>");
+    expect_strict_fail(std::string("<r>") + "\xEF\xBF\xBE" + "</r>",
+                       "\xEF\xBF\xBE", "invalid XML character U+FFFE");
+    expect_strict_fail(std::string("<r>") + "\xEF\xBF\xBF" + "</r>",
+                       "\xEF\xBF\xBF", "invalid XML character U+FFFF");
+    /* U+10FFFF is the top Char; U+110000 is out of range. */
+    expect_strict_ok(std::string("<r>") + "\xF4\x8F\xBF\xBF" + "</r>");
+    expect_strict_ok("<r>&#x10FFFF;</r>");
+    expect_strict_fail("<r>&#x110000;</r>", "&#x110000;",
+                       "character reference to an out-of-range code point");
+    expect_strict_fail("<r>&#1114112;</r>", "&#1114112;",
+                       "character reference to an out-of-range code point");
+    /* XML 1.0 character references cover the full Char production. */
+    expect_strict_ok("<r>&#x9;&#xA;&#xD;&#x20;&#x7F;&#x84;&#x85;"
+                     "&#x86;&#x9F;&#xFFFD;&#x10FFFF;</r>");
+    /* Surrogates are never Char (charref or encoded UTF-8). */
+    expect_strict_fail(
+        "<r>&#xD800;</r>", "&#xD800;",
+        "character reference to an illegal XML character U+D800");
+    expect_strict_fail(
+        "<r>&#xDFFF;</r>", "&#xDFFF;",
+        "character reference to an illegal XML character U+DFFF");
+}
+
+TEST(StrictWf, NameStartAndNameCharBoundaries) {
+    /* U+00C0 and U+00D6 are NameStartChar; U+00D7 is not; U+00D8 is. */
+    expect_strict_ok(std::string("<") + "\xC3\x80" + "/>");
+    expect_strict_ok(std::string("<") + "\xC3\x96" + "/>");
+    expect_strict_fail(std::string("<") + "\xC3\x97" + "x/>", "\xC3\x97",
+                       "is not a valid QName");
+    expect_strict_ok(std::string("<") + "\xC3\x98" + "/>");
+    /* U+200C ZWNJ is NameStartChar; U+200B ZWSP is not. */
+    expect_strict_ok(std::string("<") + "\xE2\x80\x8C" + "/>");
+    expect_strict_fail(std::string("<") + "\xE2\x80\x8B" + "x/>",
+                       "\xE2\x80\x8B", "is not a valid QName");
+    /* U+00B7 MIDDLE DOT and U+0300 combining mark are NameChar only. */
+    expect_strict_ok(std::string("<a") + "\xC2\xB7" + "/>");
+    expect_strict_fail(std::string("<") + "\xC2\xB7" + "a/>", "\xC2\xB7",
+                       "is not a valid QName");
+    expect_strict_ok(std::string("<a") + "\xCC\x80" + "/>");
+    expect_strict_fail(std::string("<") + "\xCC\x80" + "a/>", "\xCC\x80",
+                       "is not a valid QName");
+    /* Astral NameStartChar range ends at U+EFFFF. */
+    expect_strict_ok(std::string("<") + "\xF3\xAF\xBF\xBF" + "/>");
+    expect_strict_fail(std::string("<") + "\xF3\xB0\x80\x80" + "/>",
+                       "\xF3\xB0\x80\x80", "is not a valid QName");
+    /* A valid QName with colon and a trailing combining mark. */
+    expect_strict_ok("<p:a\xCC\x80 xmlns:p=\"urn:x\"/>");
+}
+
+TEST(StrictWf, DefaultUndeclarationAndReservedPrefixRules) {
+    /* Default xmlns="" is legal in both XML 1.0 and Namespaces 1.1. */
+    expect_strict_ok("<r xmlns=\"urn:x\"><c xmlns=\"\"><d/></c></r>");
+    expect_strict_ok(
+        "<?xml version=\"1.0\"?><r xmlns=\"urn:x\"><c xmlns=\"\"/></r>");
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?><r xmlns=\"urn:x\"><c xmlns=\"\"/></r>");
+    expect_strict_ok("<?xml version=\"1.1\"?><r xmlns=\"\"/>");
+    /* The xml prefix bound to its own namespace is legal in 1.0 and 1.1. */
+    expect_strict_ok(
+        "<r xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/>");
+    expect_strict_ok(
+        "<?xml version=\"1.1\"?>"
+        "<r xmlns:xml=\"http://www.w3.org/XML/1998/namespace\"/>");
+    /* Rebinding or undeclaring xml/xmlns stays forbidden under 1.1. */
+    expect_strict_fail("<?xml version=\"1.1\"?><r xmlns:xml=\"urn:x\"/>",
+                       "xmlns:xml",
+                       "xml prefix can only be bound to the XML namespace URI");
+    expect_strict_fail("<?xml version=\"1.1\"?><r xmlns:xml=\"\"/>",
+                       "xmlns:xml",
+                       "xml prefix can only be bound to the XML namespace URI");
+    expect_strict_fail("<?xml version=\"1.1\"?><r xmlns:xmlns=\"\"/>",
+                       "xmlns:xmlns", "xmlns prefix cannot be declared");
+    expect_strict_fail(
+        "<?xml version=\"1.1\"?>"
+        "<r xmlns:xmlns=\"http://www.w3.org/2000/xmlns/\"/>",
+        "xmlns:xmlns", "xmlns prefix cannot be declared");
+    /* A non-xml prefix bound to the XML namespace stays forbidden. */
+    expect_strict_fail(
+        "<r xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>", "xmlns:p",
+        "the XML namespace URI can only be bound to the xml prefix");
+    expect_strict_fail(
+        "<?xml version=\"1.1\"?>"
+        "<r xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>",
+        "xmlns:p",
+        "the XML namespace URI can only be bound to the xml prefix");
+    /* The xml prefix is implicitly bound on elements and attributes. */
+    expect_strict_ok("<xml:r xml:lang=\"en\"/>");
+}
+
 }  // namespace
