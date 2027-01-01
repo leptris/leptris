@@ -4,13 +4,16 @@
 
 ### Added
 
-- schema-aware XSLT 3.0 S0-S2 — import-schema, typed annotations/atomization, schema-element() (#2692) (#2698) (xslt)
-- streaming XSLT 3.0 S0-S2 - xsl:mode declarations, accumulator constructors, grounded-expression checker (#2684) (#2697) (xslt)
-- transform-scoped extension function registration API (#2693) (#2695) (xslt)
+- **XSLT 3.0 transform-scoped extension functions (#2693, #2695).** Register host functions by expanded QName + arity on a transform (`leptris_xslt_register_function` / `_ex` with per-transform state hooks, `leptris_xslt_unregister_function`); `LeptrisXsltFnCall` accessors expose focus/context item, position/size, arguments, namespaces, and typed returns or catchable errors. Registered functions resolve from XSLT select/predicate/AVT/match before builtins; stylesheets and concurrent transforms stay isolated. Tests: `test_xslt_ext_functions` 16/16.
+- **Streaming XSLT 3.0, slices S0–S2 (#2691, #2697).** Full `xsl:mode` declaration table (named + unnamed; streamable, typed, validation, visibility, on-no-match, on-multiple-match, warning-on-*, use-accumulators) with §6.6.1 merge semantics and XTSE0545 conflict errors; accumulator sequence-constructor bodies and per-mode `use-accumulators`; static streamability grounded-expression checker (`xslt_grounded.c`, `leptris_xslt_check_streamable`) raising XTSE3430 diagnostics at parse time. Tests: `test_xslt_streaming` 27/27.
+- **Schema-aware XSLT 3.0, slices S0–S2 (#2692, #2698).** `xsl:import-schema` (inline `xs:schema` or `schema-location`), compile options (`LeptrisXsltCompileOptions`, `leptris_xslt_parse_ex` / `leptris_xslt_parse_file_ex`, `leptris_xslt_is_schema_aware`, `leptris_xslt_validate_source`, `LEPTRIS_CAP_XSLT_SCHEMA_AWARE`), typed source annotations and typed atomization (`xslt_types.c`, XSD annotate hook), and `schema-element()` node tests / match patterns. Tests: `test_xslt_schema_aware` 12/12.
 
 ### Fixed
 
-- restore the four red suites on main (html verdict, array display, xsd assert/fractionDigits) (#2696)
+- **XSLT `value-of` on array results (#2696).** `array:for-each` / `array:filter` results display their members space-joined instead of the raw array carrier encoding (`Xslt30.HofPairsApplyAndArrayCombinators`).
+- **HTML5 error-verdict parity (#2696).** Formatting end tags inside a table context report `unexpected-end-tag-implies-table-voodoo` + `unexpected-end-tag` again — html5lib verdict parity back to 1555/1555.
+- **XSD 1.1 assertions: `fn:doc` in a test (#2696).** Per the assertion XPath subset (§3.13.4.1, W3C assert011) an assertion using `doc()` does not hold; the semantic test now pins that verdict.
+- **XSD `fractionDigits` (#2696).** The facet counts fractional digits only — test expectations corrected for long integer parts (`12345678912345678.9` valid, `.901` invalid).
 
 
 
