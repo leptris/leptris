@@ -42,6 +42,7 @@ extern XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 
 typedef enum { XQ_DECL_VAR, XQ_DECL_NS, XQ_DECL_FN, XQ_DECL_DEFAULT_NS,
                  XQ_DECL_BASE_URI, XQ_DECL_DEFAULT_COLLATION,
+                 XQ_DECL_DECIMAL_FORMAT,
                  XQ_DECL_SKIP } XqDeclKind;
 
 typedef struct {
@@ -49,6 +50,8 @@ typedef struct {
     char* name;        /* var name (bare), ns prefix, or fn qname */
     char* uri;         /* XQ_DECL_NS */
     char* params;      /* XQ_DECL_FN: '\x01'-joined param names */
+    char* props;       /* XQ_DECL_DECIMAL_FORMAT: name \x1f value
+                        * \x1e pairs in source order */
     size_t arity;
     XPathASTNode* ast; /* var initializer / fn body */
     int external;      /* XQ_DECL_VAR: `declare variable $x
@@ -648,6 +651,7 @@ static void xq_free(struct LeptrisXQueryInternal* q) {
         free(q->decls[i].name);
         free(q->decls[i].uri);
         free(q->decls[i].params);
+        free(q->decls[i].props);
         if (q->decls[i].ast) ast_node_free(q->decls[i].ast);
     }
     free(q->decls);
@@ -902,6 +906,68 @@ static char* xq_fn_body_to_xpath(const char* a, const char* b) {
     return out.s;
 }
 
+/* `declare [default] decimal-format [QName] prop="value" ... ;`
+ * (#2612): capture the property list as name \x1f value \x1e pairs;
+ * semantic validation and QName expansion happen at eval time (when
+ * the query's namespace declarations are in scope). */
+static int parse_decimal_format_decl(Scan* s, XqDecl* out,
+                                     int is_default) {
+    scan_ws(s);
+    if (!is_default) {
+        const char* q = s->p;
+        while (q < s->end &&
+               (isalnum((unsigned char)*q) || *q == '_' || *q == '-' ||
+                *q == '.' || *q == ':'))
+            q++;
+        if (q == s->p) return 0;
+        out->name = span_dup(s->p, q);
+        if (!out->name) return 0;
+        s->p = q;
+    }
+    Buf b;
+    memset(&b, 0, sizeof(b));
+    for (;;) {
+        scan_ws(s);
+        if (s->p < s->end && *s->p == ';') {
+            s->p++;
+            break;
+        }
+        const char* ks = s->p;
+        while (s->p < s->end &&
+               (isalnum((unsigned char)*s->p) || *s->p == '-' ||
+                *s->p == '_' || *s->p == '.'))
+            s->p++;
+        if (s->p == ks) goto bad;
+        const char* ke = s->p;
+        scan_ws(s);
+        if (s->p >= s->end || *s->p != '=') goto bad;
+        s->p++;
+        scan_ws(s);
+        if (s->p >= s->end || (*s->p != '"' && *s->p != '\'')) goto bad;
+        {
+            char qt = *s->p;
+            const char* vs = s->p + 1;
+            scan_string(s);
+            if (s->p > s->end || s->p[-1] != qt || s->p - 1 < vs)
+                goto bad;
+            const char* ve = s->p - 1;
+            buf_put(&b, ks, (size_t)(ke - ks));
+            buf_put(&b, "\x1f", 1);
+            buf_put(&b, vs, (size_t)(ve - vs));
+            buf_put(&b, "\x1e", 1);
+        }
+    }
+    out->kind = XQ_DECL_DECIMAL_FORMAT;
+    out->props = b.s ? b.s : (char*)calloc(1, 1);
+    if (!out->props) goto bad;
+    return 1;
+bad:
+    free(b.s);
+    free(out->name);
+    out->name = NULL;
+    return 0;
+}
+
 static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
                       XqDecl* out) {
     memset(out, 0, sizeof(*out));
@@ -936,6 +1002,10 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
     const char* w;
     size_t wl = scan_word(s, &w);
     s->p = w + wl;
+    if (word_is(w, wl, "decimal-format")) {
+        if (!parse_decimal_format_decl(s, out, 0)) return 0;
+        return 1;
+    }
     if (word_is(w, wl, "variable")) {
         char* name = parse_dollar_name(s);
         if (!name) return 0;
@@ -1085,6 +1155,10 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         wl = scan_word(s, &w);
         s->p = w + wl;
         if (!wl) return 0;
+        if (word_is(w, wl, "decimal-format")) {
+            if (!parse_decimal_format_decl(s, out, 1)) return 0;
+            return 1;
+        }
         if (word_is(w, wl, "function") || word_is(w, wl, "element") ||
             word_is(w, wl, "collation") || word_is(w, wl, "order")) {
             int is_elem = word_is(w, wl, "element");
@@ -3812,6 +3886,372 @@ static struct leptris_xpath_result* xq_eval_param(
     return v;
 }
 
+/* ---- XQuery `declare decimal-format` (#2612) ---- */
+
+const char* leptris_xquery_prebound_ns(const char* prefix, size_t len) {
+    if (!prefix) return NULL;
+    if (len == 3 && memcmp(prefix, "xml", 3) == 0)
+        return "http://www.w3.org/XML/1998/namespace";
+    if (len == 5 && memcmp(prefix, "local", 5) == 0)
+        return "http://www.w3.org/2005/xquery-local-functions";
+    if (len == 2 && memcmp(prefix, "fn", 2) == 0)
+        return "http://www.w3.org/2005/xpath-functions";
+    if (len == 2 && memcmp(prefix, "xs", 2) == 0)
+        return "http://www.w3.org/2001/XMLSchema";
+    if (len == 4 && memcmp(prefix, "math", 4) == 0)
+        return "http://www.w3.org/2005/xpath-functions/math";
+    if (len == 3 && memcmp(prefix, "map", 3) == 0)
+        return "http://www.w3.org/2005/xpath-functions/map";
+    if (len == 5 && memcmp(prefix, "array", 5) == 0)
+        return "http://www.w3.org/2005/xpath-functions/array";
+    if (len == 3 && memcmp(prefix, "err", 3) == 0)
+        return "http://www.w3.org/2005/xqt-errors";
+    return NULL;
+}
+
+static char* xq_df_dup(const char* s, size_t n) {
+    char* p = (char*)malloc(n + 1);
+    if (p) {
+        if (n) memcpy(p, s, n);
+        p[n] = 0;
+    }
+    return p;
+}
+
+static char* xq_df_dupz(const char* s) {
+    return s ? xq_df_dup(s, strlen(s)) : NULL;
+}
+
+static size_t xq_utf8_runelen(const char* s) {
+    unsigned char c = (unsigned char)s[0];
+    if (!c) return 0;
+    if (c < 0x80) return 1;
+    if ((c >> 5) == 0x6) return 2;
+    if ((c >> 4) == 0xE) return 3;
+    if ((c >> 3) == 0x1E) return 4;
+    return 1;
+}
+
+static int xq_df_set_str(char** dst, const char* s, size_t n) {
+    char* p = xq_df_dup(s, n);
+    if (!p) return 0;
+    free(*dst);
+    *dst = p;
+    return 1;
+}
+
+void leptris_xp_decimal_format_free(LeptrisXpDecimalFormat* list) {
+    while (list) {
+        LeptrisXpDecimalFormat* nx = list->next;
+        free(list->name);
+        free(list->uri);
+        free(list->local);
+        free(list->decimal_sep);
+        free(list->grouping_sep);
+        free(list->nan);
+        free(list->infinity);
+        free(list->percent);
+        free(list->per_mille);
+        free(list->exponent_sep);
+        free(list->decimal_marker);
+        free(list->grouping_marker);
+        free(list->percent_marker);
+        free(list->per_mille_marker);
+        free(list->exponent_marker);
+        free(list);
+        list = nx;
+    }
+}
+
+static LeptrisXpDecimalFormat* xq_df_new(void) {
+    static const char PM_UTF8[] = "\xE2\x80\xB0";
+    LeptrisXpDecimalFormat* df =
+        (LeptrisXpDecimalFormat*)calloc(1, sizeof(*df));
+    if (!df) return NULL;
+    df->decimal_sep = xq_df_dupz(".");
+    df->grouping_sep = xq_df_dupz(",");
+    df->nan = xq_df_dupz("NaN");
+    df->infinity = xq_df_dupz("Infinity");
+    df->percent = xq_df_dupz("%");
+    df->per_mille = xq_df_dupz(PM_UTF8);
+    df->exponent_sep = xq_df_dupz("e");
+    df->decimal_marker = xq_df_dupz(".");
+    df->grouping_marker = xq_df_dupz(",");
+    df->percent_marker = xq_df_dupz("%");
+    df->per_mille_marker = xq_df_dupz(PM_UTF8);
+    df->exponent_marker = xq_df_dupz("e");
+    df->zero_digit = '0';
+    df->minus_sign = '-';
+    df->digit = '#';
+    df->pattern_sep = ';';
+    if (!df->decimal_sep || !df->grouping_sep || !df->nan ||
+        !df->infinity || !df->percent || !df->per_mille ||
+        !df->exponent_sep || !df->decimal_marker ||
+        !df->grouping_marker || !df->percent_marker ||
+        !df->per_mille_marker || !df->exponent_marker) {
+        leptris_xp_decimal_format_free(df);
+        return NULL;
+    }
+    return df;
+}
+
+/* A separator/indicator property value is either a single character
+ * (marker == rendition) or "marker:rendition" (F&O 4.0 PR1638). */
+static int xq_df_split_prop(const char* val, char** mark_out,
+                            char** rend_out) {
+    size_t rl = xq_utf8_runelen(val);
+    if (!rl) return 0;
+    if (val[rl] == 0) {
+        char* m = xq_df_dup(val, rl);
+        char* r = xq_df_dupz(val);
+        if (!m || !r) {
+            free(m);
+            free(r);
+            return 0;
+        }
+        *mark_out = m;
+        *rend_out = r;
+        return 1;
+    }
+    if (val[rl] == ':') {
+        char* m = xq_df_dup(val, rl);
+        char* r = xq_df_dupz(val + rl + 1);
+        if (!m || !r) {
+            free(m);
+            free(r);
+            return 0;
+        }
+        *mark_out = m;
+        *rend_out = r;
+        return 1;
+    }
+    return 0;
+}
+
+static int xq_df_single_ascii(const char* val, char* out) {
+    size_t n = strlen(val);
+    if (n != 1) return 0;
+    *out = val[0];
+    return 1;
+}
+
+static int xq_df_apply_props(LeptrisXpDecimalFormat* df,
+                             const char* props) {
+    unsigned seen = 0;
+    const char* p = props;
+    while (*p) {
+        const char* sep = strchr(p, '\x1f');
+        if (!sep) return 0;
+        const char* v = sep + 1;
+        const char* vs = strchr(v, '\x1e');
+        if (!vs) return 0;
+        size_t kl = (size_t)(sep - p);
+        size_t vl = (size_t)(vs - v);
+        char key[48];
+        if (kl >= sizeof(key)) return 0;
+        memcpy(key, p, kl);
+        key[kl] = 0;
+        char* val = xq_df_dup(v, vl);
+        if (!val) return 0;
+        int rc = 1;
+        if (strcmp(key, "decimal-separator") == 0) {
+            if (seen & 1u) rc = 0;
+            seen |= 1u;
+            char *m = NULL, *r = NULL;
+            if (rc && !xq_df_split_prop(val, &m, &r)) rc = 0;
+            if (rc) {
+                free(df->decimal_marker);
+                free(df->decimal_sep);
+                df->decimal_marker = m;
+                df->decimal_sep = r;
+            } else {
+                free(m);
+                free(r);
+            }
+        } else if (strcmp(key, "grouping-separator") == 0) {
+            if (seen & 2u) rc = 0;
+            seen |= 2u;
+            char *m = NULL, *r = NULL;
+            if (rc && !xq_df_split_prop(val, &m, &r)) rc = 0;
+            if (rc) {
+                free(df->grouping_marker);
+                free(df->grouping_sep);
+                df->grouping_marker = m;
+                df->grouping_sep = r;
+            } else {
+                free(m);
+                free(r);
+            }
+        } else if (strcmp(key, "infinity") == 0) {
+            if (seen & 4u) rc = 0;
+            seen |= 4u;
+            if (rc) rc = xq_df_set_str(&df->infinity, val, vl);
+        } else if (strcmp(key, "minus-sign") == 0) {
+            if (seen & 8u) rc = 0;
+            seen |= 8u;
+            if (rc) rc = xq_df_single_ascii(val, &df->minus_sign);
+        } else if (strcmp(key, "NaN") == 0) {
+            if (seen & 16u) rc = 0;
+            seen |= 16u;
+            if (rc) rc = xq_df_set_str(&df->nan, val, vl);
+        } else if (strcmp(key, "percent") == 0) {
+            if (seen & 32u) rc = 0;
+            seen |= 32u;
+            char *m = NULL, *r = NULL;
+            if (rc && !xq_df_split_prop(val, &m, &r)) rc = 0;
+            if (rc) {
+                free(df->percent_marker);
+                free(df->percent);
+                df->percent_marker = m;
+                df->percent = r;
+            } else {
+                free(m);
+                free(r);
+            }
+        } else if (strcmp(key, "per-mille") == 0) {
+            if (seen & 64u) rc = 0;
+            seen |= 64u;
+            char *m = NULL, *r = NULL;
+            if (rc && !xq_df_split_prop(val, &m, &r)) rc = 0;
+            if (rc) {
+                free(df->per_mille_marker);
+                free(df->per_mille);
+                df->per_mille_marker = m;
+                df->per_mille = r;
+            } else {
+                free(m);
+                free(r);
+            }
+        } else if (strcmp(key, "zero-digit") == 0) {
+            if (seen & 128u) rc = 0;
+            seen |= 128u;
+            if (rc) {
+                if (strcmp(val, "0") == 0) df->zero_digit = '0';
+                else rc = 0; /* must be a decimal digit of value 0 */
+            }
+        } else if (strcmp(key, "digit") == 0) {
+            if (seen & 256u) rc = 0;
+            seen |= 256u;
+            if (rc) rc = xq_df_single_ascii(val, &df->digit);
+        } else if (strcmp(key, "pattern-separator") == 0) {
+            if (seen & 512u) rc = 0;
+            seen |= 512u;
+            if (rc) rc = xq_df_single_ascii(val, &df->pattern_sep);
+        } else if (strcmp(key, "exponent-separator") == 0) {
+            if (seen & 1024u) rc = 0;
+            seen |= 1024u;
+            char *m = NULL, *r = NULL;
+            if (rc && !xq_df_split_prop(val, &m, &r)) rc = 0;
+            if (rc) {
+                free(df->exponent_marker);
+                free(df->exponent_sep);
+                df->exponent_marker = m;
+                df->exponent_sep = r;
+            } else {
+                free(m);
+                free(r);
+            }
+        } else {
+            rc = 0; /* unknown property (currency-symbol, typo) */
+        }
+        free(val);
+        if (!rc) return 0;
+        p = vs + 1;
+    }
+    return 1;
+}
+
+/* Property markers must be distinct and outside the zero-digit's
+ * digit family (XQST0098). */
+static int xq_df_validate_markers(const LeptrisXpDecimalFormat* df) {
+    char zb[2] = {df->zero_digit, 0};
+    char db[2] = {df->digit, 0};
+    char mb[2] = {df->minus_sign, 0};
+    char pb[2] = {df->pattern_sep, 0};
+    const char* m[9] = {
+        df->decimal_marker, df->grouping_marker, df->percent_marker,
+        df->per_mille_marker, df->exponent_marker, zb, db, mb, pb,
+    };
+    for (int i = 0; i < 9; i++) {
+        if (!m[i] || !m[i][0]) return 0;
+        if (i != 5 && strlen(m[i]) == 1) {
+            unsigned char c = (unsigned char)m[i][0];
+            unsigned char z = (unsigned char)df->zero_digit;
+            if (c >= z && c <= (unsigned char)(z + 9)) return 0;
+        }
+        for (int j = 0; j < i; j++)
+            if (strcmp(m[i], m[j]) == 0) return 0;
+    }
+    return 1;
+}
+
+/* Build + validate the query's decimal-format list in declaration
+ * order. Returns 0 on success; -1 on any static error (duplicate
+ * default/named format, unknown prefix, invalid property value or
+ * clashing markers). */
+static int xq_build_decimal_formats(struct LeptrisXQueryInternal* q,
+                                    LeptrisXpDecimalFormat** out) {
+    *out = NULL;
+    LeptrisXpDecimalFormat* head = NULL;
+    LeptrisXpDecimalFormat** tail = &head;
+    for (size_t i = 0; i < q->ndecls; i++) {
+        XqDecl* d = &q->decls[i];
+        if (d->kind != XQ_DECL_DECIMAL_FORMAT) continue;
+        LeptrisXpDecimalFormat* df = xq_df_new();
+        int ok = df != NULL;
+        if (ok && d->name) {
+            const char* colon = strchr(d->name, ':');
+            if (colon) {
+                size_t pl = (size_t)(colon - d->name);
+                const char* found = NULL;
+                for (size_t j = 0; j < q->ndecls; j++)
+                    if (q->decls[j].kind == XQ_DECL_NS &&
+                        q->decls[j].name && q->decls[j].uri &&
+                        strlen(q->decls[j].name) == pl &&
+                        strncmp(q->decls[j].name, d->name, pl) == 0) {
+                        found = q->decls[j].uri;
+                        break;
+                    }
+                if (!found) found = leptris_xquery_prebound_ns(d->name, pl);
+                if (!found) ok = 0;
+                if (ok) {
+                    df->uri = xq_df_dupz(found);
+                    df->local = xq_df_dupz(colon + 1);
+                    df->name = xq_df_dupz(d->name);
+                    if (!df->uri || !df->local || !df->name) ok = 0;
+                }
+            } else {
+                df->uri = xq_df_dupz("");
+                df->local = xq_df_dupz(d->name);
+                df->name = xq_df_dupz(d->name);
+                if (!df->uri || !df->local || !df->name) ok = 0;
+            }
+        }
+        if (ok) {
+            for (LeptrisXpDecimalFormat* e = head; e; e = e->next) {
+                if (!d->name && !e->name) { ok = 0; break; }
+                if (d->name && e->name &&
+                    strcmp(e->uri, df->uri) == 0 &&
+                    strcmp(e->local, df->local) == 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if (ok) ok = xq_df_apply_props(df, d->props ? d->props : "");
+        if (ok) ok = xq_df_validate_markers(df);
+        if (!ok) {
+            leptris_xp_decimal_format_free(df);
+            leptris_xp_decimal_format_free(head);
+            return -1;
+        }
+        *tail = df;
+        tail = &df->next;
+    }
+    *out = head;
+    return 0;
+}
+
 static LeptrisXPathResult xq_eval_impl(
     LeptrisXQuery query, LeptrisDocument doc, LeptrisElement context_node,
     const char* const* param_names, const char* const* param_selects,
@@ -3944,6 +4384,20 @@ static LeptrisXPathResult xq_eval_impl(
             }
         }
     }
+    /* `declare decimal-format` definitions (#2612): build and
+     * validate before any prolog variable initializer can call
+     * format-number; a static error fails the evaluation. */
+    LeptrisXpDecimalFormat* df_list = NULL;
+    for (size_t i = 0; i < q->ndecls; i++)
+        if (q->decls[i].kind == XQ_DECL_DECIMAL_FORMAT) {
+            if (xq_build_decimal_formats(q, &df_list) != 0) {
+                df_list = NULL;
+                err = 1;
+            } else {
+                ctx->xquery_decimal_formats = df_list;
+            }
+            break;
+        }
     for (size_t i = 0; i < q->ndecls && !err; i++) {
         XqDecl* d = &q->decls[i];
         if (d->kind == XQ_DECL_NS) {
@@ -4530,6 +4984,8 @@ static LeptrisXPathResult xq_eval_impl(
 
     for (size_t i = 0; i < n_fn_contents; i++) free(fn_contents[i]);
     free(fn_contents);
+    leptris_xp_decimal_format_free(df_list);
+    ctx->xquery_decimal_formats = NULL;
     if (scratch_vs) {
         ctx->variable_set = NULL;
         xpath_variable_set_free(scratch_vs);

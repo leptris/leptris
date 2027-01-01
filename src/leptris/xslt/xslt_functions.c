@@ -1105,6 +1105,7 @@ char* xslt_format_number(const XsltStylesheet* sheet, double value,
     const XsltDecimalFormat* df = find_decformat(sheet, df_name, ns);
     if (!df) df = find_decformat(sheet, NULL, NULL);
     LeptrisNumFormatSpec spec;
+    memset(&spec, 0, sizeof(spec));   /* classic XSLT 1.0 grammar */
     spec.decimal_sep = df ? df->decimal_sep : ".";
     spec.grouping_sep = df ? df->grouping_sep : ",";
     spec.nan = (df && df->nan) ? df->nan : "NaN";

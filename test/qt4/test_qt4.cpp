@@ -2454,3 +2454,20 @@ TEST(Qt4Subset, MapRemove) {
     run_test_set("map/remove.xml", kCtxEnvs, kParamEnvs, 18, {},
                  {"map-remove-012", "map-remove-021"});
 }
+
+/* prod/DecimalFormatDecl — XQuery `declare [default] decimal-format`
+ * declarations controlling fn:format-number (§4.7, F&O 4.0
+ * PR1638): property defaults and validation (XQST0097/XQST0098
+ * static errors: unknown/duplicate properties, duplicate default or
+ * named formats, invalid digit/zero-digit/minus-sign values,
+ * clashing or digit-family markers), named and default formats, and
+ * F&O 4.0 multi-character renditions with "marker:rendition"
+ * properties (percent, per-mille, exponent-separator,
+ * decimal/grouping separators), plus the FODF1280 unknown-format and
+ * FODF1310 invalid-picture errors. 45 live cases adopt (the one
+ * `import module` case is named-excluded; decimal-format-911err is
+ * dependency-gated to XQ30/XQ31). */
+TEST(Qt4Subset, ProdDecimalFormatDecl) {
+    run_test_set("prod/DecimalFormatDecl.xml", kCtxEnvs, kParamEnvs, 45, {},
+                 {"decimal-format-21"});
+}

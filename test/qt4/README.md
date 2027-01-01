@@ -75,6 +75,7 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `map/keys.xml` | 16 | `map:keys` (F&O 4.0 entry order, duplicate-key error) |
 | `map/remove.xml` | 20 | `map:remove` (F&O 4.0 multi-key `$keys as xs:anyAtomicType*`) |
 | `map/size.xml` | 18 | `map:size` (duplicate-key error, numeric key precision) |
+| `prod/DecimalFormatDecl.xml` | 47 | `declare [default] decimal-format` declarations (XQuery `fn:format-number` decimal formats) |
 | `fn/parse-csv/*.csv` | — | `csv-doc()` fixtures (`bom-*.csv`, `csv-doc-*.csv`) |
 | `fn/csv-to-xml/schema-for-csv.xsd` | — | specimen-schema environment fixture (schema cases env-skipped) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
@@ -224,9 +225,10 @@ widening the adopted set.
 | `map/keys` | 16 | 14 | 2 | — |
 | `map/remove` | 20 | 18 | 2 | — |
 | `map/find` | 12 | 10 | 0 | 2 (env `json-files`) |
-| **total** | **2731** | **2504** | **152** | **75** |
+| `DecimalFormatDecl` | 47 | 45 | 1 | 1 |
+| **total** | **2778** | **2549** | **153** | **76** |
 
-The 2731 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2778 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -237,11 +239,14 @@ cases carrying the `specimen` schema environment, 12 element-to-map
 `<assert>` cases whose wrapped query needs `jvalue($x)` / `$result//'@nr'`
 deep lookup (unknown to the parser), the two `map/find` `json-files`
 environment cases (`map-find-101`/`-102`, an HTTP-URI `json-doc`
-resource), and the two `csv-to-xml` specimen-schema cases
-(`csv-to-xml-202`/`-203`). The four 500,000-entry map cases
+resource), the two `csv-to-xml` specimen-schema cases
+(`csv-to-xml-202`/`-203`), and the dependency-gated `decimal-format-911err`
+(`XQ30 XQ31`). The four 500,000-entry map cases
 (`map-items-014`, `map-entries-014`, `map-keys-014`, `map-remove-012`)
 are named-excluded along with the record-function-coercion case
-`map-keys-402` and the typed-boolean comparison `map-remove-021`.
+`map-keys-402`, the typed-boolean comparison `map-remove-021`, and
+`decimal-format-21` (an `import module` query for the decimal-format
+declaration's module scoping; XQuery module imports are not supported).
 
 XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
 `fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
@@ -787,6 +792,54 @@ later slice; their gaps are key-type normalization (untypedAtomic vs
 numeric, duration/QName, exact decimal), `map:get`'s 3-argument default,
 `map:for-each`'s 3-argument position callback and arity validation, and
 map-as-function type assertions.
+
+Slice 28 additions (totals 2778 vendored / 2549 adopted / 153
+named-excluded / 76 other-skipped / 0 red; `test_qt4` 75/75,
+`test_xpath40` 97/97): **`prod/DecimalFormatDecl`** — the XQuery
+`declare [default] decimal-format` prolog declarations and their
+`fn:format-number` wiring (45/47 adopt; `decimal-format-21` named-
+excluded: `import module` scoping is outside the XQuery core;
+`decimal-format-911err` is dependency-gated to XQ30/XQ31).
+(1) The prolog parser captures `declare [default] decimal-format
+[QName] prop="value" ...;` declarations; evaluation builds and
+validates the format list before any prolog initializer runs, so
+static errors fail the query. Validation covers unknown/duplicate
+properties (XQST0097), duplicate default or expanded-QName formats,
+single-character `digit`/`minus-sign`/`pattern-separator` values and
+the `zero-digit` value `0` (XQST0097), and XQST0098 marker clashes —
+pairwise-distinct markers lying outside the zero-digit family
+(`decimal-separator=","` vs the default grouping `,`, `"~"` both
+sides, `decimal-separator="6"` in the digit family, etc.).
+(2) `fn:format-number($value, $picture[, $format-name])` resolves
+the 2-argument default from the declaration list (falling back to the
+built-in default) and the 3-argument QName through the query's
+namespace bindings and the pre-bound prefixes (`local:` etc.);
+an unknown format raises FODF1280.
+(3) The shared pattern core (`common/format_number.c`) gains the
+F&O 4.0 PR1638 decimal-format properties: custom optional `digit`,
+pattern separator, NaN/infinity/minus-sign renditions, arbitrary
+`decimal-separator` / `grouping-separator` strings, percent,
+per-mille and exponent-separator `"marker:rendition"` values
+(`percent="%:pc"` → `12.5pc`, `per-mille="‰:pm"` → `125pm`,
+`exponent-separator="^:x10^"` → `1.25x10^-007`,
+`decimal-separator=".: point "` → `123__456__789 point 9876`),
+zero-digit-family mandatory placeholders in pictures (`9999^999` →
+`0123^450`), and strict picture validation for the XPath lane
+(FODF1310: no digit placeholder, optional digit before mandatory in
+the fraction, digit placeholder in the suffix, repeated pattern
+separator). The XSLT 1.0 lane keeps the classic single-character
+grammar via zero-initialized spec fields (all extended fields opt-in;
+`test_xslt` 245/245, `test_libxslt_suite` 203 pass + 2 skip).
+Baseline unblocker: the #2740 page-loop fast path inherited per-kind
+pool cursors from the classic lane without checking whether they
+(and the pool's 64 KB grow chain) still lay inside the primary arena
+span; on small documents whose arena ran out mid-parse the resumed
+loop's unchecked `dp_pl_edge` stores corrupted tree edges on macOS
+ASLR (libxslt `bug-183` SIGBUS via `current()/@k`). The gate now
+requires the pool to be spill-free and every inherited cursor inside
+the arena, and `dp_pl_multi_attr` hands back to the classic lane if
+attribute parsing itself spills; covered by
+`test_page_loop_spill.TinyDocGrowChainCursorsFallBack`.
 
 ### P4 (XQuery 4.0) scoping note
 

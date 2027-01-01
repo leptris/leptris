@@ -62,7 +62,7 @@ Everything below is the task board for those four proofs.
       xml:id, subset-apex in-scope namespaces) shipped 2027-01-01
       (PR #2631; `test_c14n` 78/78).
 - [ ] **QT4 4.0 (#2612)** — in progress: qt4tests harness + XPath 4.0 /
-      F&O 4.0 / XQuery 4.0 slices 1–26 merged (otherwise, string
+      F&O 4.0 / XQuery 4.0 slices 1–27 merged (otherwise, string
       templates, GNode comparisons, numeric literals, braced if, brace
       map, mapping arrow `=!>`, focus functions `fn{}`, pipeline `->`,
       keyword args, partial apply, EQName, `for member`/`for key-value`,
@@ -72,12 +72,16 @@ Everything below is the task board for those four proofs.
       `array:join`/`array:subarray`; slice 27: XPath 4.0 ternary
       conditional `?? !!` + F&O 4.0 map family
       `map:build`/`empty`/`entries`/`filter`/`find`/`items` +
-      `keys`/`size`/`remove` hardening; `test_qt4` 74 sets / 2731
-      vendored / 2504 adopted / 0 red; `test_xpath40` 97/97). Pending:
-      P4 XQuery 4.0 further cases, P5 XSLT 4.0; remaining gaps
+      `keys`/`size`/`remove` hardening; slice 28: XQuery
+      `declare [default] decimal-format` declarations + F&O 4.0
+      `fn:format-number` properties (`prod/DecimalFormatDecl`);
+      `test_qt4` 75 sets / 2778 vendored / 2549 adopted / 0 red;
+      `test_xpath40` 97/97). Pending: P4 XQuery 4.0 further cases, P5
+      XSLT 4.0; remaining gaps named record/item type declarations,
       `fn:jtree`/`fn:jvalue`, `fn:matching-segments`,
-      `fn:function-annotations`, unvendored `map/` sets
-      (`get`/`put`/`merge`/`contains`/`entry`/`for-each`).
+      `fn:function-annotations`, `fn:serialize` options,
+      `prod/SequenceType`/`LetClause`/`ForClause`, unvendored `map/`
+      sets (`get`/`put`/`merge`/`contains`/`entry`/`for-each`).
 - [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–5:
       `LEPTRIS_PARSE_STRICT_WF` (PR #2627), XML 1.1 char rules + AVN
       normalization (PR #2644), XML 1.1 prefix undeclaration + NEL/LS

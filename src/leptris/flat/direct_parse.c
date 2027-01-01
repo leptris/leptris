@@ -4799,6 +4799,31 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
             ((const char*)cur_last < abase ||
              (const char*)cur_last >= aend))
             safe = 0;
+        /* #2604 follow-up: the per-kind page cursors inherited from
+         * the classic lane — and any pool grow-chain / big-alloc spill
+         * — are allocated through leptris_pool_alloc, which extends
+         * the sized arena via separate grow chunks / tracked blocks
+         * (macOS places those zones >2 GB away). Endpoints there break
+         * dp_pl_edge's int32 delta contract, so fall back whenever any
+         * inherited cursor or pool spill lies outside the arena span. */
+        if (safe && (p->pool->arena_grow_head != NULL ||
+                     p->pool->first_big_alloc != NULL))
+            safe = 0;
+        if (safe) {
+            const void* cursors[5] = {
+                (const void*)p->raw_elem_cursor,
+                (const void*)p->text_cursor,
+                (const void*)p->attr_cursor,
+                (const void*)p->nsc_cursor,
+                (const void*)p->raw_cursor,
+            };
+            for (int i = 0; safe && i < 5; i++) {
+                if (cursors[i] &&
+                    ((const char*)cursors[i] < abase ||
+                     (const char*)cursors[i] >= aend))
+                    safe = 0;
+            }
+        }
         if (!safe) return 1;
     }
 
@@ -5252,6 +5277,17 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                     uint32_t ste = (uint32_t)(pos - buf);
                     if (sc) {
                         if (ho_pos_record) dp_pos_record(doc, elem, ste, ste);
+                        /* #2604 follow-up: if attribute parsing spilled
+                         * the pool past the arena span (grow chain /
+                         * big-alloc), this loop's inherited cursors
+                         * now live outside [abase, aend) — dp_pl_edge
+                         * cannot encode them. Hand the rest to the
+                         * classic lane (general encoder). */
+                        if (DP_UNLIKELY(p->pool->arena_grow_head != NULL ||
+                                        p->pool->first_big_alloc != NULL)) {
+                            rc = 1;
+                            goto sync_exit;
+                        }
                         continue;
                     }
                     if (DP_UNLIKELY(depth >= ho_max_depth)) {
@@ -5265,6 +5301,11 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                     cur_parent = elem;
                     cur_last = NULL;
                     depth++;
+                    if (DP_UNLIKELY(p->pool->arena_grow_head != NULL ||
+                                    p->pool->first_big_alloc != NULL)) {
+                        rc = 1;
+                        goto sync_exit;
+                    }
                     continue;
                 }
             }
