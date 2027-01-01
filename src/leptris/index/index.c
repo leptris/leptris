@@ -42,7 +42,12 @@
 #  include <arm_neon.h>
 #endif
 
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || defined(__wasm__) || defined(__wasm32__) || \
+    defined(__wasm64__)
+/* Every wasm target (Emscripten, wasm32-unknown-unknown for wasm-pack /
+ * Rust) has no pthread_create: the Rust wasm32 sysroot's <pthread.h>
+ * stub declares no pthread_t/pthread_create/pthread_join, and
+ * __EMSCRIPTEN__ is not defined there. Run the parts serially. */
 #  define IDX_SERIAL_PARTS 1
 #elif defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
