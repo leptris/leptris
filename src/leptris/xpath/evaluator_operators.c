@@ -7460,12 +7460,15 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                        : right->value.nodeset_value;
                 int matches = 0;
 
-                if (other->type == XPATH_RESULT_BOOLEAN && is_equality_op) {
-                    /* boolean vs nodeset: boolean() both sides. */
+                if (other->type == XPATH_RESULT_BOOLEAN &&
+                    (is_equality_op || !ctx->xquery_spelling)) {
+                    /* boolean vs nodeset: boolean() both sides
+                     * (XPath 1.0 §3.4 applies this to every
+                     * comparison operator, relational included). */
                     int lb = xpath_to_boolean(left);
                     int rb = xpath_to_boolean(right);
-                    result->value.boolean_value =
-                        negate ? (lb != rb) : (lb == rb);
+                    int cmp = (lb < rb) ? -1 : (lb > rb) ? 1 : 0;
+                    result->value.boolean_value = op_cmp_bool(op, cmp);
                 } else if (other->type == XPATH_RESULT_NODESET) {
                     /* nodeset vs nodeset: any-pair. Operand ORDER is
                      * part of the semantics for relational ops
@@ -7783,6 +7786,19 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     }
                     result->value.boolean_value = matches;
                 }
+            }
+            /* XPath 1.0 §3.4: if at least one scalar operand is a
+             * boolean, both operands convert with boolean() and the
+             * booleans are compared (false < true). The numeric
+             * fallback read `true() = 'true'` as 1 = NaN (arrolio
+             * t1p: `$isNoteOrFnExist = 'true'`). */
+            else if (!ctx->xquery_spelling &&
+                     (left->type == XPATH_RESULT_BOOLEAN ||
+                      right->type == XPATH_RESULT_BOOLEAN)) {
+                int lb = xpath_to_boolean(left);
+                int rb = xpath_to_boolean(right);
+                int cmp = (lb < rb) ? -1 : (lb > rb) ? 1 : 0;
+                result->value.boolean_value = op_cmp_bool(op, cmp);
             }
             /* String comparison when both are strings: always for
              * the equality operators; in XQuery 3.0 also for the

@@ -1854,11 +1854,20 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
                                    == XPATH_RESULT_BOOLEAN;
             XPathNodeSet* ns = l_is_ns ? left->value.nodeset_value
                                        : right->value.nodeset_value;
-            if (boolean_side && !relational) {
-                /* boolean vs nodeset: boolean(nodeset) OP boolean. */
+            if (boolean_side && (!relational || !ctx->xquery_spelling)) {
+                /* boolean vs nodeset: boolean() both sides, for every
+                 * comparison operator in the XPath 1.0 spelling. */
                 int lb = xpath_to_boolean(left);
                 int rb = xpath_to_boolean(right);
-                matches = negate ? (lb != rb) : (lb == rb);
+                switch (op) {
+                    case XPATH_OP_EQUAL:         matches = (lb == rb); break;
+                    case XPATH_OP_NOT_EQUAL:     matches = (lb != rb); break;
+                    case XPATH_OP_LESS:          matches = (lb < rb); break;
+                    case XPATH_OP_LESS_EQUAL:    matches = (lb <= rb); break;
+                    case XPATH_OP_GREATER:       matches = (lb > rb); break;
+                    case XPATH_OP_GREATER_EQUAL: matches = (lb >= rb); break;
+                    default: break;
+                }
             } else if (l_is_ns && r_is_ns) {
                 XPathNodeSet* other = right->value.nodeset_value;
                 for (size_t i = 0; !matches && ns && i < ns->count; i++) {
@@ -1923,7 +1932,23 @@ static int vm_apply_binary_op(XPathVM* vm, XPathContext* ctx,
          * NaN = NaN true). */
         int both_str = (left->type == XPATH_RESULT_STRING &&
                         right->type == XPATH_RESULT_STRING);
-        if (both_str &&
+        int l_bool = (left->type == XPATH_RESULT_BOOLEAN);
+        int r_bool = (right->type == XPATH_RESULT_BOOLEAN);
+        if (!ctx->xquery_spelling && (l_bool || r_bool)) {
+            /* XPath 1.0 §3.4: a boolean operand converts the other
+             * side with boolean() — mirrors the interpreter. */
+            int lb = xpath_to_boolean(left);
+            int rb = xpath_to_boolean(right);
+            switch (op) {
+                case XPATH_OP_EQUAL:         matches = (lb == rb); break;
+                case XPATH_OP_NOT_EQUAL:     matches = (lb != rb); break;
+                case XPATH_OP_LESS:          matches = (lb < rb); break;
+                case XPATH_OP_LESS_EQUAL:    matches = (lb <= rb); break;
+                case XPATH_OP_GREATER:       matches = (lb > rb); break;
+                case XPATH_OP_GREATER_EQUAL: matches = (lb >= rb); break;
+                default: break;
+            }
+        } else if (both_str &&
             (op == XPATH_OP_EQUAL || op == XPATH_OP_NOT_EQUAL ||
              ctx->xquery_spelling)) {
             /* Canonical comparison lexical: QName atoms keep the
