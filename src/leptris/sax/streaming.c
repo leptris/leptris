@@ -100,6 +100,36 @@ static inline int sxs_is_quote(char c)     { return (sxs_chartype[(unsigned char
 /* Forward decl — defined below; many helpers call it on OOM. */
 static void sxs_set_error(LeptrisSAXParser* p, const char* msg);
 
+/* Element-frame access: the first SAX_ELEM_INLINE frames live inline in
+ * the parser struct; deeper nesting uses elem_stack_ext, allocated on
+ * the first push past the inline slots (see sax_internal.h). */
+static LEPTRIS_ALWAYS_INLINE SaxElementFrame* sxs_elem_frame_at(
+        LeptrisSAXParser* p, size_t idx) {
+    return idx < (size_t)SAX_ELEM_INLINE
+        ? &p->elem_stack[idx]
+        : &p->elem_stack_ext[idx - (size_t)SAX_ELEM_INLINE];
+}
+
+static LEPTRIS_ALWAYS_INLINE SaxElementFrame* sxs_elem_top(
+        LeptrisSAXParser* p) {
+    return p->elem_depth > 0
+        ? sxs_elem_frame_at(p, p->elem_depth - 1) : NULL;
+}
+
+/* Reserve the frame for the next push (at p->elem_depth). NULL when the
+ * heap spill allocation fails. */
+static LEPTRIS_ALWAYS_INLINE SaxElementFrame* sxs_elem_frame_push(
+        LeptrisSAXParser* p) {
+    size_t d = p->elem_depth;
+    if (d >= (size_t)SAX_ELEM_INLINE && !p->elem_stack_ext) {
+        p->elem_stack_ext = (SaxElementFrame*)malloc(
+            (size_t)(LEPTRIS_SAX_MAX_DEPTH - SAX_ELEM_INLINE) *
+            sizeof(SaxElementFrame));
+        if (!p->elem_stack_ext) return NULL;
+    }
+    return sxs_elem_frame_at(p, d);
+}
+
 /* Position tracking for attribute diagnostics (issue #647): the
  * attribute scans advance line/column per consumed byte; other
  * states leave the counters where the last attribute ended.
@@ -148,7 +178,7 @@ static int sxs_ws_pending_append(LeptrisSAXParser* p, const char* s,
  * later blank run. */
 static inline void sxs_drop_ws_note_child(LeptrisSAXParser* p) {
     if (p->elem_depth > 0) {
-        SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
+        SaxElementFrame* f = sxs_elem_frame_at(p, p->elem_depth - 1);
         f->has_children = 1;
         f->last_child_text = 0;
     }
@@ -160,7 +190,7 @@ static inline void sxs_drop_ws_note_child(LeptrisSAXParser* p) {
  * state). */
 static inline void sxs_drop_ws_note_text(LeptrisSAXParser* p) {
     if (p->elem_depth > 0) {
-        SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
+        SaxElementFrame* f = sxs_elem_frame_at(p, p->elem_depth - 1);
         if (!f->has_children) f->first_child_text = 1;
         f->has_children = 1;
         f->last_child_text = 1;
@@ -200,7 +230,7 @@ static inline int sxs_blank_decision(const SaxElementFrame* f) {
  * attribute then overrides it when its start tag completes. */
 static inline signed char sxs_space_inherit(LeptrisSAXParser* p) {
     if (p->elem_depth == 0) return SXS_SPACE_UNSET;
-    return p->elem_stack[p->elem_depth - 1].space;
+    return sxs_elem_frame_at(p, p->elem_depth - 1)->space;
 }
 
 /* ============================================================================
@@ -321,7 +351,11 @@ static int sxs_elem_push(LeptrisSAXParser* p, const char* name, size_t name_len)
         sxs_set_error(p, "Element nesting too deep");
         return -1;
     }
-    SaxElementFrame* f = &p->elem_stack[p->elem_depth];
+    SaxElementFrame* f = sxs_elem_frame_push(p);
+    if (!f) {
+        sxs_set_error(p, "out of memory");
+        return -1;
+    }
     /* Inline name storage for the common case (names <= 47 bytes);
      * heap only for long ones. The frame is part of the parser, so
      * inline storage survives scratch arena reallocs across feed()
@@ -368,12 +402,16 @@ static int sxs_elem_push_oneshot(LeptrisSAXParser* p, const char* name,
         sxs_set_error(p, "Element nesting too deep");
         return -1;
     }
+    SaxElementFrame* f = sxs_elem_frame_push(p);
+    if (!f) {
+        sxs_set_error(p, "out of memory");
+        return -1;
+    }
     const char* nm = sxs_scratch_append(p, name, name_len);
     if (!nm) {
         sxs_set_error(p, "out of memory");
         return -1;
     }
-    SaxElementFrame* f = &p->elem_stack[p->elem_depth];
     f->name       = (char*)nm;   /* frame only ever reads the name */
     f->name_heap  = NULL;
     f->name_len   = name_len;
@@ -394,21 +432,24 @@ static int sxs_elem_push_oneshot(LeptrisSAXParser* p, const char* name,
 static void sxs_elem_pop(LeptrisSAXParser* p) {
     if (p->elem_depth == 0) return;
     p->elem_depth--;
-    SaxElementFrame* f = &p->elem_stack[p->elem_depth];
-    free(f->name_heap);   /* NULL for inline-stored names */
-    f->name_heap = NULL;
+    SaxElementFrame* f = sxs_elem_frame_at(p, p->elem_depth);
+    /* #2604: guard the frees — free(NULL) still takes the libc path,
+     * and the plain-element case paid two per popped frame (~6% of a
+     * small-doc SAX parse in the profile). */
+    if (f->name_heap) {   /* NULL for inline-stored names */
+        free(f->name_heap);
+        f->name_heap = NULL;
+    }
     f->name = NULL;
     f->name_len = 0;
     /* attrs[i] pointers are scratch-owned; do not free individually. */
-    free(f->attrs_heap);  /* NULL while the inline array sufficed */
-    f->attrs_heap = NULL;
+    if (f->attrs_heap) {  /* NULL while the inline array sufficed */
+        free(f->attrs_heap);
+        f->attrs_heap = NULL;
+    }
     f->attrs = NULL;
     f->attr_count = 0;
     f->attr_cap = 0;
-}
-
-static SaxElementFrame* sxs_elem_top(LeptrisSAXParser* p) {
-    return p->elem_depth > 0 ? &p->elem_stack[p->elem_depth - 1] : NULL;
 }
 
 /* Append one name/value pair to the top frame's attr list.  Pointers
@@ -487,7 +528,7 @@ static int sxs_elem_xml_space(const SaxElementFrame* f) {
     return SXS_SPACE_UNSET;
 }
 
-static void sxs_emit_start_element(LeptrisSAXParser* p, SaxElementFrame* f) {
+static LEPTRIS_ALWAYS_INLINE void sxs_emit_start_element(LeptrisSAXParser* p, SaxElementFrame* f) {
     /* The element's attributes are complete here: apply its own
      * xml:space override before any content classification can run
      * (even when no start_element callback is installed). */
@@ -501,7 +542,7 @@ static void sxs_emit_start_element(LeptrisSAXParser* p, SaxElementFrame* f) {
     p->handler->start_element(p->user_data, f->name, attrs ? attrs : empty);
 }
 
-static void sxs_emit_end_element(LeptrisSAXParser* p, SaxElementFrame* f) {
+static LEPTRIS_ALWAYS_INLINE void sxs_emit_end_element(LeptrisSAXParser* p, SaxElementFrame* f) {
     if (p->handler && p->handler->end_element) {
         p->handler->end_element(p->user_data, f->name);
     }
@@ -881,7 +922,7 @@ static void sxs_resolve_pending_ws(LeptrisSAXParser* p, int is_closing) {
     p->ws_pending_len = 0;
     int keep = 0;
     if (p->elem_depth > 0) {
-        SaxElementFrame* f = &p->elem_stack[p->elem_depth - 1];
+        SaxElementFrame* f = sxs_elem_frame_at(p, p->elem_depth - 1);
         keep = sxs_blank_keep(f, is_closing);
     }
     if (keep) {
@@ -1874,23 +1915,55 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
             if (*pos != '<') {
                 const char* start = pos;
                 int saw_cr = 0;
-                /* Short-span inline scan before dispatched SIMD (saves
-                 * indirect-call + vector setup on 2-16 B pretty-ws runs). */
-                const char* lim = (size_t)(end - pos) < 24 ? end : pos + 24;
+                /* #2604: SWAR short-span scan before dispatched SIMD.
+                 * The scalar byte loop behind this cost ~17% of a
+                 * small-doc SAX parse (3 branches per byte + loop
+                 * exit mispredicts on 2-24 B runs). 8-byte haszero
+                 * words for '<' / '&' / '\r' clear the 2-32 B
+                 * pretty-ws and value runs in one or two probes; long
+                 * runs fall through to the dispatched SIMD scan. */
+                const char* lim = (size_t)(end - pos) < 32 ? end : pos + 32;
                 const char* q = pos;
                 int hit_lt = 0;
-                while (q < lim) {
-                    char ch = *q;
-                    if (ch == '<') { hit_lt = 1; break; }
-                    if (ch == '&' || ch == '\r') {
-                        /* '&' needs entity decode; '\r' needs §2.11
-                         * line-end collapse (issue #801). Both are
-                         * handled by the SAX_ST_TEXT state. */
-                        p->pos = pos;
-                        p->state = SAX_ST_TEXT;
-                        return SAX_STEP_OK;
+                int hit_special = 0;
+                while ((size_t)(lim - q) >= 8) {
+                    uint64_t w;
+                    memcpy(&w, q, sizeof(w));
+                    if (LEPTRIS_HOST_BIG_ENDIAN) w = LEPTRIS_BSWAP64(w);
+                    uint64_t x1 = w ^ 0x3C3C3C3C3C3C3C3CULL; /* '<' */
+                    uint64_t x2 = w ^ 0x2626262626262626ULL; /* '&' */
+                    uint64_t x3 = w ^ 0x0D0D0D0D0D0D0D0DULL; /* '\r' */
+                    uint64_t m = (((x1 - 0x0101010101010101ULL) & ~x1) |
+                                  ((x2 - 0x0101010101010101ULL) & ~x2) |
+                                  ((x3 - 0x0101010101010101ULL) & ~x3)) &
+                                 0x8080808080808080ULL;
+                    if (m) {
+                        const char* hit = q + (LEPTRIS_CTZ64(m) >> 3);
+                        if (*hit == '<') { q = hit; hit_lt = 1; }
+                        else hit_special = 1;
+                        break;
                     }
-                    q++;
+                    q += 8;
+                }
+                if (hit_special) {
+                    p->pos = pos;
+                    p->state = SAX_ST_TEXT;
+                    return SAX_STEP_OK;
+                }
+                if (!hit_lt) {
+                    while (q < lim) {
+                        char ch = *q;
+                        if (ch == '<') { hit_lt = 1; break; }
+                        if (ch == '&' || ch == '\r') {
+                            /* '&' needs entity decode; '\r' needs §2.11
+                             * line-end collapse (issue #801). Both are
+                             * handled by the SAX_ST_TEXT state. */
+                            p->pos = pos;
+                            p->state = SAX_ST_TEXT;
+                            return SAX_STEP_OK;
+                        }
+                        q++;
+                    }
                 }
                 if (hit_lt) {
                     pos = q;
@@ -1939,7 +2012,7 @@ static int sxs_step_elem_content(LeptrisSAXParser* p, int is_final) {
                     pos += 3 + f->name_len;
                     if (track_pos) p->column += (int)f->name_len;
                     sxs_emit_end_element(p, f);
-                    sxs_emit_prefix_mappings(p, f, 0);
+                    if (f->attr_count) sxs_emit_prefix_mappings(p, f, 0);
                     sxs_elem_pop(p);
                     if (p->elem_depth == 0) {
                         p->pos = pos;
@@ -2145,7 +2218,7 @@ static int sxs_step_text_drop_ws(LeptrisSAXParser* p, int is_final) {
             /* Literal blank candidate: classify against the element's
              * space state / areBlanks heuristic. */
             int decision = (p->elem_depth > 0)
-                ? sxs_blank_decision(&p->elem_stack[p->elem_depth - 1])
+                ? sxs_blank_decision(sxs_elem_frame_at(p, p->elem_depth - 1))
                 : 0;
             /* A drop verdict needs the raw run to be complete (the scan
              * stopped at '<'). At a chunk boundary the run may continue
@@ -2782,20 +2855,17 @@ int leptris_sax_streaming_feed(LeptrisSAXParser* p,
 void leptris_sax_streaming_reset(LeptrisSAXParser* p) {
     while (p->elem_depth > 0) sxs_elem_pop(p);
     sxs_carry_reset(p);
-    free(p->carry);
-    p->carry = NULL;
+    if (p->carry) { free(p->carry); p->carry = NULL; }
     p->carry_cap = 0;
     for (size_t i = 0; i < p->entity_count; i++) {
         free(p->entities[i].name);
         free(p->entities[i].value);
     }
-    free(p->entities);
-    p->entities = NULL;
+    if (p->entities) { free(p->entities); p->entities = NULL; }
     p->entity_count = 0;
     p->entity_cap = 0;
     p->pending_cr = 0;
-    free(p->ws_pending);
-    p->ws_pending = NULL;
+    if (p->ws_pending) { free(p->ws_pending); p->ws_pending = NULL; }
     p->ws_pending_len = 0;
     p->ws_pending_cap = 0;
     /* scratch is freed by parser.c's free path. */

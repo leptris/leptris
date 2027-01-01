@@ -145,12 +145,10 @@ void leptris_copy_census_cr_scalar(char* dst, const char* src, size_t len,
     for (size_t i = 0; i < len; i++) {
         unsigned char ch = (unsigned char)src[i];
         dst[i] = (char)ch;
-        if (ch >= 0x80) h = 1;
-        if (ch == '&') a = 1;
-        if (ch < 0x20) {
-            w = 1;
-            if (ch == '\r') cr = 1;
-        }
+        h |= (int)(ch >> 7);
+        a |= (ch == '&');
+        w |= (ch < 0x20);
+        cr |= (ch == '\r');
     }
     *saw_high = h;
     *amp_any = a;

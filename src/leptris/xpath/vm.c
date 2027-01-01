@@ -375,6 +375,58 @@ static inline int vm_unprefixed_name_matches(XPathContext* ctx,
     return !uri || !uri[0];
 }
 
+/* #2604: precomputed name test for the descendant/child walks. The
+ * walkers used to call vm_unprefixed_name_matches per visited element,
+ * which re-ran vm_eqname_brace + strchr(name, ':') + strcmp(element,
+ * test) for every node: on the small-doc xpath row that was ~17% of
+ * the whole parse+3-query iteration (strchr 5.4%, strcmp 3.9%, the
+ * matcher itself 10.8%). The test string is loop-invariant, so
+ * classify it ONCE before the walk, then compare the element's
+ * length-prefixed local name: a length mismatch rejects without a
+ * memcmp, and the namespace probe only runs on namespace-bearing
+ * documents. Prefixed QNames / EQNames keep the general matcher. */
+typedef struct {
+    const char* name;
+    size_t len;
+    int wild;
+    int simple;       /* plain unprefixed name test (no ':' / Q{...}) */
+    int nsensitive;   /* document carries namespace declarations */
+} VmNameTest;
+
+static inline void vm_name_test_init(XPathContext* ctx, VmNameTest* t,
+                                     const char* name, int wild) {
+    t->name = name;
+    t->wild = wild;
+    t->simple = 0;
+    t->len = 0;
+    const struct leptris_document* d = ctx ? ctx->document : NULL;
+    t->nsensitive = (d && d->has_namespaces) ? 1 : 0;
+    if (wild || !name) return;
+    size_t len = strlen(name);
+    t->len = len;
+    if (len == 0) return;
+    if (name[0] == 'Q' && name[1] == '{') return;
+    if (memchr(name, ':', len)) return;
+    t->simple = 1;
+}
+
+static inline int vm_name_test_matches(XPathContext* ctx,
+                                       const VmNameTest* t,
+                                       LeptrisElement e) {
+    if (t->wild) return 1;
+    if (!t->simple) return vm_unprefixed_name_matches(ctx, e, t->name);
+    if (!e || ((LeptrisNode*)e)->type != LEPTRIS_NODE_TYPE_ELEMENT)
+        return 0;
+    const char* en = elem_name(e);
+    if (!en) return 0;
+    size_t elen = (e->name_len != 0xFF) ? (size_t)e->name_len : strlen(en);
+    if (elen != t->len) return 0;
+    if (memcmp(en, t->name, t->len) != 0) return 0;
+    if (!t->nsensitive) return 1;
+    const char* uri = leptris_element_get_namespace_uri(e);
+    return !uri || !uri[0];
+}
+
 static struct leptris_xpath_result* vm_apply_absolute_type(
         XPathContext* ctx, const char* type_name, const char* pi_target) {
     if (!ctx || !ctx->document) return NULL;
@@ -776,6 +828,9 @@ struct leptris_xpath_result* vm_apply_axis_child(XPathContext* ctx, XPathVM* vm,
     XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
     if (!out) { xpath_nodeset_free_ctx(ctx,input); return NULL; }
 
+    VmNameTest test;
+    vm_name_test_init(ctx, &test, name, wild);
+
     for (size_t i = 0; i < input->count; i++) {
         LeptrisNode* nd = input->nodes[i];
         /* Document node: child axis = the document child chain —
@@ -793,9 +848,7 @@ struct leptris_xpath_result* vm_apply_axis_child(XPathContext* ctx, XPathVM* vm,
                  * chain may hold top-level text/comment/PI nodes
                  * (RTF fragments), which wild used to add too. */
                 if (c->type == LEPTRIS_NODE_TYPE_ELEMENT &&
-                    (wild ||
-                     vm_unprefixed_name_matches(ctx, (LeptrisElement)c,
-                                                name)))
+                    vm_name_test_matches(ctx, &test, (LeptrisElement)c))
                     xpath_nodeset_add_fast(out, c);
             }
             continue;
@@ -804,12 +857,8 @@ struct leptris_xpath_result* vm_apply_axis_child(XPathContext* ctx, XPathVM* vm,
         LeptrisElement elem = (LeptrisElement)nd;
         LeptrisElement child = leptris_element_get_first_child(elem);
         while (child) {
-            if (wild) {
+            if (vm_name_test_matches(ctx, &test, child)) {
                 xpath_nodeset_add_fast(out, child);
-            } else {
-                if (vm_unprefixed_name_matches(ctx, child, name)) {
-                    xpath_nodeset_add_fast(out, child);
-                }
             }
             child = leptris_element_get_next_sibling(child);
         }
@@ -836,6 +885,9 @@ static struct leptris_xpath_result* vm_apply_axis_child_name_pos(
     XPathNodeSet* out = xpath_nodeset_new_ctx(ctx);
     if (!out) { xpath_nodeset_free_ctx(ctx,input); return NULL; }
 
+    VmNameTest test;
+    vm_name_test_init(ctx, &test, name, 0);
+
     for (size_t i = 0; i < input->count; i++) {
         LeptrisNode* nd = input->nodes[i];
         if (nd && nd->type == LEPTRIS_NODE_TYPE_DOCUMENT) {
@@ -849,8 +901,7 @@ static struct leptris_xpath_result* vm_apply_axis_child_name_pos(
             for (LeptrisNode* c = start; c;
                  c = leptris_node_get_next_sibling(c)) {
                 if (c->type == LEPTRIS_NODE_TYPE_ELEMENT &&
-                    vm_unprefixed_name_matches(ctx, (LeptrisElement)c,
-                                               name) &&
+                    vm_name_test_matches(ctx, &test, (LeptrisElement)c) &&
                     ++count == pos) {
                     xpath_nodeset_add_fast(out, c);
                     break;
@@ -863,7 +914,7 @@ static struct leptris_xpath_result* vm_apply_axis_child_name_pos(
         LeptrisElement child = leptris_element_get_first_child(elem);
         unsigned count = 0;
         while (child) {
-            if (vm_unprefixed_name_matches(ctx, child, name) &&
+            if (vm_name_test_matches(ctx, &test, child) &&
                 ++count == pos) {
                 xpath_nodeset_add_fast(out, child);
                 break;
@@ -1128,13 +1179,13 @@ struct leptris_xpath_result* vm_apply_axis_parent(XPathContext* ctx, XPathVM* vm
  * Appends matching elements to `out`. No dedup at this layer —
  * the caller decides based on input size. */
 /* Process a single element during a subtree walk: add to out if it
- * matches the name filter. Inlined for tight loop performance. */
-static inline void descendant_visit(XPathContext* ctx, XPathNodeSet* out,
+ * matches the name filter. Inlined for tight loop performance.
+ * #2604: uses the precomputed VmNameTest instead of the per-node
+ * general matcher. */
+static inline void descendant_visit_t(XPathContext* ctx, XPathNodeSet* out,
                                       LeptrisElement elem,
-                                      const char* name, int wild) {
-    if (wild) {
-        xpath_nodeset_add_fast(out, elem);
-    } else if (vm_unprefixed_name_matches(ctx, elem, name)) {
+                                      const VmNameTest* test) {
+    if (vm_name_test_matches(ctx, test, elem)) {
         xpath_nodeset_add_fast(out, elem);
     }
 }
@@ -1168,6 +1219,9 @@ static void descendant_walk(XPathContext* ctx, XPathNodeSet* out, LeptrisElement
                               const char* name, int wild, int include_self) {
     if (!elem) return;
 
+    VmNameTest test;
+    vm_name_test_init(ctx, &test, name, wild);
+
     /* Pre-grow the output nodeset to skip the inline→heap transition
      * that would otherwise trigger on the 17th add. For typical
      * medium docs (~50 elements) this avoids 1-2 grow operations. */
@@ -1184,12 +1238,12 @@ static void descendant_walk(XPathContext* ctx, XPathNodeSet* out, LeptrisElement
     }
 
     if (include_self) {
-        descendant_visit(ctx, out, elem, name, wild);
+        descendant_visit_t(ctx, out, elem, &test);
     }
 
     LeptrisElement cur = leptris_element_get_first_child(elem);
     while (cur) {
-        descendant_visit(ctx, out, cur, name, wild);
+        descendant_visit_t(ctx, out, cur, &test);
 
         LeptrisElement next = leptris_element_get_first_child(cur);
         if (next) {
@@ -1219,6 +1273,9 @@ static void descendant_walk_two_names(XPathContext* ctx, XPathNodeSet* out,
                                       LeptrisElement elem,
                                       const char* name_a, const char* name_b) {
     if (!elem) return;
+    VmNameTest test_a, test_b;
+    vm_name_test_init(ctx, &test_a, name_a, 0);
+    vm_name_test_init(ctx, &test_b, name_b, 0);
     if (out->capacity < 32 && !vm_walk_small_doc(ctx)) {
         void** new_nodes = (void**)malloc(32 * sizeof(void*));
         if (new_nodes) {
@@ -1231,8 +1288,8 @@ static void descendant_walk_two_names(XPathContext* ctx, XPathNodeSet* out,
     }
     LeptrisElement cur = leptris_element_get_first_child(elem);
     while (cur) {
-        if (vm_unprefixed_name_matches(ctx, cur, name_a) ||
-            vm_unprefixed_name_matches(ctx, cur, name_b))
+        if (vm_name_test_matches(ctx, &test_a, cur) ||
+            vm_name_test_matches(ctx, &test_b, cur))
             xpath_nodeset_add_fast(out, cur);
         LeptrisElement next = leptris_element_get_first_child(cur);
         if (next) {

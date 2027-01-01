@@ -632,6 +632,8 @@ void leptris_set_error_position(int line, int column);
  * leptris_thread_cleanup from each worker thread before it exits. */
 void leptris_xpath_drain_thread_caches(void);
 void leptris_root_doc_drain_thread_caches(void);
+/* #2604: release the XPath expression-cache TLS memo's entry pin. */
+void xpath_ast_cache_tls_drain(void);
 
 /* ============================================================================
  * XPath Node Type System

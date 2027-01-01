@@ -414,6 +414,60 @@ TEST_F(SaxParser, DeepNestingDoesNotExhaustStack) {
     EXPECT_EQ(end_count, 200);
 }
 
+/* #2604: the parser keeps 16 element frames inline and spills deeper
+ * nesting to a heap block; names past SAX_NAME_INLINE and 18+ attrs
+ * add their own heap storage on those spilled frames. Both the
+ * stack-resident one-shot parser and the heap streaming parser must
+ * round-trip every event. */
+static std::string SpillDepthDoc(int depth) {
+    std::string name(60, 'n');
+    std::string attrs;
+    for (int a = 0; a < 20; a++) {
+        attrs += " a" + std::to_string(a) + "=\"v" + std::to_string(a) + "\"";
+    }
+    std::string xml;
+    for (int i = 0; i < depth; i++) xml += "<" + name + attrs + ">";
+    xml += "leaf";
+    for (int i = 0; i < depth; i++) xml += "</" + name + ">";
+    return xml;
+}
+
+TEST_F(SaxParser, DeepNestingAcrossFrameSpillCarriesLongNamesAndAttrs) {
+    const std::string name(60, 'n');
+    const std::string xml = SpillDepthDoc(40);
+    EXPECT_EQ(leptris_sax_parse(xml.c_str(), xml.size(), &handler, &log), 0);
+    int starts = 0, ends = 0;
+    for (const auto& e : log.events) {
+        if (e.rfind("start:" + name + " a0=v0 a1=v1", 0) == 0) starts++;
+        if (e == "end:" + name) ends++;
+    }
+    EXPECT_EQ(starts, 40);
+    EXPECT_EQ(ends, 40);
+    EXPECT_EQ(log.events.size(), 2u + 80u + 1u);
+}
+
+TEST_F(SaxParser, DeepNestingAcrossFrameSpillStreamingChunked) {
+    const std::string name(60, 'n');
+    const std::string xml = SpillDepthDoc(40);
+    LeptrisSAXParser* p = leptris_sax_parser_create(&handler, &log);
+    ASSERT_NE(p, nullptr);
+    const size_t step = 37;
+    for (size_t off = 0; off < xml.size(); off += step) {
+        size_t n = std::min(step, xml.size() - off);
+        ASSERT_EQ(leptris_sax_parser_feed(p, xml.data() + off, n,
+                                          off + n == xml.size() ? 1 : 0), 0);
+    }
+    leptris_sax_parser_free(p);
+    int starts = 0, ends = 0;
+    for (const auto& e : log.events) {
+        if (e.rfind("start:" + name + " a0=v0 a1=v1", 0) == 0) starts++;
+        if (e == "end:" + name) ends++;
+    }
+    EXPECT_EQ(starts, 40);
+    EXPECT_EQ(ends, 40);
+    EXPECT_EQ(log.events.size(), 2u + 80u + 1u);
+}
+
 TEST_F(SaxParser, MixedContentPreservesTextOrder) {
     /* The vectorized body-text scan uses memchr to find '<'.  Verify
      * that text-between-elements still fires in document order. */

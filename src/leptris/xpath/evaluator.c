@@ -172,14 +172,26 @@ void xpath_context_init(XPathContext* context,
      * gated on this flag — stale stack bytes read as borrowed=1
      * and leak the per-eval XQuery registry (the common no-custom
      * -fns path never wrote the flag). */
-    context->registry_borrowed = 0;
-    context->function_registry = leptris_xpath_build_custom_registry(document);
-    if (!context->function_registry) {
+    /* #2604: the plain-document case (no custom fns / EXSLT / XSLT /
+     * Schematron state) is the overwhelmingly common eval and needs
+     * neither the builder call nor a registry compare in cleanup:
+     * resolve the shared standard registry inline and mark it borrowed
+     * (cleanup's free is gated on !registry_borrowed). */
+    if (!document->custom_xpath_fns && !document->exslt_enabled &&
+        !document->xslt_state && !document->sch_state) {
         context->function_registry = xpath_function_registry_get_standard();
-    } else if (context->function_registry == document->cached_fn_registry) {
-        /* The document's cached registry — shared across every eval
-         * on this document; the DOC owns it. */
         context->registry_borrowed = 1;
+    } else {
+        context->registry_borrowed = 0;
+        context->function_registry = leptris_xpath_build_custom_registry(document);
+        if (!context->function_registry) {
+            context->function_registry = xpath_function_registry_get_standard();
+            context->registry_borrowed = 1;
+        } else if (context->function_registry == document->cached_fn_registry) {
+            /* The document's cached registry — shared across every eval
+             * on this document; the DOC owns it. */
+            context->registry_borrowed = 1;
+        }
     }
 
     context->current_fn_user_data = NULL;
@@ -257,8 +269,7 @@ void xpath_context_cleanup(XPathContext* context) {
      * doc's custom XPath functions (TODO 148 Phase 5) is freed
      * here; a registry BORROWED from the document cache stays with
      * the document. */
-    if (context->function_registry && !context->registry_borrowed &&
-        context->function_registry != xpath_function_registry_get_standard()) {
+    if (context->function_registry && !context->registry_borrowed) {
         xpath_function_registry_free((XPathFunctionRegistry*)context->function_registry);
     }
     context->registry_borrowed = 0;
@@ -635,6 +646,7 @@ XPathNodeSet* xpath_nodeset_new(void) {
  * this from each worker thread before it exits. */
 void leptris_xpath_drain_thread_caches(void) {
     XPathTlsBlock* t = &g_xpath_tls;
+    xpath_ast_cache_tls_drain();
     while (t->nodeset_head) {
         XPathNodeSet* next = (XPathNodeSet*)t->nodeset_head->inline_data[0];
         LEPTRIS_FREE(t->nodeset_head);
