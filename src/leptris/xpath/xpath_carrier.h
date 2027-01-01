@@ -42,6 +42,15 @@ static inline int xpath_carrier_is_agg(const char* c) {
     return xpath_carrier_is_map(c) || xpath_carrier_is_array(c);
 }
 
+/* Function-item carriers: "\x03FN" (closure: params + body pointer),
+ * "\x03FR" (named reference "name#arity") and "\x03FP" (partial
+ * application). A closure carrier embeds \x02/\x01 separators, so map
+ * entries store it escaped exactly like a nested aggregate. */
+static inline int xpath_carrier_is_fn(const char* c) {
+    return c && c[0] == '\x03' && c[1] == 'F' &&
+           (c[2] == 'N' || c[2] == 'R' || c[2] == 'P');
+}
+
 /* Nested aggregate carrier escaping (#2612 slice 19): an aggregate
  * carrier stored as a VALUE inside another aggregate's entry escapes
  * the entry separators (\x02 entry start, \x01 key|value) so the outer

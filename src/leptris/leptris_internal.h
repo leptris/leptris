@@ -1312,7 +1312,13 @@ typedef enum {
     /* 4.0 pipeline operator `E1 -> E2`: E1's result sequence becomes
      * the context value for evaluating E2 in a fixed focus (context
      * position 1, size 1). children[0] = E1, children[1] = E2. */
-    XPATH_OP_PIPELINE
+    XPATH_OP_PIPELINE,
+    /* 4.0 method call `E =?> name(args)` (MethodCall): children[0] =
+     * receiver expression, children[1..] = arguments; ->value holds
+     * the method name (an NCName). Each map item of the receiver is
+     * looked up under `name`; the value must be a function item of
+     * arity 1+nargs, invoked as f($map, args...). */
+    XPATH_OP_METHOD_CALL
 } XPathOperatorType;
 
 /* XPathAxisType defined above (near XPathASTType) so it's in scope

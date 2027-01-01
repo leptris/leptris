@@ -76,7 +76,8 @@ const char* xpath_token_type_names[] = {
     "NODE_BEFORE",
     "NODE_AFTER",
     "VARIABLE_REFERENCE",
-    "STRING_TEMPLATE"
+    "STRING_TEMPLATE",
+    "METHOD_ARROW"
 };
 
 /* Forward declarations */
@@ -594,6 +595,16 @@ XPathToken xpath_lexer_next_token(XPathLexer* lexer) {
             lexer->column += 3;
             return token;
         }
+        /* XPath 4.0 method-call arrow `=?>` before `=>` / `=`. */
+        if (lexer->pos + 2 < lexer->end && lexer->pos[1] == '?' &&
+            lexer->pos[2] == '>') {
+            token.type = TOK_METHOD_ARROW;
+            token.value = lexer->pos;
+            token.value_len = 3;
+            lexer->pos += 3;
+            lexer->column += 3;
+            return token;
+        }
         /* XPath 3.1 arrow `=>` before plain equality. */
         if (lexer->pos + 1 < lexer->end && lexer->pos[1] == '>') {
             token.type = TOK_ARROW;
@@ -824,6 +835,19 @@ parse_number:
         token.type = TOK_NUMBER;
         token.value = start;
         token.value_len = lexer->pos - start;
+        return token;
+    }
+
+    /* XPath 4.0 `×` (U+00D7, UTF-8 C3 97): arithmetic multiply alias
+     * for `*`. Not a name character, and it must be recognized before
+     * the multi-byte NCName branch below claims the lead byte. */
+    if ((unsigned char)c == 0xC3 && lexer->pos + 1 < lexer->end &&
+        (unsigned char)lexer->pos[1] == 0x97) {
+        token.type = TOK_STAR;
+        token.value = lexer->pos;
+        token.value_len = 2;
+        lexer->pos += 2;
+        lexer->column += 2;
         return token;
     }
 

@@ -2006,3 +2006,19 @@ TEST(Qt4Subset, FnVoid) {
 TEST(Qt4Subset, FnReverse) {
     run_test_set("fn/reverse.xml", kCtxEnvs, kParamEnvs, 70);
 }
+
+/* prod/MethodCall — 29 cases: the XPath 4.0 method-call arrow
+ * `E =?> name(args)` (postfix operator: each map item of E looks up
+ * `name` and invokes the function item with the receiver map as first
+ * argument; missing entry -> empty, non-map receiver / non-function
+ * entry / arity mismatch -> XPTY0004), the `×` multiplication alias,
+ * function items stored in map values (escaped closure carriers),
+ * chained calls, postfix `(2)` / `?2` / `[2]`, and the XPST0003
+ * method-name grammar errors. 28 adopt.
+ * Deferred (named exclude):
+ *   method-016 — receiver is `jtree({...})`; fn:jtree/fn:jvalue
+ *     (JNode wrapper) are not implemented yet. */
+TEST(Qt4Subset, ProdMethodCall) {
+    run_test_set("prod/MethodCall.xml", kCtxEnvs, kParamEnvs, 28, {},
+                 {"method-016"});
+}
