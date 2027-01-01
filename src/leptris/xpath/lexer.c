@@ -868,7 +868,8 @@ parse_number:
          * as NCNAME + STAR and inspects the source text adjacency. */
         if (lexer->pos < lexer->end && *lexer->pos == ':' &&
             lexer->pos + 1 < lexer->end && lexer->pos[1] != ':' &&
-            lexer->pos[1] != '=') {
+            lexer->pos[1] != '=' &&
+            (is_ncname_start(lexer->pos[1]) || lexer->pos[1] == '*')) {
 
             lexer->pos++;  /* Skip : */
             lexer->column++;

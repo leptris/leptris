@@ -56,6 +56,23 @@ static XPathASTNode* parse_let_expr(XPathParser* parser);
 static XPathASTNode* parse_quantified_expr(XPathParser* parser);
 static XPathASTNode* parse_switch_expr(XPathParser* parser);
 static int token_starts_path(XPathToken* t);
+
+/* Token after a `for` keyword starts a for-binding (#2612 slice 17):
+ * `$v` (regular / let-style), or the XPath 4.0 modifiers `member`,
+ * `key`, `value`. */
+static int for_kw_follows(XPathToken* fn) {
+    if (!fn) return 0;
+    if (fn->type == TOK_DOLLAR) return 1;
+    if (fn->type == TOK_NCNAME) {
+        if (fn->value_len == 6 && memcmp(fn->value, "member", 6) == 0)
+            return 1;
+        if (fn->value_len == 3 && memcmp(fn->value, "key", 3) == 0)
+            return 1;
+        if (fn->value_len == 5 && memcmp(fn->value, "value", 5) == 0)
+            return 1;
+    }
+    return 0;
+}
 /* Saxon-HE rejects switch in XPath EXPRESSIONS (XPST0003 — the
  * syntax is XSLT 3.0 PATTERN-only). parse_switch_expr lands with
  * pattern support (TODO.xslt-full/06). */
@@ -2216,14 +2233,15 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
          * dispatch eats the keyword as a name test. */
         if (current_token(parser)->type == TOK_NCNAME &&
             ((current_token(parser)->value_len == 3 &&
-              memcmp(current_token(parser)->value, "for", 3) == 0) ||
-             (current_token(parser)->value_len == 3 &&
-              memcmp(current_token(parser)->value, "let", 3) == 0) ||
-             (current_token(parser)->value_len == 4 &&
-              memcmp(current_token(parser)->value, "some", 4) == 0) ||
-             (current_token(parser)->value_len == 5 &&
-              memcmp(current_token(parser)->value, "every", 5) == 0)) &&
-            next && next->type == TOK_DOLLAR) {
+              memcmp(current_token(parser)->value, "for", 3) == 0 &&
+              for_kw_follows(next)) ||
+             ((current_token(parser)->value_len == 3 &&
+               memcmp(current_token(parser)->value, "let", 3) == 0) ||
+              (current_token(parser)->value_len == 4 &&
+               memcmp(current_token(parser)->value, "some", 4) == 0) ||
+              (current_token(parser)->value_len == 5 &&
+               memcmp(current_token(parser)->value, "every", 5) == 0)) &&
+             next && next->type == TOK_DOLLAR)) {
             /* Fall through to filter expression */
         }
         /* switch( and array{ fall through the same way (#692). */
@@ -3160,6 +3178,104 @@ static void xq_free_extra_bindings(char** names, char** poss,
     free(domains);
 }
 
+/* XPath 4.0 for-binding modifiers (#2612 slice 17). Parse the keyword
+ * after `for` / `,`: `member` → 3, `key` → 4, `value` → 5, otherwise
+ * regular `for` (1). */
+static int for_parse_kind(XPathParser* parser) {
+    XPathToken* kt = current_token(parser);
+    if (kt && kt->type == TOK_NCNAME) {
+        if (kt->value_len == 6 && memcmp(kt->value, "member", 6) == 0) {
+            advance_token(parser);
+            return 3;
+        }
+        if (kt->value_len == 3 && memcmp(kt->value, "key", 3) == 0) {
+            advance_token(parser);
+            return 4;
+        }
+        if (kt->value_len == 5 && memcmp(kt->value, "value", 5) == 0) {
+            advance_token(parser);
+            return 5;
+        }
+    }
+    return 1;
+}
+
+/* Skip an optional `as SequenceType` in a for-binding: advances past
+ * tokens until a binding keyword (`in`, `at`, `allowing`, `value`,
+ * `key`, `member`) at bracket depth 0. */
+static void for_skip_as_type(XPathParser* parser) {
+    XPathToken* t = current_token(parser);
+    if (!t || t->type != TOK_NCNAME || t->value_len != 2 ||
+        memcmp(t->value, "as", 2) != 0)
+        return;
+    advance_token(parser);
+    int depth = 0;
+    for (;;) {
+        XPathToken* c = current_token(parser);
+        if (!c) break;
+        if (depth == 0 && c->type == TOK_NCNAME) {
+            if ((c->value_len == 2 && memcmp(c->value, "in", 2) == 0) ||
+                (c->value_len == 2 && memcmp(c->value, "at", 2) == 0) ||
+                (c->value_len == 8 &&
+                 memcmp(c->value, "allowing", 8) == 0) ||
+                (c->value_len == 5 && memcmp(c->value, "value", 5) == 0) ||
+                (c->value_len == 3 && memcmp(c->value, "key", 3) == 0) ||
+                (c->value_len == 6 && memcmp(c->value, "member", 6) == 0))
+                break;
+        }
+        if (c->type == TOK_LPAREN || c->type == TOK_LBRACKET ||
+            c->type == TOK_LBRACE)
+            depth++;
+        else if (c->type == TOK_RPAREN || c->type == TOK_RBRACKET ||
+                 c->type == TOK_RBRACE) {
+            if (depth > 0) depth--;
+        }
+        advance_token(parser);
+    }
+}
+
+/* Encode one for-binding header into the XPATH_OP_FOR node's ->value
+ * (#2612 slice 17):
+ *   regular:              "var" ["\x01" pos]       (unchanged)
+ *   allowing empty:       '\x05' prefix (regular only)
+ *   member:               "\x02m" var ["\x01" pos]
+ *   key:                  "\x02k" key ["\x01" pos]
+ *   value:                "\x02v" value ["\x01" pos]
+ *   key … value:          "\x02K" key "\x04" value ["\x01" pos] */
+static char* for_encode_binding(int kind, int allow_empty,
+                                const char* var, const char* var2,
+                                const char* pos) {
+    size_t vl = var ? strlen(var) : 0;
+    size_t v2l = var2 ? strlen(var2) : 0;
+    size_t pl = pos ? strlen(pos) : 0;
+    size_t need = 2 + vl + (var2 ? 1 + v2l : 0) + (pos ? 1 + pl : 0) + 1;
+    char* out = (char*)malloc(need);
+    if (!out) return NULL;
+    char* q = out;
+    if (kind == 1) {
+        if (allow_empty) *q++ = '\x05';
+    } else {
+        *q++ = '\x02';
+        *q++ = kind == 3 ? 'm' : kind == 4 ? 'k' : kind == 5 ? 'v' : 'K';
+    }
+    if (var) {
+        memcpy(q, var, vl);
+        q += vl;
+    }
+    if (var2) {
+        *q++ = '\x04';
+        memcpy(q, var2, v2l);
+        q += v2l;
+    }
+    if (pos) {
+        *q++ = '\x01';
+        memcpy(q, pos, pl);
+        q += pl;
+    }
+    *q = '\0';
+    return out;
+}
+
 static XPathASTNode* parse_for_expr(XPathParser* parser) {
     /* Extra bindings (multi-binding clause); declared up front so
      * every error path below can free them uniformly. */
@@ -3167,6 +3283,10 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
     XPathASTNode** x_domains = NULL;
     size_t n_x = 0, cap_x = 0;
     advance_token(parser);   /* consume `for` */
+
+    int for_kind = 1;        /* 1 for; 3 member; 4 key; 5 value; 6 key value */
+    if (current_token(parser) && current_token(parser)->type == TOK_NCNAME)
+        for_kind = for_parse_kind(parser);
 
     XPathToken* d = current_token(parser);
     if (!d || d->type != TOK_DOLLAR) {
@@ -3185,6 +3305,86 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
     if (!var_name) return NULL;
     advance_token(parser);
 
+    for_skip_as_type(parser);
+
+    /* `for key $k value $v in …` — the value variable. */
+    char* var2_name = NULL;
+    if (for_kind == 4) {
+        XPathToken* kt = current_token(parser);
+        if (kt && kt->type == TOK_NCNAME && kt->value_len == 5 &&
+            memcmp(kt->value, "value", 5) == 0) {
+            advance_token(parser);
+            XPathToken* vd = current_token(parser);
+            if (!vd || vd->type != TOK_DOLLAR) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected '$' variable after value");
+                free(var_name);
+                return NULL;
+            }
+            advance_token(parser);
+            XPathToken* v2t = current_token(parser);
+            if (!v2t ||
+                (v2t->type != TOK_NCNAME && v2t->type != TOK_QNAME)) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected variable name after value");
+                free(var_name);
+                return NULL;
+            }
+            var2_name = token_to_string(v2t);
+            if (!var2_name) {
+                free(var_name);
+                return NULL;
+            }
+            advance_token(parser);
+            for_skip_as_type(parser);
+            for_kind = 6;
+        }
+    } else if (for_kind == 3 || for_kind == 5) {
+        /* member / value take no further modifier (value $v key $k,
+         * member $m key $k and friends are static errors). */
+        XPathToken* kt = current_token(parser);
+        if (kt && kt->type == TOK_NCNAME &&
+            ((kt->value_len == 3 && memcmp(kt->value, "key", 3) == 0) ||
+             (kt->value_len == 5 && memcmp(kt->value, "value", 5) == 0) ||
+             (kt->value_len == 6 && memcmp(kt->value, "member", 6) == 0))) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Invalid for-binding modifier combination");
+            free(var_name);
+            return NULL;
+        }
+    }
+
+    /* `allowing empty` — regular for only (`for member $m allowing
+     * empty` is a static error). */
+    int allowing_empty = 0;
+    {
+        XPathToken* al = current_token(parser);
+        if (al && al->type == TOK_NCNAME && al->value_len == 8 &&
+            memcmp(al->value, "allowing", 8) == 0) {
+            if (for_kind != 1) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "allowing empty is not allowed here");
+                free(var_name);
+                free(var2_name);
+                xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+                return NULL;
+            }
+            advance_token(parser);
+            XPathToken* em = current_token(parser);
+            if (!em || em->type != TOK_NCNAME || em->value_len != 5 ||
+                memcmp(em->value, "empty", 5) != 0) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Expected 'empty' after 'allowing'");
+                free(var_name);
+                free(var2_name);
+                xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+                return NULL;
+            }
+            advance_token(parser);
+            allowing_empty = 1;
+        }
+    }
+
     /* XQuery `for $x at $p` — the position name rides ->value as
      * var '\x01' pos (the evaluator splits it). */
     char* pos_name = NULL;
@@ -3198,6 +3398,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                 snprintf(parser->error_msg, sizeof(parser->error_msg),
                          "Expected '$' position variable after at");
                 free(var_name);
+                free(var2_name);
                 return NULL;
             }
             advance_token(parser);
@@ -3206,10 +3407,15 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                 snprintf(parser->error_msg, sizeof(parser->error_msg),
                          "Expected position variable name");
                 free(var_name);
+                free(var2_name);
                 return NULL;
             }
             pos_name = token_to_string(pt);
-            if (!pos_name) { free(var_name); return NULL; }
+            if (!pos_name) {
+                free(var_name);
+                free(var2_name);
+                return NULL;
+            }
             advance_token(parser);
         }
     }
@@ -3220,6 +3426,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         snprintf(parser->error_msg, sizeof(parser->error_msg),
                  "Expected 'in' in for expression");
         free(var_name);
+        free(var2_name);
         free(pos_name);
         xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
         return NULL;
@@ -3227,7 +3434,12 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
     advance_token(parser);
 
     XPathASTNode* domain = parse_expr(parser);
-    if (!domain) { free(var_name); free(pos_name); return NULL; }
+    if (!domain) {
+        free(var_name);
+        free(var2_name);
+        free(pos_name);
+        return NULL;
+    }
 
     /* XQuery multi-binding: `for $a in A, $b in B` — the binding
      * comma belongs to the clause (each domain is an ExprSingle,
@@ -3237,13 +3449,19 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
      * for $b in B return R. */
     while (current_token_is(parser, TOK_COMMA)) {
         advance_token(parser);
+        int xkind = 1;
+        if (current_token(parser) &&
+            current_token(parser)->type == TOK_NCNAME)
+            xkind = for_parse_kind(parser);
         XPathToken* xd = current_token(parser);
         if (!xd || xd->type != TOK_DOLLAR) {
             snprintf(parser->error_msg, sizeof(parser->error_msg),
                      "Expected '$' variable after ',' in for");
             free(var_name);
+            free(var2_name);
             free(pos_name);
             ast_node_free(domain);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
         advance_token(parser);
@@ -3252,19 +3470,131 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             snprintf(parser->error_msg, sizeof(parser->error_msg),
                      "Expected variable name in for");
             free(var_name);
+            free(var2_name);
             free(pos_name);
             ast_node_free(domain);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
-        char* xn = token_to_string(xvt);
-        if (!xn) {
+        char* xvn = token_to_string(xvt);
+        if (!xvn) {
             free(var_name);
+            free(var2_name);
             free(pos_name);
             ast_node_free(domain);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
         advance_token(parser);
-        char* xp = NULL;
+        for_skip_as_type(parser);
+        char* xv2 = NULL;
+        if (xkind == 4) {
+            XPathToken* kt = current_token(parser);
+            if (kt && kt->type == TOK_NCNAME && kt->value_len == 5 &&
+                memcmp(kt->value, "value", 5) == 0) {
+                advance_token(parser);
+                XPathToken* vd = current_token(parser);
+                if (!vd || vd->type != TOK_DOLLAR) {
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Expected '$' variable after value");
+                    free(xvn);
+                    free(var_name);
+                    free(var2_name);
+                    free(pos_name);
+                    ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
+                    return NULL;
+                }
+                advance_token(parser);
+                XPathToken* v2t = current_token(parser);
+                if (!v2t || (v2t->type != TOK_NCNAME &&
+                             v2t->type != TOK_QNAME)) {
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Expected variable name after value");
+                    free(xvn);
+                    free(var_name);
+                    free(var2_name);
+                    free(pos_name);
+                    ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
+                    return NULL;
+                }
+                xv2 = token_to_string(v2t);
+                if (!xv2) {
+                    free(xvn);
+                    free(var_name);
+                    free(var2_name);
+                    free(pos_name);
+                    ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
+                    return NULL;
+                }
+                advance_token(parser);
+                for_skip_as_type(parser);
+                xkind = 6;
+            }
+        } else if (xkind == 3 || xkind == 5) {
+            XPathToken* kt = current_token(parser);
+            if (kt && kt->type == TOK_NCNAME &&
+                ((kt->value_len == 3 &&
+                  memcmp(kt->value, "key", 3) == 0) ||
+                 (kt->value_len == 5 &&
+                  memcmp(kt->value, "value", 5) == 0) ||
+                 (kt->value_len == 6 &&
+                  memcmp(kt->value, "member", 6) == 0))) {
+                snprintf(parser->error_msg, sizeof(parser->error_msg),
+                         "Invalid for-binding modifier combination");
+                free(xvn);
+                free(var_name);
+                free(var2_name);
+                free(pos_name);
+                ast_node_free(domain);
+                xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+                return NULL;
+            }
+        }
+        int xallow = 0;
+        {
+            XPathToken* al = current_token(parser);
+            if (al && al->type == TOK_NCNAME && al->value_len == 8 &&
+                memcmp(al->value, "allowing", 8) == 0) {
+                if (xkind != 1) {
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "allowing empty is not allowed here");
+                    free(xvn);
+                    free(xv2);
+                    free(var_name);
+                    free(var2_name);
+                    free(pos_name);
+                    ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
+                    return NULL;
+                }
+                advance_token(parser);
+                XPathToken* em = current_token(parser);
+                if (!em || em->type != TOK_NCNAME || em->value_len != 5 ||
+                    memcmp(em->value, "empty", 5) != 0) {
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Expected 'empty' after 'allowing'");
+                    free(xvn);
+                    free(xv2);
+                    free(var_name);
+                    free(var2_name);
+                    free(pos_name);
+                    ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
+                    return NULL;
+                }
+                advance_token(parser);
+                xallow = 1;
+            }
+        }
+        char* xpos = NULL;
         {
             XPathToken* at = current_token(parser);
             if (at && at->type == TOK_NCNAME && at->value_len == 2 &&
@@ -3275,10 +3605,14 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                     snprintf(parser->error_msg,
                              sizeof(parser->error_msg),
                              "Expected '$' position variable after at");
-                    free(xn);
+                    free(xvn);
+                    free(xv2);
                     free(var_name);
+                    free(var2_name);
                     free(pos_name);
                     ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
                     return NULL;
                 }
                 advance_token(parser);
@@ -3288,18 +3622,26 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                     snprintf(parser->error_msg,
                              sizeof(parser->error_msg),
                              "Expected position variable name");
-                    free(xn);
+                    free(xvn);
+                    free(xv2);
                     free(var_name);
+                    free(var2_name);
                     free(pos_name);
                     ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
                     return NULL;
                 }
-                xp = token_to_string(pt);
-                if (!xp) {
-                    free(xn);
+                xpos = token_to_string(pt);
+                if (!xpos) {
+                    free(xvn);
+                    free(xv2);
                     free(var_name);
+                    free(var2_name);
                     free(pos_name);
                     ast_node_free(domain);
+                    xq_free_extra_bindings(x_names, x_poss, x_domains,
+                                           n_x);
                     return NULL;
                 }
                 advance_token(parser);
@@ -3310,21 +3652,40 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             memcmp(xit->value, "in", 2) != 0) {
             snprintf(parser->error_msg, sizeof(parser->error_msg),
                      "Expected 'in' in for expression");
-            free(xp);
-            free(xn);
+            free(xpos);
+            free(xvn);
+            free(xv2);
             free(var_name);
+            free(var2_name);
             free(pos_name);
             ast_node_free(domain);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
         advance_token(parser);
         XPathASTNode* xdom = parse_expr(parser);
         if (!xdom) {
-            free(xp);
-            free(xn);
+            free(xpos);
+            free(xvn);
+            free(xv2);
             free(var_name);
+            free(var2_name);
             free(pos_name);
             ast_node_free(domain);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+            return NULL;
+        }
+        char* xh = for_encode_binding(xkind, xallow, xvn, xv2, xpos);
+        free(xvn);
+        free(xv2);
+        free(xpos);
+        if (!xh) {
+            ast_node_free(xdom);
+            free(var_name);
+            free(var2_name);
+            free(pos_name);
+            ast_node_free(domain);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
         if (n_x == cap_x) {
@@ -3335,9 +3696,10 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
                 x_domains, ncap * sizeof(XPathASTNode*));
             if (!nn || !np || !nd) {
                 free(nn); free(np); free(nd);
-                free(xp);
-                free(xn);
+                free(xh);
+                ast_node_free(xdom);
                 free(var_name);
+                free(var2_name);
                 free(pos_name);
                 ast_node_free(domain);
                 xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
@@ -3345,7 +3707,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             }
             x_names = nn; x_poss = np; x_domains = nd; cap_x = ncap;
         }
-        x_names[n_x] = xn; x_poss[n_x] = xp;
+        x_names[n_x] = xh; x_poss[n_x] = NULL;
         x_domains[n_x] = xdom; n_x++;
     }
 
@@ -3490,24 +3852,33 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         }
     }
 
+    XPathASTNode* ret = NULL;
     XPathToken* rt = current_token(parser);
-    if (!rt || rt->type != TOK_NCNAME || rt->value_len != 6 ||
-        memcmp(rt->value, "return", 6) != 0) {
-        snprintf(parser->error_msg, sizeof(parser->error_msg),
-                 "Expected 'return' in for expression");
-        ast_node_free(domain);
-        ast_node_free(where_ast);
-        free(var_name);
-        free(pos_name);
-        for (size_t i = 0; i < n_ob; i++) ast_node_free(ob_keys[i]);
-        free(ob_keys);
-        free(ob_flags);
-        xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
-        return NULL;
-    }
-    advance_token(parser);
+    if (rt && rt->type == TOK_NCNAME && rt->value_len == 3 &&
+        memcmp(rt->value, "for", 3) == 0) {
+        /* Chained clause: `for A for B return R` — the nested clause
+         * is the return expression of the outer binding (#2612). */
+        ret = parse_for_expr(parser);
+    } else {
+        if (!rt || rt->type != TOK_NCNAME || rt->value_len != 6 ||
+            memcmp(rt->value, "return", 6) != 0) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Expected 'return' in for expression");
+            ast_node_free(domain);
+            ast_node_free(where_ast);
+            free(var_name);
+            free(var2_name);
+            free(pos_name);
+            for (size_t i = 0; i < n_ob; i++) ast_node_free(ob_keys[i]);
+            free(ob_keys);
+            free(ob_flags);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+            return NULL;
+        }
+        advance_token(parser);
 
-    XPathASTNode* ret = parse_expr(parser);
+        ret = parse_expr(parser);
+    }
     if (!ret) {
         ast_node_free(domain);
         ast_node_free(where_ast);
@@ -3554,26 +3925,17 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         return NULL;
     }
     node->number_value = (double)XPATH_OP_FOR;
-    if (pos_name) {
-        size_t vl = strlen(var_name), pl = strlen(pos_name);
-        char* joined = (char*)malloc(vl + pl + 2);
-        if (!joined) {
-            ast_node_free(domain);
-            ast_node_free(ret);
-            free(var_name);
-            free(pos_name);
-            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
-            return NULL;
-        }
-        memcpy(joined, var_name, vl);
-        joined[vl] = '\x01';
-        memcpy(joined + vl + 1, pos_name, pl + 1);
-        node->value = joined;
-        free(var_name);
-        free(pos_name);
-    } else {
-        node->value = var_name;   /* the loop variable name */
-        free(pos_name);
+    node->value = for_encode_binding(for_kind, allowing_empty, var_name,
+                                     var2_name, pos_name);
+    free(var_name);
+    free(var2_name);
+    free(pos_name);
+    if (!node->value) {
+        ast_node_free(node);
+        ast_node_free(domain);
+        ast_node_free(ret);
+        xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+        return NULL;
     }
     ast_node_add_child(node, domain);
     ast_node_add_child(node, ret);
@@ -3601,24 +3963,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             return NULL;
         }
         inner->number_value = (double)XPATH_OP_FOR;
-        if (x_poss[i - 1]) {
-            size_t vl = strlen(x_names[i - 1]);
-            size_t pl = strlen(x_poss[i - 1]);
-            char* joined = (char*)malloc(vl + pl + 2);
-            if (!joined) {
-                ast_node_free(inner);
-                ast_node_free(node);
-                xq_free_extra_bindings(x_names, x_poss, x_domains,
-                                       i - 1);
-                return NULL;
-            }
-            memcpy(joined, x_names[i - 1], vl);
-            joined[vl] = '\x01';
-            memcpy(joined + vl + 1, x_poss[i - 1], pl + 1);
-            inner->value = joined;
-        } else {
-            inner->value = x_names[i - 1];
-        }
+        inner->value = x_names[i - 1];
         ast_node_add_child(inner, x_domains[i - 1]);
         ast_node_add_child(inner, node);
         node = inner;
@@ -3782,6 +4127,27 @@ static XPathASTNode* parse_let_expr(XPathParser* parser) {
     }
 
     XPathToken* rt = current_token(parser);
+    if (rt && rt->type == TOK_NCNAME && rt->value_len == 3 &&
+        memcmp(rt->value, "for", 3) == 0 &&
+        for_kw_follows(peek_token(parser, 1))) {
+        /* Chained FLWOR clause: `let $x := E for ... return R` — the
+         * for expression is this binding's body (#2612 slice 17). */
+        XPathASTNode* body = parse_for_expr(parser);
+        if (!body) goto fail;
+        ast_node_add_child(node, body);
+        node->value = names;
+        return node;
+    }
+    if (rt && rt->type == TOK_NCNAME && rt->value_len == 3 &&
+        memcmp(rt->value, "let", 3) == 0 && peek_token(parser, 1) &&
+        peek_token(parser, 1)->type == TOK_DOLLAR) {
+        /* Chained let clause: let $a := E1 let $b := E2 return R. */
+        XPathASTNode* body = parse_let_expr(parser);
+        if (!body) goto fail;
+        ast_node_add_child(node, body);
+        node->value = names;
+        return node;
+    }
     if (!rt || rt->type != TOK_NCNAME || rt->value_len != 6 ||
         memcmp(rt->value, "return", 6) != 0) {
         snprintf(parser->error_msg, sizeof(parser->error_msg),
@@ -4362,12 +4728,13 @@ static XPathASTNode* parse_primary_expr(XPathParser* parser) {
         }
     }
 
-    /* `for $v in EXPR return EXPR` — token after `for` is `$`;
-     * value-matched keyword keeps name tests intact. */
+    /* `for $v in EXPR return EXPR` — token after `for` is `$` (or the
+     * XPath 4.0 modifier keyword); value-matched keyword keeps name
+     * tests intact. */
     if (tok->type == TOK_NCNAME && tok->value_len == 3 &&
         memcmp(tok->value, "for", 3) == 0) {
         XPathToken* fn = peek_token(parser, 1);
-        if (fn && fn->type == TOK_DOLLAR)
+        if (for_kw_follows(fn))
             return parse_for_expr(parser);
     }
 

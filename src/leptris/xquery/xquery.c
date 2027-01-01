@@ -66,9 +66,13 @@ typedef struct {
 } XqWindow;
 
 typedef struct {
-    int is_for;        /* 0 = let; 2 = window */
+    int is_for;        /* 0 = let; 1 = for; 2 = window;
+                        * 3 = for member; 4 = for key; 5 = for value;
+                        * 6 = for key … value (#2612 slice 17) */
     char* var;
+    char* var2;        /* key/value second binding variable (kind 6) */
     char* pos_var;     /* XQuery `for $x at $i` — NULL if none */
+    int allowing_empty;/* regular for `allowing empty` */
     XPathASTNode* expr;
     XqWindow win;
 } XqClause;
@@ -601,6 +605,7 @@ static void xq_free(struct LeptrisXQueryInternal* q) {
     free(q->decls);
     for (size_t i = 0; i < q->nclauses; i++) {
         free(q->clauses[i].var);
+        free(q->clauses[i].var2);
         free(q->clauses[i].pos_var);
         if (q->clauses[i].expr) ast_node_free(q->clauses[i].expr);
         if (q->clauses[i].is_for == 2) {
@@ -635,6 +640,7 @@ static void xq_free(struct LeptrisXQueryInternal* q) {
 static void xq_clause_partial_free(XqClause* c) {
     if (c->is_for != 2) {
         free(c->var);
+        free(c->var2);
         free(c->pos_var);
         if (c->expr) ast_node_free(c->expr);
         return;
@@ -663,6 +669,48 @@ static char* parse_dollar_name(Scan* s) {
         s->p++;
     if (s->p == w) return NULL;
     return span_dup(w, s->p);
+}
+
+/* Skip an optional `as SequenceType` (accepted and ignored: the value
+ * model is dynamic). Bracket-aware; stops before the clause keywords
+ * that can follow a for-binding type (`in`, `at`, `allowing empty`,
+ * `value $v`, `key $k`, `member $m`). Advances `s` past the type and
+ * trailing whitespace. */
+static void xq_skip_as_type(Scan* s) {
+    scan_ws(s);
+    Scan at = *s;
+    const char* aw;
+    size_t awl = scan_word(&at, &aw);
+    if (!awl || !word_is(aw, awl, "as")) return;
+    int td = 0;
+    at.p = aw + awl;
+    while (at.p < at.end) {
+        char tc = *at.p;
+        if (tc == '\'' || tc == '"') { scan_string(&at); continue; }
+        if (tc == '(' || tc == '[' || tc == '{') { td++; at.p++; continue; }
+        if (tc == ')' || tc == ']' || tc == '}') {
+            if (td == 0) break;
+            td--;
+            at.p++;
+            continue;
+        }
+        if (td == 0 && (isalpha((unsigned char)tc) || tc == '_')) {
+            const char* fw;
+            Scan ft = at;
+            size_t fwl = scan_word(&ft, &fw);
+            if (fwl && (word_is(fw, fwl, "in") || word_is(fw, fwl, "at") ||
+                        word_is(fw, fwl, "allowing") ||
+                        word_is(fw, fwl, "value") || word_is(fw, fwl, "key") ||
+                        word_is(fw, fwl, "member")))
+                break;
+            at.p = fw + fwl;
+            continue;
+        }
+        at.p++;
+    }
+    if (td != 0 || at.p <= aw + awl) return;
+    *s = at;
+    scan_ws(s);
 }
 
 /* Emit one `let $v := E` / `for $v [at $p] in E` binding as a nested
@@ -1871,40 +1919,155 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             continue;
                         }
                     }
-                    /* Binding list: one clause binds
-                     * VAR (:=|in) ExprSingle ("," VAR ...)*. */
+                    /* Binding list: one clause binds VAR (:=|in) ExprSingle
+                     * ("," BINDING ...)*. XPath 4.0 adds the member / key /
+                     * value binding modifiers (#2612 slice 17):
+                     *   for member $m in E        (kind 3)
+                     *   for key $k in E           (kind 4)
+                     *   for value $v in E         (kind 5)
+                     *   for key $k value $v in E  (kind 6)
+                     * `allowing empty` stays a regular-for modifier only;
+                     * `member`/`value` combined with further modifiers and
+                     * `value $v key $k` are static errors. */
                     for (;;) {
-                        char* var = parse_dollar_name(&s);
+                        int kind = is_for;   /* 0 let; 1 for; 3..6 member/key/value */
+                        char* var = NULL;
+                        char* var2 = NULL;
+                        char* pos_var = NULL;
+                        int allowing_empty = 0;
+                        scan_ws(&s);
+                        if (is_for) {
+                            Scan bt = s;
+                            const char* bw;
+                            size_t bwl = scan_word(&bt, &bw);
+                            if (bwl && word_is(bw, bwl, "member")) {
+                                kind = 3;
+                                s.p = bw + bwl;
+                            } else if (bwl && word_is(bw, bwl, "value")) {
+                                kind = 5;
+                                s.p = bw + bwl;
+                            } else if (bwl && word_is(bw, bwl, "key")) {
+                                kind = 4;
+                                s.p = bw + bwl;
+                            }
+                        }
+                        var = parse_dollar_name(&s);
                         if (!var) {
                             xq_free(q);
                             return NULL;
                         }
-                        char* pos_var = NULL;
                         scan_ws(&s);
                         if (is_for) {
-                            /* positional: for $x at $i in ... */
-                            Scan at = s;
-                            const char* aw;
-                            size_t awl = scan_word(&at, &aw);
-                            if (awl && word_is(aw, awl, "at") &&
-                                aw + awl < s.end) {
-                                s.p = aw + awl;
-                                pos_var = parse_dollar_name(&s);
-                                if (!pos_var) {
+                            xq_skip_as_type(&s);
+                            if (kind == 4) {
+                                /* key [value $v] */
+                                Scan vt = s;
+                                scan_ws(&vt);
+                                const char* vw;
+                                size_t vwl = scan_word(&vt, &vw);
+                                if (vwl && word_is(vw, vwl, "value")) {
+                                    s.p = vw + vwl;
+                                    var2 = parse_dollar_name(&s);
+                                    if (!var2) {
+                                        free(var);
+                                        xq_free(q);
+                                        return NULL;
+                                    }
+                                    scan_ws(&s);
+                                    xq_skip_as_type(&s);
+                                    kind = 6;
+                                }
+                            } else if (kind == 3 || kind == 5) {
+                                /* member / value take no further modifier */
+                                Scan vt = s;
+                                scan_ws(&vt);
+                                const char* vw;
+                                size_t vwl = scan_word(&vt, &vw);
+                                if (vwl && (word_is(vw, vwl, "key") ||
+                                            word_is(vw, vwl, "value") ||
+                                            word_is(vw, vwl, "member"))) {
                                     free(var);
+                                    free(var2);
                                     xq_free(q);
                                     return NULL;
                                 }
-                                scan_ws(&s);
                             }
-                            const char* iw;
-                            size_t iwl = scan_word(&s, &iw);
-                            if (!iwl || !word_is(iw, iwl, "in")) {
+                            /* `allowing empty` — regular for only */
+                            {
+                                Scan at3 = s;
+                                scan_ws(&at3);
+                                const char* aw3;
+                                size_t awl3 = scan_word(&at3, &aw3);
+                                if (awl3 && word_is(aw3, awl3, "allowing")) {
+                                    if (kind != 1) {
+                                        free(var);
+                                        free(var2);
+                                        xq_free(q);
+                                        return NULL;
+                                    }
+                                    at3.p = aw3 + awl3;
+                                    Scan et3 = at3;
+                                    scan_ws(&et3);
+                                    const char* ew3;
+                                    size_t ewl3 = scan_word(&et3, &ew3);
+                                    if (!ewl3 || !word_is(ew3, ewl3, "empty")) {
+                                        free(var);
+                                        free(var2);
+                                        xq_free(q);
+                                        return NULL;
+                                    }
+                                    at3.p = ew3 + ewl3;
+                                    s = at3;
+                                    allowing_empty = 1;
+                                }
+                            }
+                            /* positional: for $x at $i in ... */
+                            {
+                                Scan at = s;
+                                scan_ws(&at);
+                                const char* aw;
+                                size_t awl = scan_word(&at, &aw);
+                                if (awl && word_is(aw, awl, "at") &&
+                                    aw + awl < s.end) {
+                                    s.p = aw + awl;
+                                    pos_var = parse_dollar_name(&s);
+                                    if (!pos_var) {
+                                        free(var);
+                                        free(var2);
+                                        xq_free(q);
+                                        return NULL;
+                                    }
+                                    scan_ws(&s);
+                                }
+                            }
+                            if ((var2 && strcmp(var, var2) == 0) ||
+                                (pos_var &&
+                                 (strcmp(pos_var, var) == 0 ||
+                                  (var2 && strcmp(pos_var, var2) == 0)))) {
+                                /* `for key $dupl value $dupl` /
+                                 * `for key $dupl at $dupl`: duplicate
+                                 * variable name in one binding is a
+                                 * static error (#2612 slice 17). */
                                 free(var);
+                                free(var2);
+                                free(pos_var);
                                 xq_free(q);
                                 return NULL;
                             }
-                            s.p = iw + iwl;
+                            {
+                                Scan it = s;
+                                scan_ws(&it);
+                                const char* iw;
+                                size_t iwl = scan_word(&it, &iw);
+                                if (!iwl || !word_is(iw, iwl, "in")) {
+                                    free(var);
+                                    free(var2);
+                                    free(pos_var);
+                                    xq_free(q);
+                                    return NULL;
+                                }
+                                s.p = iw + iwl;
+                            }
                         } else {
                             /* optional `as SequenceType` — accepted
                              * and ignored (value model is dynamic).
@@ -1954,6 +2117,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             if (s.p + 1 >= s.end || s.p[0] != ':' ||
                                 s.p[1] != '=') {
                                 free(var);
+                                free(var2);
+                                free(pos_var);
                                 xq_free(q);
                                 return NULL;
                             }
@@ -1964,6 +2129,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         XPathASTNode* expr = parse_expr_span(s.p, e.p);
                         if (!expr) {
                             free(var);
+                            free(var2);
+                            free(pos_var);
                             xq_free(q);
                             return NULL;
                         }
@@ -1972,14 +2139,21 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             (q->nclauses + 1) * sizeof(XqClause));
                         if (!grown) {
                             free(var);
+                            free(var2);
+                            free(pos_var);
                             ast_node_free(expr);
                             xq_free(q);
                             return NULL;
                         }
                         q->clauses = grown;
-                        q->clauses[q->nclauses].is_for = is_for;
+                        memset(&q->clauses[q->nclauses], 0,
+                               sizeof(XqClause));
+                        q->clauses[q->nclauses].is_for = kind;
                         q->clauses[q->nclauses].var = var;
+                        q->clauses[q->nclauses].var2 = var2;
                         q->clauses[q->nclauses].pos_var = pos_var;
+                        q->clauses[q->nclauses].allowing_empty =
+                            allowing_empty;
                         q->clauses[q->nclauses].expr = expr;
                         q->nclauses++;
                         s = e;
@@ -2590,6 +2764,9 @@ static void xq_unbind_all(XPathContext* ctx, XqClause* clauses,
         }
         xpath_variable_set_remove((XPathVariableSet*)ctx->variable_set,
                                   clauses[i].var);
+        if (clauses[i].var2)
+            xpath_variable_set_remove(
+                (XPathVariableSet*)ctx->variable_set, clauses[i].var2);
         if (clauses[i].pos_var)
             xpath_variable_set_remove(
                 (XPathVariableSet*)ctx->variable_set,
@@ -2668,20 +2845,26 @@ static int xq_snapshot(XPathContext* ctx, XqClause* clauses, size_t n,
             }
             continue;
         }
-        const char* names[2];
+        const char* names[3];
         names[0] = clauses[i].var;
-        names[1] = clauses[i].pos_var;
-        for (int k = 0; k < 2; k++) {
+        names[1] = clauses[i].var2;
+        names[2] = clauses[i].pos_var;
+        for (int k = 0; k < 3; k++) {
             if (!names[k]) continue;
             if (t->n >= 6 * n) break;
             XPathVariable* var = xpath_variable_set_get(
                 (XPathVariableSet*)ctx->variable_set, names[k]);
             if (!var) continue;
             XPathNodeSet* ns = var->value.v.nodeset_value;
-            if (clauses[i].is_for == 0 && k == 0 && ns && ns->count) {
-                /* LET: the binding is the whole sequence, not the
-                 * first member (group semantics reuse this list
-                 * form). */
+            int full_capture =
+                (clauses[i].is_for == 0 && k == 0) ||
+                (clauses[i].is_for == 3 && k == 0) ||
+                (clauses[i].is_for == 5 && k == 0) ||
+                (clauses[i].is_for == 6 && k == 1);
+            if (full_capture && ns && ns->count) {
+                /* LET / member / value bindings: the binding is the
+                 * whole sequence, not the first member (group
+                 * semantics reuse this list form). */
                 size_t cnt = ns->count;
                 t->names[t->n] = strdup(names[k]);
                 t->contents[t->n] = (char**)calloc(cnt, sizeof(char*));
@@ -2847,6 +3030,73 @@ static int key_cmp(const char* a, const char* b) {
         leptris_time_norm_seconds(b, NULL, &tb))
         return (ta < tb) ? -1 : (ta > tb) ? 1 : 0;
     return strcmp(a, b);
+}
+
+/* Bind a freshly created NODESET result to `name` (ownership of the
+ * nodeset moves to the variable; the result shell is freed). #2612
+ * slice 17: shared by the for member / key / value bindings. */
+static int xq_bind_owned_ns(XPathContext* ctx, const char* name,
+                            struct leptris_xpath_result* r) {
+    if (!r || !name) {
+        if (r) xpath_result_free(r);
+        return 0;
+    }
+    XPathNodeSet* ns = (r->type == XPATH_RESULT_NODESET)
+        ? r->value.nodeset_value : NULL;
+    if (!ns) {
+        xpath_result_free(r);
+        return 0;
+    }
+    r->value.nodeset_value = NULL;
+    xpath_result_free(r);
+    XPathVariable* var = xpath_variable_set_add(
+        (XPathVariableSet*)ctx->variable_set, name,
+        XPATH_VAR_TYPE_NODE_SET);
+    if (!var) {
+        xpath_nodeset_free(ns);
+        return 0;
+    }
+    xpath_variable_set_nodeset(var, ns);
+    return 1;
+}
+
+/* Bind `name` to the 1-based position as a numeric-marked item. */
+static int xq_bind_pos_var(XPathContext* ctx, const char* name, size_t pos) {
+    char nb[32];
+    int nl = snprintf(nb, sizeof(nb), "\x03N%zu", pos);
+    XPathNodeSet* pone = xpath_nodeset_new();
+    if (!pone) return 0;
+    pone->owns_synthetic_text = 1;
+    XPathTextNode* tn = xpath_synth_text(nb, (size_t)nl);
+    if (!tn) {
+        xpath_nodeset_free(pone);
+        return 0;
+    }
+    xpath_nodeset_add(pone, tn);
+    XPathVariable* pvar = xpath_variable_set_add(
+        (XPathVariableSet*)ctx->variable_set, name,
+        XPATH_VAR_TYPE_NODE_SET);
+    if (!pvar) {
+        xpath_nodeset_free(pone);
+        return 0;
+    }
+    xpath_variable_set_nodeset(pvar, pone);
+    return 1;
+}
+
+/* An empty sequence domain (nodeset count 0, or the "\x03E" empty
+ * marker) — used by `for $x allowing empty in ()`. */
+static int xq_result_is_empty(struct leptris_xpath_result* r) {
+    if (!r) return 1;
+    if (r->type != XPATH_RESULT_NODESET) return 0;
+    XPathNodeSet* ns = r->value.nodeset_value;
+    if (!ns || ns->count == 0) return 1;
+    if (ns->count == 1 && ns->nodes[0] &&
+        (int)XPATH_NODE_TYPE(ns->nodes[0]) == (int)LEPTRIS_NODE_TEXT) {
+        const char* c = ((XPathTextNode*)ns->nodes[0])->content;
+        if (c && c[0] == '\x03' && c[1] == 'E' && c[2] == 0) return 1;
+    }
+    return 0;
 }
 
 /* Enumerate tuples (phase 1): recursive clause walker. */
@@ -3030,6 +3280,95 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
         xpath_result_free(domain);
         return ok;
     }
+    if (c->is_for >= 3) {
+        /* XPath 4.0 `for member / key / value` (#2612 slice 17):
+         * 3 = member (array members), 4 = key, 5 = value,
+         * 6 = key … value. Every domain item must be an array
+         * (member) or a map (key/value); members/keys/values bind in
+         * stored order and `at $p` counts continuously across the
+         * domain. */
+        struct leptris_xpath_result* domain = evaluate_expr(ctx, c->expr);
+        if (!domain) return 0;
+        int is_member = (c->is_for == 3);
+        int ok = 1;
+        size_t pos = 0;
+        XPathNodeSet* dns =
+            (domain->type == XPATH_RESULT_NODESET)
+                ? domain->value.nodeset_value : NULL;
+        size_t items_n = dns ? dns->count : 1;
+        for (size_t i = 0; i < items_n && ok; i++) {
+            char* raw = dns ? get_node_text(dns->nodes[i])
+                            : xpath_to_string(domain);
+            int is_arr = raw && xpath_carrier_is_array(raw);
+            int is_map = raw && xpath_carrier_is_map(raw);
+            if ((is_member && !is_arr) || (!is_member && !is_map)) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         is_member
+                             ? "for member: item is not an array"
+                             : "for key/value: item is not a map");
+                free(raw);
+                ok = 0;
+                break;
+            }
+            char** keys = NULL;
+            char** vals = NULL;
+            size_t n = 0;
+            if (!xpath_agg_entries_raw(raw, &keys, &vals, &n)) {
+                free(raw);
+                ok = 0;
+                break;
+            }
+            free(raw);
+            for (size_t j = 0; j < n && ok; j++) {
+                pos++;
+                int bound = 0;
+                if (c->is_for == 3) {
+                    bound = xq_bind_owned_ns(
+                        ctx, c->var, xpath_agg_value_result(vals[j]));
+                } else if (c->is_for == 4) {
+                    bound = xq_bind_owned_ns(
+                        ctx, c->var, xpath_text_item_result(keys[j]));
+                } else if (c->is_for == 5) {
+                    bound = xq_bind_owned_ns(
+                        ctx, c->var, xpath_agg_value_result(vals[j]));
+                } else {
+                    bound = xq_bind_owned_ns(
+                                ctx, c->var,
+                                xpath_text_item_result(keys[j])) &&
+                            xq_bind_owned_ns(
+                                ctx, c->var2,
+                                xpath_agg_value_result(vals[j]));
+                }
+                if (!bound) {
+                    ok = 0;
+                } else {
+                    if (c->pos_var)
+                        xq_bind_pos_var(ctx, c->pos_var, pos);
+                    ok = xq_enumerate(q, ctx, idx + 1, out, out_n,
+                                      out_cap);
+                }
+                if (c->pos_var)
+                    xpath_variable_set_remove(
+                        (XPathVariableSet*)ctx->variable_set,
+                        c->pos_var);
+                if (c->var2)
+                    xpath_variable_set_remove(
+                        (XPathVariableSet*)ctx->variable_set, c->var2);
+                xpath_variable_set_remove(
+                    (XPathVariableSet*)ctx->variable_set, c->var);
+            }
+            for (size_t j = 0; j < n; j++) {
+                free(keys ? keys[j] : NULL);
+                free(vals ? vals[j] : NULL);
+            }
+            free(keys);
+            free(vals);
+        }
+        xpath_result_free(domain);
+        return ok;
+    }
     if (!c->is_for) {
         /* LET: evaluated per enclosing-FOR tuple — later clause
          * domains may reference it. */
@@ -3047,6 +3386,33 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
     struct leptris_xpath_result* domain = evaluate_expr(ctx, c->expr);
     if (!domain) return 0;
     int ok = 1;
+    if (c->allowing_empty && xq_result_is_empty(domain)) {
+        /* `for $x allowing empty in ()` binds once to the empty
+         * sequence (#2612 slice 17). */
+        XPathNodeSet* one = xpath_nodeset_new();
+        if (!one) {
+            xpath_result_free(domain);
+            return 0;
+        }
+        XPathVariable* var = xpath_variable_set_add(
+            (XPathVariableSet*)ctx->variable_set, c->var,
+            XPATH_VAR_TYPE_NODE_SET);
+        if (!var) {
+            xpath_nodeset_free(one);
+            xpath_result_free(domain);
+            return 0;
+        }
+        xpath_variable_set_nodeset(var, one);
+        if (c->pos_var) xq_bind_pos_var(ctx, c->pos_var, 1);
+        ok = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap);
+        if (c->pos_var)
+            xpath_variable_set_remove(
+                (XPathVariableSet*)ctx->variable_set, c->pos_var);
+        xpath_variable_set_remove((XPathVariableSet*)ctx->variable_set,
+                                  c->var);
+        xpath_result_free(domain);
+        return ok;
+    }
     if (domain->type == XPATH_RESULT_NODESET &&
         domain->value.nodeset_value) {
         XPathNodeSet* ns = domain->value.nodeset_value;

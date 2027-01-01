@@ -1708,4 +1708,38 @@ TEST(XPath40Types, ChoiceItemType) {
     leptris_document_free(doc);
 }
 
+/* XPath 4.0 FLWOR member / key / value bindings (#2612 slice 17). */
+TEST(XPath40ForClauses, MemberKeyValueBindings) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for member $m in [1,2,3] return string($m), ',')"),
+        "1,2,3");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for member $x at $p in [[10,20],[30]] "
+        "return string($p), ',')"), "1,2");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for member $x at $p in [[10,20],[30]] "
+        "for member $y at $q in $x return string($q), ',')"), "1,2,1");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for member $a in [[1,2],[3]] for member $b in $a "
+        "return string($b), ',')"), "1,2,3");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for key $k in map {'a':1,'b':2} return string($k), ',')"),
+        "a,b");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for value $v in map {'a':1,'b':2} return string($v), ',')"),
+        "1,2");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for key $k value $v in map {1:'x',2:'y'} "
+        "return string($k) || string($v), ',')"), "1x,2y");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for key $k value $v at $p in map {'a':'A','b':'B'} "
+        "return string($p), ',')"), "1,2");
+    EXPECT_EQ(xq40_string(doc,
+        "string-join(for $x allowing empty in () return string(count($x)), ',')"),
+        "0");
+    leptris_document_free(doc);
+}
+
 }  // namespace

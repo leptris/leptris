@@ -1210,8 +1210,8 @@ static int de_item_equal(DeItem* a, DeItem* b,
             const char* as = a->str ? a->str : (a->borrow ? a->borrow : "");
             const char* bs = b->str ? b->str : (b->borrow ? b->borrow : "");
             if (de_str_class(a->type) && de_str_class(b->type)) {
-                if (strncmp(as, "\x03MAP", 4) == 0 &&
-                    strncmp(bs, "\x03MAP", 4) == 0)
+                if (xpath_carrier_is_agg(as) && xpath_carrier_is_agg(bs) &&
+                    as[1] == bs[1])
                     return de_map_equal(as, bs, coll);
                 /* UCA collation routes plain string atoms only —
                  * \x03-marked carriers keep value-space equality. */
@@ -2513,7 +2513,7 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
                     char* single = NULL;
                     char** vals = NULL;
                     size_t nv = 0;
-                    if (mc && mc[0] == '\x03' && mc[1] == 'M' &&
+                    if (mc && xpath_carrier_is_array(mc) &&
                         xpath_array_members_of(mc, &am, &an)) {
                         vals = am;
                         nv = an;
@@ -2571,7 +2571,7 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
                  * its members (fn-sum-11: sum([1,2,3,4,5]) = 15). */
                 char** am = NULL;
                 size_t an = 0;
-                if (mc && mc[0] == '\x03' && mc[1] == 'M' &&
+                if (mc && xpath_carrier_is_array(mc) &&
                     xpath_array_members_of(mc, &am, &an)) {
                     all_float = 0;
                     for (size_t j = 0; j < an; j++)
