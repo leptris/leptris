@@ -54,7 +54,8 @@ static const char* const xg_ok_fns[] = {
     "generate-id", "system-property", "trace", "error", "contains-token",
     "normalize-unicode", "accumulator-before", "accumulator-after",
     "node", "text", "comment", "processing-instruction", "element",
-    "attribute", "document-node", "if", "function", "fn", "map", "array",
+    "attribute", "schema-element", "schema-attribute", "document-node",
+    "if", "function", "fn", "map", "array",
     NULL
 };
 

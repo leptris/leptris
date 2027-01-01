@@ -1142,10 +1142,19 @@ static int xslt_apply_attribute_validation(XsltExec* ex,
                 auri = leptris_element_namespace_for_prefix(parent, pfx);
             }
         }
+        char atype[300];
+        atype[0] = '\0';
         int vr = xslt_validate_result_attr(ex->sheet, local, auri,
-                                           value ? value : "", verr,
+                                           value ? value : "", atype,
+                                           sizeof(atype), verr,
                                            sizeof(verr));
-        if (vr == 1) return 0;
+        if (vr == 1) {
+            /* #2685 S4: a validated attribute carries its declared
+             * type annotation. */
+            if (ex->types && atype[0])
+                xslt_type_map_set_attr(ex->types, parent, local, atype);
+            return 0;
+        }
         if (lax && vr <= 0 && !verr[0]) return 0;   /* undeclared: untyped */
         if (vr < 0 && lax) return 0;
         ex->eval_error = 1;

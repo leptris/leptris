@@ -162,6 +162,11 @@ struct leptris_xpath_result* evaluate_step(XPathContext* ctx,
                                           XPathNodeSet* input);
 int matches_node_test(XPathContext* ctx, LeptrisNode* node,
                      XPathASTNode* test);
+/* #2685 S4: schema-attribute(QName) node test against a synthetic
+ * attribute node — QName match + an assessed attribute type in the
+ * schema-aware type map. */
+int xpath_schema_attr_matches(XPathContext* ctx, void* node,
+                              XPathASTNode* test);
 XPathNodeSet* apply_predicates(XPathContext* ctx, XPathNodeSet* nodes,
                                XPathASTNode** predicates, size_t pred_count);
 

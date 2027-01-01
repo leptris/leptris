@@ -197,7 +197,21 @@ static unsigned char avg_kind_of(const char* content, int is_text) {
  * schema-aware transforms are unchanged (doc_types NULL). */
 static char* typed_node_atom(XPathContext* ctx, void* nd, char* plain) {
     if (!ctx || !ctx->doc_types || !nd || !plain) return plain;
-    const char* ty = xslt_type_map_lookup(ctx->doc_types, nd);
+    const char* ty = NULL;
+    if (XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_ATTRIBUTE) {
+        /* #2685 S4: attribute nodes are synthetic per-access wrappers
+         * — the assessed type is keyed by (owner element, local
+         * name), not by the wrapper pointer. */
+        LeptrisAttributeNode* an = (LeptrisAttributeNode*)nd;
+        if (an->owner && an->name) {
+            const char* colon = strchr(an->name, ':');
+            const char* local = colon ? colon + 1 : an->name;
+            ty = xslt_type_map_lookup_attr(ctx->doc_types, an->owner,
+                                           local);
+        }
+    } else {
+        ty = xslt_type_map_lookup(ctx->doc_types, nd);
+    }
     if (!ty) return plain;
     char mark = xpath_atomic_mark_for_type(ty);
     if (!mark) return plain;

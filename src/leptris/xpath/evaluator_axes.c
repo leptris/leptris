@@ -670,6 +670,46 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
                 }
             }
             DEBUG_LOG("        [%zu] WILDCARD test: matches=%d", i, matches);
+        } else if (test && test->type == XPATH_AST_NODE_TEST_TYPE &&
+                   test->value &&
+                   strcmp(test->value, "schema-attribute") == 0) {
+            /* #2685 S4: schema-attribute(QName) — the attribute's
+             * expanded name matches and it carries an assessed
+             * attribute type in the schema-aware type map (keyed by
+             * owner element + local name). */
+            if (test->local_name &&
+                !leptris_sv_is_empty(&attr->name_view)) {
+                const char* a = attr->name_view.data;
+                size_t al = attr->name_view.length;
+                const char* ac = (const char*)memchr(a, ':', al);
+                const char* alocal = ac ? ac + 1 : a;
+                size_t all = ac ? al - (size_t)(ac - a) - 1 : al;
+                size_t tl = strlen(test->local_name);
+                if (all == tl &&
+                    memcmp(alocal, test->local_name, tl) == 0) {
+                    const char* ans = leptris_attribute_namespace_uri(
+                        (LeptrisAttribute)attr);
+                    const char* ansu = ans ? ans : "";
+                    int ns_ok;
+                    if (test->prefix && test->prefix[0]) {
+                        size_t pl = strlen(test->prefix);
+                        const char* test_uri =
+                            xpath_expr_prefix_uri(ctx, test->prefix, pl);
+                        if (test_uri)
+                            ns_ok = strcmp(ansu, test_uri) == 0;
+                        else
+                            ns_ok = ac &&
+                                (size_t)(ac - a) == pl &&
+                                memcmp(a, test->prefix, pl) == 0;
+                    } else {
+                        ns_ok = !ans || !ans[0];
+                    }
+                    if (ns_ok && ctx->doc_types &&
+                        xslt_type_map_lookup_attr(ctx->doc_types, node,
+                                                  test->local_name))
+                        matches = 1;
+                }
+            }
         } else if (!test) {
             /* No test means match all */
             matches = 1;

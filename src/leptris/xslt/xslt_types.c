@@ -35,6 +35,9 @@ struct xslt_type_map {
     XsltAttrSlot* attr_slots;
     size_t attr_cap;    /* power of two */
     size_t attr_count;
+    /* #2685 S5: the stylesheet whose imported schemas annotate this
+     * map (schema-element() substitution-group lookup). */
+    const XsltStylesheet* sheet;
 };
 
 static size_t type_slot_hash(const void* p) {
@@ -121,6 +124,17 @@ static void annotate_cb(void* ud, const void* node, const char* type_name,
     xslt_type_map_set((XsltTypeMap*)ud, node, type_name);
 }
 
+/* #2685 S4: attribute annotations — the XSD validator reports the
+ * assessed attribute type per (owner element, attribute local name);
+ * the map keys attributes on that pair because XPath attribute nodes
+ * are synthetic per-access wrappers. */
+static void annotate_attr_cb(void* ud, const void* owner,
+                             const char* local, const char* ns_uri,
+                             const char* type_name) {
+    (void)ns_uri;
+    xslt_type_map_set_attr((XsltTypeMap*)ud, owner, local, type_name);
+}
+
 /* The imported schema whose target namespace matches the document
  * element's namespace (NULL when none). */
 const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
@@ -142,7 +156,31 @@ int xslt_annotate_source(const XsltStylesheet* sheet, LeptrisDocument doc,
                          XsltTypeMap* map) {
     const XsltImportedSchema* is = xslt_schema_for_doc(sheet, doc);
     if (!is || !map) return -1;
-    return xsd_validate_annotate(is->schema, doc, annotate_cb, map);
+    map->sheet = sheet;
+    return xsd_validate_annotate(is->schema, doc, annotate_cb, map,
+                                 annotate_attr_cb, map);
+}
+
+/* #2685 S5: substitution-group-aware schema-element(QName) — an
+ * element (local, uri) matches the declaration (decl_local, decl_uri)
+ * when it IS that declaration or sits in its substitution group in one
+ * of the stylesheet's imported schemas. The caller has already checked
+ * the element carries a schema type annotation. */
+int xslt_schema_element_substitutes(const void* map, const char* local,
+                                    const char* uri, const char* decl_local,
+                                    const char* decl_uri) {
+    const XsltTypeMap* m = (const XsltTypeMap*)map;
+    if (!m || !m->sheet || !local || !decl_local) return 0;
+    const char* u = uri ? uri : "";
+    const char* du = decl_uri ? decl_uri : "";
+    if (strcmp(local, decl_local) == 0 && strcmp(u, du) == 0) return 1;
+    for (const XsltImportedSchema* is = m->sheet->schemas; is;
+         is = is->next) {
+        if (xsd_substitute_member_ns(is->schema, local, u, decl_local,
+                                     du))
+            return 1;
+    }
+    return 0;
 }
 
 const void* leptris_doc_type_map(struct leptris_document* doc) {
@@ -200,8 +238,10 @@ int xslt_validate_result_element(const XsltStylesheet* sheet,
     }
     struct leptris_document* doc = leptris_element_get_document(elem);
     if (!doc) return -1;
+    if (map) map->sheet = sheet;
     return xsd_validate_annotate_element(s, doc, elem,
                                          map ? annotate_cb : NULL, map,
+                                         map ? annotate_attr_cb : NULL, map,
                                          err, errsz);
 }
 
@@ -425,9 +465,11 @@ static int schema_typeref_valid(struct leptris_xsd_schema* s,
 
 int xslt_validate_result_attr(const XsltStylesheet* sheet,
                               const char* local, const char* ns_uri,
-                              const char* value, char* err, size_t errsz) {
+                              const char* value, char* out_type,
+                              size_t out_sz, char* err, size_t errsz) {
     if (!sheet || !local || !*local) return -1;
     if (err && errsz) err[0] = '\0';
+    if (out_type && out_sz) out_type[0] = '\0';
     const char* au = ns_uri ? ns_uri : "";
     for (int pass = 0; pass < 2; pass++) {
         for (const XsltImportedSchema* is = sheet->schemas; is;
@@ -438,6 +480,10 @@ int xslt_validate_result_attr(const XsltStylesheet* sheet,
             const struct xsd_attr_decl* a =
                 xsd_find_top_attr(is->schema, local);
             if (!a) continue;
+            if (out_type && out_sz)
+                snprintf(out_type, out_sz, "%s",
+                         (a->type && a->type[0]) ? a->type
+                                                 : "xs:anySimpleType");
             if (!a->type) return 1;   /* xs:anySimpleType */
             int r = schema_typeref_valid(is->schema, a->type,
                                          value ? value : "", err, errsz);

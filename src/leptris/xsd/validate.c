@@ -127,6 +127,9 @@ struct xsd_validator {
      * element's assessed type name (validate_local_uri chokepoint). */
     XsdAnnotateFn annotate_fn;
     void* annotate_ud;
+    /* #2685 S4: assessed attribute types (validate_attributes). */
+    XsdAnnotateAttrFn attr_annotate_fn;
+    void* attr_annotate_ud;
 };
 
 struct ic_type_rec {
@@ -3216,6 +3219,18 @@ static void xsd_idrefs_resolve(struct xsd_validator* v) {
     }
 }
 
+/* #2685 S4: report one assessed attribute type to the validator's
+ * annotation hook (schema-aware XSLT attribute annotations). */
+static void annotate_attr_type(struct xsd_validator* v, LeptrisElement elem,
+                               const char* local, const char* ns,
+                               const char* type) {
+    if (!v || !v->attr_annotate_fn || !elem || !local || !local[0])
+        return;
+    v->attr_annotate_fn(v->attr_annotate_ud, elem, local,
+                        ns ? ns : "",
+                        (type && type[0]) ? type : "xs:anySimpleType");
+}
+
 static void validate_attributes(struct xsd_validator* v,
                                 struct leptris_xsd_schema* s,
                                 LeptrisElement elem,
@@ -3287,6 +3302,10 @@ static void validate_attributes(struct xsd_validator* v,
                                 constraint, elem, 0);
             continue;
         }
+        /* #2685 S4: the attribute's assessed type (declared row) is
+         * reported to the schema-aware XSLT annotation hook. */
+        annotate_attr_type(v, elem, a->name,
+                           (a->ns && a->ns[0]) ? a->ns : NULL, a->type);
         /* #2184: ID/IDREF bookkeeping rides a lexically VALID value —
          * TableA uniqueness plus the resolution pool (§C.4). */
         if (text_valid(v, s, a->type, val, ta ? ta->ns : NULL,
@@ -3312,6 +3331,7 @@ static void validate_attributes(struct xsd_validator* v,
          * carry their uri through the expanded form */
         const char* auri = leptris_attribute_namespace_uri(at);
         int declared = 0;
+        const char* declared_type = NULL;   /* base-chain row type (#2685 S4) */
         for (XsdAttrDecl* a = ta ? ta->attrs : NULL; a && !declared;
              a = a->next)
             if (attr_row_admits(a, local, qn, auri)) declared = 1;
@@ -3349,8 +3369,10 @@ static void validate_attributes(struct xsd_validator* v,
                 for (XsdAttrDecl* a = base_rows ? base_rows->attrs
                                                 : NULL;
                      a && !declared; a = a->next)
-                    if (attr_row_admits(a, local, qn, auri))
+                    if (attr_row_admits(a, local, qn, auri)) {
                         declared = 1;
+                        declared_type = a->type;
+                    }
                 if (declared) break;
                 const XsdCm* base_ct = anc->res_base
                     ? xsd_find_complex_ns(s, anc->res_base,
@@ -3362,7 +3384,14 @@ static void validate_attributes(struct xsd_validator* v,
                 anc = base_ct;
             }
         }
-        if (declared) continue;
+        if (declared) {
+            /* #2685 S4: a base-chain-declared attribute gets its
+             * declared type annotation (ta rows were annotated in
+             * the declared-rows pass above). */
+            if (declared_type)
+                annotate_attr_type(v, elem, local, auri, declared_type);
+            continue;
+        }
         /* XSD 1.0 §3.2.7: xsi:type, xsi:nil, xsi:schemaLocation and
          * xsi:noNamespaceSchemaLocation are processor-honored, not
          * schema-validated — they pass any content model (the
@@ -3394,6 +3423,11 @@ static void validate_attributes(struct xsd_validator* v,
              * lexical verdict stays the wildcard's (lax passes
              * unresolved names). */
             const XsdAttrDecl* g = xsd_find_top_attr(s, local);
+            /* #2685 S4: a wildcard-admitted attribute carries its
+             * global declaration's type when one exists, else
+             * xs:anySimpleType (lax wildcard assessment). */
+            annotate_attr_type(v, elem, local, auri,
+                               g ? g->type : NULL);
             if (g && g->type && g->type[0]) {
                 const char* aval =
                     leptris_attribute_get_value(elem, at);
@@ -4806,12 +4840,15 @@ int xsd_validator_run(struct xsd_validator* v, LeptrisDocument doc) {
  * annotation callback for every resolved element type; the validator
  * is freed at return (errors stay in the return value only). */
 int xsd_validate_annotate(struct leptris_xsd_schema* s, LeptrisDocument doc,
-                          XsdAnnotateFn fn, void* ud) {
+                          XsdAnnotateFn fn, void* ud,
+                          XsdAnnotateAttrFn attr_fn, void* attr_ud) {
     if (!s || !doc) return -1;
     struct xsd_validator* v = xsd_validator_new(s);
     if (!v) return -1;
     v->annotate_fn = fn;
     v->annotate_ud = ud;
+    v->attr_annotate_fn = attr_fn;
+    v->attr_annotate_ud = attr_ud;
     int r = xsd_validator_run(v, doc);
     xsd_validator_free(v);
     return r;
@@ -4822,12 +4859,14 @@ int xsd_validate_annotate(struct leptris_xsd_schema* s, LeptrisDocument doc,
  * result document, not at the document root) against the schema's
  * declaration for the element's expanded name. Same validator walk
  * and tail passes as xsd_validator_run, rooted at `elem`; assessed
- * types go to `fn` so the transform's type map can annotate the
- * result nodes. Returns 1 valid, 0 invalid (first error message
- * copied to errbuf), -1 bad arguments. */
+ * types go to `fn` (elements) and `attr_fn` (attributes) so the
+ * transform's type map can annotate the result nodes. Returns 1
+ * valid, 0 invalid (first error message copied to errbuf), -1 bad
+ * arguments. */
 int xsd_validate_annotate_element(struct leptris_xsd_schema* s,
                                   LeptrisDocument doc, LeptrisElement elem,
                                   XsdAnnotateFn fn, void* ud,
+                                  XsdAnnotateAttrFn attr_fn, void* attr_ud,
                                   char* errbuf, size_t errcap) {
     if (!s || !doc || !elem) return -1;
     if (errbuf && errcap) errbuf[0] = '\0';
@@ -4835,6 +4874,8 @@ int xsd_validate_annotate_element(struct leptris_xsd_schema* s,
     if (!v) return -1;
     v->annotate_fn = fn;
     v->annotate_ud = ud;
+    v->attr_annotate_fn = attr_fn;
+    v->attr_annotate_ud = attr_ud;
     v->doc = doc;
     validate_element(v, s, elem, 0);
     if (xsd_schema_has_ics(v->s)) {
