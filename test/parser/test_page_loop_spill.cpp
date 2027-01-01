@@ -63,4 +63,38 @@ TEST(PageLoopSpill, TightArenaTreeSerializes) {
     leptris_document_free(doc);
 }
 
+// #2740 follow-up: a sub-KB document whose classic-lane pool pages
+// spill into the arena grow chain (macOS zones place the 64 KB grow
+// chunk >2 GB from the primary arena). The resumed page loop inherited
+// those pool cursors and raw-cast their deltas (dp_pl_edge), so the
+// second attribute-bearing child's edges decoded to wild pointers
+// (libxslt bug-183 SIGBUS via current()/@k). The loop must detect the
+// spill and stay on the classic lane's general encoder.
+TEST(PageLoopSpill, TinyDocGrowChainCursorsFallBack) {
+    const std::string xml =
+        "<?xml version=\"1.0\"?>\n"
+        "<root><val k=\"one\">hello</val>"
+        "<val k=\"two\">2</val></root>\n";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml.data(), xml.size(), &st);
+    ASSERT_NE(doc, nullptr) << "status " << (int)st;
+    LeptrisElement root = leptris_document_root(doc);
+    ASSERT_NE(root, nullptr);
+    int vals = 0;
+    for (LeptrisElement c = leptris_element_first_child_any(root); c;
+         c = leptris_element_next_sibling_any(c)) {
+        if (strcmp(leptris_element_name(c), "val") != 0) continue;
+        vals++;
+        EXPECT_NE(leptris_element_attribute(c, "k"), nullptr);
+        EXPECT_NE(leptris_element_text(c), nullptr);
+    }
+    EXPECT_EQ(vals, 2);
+    char* out = leptris_element_serialize(root, nullptr);
+    ASSERT_NE(out, nullptr);
+    EXPECT_NE(std::strstr(out, "<val k=\"one\">hello</val>"), nullptr);
+    EXPECT_NE(std::strstr(out, "<val k=\"two\">2</val>"), nullptr);
+    leptris_free_string(out);
+    leptris_document_free(doc);
+}
+
 }  // namespace
