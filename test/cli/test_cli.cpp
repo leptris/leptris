@@ -195,6 +195,132 @@ TEST(CliXpath, AttributePredicate) {
     EXPECT_NE(r.out.find("b2"), std::string::npos);
 }
 
+// ---- xpath --index (structural index fast path, #2611) ---------------------
+
+TEST(CliXpath, IndexMatchesDomNodeset) {
+    const std::string doc =
+        "<r><item id=\"1\">alpha</item><item id=\"2\">beta &amp; gamma</item>"
+        "<empty/><nest><item id=\"3\">d</item></nest></r>";
+    for (const char* expr : {"//item", "//*", "//empty", "//nest"}) {
+        auto dom = run_cli({"xpath", "-", expr}, doc);
+        auto idx = run_cli({"xpath", "--index", "-", expr}, doc);
+        ASSERT_EQ(dom.exit_code, 0) << expr;
+        ASSERT_EQ(idx.exit_code, 0) << expr;
+        EXPECT_EQ(idx.out, dom.out) << expr;
+    }
+    /* JSON and text formats follow the DOM formatters too. */
+    for (const char* fmt : {"json", "text"}) {
+        auto dom = run_cli({"xpath", "-f", fmt, "-", "//r"}, doc);
+        auto idx = run_cli({"xpath", "--index", "-f", fmt, "-", "//r"}, doc);
+        ASSERT_EQ(dom.exit_code, 0) << fmt;
+        ASSERT_EQ(idx.exit_code, 0) << fmt;
+        EXPECT_EQ(idx.out, dom.out) << fmt;
+    }
+}
+
+TEST(CliXpath, IndexMatchesDomScalars) {
+    const std::string doc =
+        "<r><item>one</item><item>two &amp; three</item></r>";
+    /* Number: count(); string: string(); boolean: contains(). */
+    auto dom = run_cli({"xpath", "-", "count(//item)"}, doc);
+    auto idx = run_cli({"xpath", "--index", "-", "count(//item)"}, doc);
+    ASSERT_EQ(dom.exit_code, 0);
+    ASSERT_EQ(idx.exit_code, 0);
+    EXPECT_EQ(idx.out, dom.out);
+    EXPECT_NE(idx.out.find("2"), std::string::npos);
+
+    dom = run_cli({"xpath", "-", "string(//item[2])"}, doc);
+    idx = run_cli({"xpath", "--index", "-", "string(//item[2])"}, doc);
+    ASSERT_EQ(dom.exit_code, 0);
+    ASSERT_EQ(idx.exit_code, 0);
+    EXPECT_EQ(idx.out, dom.out);
+    EXPECT_NE(idx.out.find("two & three"), std::string::npos);
+
+    dom = run_cli({"xpath", "-", "contains(string(//item[2]), 'three')"}, doc);
+    idx = run_cli({"xpath", "--index", "-",
+                   "contains(string(//item[2]), 'three')"}, doc);
+    ASSERT_EQ(dom.exit_code, 0);
+    ASSERT_EQ(idx.exit_code, 0);
+    EXPECT_EQ(idx.out, dom.out);
+    EXPECT_NE(idx.out.find("true"), std::string::npos);
+
+    /* --count / --boolean over an index nodeset. */
+    auto cnt = run_cli({"xpath", "--index", "--count", "-", "//item"}, doc);
+    ASSERT_EQ(cnt.exit_code, 0);
+    EXPECT_NE(cnt.out.find("2"), std::string::npos);
+    auto bl = run_cli({"xpath", "--index", "--boolean", "-", "//missing"}, doc);
+    ASSERT_EQ(bl.exit_code, 0);
+    EXPECT_NE(bl.out.find("false"), std::string::npos);
+}
+
+TEST(CliXpath, IndexThreadsMatchSingleThread) {
+    const std::string doc =
+        "<r><item>a</item><item>b</item><item>c</item><item>d</item></r>";
+    auto one = run_cli({"xpath", "--index", "-", "//item"}, doc);
+    ASSERT_EQ(one.exit_code, 0);
+    for (const char* t : {"0", "1", "4"}) {
+        auto par = run_cli({"xpath", "--index-threads", t, "-", "//item"}, doc);
+        ASSERT_EQ(par.exit_code, 0) << t;
+        EXPECT_EQ(par.out, one.out) << t;
+    }
+    /* Invalid thread counts are argument errors (exit 4). */
+    auto bad = run_cli({"xpath", "--index-threads", "x", "-", "//item"}, doc);
+    EXPECT_NE(bad.exit_code, 0);
+    auto big = run_cli({"xpath", "--index-threads", "99", "-", "//item"}, doc);
+    EXPECT_NE(big.exit_code, 0);
+}
+
+TEST(CliXpath, IndexNamespacedWildcardMatchesDom) {
+    /* The index does not resolve namespaces, but formatting matched
+     * elements reproduces the DOM formatter's namespace output. */
+    const std::string doc =
+        "<root xmlns=\"http://example.com\" xmlns:ns=\"http://ns.example.com\">"
+        "<child id=\"1\">x</child><ns:elem a=\"v\"/></root>";
+    auto dom = run_cli({"xpath", "-", "//*"}, doc);
+    auto idx = run_cli({"xpath", "--index", "-", "//*"}, doc);
+    ASSERT_EQ(dom.exit_code, 0);
+    ASSERT_EQ(idx.exit_code, 0);
+    EXPECT_EQ(idx.out, dom.out);
+}
+
+TEST(CliXpath, IndexRejectsUnsupportedExpression) {
+    auto r = run_cli({"xpath", "--index", "-", "//item[@id='1']"},
+        "<r><item id='1'/></r>");
+    EXPECT_NE(r.exit_code, 0);
+    EXPECT_NE(r.err.find("--index"), std::string::npos);
+    EXPECT_NE(r.err.find("//item[@id='1']"), std::string::npos);
+}
+
+TEST(CliXpath, IndexRejectsMalformedInput) {
+    auto r = run_cli({"xpath", "--index", "-", "//a"}, "<a><b></a>");
+    EXPECT_NE(r.exit_code, 0);
+    EXPECT_NE(r.err.find("index parse failed"), std::string::npos);
+}
+
+TEST(CliXpath, IndexVerboseReportsIndex) {
+    auto r = run_cli({"xpath", "--index", "--verbose", "-", "//item"},
+        "<r><item>a</item></r>");
+    ASSERT_EQ(r.exit_code, 0);
+    EXPECT_NE(r.err.find("[leptris] Index:"), std::string::npos);
+    EXPECT_NE(r.err.find("Result type: nodeset"), std::string::npos);
+}
+
+TEST(CliXpath, IndexReadsFileInput) {
+    const char* src_dir = cli_source_dir();
+    std::string fixture = src_dir && src_dir[0]
+        ? std::string(src_dir) + "/test/fixtures/basic.xml"
+        : "../test/fixtures/basic.xml";
+    /* Wildcard works on the namespaced fixture (the index ignores
+     * namespaces); the output equals the DOM path's. */
+    auto dom = run_cli({"xpath", fixture, "//*"});
+    auto idx = run_cli({"xpath", "--index", fixture, "//*"});
+    ASSERT_EQ(dom.exit_code, 0);
+    ASSERT_EQ(idx.exit_code, 0);
+    EXPECT_EQ(idx.out, dom.out);
+    EXPECT_NE(idx.out.find("<item"), std::string::npos);
+    EXPECT_NE(idx.out.find(">a</item>"), std::string::npos);
+}
+
 TEST(CliXpath, FileInputNamesItsBaseUri) {
     /* #2278: a document loaded from a file answers base-uri()/
      * document-uri() with the loaded-from path; stdin has none. */

@@ -166,6 +166,66 @@ static inline int idx_memeq(const char* a, const char* b, size_t n) {
     return 1;
 }
 
+/* Wide equality: the caller guarantees at least 8 readable bytes at a
+ * and b, so short names (the common case on tag-dense documents: 2–7
+ * byte local names) compare with two word loads and a shift instead of
+ * a per-byte loop. The shift is endian-aware: the first n memory bytes
+ * are the low n bytes of the loaded word on little-endian hosts and the
+ * high n bytes on big-endian ones. */
+static inline int idx_memeq_w(const char* a, const char* b, size_t n) {
+    if (n >= 8) return idx_memeq(a, b, n);
+    if (n == 0) return 1;
+    {
+        uint64_t x, y;
+        memcpy(&x, a, 8);
+        memcpy(&y, b, 8);
+        uint64_t d = x ^ y;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        return (d >> ((8 - n) * 8)) == 0;
+#else
+        return (d << ((8 - n) * 8)) == 0;
+#endif
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* SWAR byte classification (8 bytes per word)                        */
+/* ------------------------------------------------------------------ */
+
+#define IDX_H8    0x8080808080808080ULL
+#define IDX_ONES8 0x0101010101010101ULL
+
+/* High bit set on every lane of x equal to byte c (exact for any byte
+ * values: the classic zero-byte test on x ^ c). */
+static inline uint64_t idx_swar_eq(uint64_t x, unsigned char c) {
+    uint64_t v = x ^ (IDX_ONES8 * (uint64_t)c);
+    return (v - IDX_ONES8) & ~v & IDX_H8;
+}
+
+/* High bit set on every 7-bit lane of x in [lo, hi] (x must have every
+ * lane <= 0x7F so the additions cannot carry across lanes). */
+static inline uint64_t idx_swar_between(uint64_t x, unsigned char lo,
+                                        unsigned char hi) {
+    uint64_t ge = (x + IDX_ONES8 * (uint64_t)(0x80 - lo)) & IDX_H8;
+    uint64_t le = ~(x + IDX_ONES8 * (uint64_t)(0x7F - hi)) & IDX_H8;
+    return ge & le;
+}
+
+/* High bit set on every lane of w that is NOT an XML NameChar
+ * (ASCII letters, digits, '-', '.', ':', '_'; bytes >= 0x80 count as
+ * name bytes, matching idx_name_char). */
+static inline uint64_t idx_name_nonmask(uint64_t w) {
+    uint64_t hi = w & IDX_H8;
+    uint64_t x = w & ~IDX_H8;
+    uint64_t dig = idx_swar_between(x, '0', '9');
+    uint64_t let = idx_swar_between(x, 'A', 'Z') |
+                   idx_swar_between(x, 'a', 'z');
+    uint64_t pun = idx_swar_eq(x, '-') | idx_swar_eq(x, '.') |
+                   idx_swar_eq(x, ':') | idx_swar_eq(x, '_');
+    return ~(hi | dig | let | pun) & IDX_H8;
+}
+
 /* ------------------------------------------------------------------ */
 /* Quoted-value scan: closing quote + attribute flags in one pass     */
 /* ------------------------------------------------------------------ */
@@ -194,10 +254,19 @@ static inline uint32_t idx_mask16(uint8x16_t m) {
 
 static inline size_t idx_scan_name_end(const char* buf, size_t len, size_t pos) {
     size_t i = pos;
-    /* Short names (the common case: 2-8 byte local names) are cheaper in
-     * the scalar table loop; only names longer than this prefix engage
-     * the block classifier below. */
-    while (i < len && i < pos + 8 && idx_name_char((unsigned char)buf[i])) i++;
+    /* Short names (the common case: 2-8 byte local names) end inside the
+     * first 8 bytes; classify that word with SWAR masks (one branch-free
+     * test for the whole prefix) and only names longer than this prefix
+     * reach the block classifier below. */
+    if (pos + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, buf + pos, 8);
+        uint64_t nm = idx_name_nonmask(w);
+        if (nm) return pos + (size_t)(LEPTRIS_CTZ64(nm) >> 3);
+        i = pos + 8;
+    } else {
+        while (i < len && i < pos + 8 && idx_name_char((unsigned char)buf[i])) i++;
+    }
     if (i < pos + 8 || i >= len) return i;
 #if defined(IDX_SIMD_AVX2)
     const __m256i zero = _mm256_setzero_si256();
@@ -288,10 +357,19 @@ static inline size_t idx_scan_name_end(const char* buf, size_t len, size_t pos) 
  * memchr's league on long runs. */
 static inline size_t idx_find_lt(const char* buf, size_t len, size_t pos) {
     size_t i = pos;
-    /* Short text runs (record-shaped documents are full of them) exit in
-     * the scalar prefix without the SIMD setup; longer runs fall
-     * through to the unrolled block loop. */
-    while (i < len && i < pos + 8 && buf[i] != '<') i++;
+    /* Short text runs (record-shaped documents are full of them) end in
+     * the first 8 bytes: one SWAR word test finds the '<' (or proves
+     * none in the prefix); longer runs fall through to the unrolled
+     * block loop. */
+    if (pos + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, buf + pos, 8);
+        uint64_t z = idx_swar_eq(w, '<');
+        if (z) return pos + (size_t)(LEPTRIS_CTZ64(z) >> 3);
+        i = pos + 8;
+    } else {
+        while (i < len && i < pos + 8 && buf[i] != '<') i++;
+    }
     if (i < pos + 8) return i;
 #if defined(IDX_SIMD_AVX2)
     const __m256i vlt = _mm256_set1_epi8('<');
@@ -909,7 +987,9 @@ static LEPTRIS_ALWAYS_INLINE int idx_intern(LeptrisIndex* ix, uint32_t off,
     unsigned rslot = ((unsigned)(unsigned char)ix->buf[off] * 33u +
                       (unsigned)len) & 31u;
     if (ix->ring_id[rslot] && ix->ring_len[rslot] == len &&
-        idx_memeq(ix->buf + ix->ring_off[rslot], ix->buf + off, len)) {
+        ((off + 8 <= ix->buf_len && ix->ring_off[rslot] + 8 <= ix->buf_len)
+             ? idx_memeq_w(ix->buf + ix->ring_off[rslot], ix->buf + off, len)
+             : idx_memeq(ix->buf + ix->ring_off[rslot], ix->buf + off, len))) {
         *out_id = ix->ring_id[rslot] - 1u;
         return 1;
     }
@@ -923,7 +1003,9 @@ static LEPTRIS_ALWAYS_INLINE int idx_intern(LeptrisIndex* ix, uint32_t off,
         if (!v) break;
         uint32_t id = v - 1;
         if (ix->names[id].len == len &&
-            idx_memeq(ix->buf + ix->names[id].off, ix->buf + off, len)) {
+            ((off + 8 <= ix->buf_len && ix->names[id].off + 8 <= ix->buf_len)
+                 ? idx_memeq_w(ix->buf + ix->names[id].off, ix->buf + off, len)
+                 : idx_memeq(ix->buf + ix->names[id].off, ix->buf + off, len))) {
             idx_ring_put(ix, off, len, id);
             *out_id = id;
             return 1;
@@ -1227,8 +1309,11 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
                 want_off = stack[depth - 1].name_off;
                 want_len = stack[depth - 1].name_len;
             }
-            if ((size_t)want_len > len - ns ||
-                !idx_memeq(buf + ns, buf + want_off, want_len))
+            if ((size_t)want_len > len - ns)
+                IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+            if (!((ns + 8 <= len && (size_t)want_off + 8 <= len)
+                      ? idx_memeq_w(buf + ns, buf + want_off, want_len)
+                      : idx_memeq(buf + ns, buf + want_off, want_len)))
                 IDX_FAIL_(LEPTRIS_ERROR_PARSE);
             size_t p = ns + want_len;
             if (p < len && idx_name_char((unsigned char)buf[p]))
