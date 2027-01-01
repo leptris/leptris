@@ -471,6 +471,9 @@ leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 leptris_add_test(test_xslt_ext_functions xslt/test_xslt_ext_functions.cpp)
 # #2703: XSLT 2.0 xsl:function stylesheet-defined functions.
 leptris_add_test(test_xslt_functions_user xslt/test_xslt_functions_user.cpp)
+# XSLT 1.0 variable/param semantics: xsl:number in variable content,
+# content-valued xsl:param/with-param, dependency-driven globals.
+leptris_add_test(test_xslt_varsemantics xslt/test_xslt_varsemantics.cpp)
 # #2685: schema-aware XSLT 3.0 (xsl:import-schema, compile options).
 leptris_add_test(test_xslt_schema_aware xslt/test_xslt_schema_aware.cpp)
 if(LEPTRIS_ENABLE_DUCET)

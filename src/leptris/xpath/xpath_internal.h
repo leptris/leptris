@@ -146,6 +146,15 @@ struct LeptrisXPathBytecode* xpath_ast_cache_get_bc(const char* expr,
 void xpath_ast_cache_store_bc(const char* expr, size_t expr_len,
                                struct LeptrisXPathBytecode* bc);
 
+/* xslt_exec.c §11.4 global-variable dependency resolver: walk a
+ * compiled expression's AST and visit every $variable reference name.
+ * `visit` returns 0 to continue, non-zero to stop; the first non-zero
+ * result is returned. */
+struct leptris_xpath_compiled;
+int xpath_compiled_walk_vars(struct leptris_xpath_compiled* compiled,
+                             int (*visit)(void* ud, const char* name),
+                             void* ud);
+
 #endif /* XPATH_INTERNAL_H */
 /* dayTimeDuration value model (op:duration, lever 6 stage-2) */
 int leptris_dur_try_seconds(const char* s, double* out);
