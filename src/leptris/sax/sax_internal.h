@@ -36,6 +36,14 @@ typedef struct SaxScratchBlock {
 #define SAX_NAME_INLINE 48u   /* names <= 47 bytes: no allocation */
 #define SAX_ATTRS_INLINE 36u  /* up to 17 attributes + NULL inline */
 
+/* Inline element-stack slots embedded in the parser struct. The
+ * one-shot entry (leptris_sax_parse) places the parser on the C stack;
+ * embedding the full LEPTRIS_SAX_MAX_DEPTH frames (~100 KB) turned every
+ * call into a large malloc/free pair. 16 frames cover every realistic
+ * document nesting; deeper documents spill to elem_stack_ext (heap),
+ * allocated on the first push past the inline slots. */
+#define SAX_ELEM_INLINE 16
+
 /* #2591/#2593/#2605: DROP_WS_TEXT blank classification space state —
  * the libxml2 areBlanks `space` stack (spacePush / spacePop), mirroring
  * the DOM lanes' DP_SPACE_* constants:
@@ -161,8 +169,10 @@ struct LeptrisSAXParser {
      * be resumed mid-token. */
     SaxState state;
 
-    /* Explicit element-name stack.  Bounded by LEPTRIS_SAX_MAX_DEPTH. */
-    SaxElementFrame elem_stack[LEPTRIS_SAX_MAX_DEPTH];
+    /* Explicit element-name stack.  Bounded by LEPTRIS_SAX_MAX_DEPTH;
+     * inline for the first SAX_ELEM_INLINE frames, heap beyond. */
+    SaxElementFrame elem_stack[SAX_ELEM_INLINE];
+    SaxElementFrame* elem_stack_ext;
     size_t elem_depth;
 
     /* Per-token carry-over.  When a token (attr name, attr value,

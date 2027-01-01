@@ -97,6 +97,94 @@ static xpath_ast_cache_entry* g_graveyard;  /* guarded by g_cache_mutex */
  * leptris_xpath_compiled_eval. Every access locks. */
 static leptris_mutex_t g_cache_mutex = LEPTRIS_MUTEX_INIT;
 
+/* #2604: per-thread last-expression slot. A warm expression hit used to
+ * take the process mutex, FNV-hash the expression, probe the bucket and
+ * memcmp it on every eval (xpath_ast_cache_get + lock/unlock measured
+ * ~7.5% of the serialbench-c small xpath row). The slot memoizes the
+ * entry for the most recently fetched expression and owns its own pin
+ * on that entry (so eviction parks it in the graveyard instead of
+ * freeing it while this thread still points at it). Caller pins are
+ * counted atomically: a fast hit pins without the lock, and a release
+ * whose pin reaches zero only takes the lock when the entry may have
+ * been parked by an eviction. The slot itself is drained by
+ * leptris_thread_cleanup (xpath_ast_cache_tls_drain). */
+#define XCACHE_TLS_EXPR_MAX 191
+#define XCACHE_TLS_SLOTS 4
+typedef struct {
+    xpath_ast_cache_entry* e;   /* slot owns one pin on this entry */
+    size_t len;
+    char expr[XCACHE_TLS_EXPR_MAX + 1];
+} XcacheTlsSlot;
+/* One slot thrashed when a caller round-robins a few expressions (the
+ * serialbench xpath row evaluates 3 queries per fresh document), so
+ * the memo is a small direct-mapped set with round-robin eviction. */
+static LEPTRIS_THREAD_LOCAL XcacheTlsSlot g_tls_slot[XCACHE_TLS_SLOTS];
+static LEPTRIS_THREAD_LOCAL unsigned g_tls_next;
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+static int xcache_pin_inc(int* p) {
+    return (int)_InterlockedIncrement((volatile long*)p);
+}
+static int xcache_pin_dec(int* p) {
+    return (int)_InterlockedDecrement((volatile long*)p);
+}
+static int xcache_pin_load(const int* p) {
+    return (int)_InterlockedCompareExchange((volatile long*)p, 0, 0);
+}
+#else
+static int xcache_pin_inc(int* p) {
+    return __atomic_add_fetch(p, 1, __ATOMIC_ACQ_REL);
+}
+static int xcache_pin_dec(int* p) {
+    return __atomic_sub_fetch(p, 1, __ATOMIC_ACQ_REL);
+}
+static int xcache_pin_load(const int* p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+#endif
+
+/* The evicted flag is written under the cache mutex by the LRU
+ * eviction and read lock-free by the TLS fast path — an evicted entry
+ * must not keep answering as a cache hit (a caller that borrows a pin
+ * and then overflows the cache expects the evicted expression to
+ * miss). */
+static int xcache_evicted_load(const int* p) {
+#if defined(_MSC_VER)
+    return (int)_InterlockedCompareExchange((volatile long*)p, 0, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+static void xcache_evicted_store(int* p, int v) {
+#if defined(_MSC_VER)
+    _InterlockedExchange((volatile long*)p, (long)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+/* Bytecode pointer: written once under the cache mutex by
+ * cache_store_bc_locked, read lock-free by the TLS fast path — atomic
+ * acquire/release keeps the fast-path read race-free. */
+static LeptrisXPathBytecode* xcache_bc_load(
+        LeptrisXPathBytecode* const* p) {
+#if defined(_MSC_VER)
+    return (LeptrisXPathBytecode*)_InterlockedCompareExchangePointer(
+        (void* volatile*)p, NULL, NULL);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+static void xcache_bc_store(LeptrisXPathBytecode** p,
+                            LeptrisXPathBytecode* bc) {
+#if defined(_MSC_VER)
+    _InterlockedExchangePointer((void* volatile*)p, (void*)bc);
+#else
+    __atomic_store_n(p, bc, __ATOMIC_RELEASE);
+#endif
+}
+
 /* hardening C1 finding 6: the FN-carrier adoption registry. A closure
  * body adopted by xpath_ast_cache_adopt is flagged `adopted` (its
  * subtree skips ast_node_free) and listed here for the PROCESS
@@ -248,7 +336,8 @@ static xpath_ast_cache_entry* ptr_find_locked(const XPathASTNode* ast) {
 
 /* The bytecode's constants reference the AST, so it dies first. */
 static void entry_free_locked(xpath_ast_cache_entry* e) {
-    if (e->bc) leptris_xpath_bytecode_free(e->bc);
+    LeptrisXPathBytecode* bc = e->bc ? xcache_bc_load(&e->bc) : NULL;
+    if (bc) leptris_xpath_bytecode_free(bc);
     if (e->ast) ast_node_free(e->ast);
     if (e->expr_copy) LEPTRIS_FREE(e->expr_copy);
     free(e);
@@ -267,8 +356,8 @@ static void cache_evict_lru_locked(void) {
     victim->expr_next = NULL;
     lru_unlink_locked(victim);
     g_entry_count--;
-    if (victim->pins > 0) {
-        victim->evicted = 1;
+    if (xcache_pin_load(&victim->pins) > 0) {
+        xcache_evicted_store(&victim->evicted, 1);
         victim->gray_next = g_graveyard;
         g_graveyard = victim;
     } else {
@@ -286,9 +375,12 @@ static XPathASTNode* cache_lookup_locked(const char* expr, size_t expr_len) {
 
 /* Combined lookup (TODO 159 Phase E drive-by): single hash + scan
  * that returns both AST and bytecode. A hit pins the entry for one
- * evaluate and refreshes its LRU position. */
+ * evaluate and refreshes its LRU position. When entry_out is non-NULL
+ * the matched entry pointer is returned too (the TLS memo's slot pin). */
 static int cache_get_locked(const char* expr, size_t expr_len,
-                             XPathCacheEntry* out) {
+                             XPathCacheEntry* out,
+                             xpath_ast_cache_entry** entry_out) {
+    if (entry_out) *entry_out = NULL;
     if (!expr || expr_len == 0 || !out) return 0;
     out->ast = NULL;
     out->bc = NULL;
@@ -297,9 +389,10 @@ static int cache_get_locked(const char* expr, size_t expr_len,
     xpath_ast_cache_entry* e = cache_find_locked(expr, expr_len, h);
     if (!e) return 0;
     out->ast = e->ast;
-    out->bc = e->bc;
-    e->pins++;  /* borrow pinned for one evaluate */
+    out->bc = xcache_bc_load(&e->bc);
+    xcache_pin_inc(&e->pins);  /* borrow pinned for one evaluate */
     lru_touch_locked(e);
+    if (entry_out) *entry_out = e;
     return 1;
 }
 
@@ -321,7 +414,7 @@ static XPathASTNode* cache_insert_locked(const char* expr, size_t expr_len, XPat
         /* Already cached (racing twin won). The cached one is
          * canonical; free the caller's private twin. */
         ast_node_free(ast);
-        twin->pins++;
+        xcache_pin_inc(&twin->pins);
         lru_touch_locked(twin);
         return twin->ast;
     }
@@ -359,12 +452,12 @@ static XPathASTNode* cache_insert_locked(const char* expr, size_t expr_len, XPat
     return ast;
 }
 
-static void cache_release_locked(XPathASTNode* ast) {
-    if (!ast) return;
-    xpath_ast_cache_entry* e = ptr_find_locked(ast);
+/* Drop one pin on `e` (caller holds the cache mutex); reap when the
+ * pin count reaches zero on an evicted (parked) entry. */
+static void cache_release_entry_locked(xpath_ast_cache_entry* e) {
     if (!e) return;
-    if (e->pins > 0) e->pins--;
-    if (e->pins == 0 && e->evicted) {
+    if (xcache_pin_load(&e->pins) <= 0) return;
+    if (xcache_pin_dec(&e->pins) == 0 && xcache_evicted_load(&e->evicted)) {
         for (xpath_ast_cache_entry** pp = &g_graveyard; *pp;
              pp = &(*pp)->gray_next) {
             if (*pp == e) {
@@ -377,11 +470,27 @@ static void cache_release_locked(XPathASTNode* ast) {
     }
 }
 
+static void cache_release_locked(XPathASTNode* ast) {
+    if (!ast) return;
+    xpath_ast_cache_entry* e = ptr_find_locked(ast);
+    if (!e) return;
+    cache_release_entry_locked(e);
+}
+
+/* Release one memo slot's pin (caller holds the cache mutex). */
+static void xcache_tls_slot_release_locked(XcacheTlsSlot* slot) {
+    xpath_ast_cache_entry* e = slot->e;
+    if (!e) return;
+    slot->e = NULL;
+    slot->len = 0;
+    cache_release_entry_locked(e);
+}
+
 static LeptrisXPathBytecode* cache_get_bc_locked(const char* expr, size_t expr_len) {
     if (!expr || expr_len == 0 || !g_buckets) return NULL;
     unsigned h = xpath_hash(expr, expr_len);
     xpath_ast_cache_entry* e = cache_find_locked(expr, expr_len, h);
-    return e ? e->bc : NULL;
+    return e ? xcache_bc_load(&e->bc) : NULL;
 }
 
 static void cache_store_bc_locked(const char* expr, size_t expr_len,
@@ -414,8 +523,8 @@ static void cache_store_bc_locked(const char* expr, size_t expr_len,
     /* Race-safe last-writer-wins. If two threads compile
      * concurrently, the loser frees its bytecode to avoid a leak. The
      * winner's bytecode stays referenced until the entry is evicted. */
-    if (e->bc) leptris_xpath_bytecode_free(bc);
-    else e->bc = bc;
+    if (xcache_bc_load(&e->bc)) leptris_xpath_bytecode_free(bc);
+    else xcache_bc_store(&e->bc, bc);
 }
 
 /* ---- Public entry points: mutex-guarded (TODO.concurrency/08) ---- */
@@ -429,8 +538,55 @@ XPathASTNode* xpath_ast_cache_lookup(const char* expr, size_t expr_len) {
 
 int xpath_ast_cache_get(const char* expr, size_t expr_len,
                          XPathCacheEntry* out) {
+    if (!expr || expr_len == 0 || !out) return 0;
+    out->ast = NULL;
+    out->bc = NULL;
+    XcacheTlsSlot* slots = g_tls_slot;
+    /* Fast path: one of the last expressions this thread evaluated.
+     * The slot holds its own pin, so `e` cannot be freed while we read
+     * it; the caller's pin is atomic (no lock). */
+    if (expr_len <= XCACHE_TLS_EXPR_MAX) {
+        for (int i = 0; i < XCACHE_TLS_SLOTS; i++) {
+            XcacheTlsSlot* slot = &slots[i];
+            if (slot->e && !xcache_evicted_load(&slot->e->evicted) &&
+                slot->len == expr_len &&
+                memcmp(slot->expr, expr, expr_len) == 0) {
+                xpath_ast_cache_entry* e = slot->e;
+                out->ast = e->ast;
+                out->bc = xcache_bc_load(&e->bc);
+                xcache_pin_inc(&e->pins);
+                return 1;
+            }
+        }
+    }
+    xpath_ast_cache_entry* e = NULL;
     LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
-    int r = cache_get_locked(expr, expr_len, out);
+    int r = cache_get_locked(expr, expr_len, out, &e);
+    if (r && e && expr_len <= XCACHE_TLS_EXPR_MAX) {
+        /* find an empty slot first, else round-robin */
+        XcacheTlsSlot* slot = NULL;
+        for (int i = 0; i < XCACHE_TLS_SLOTS; i++) {
+            if (!slots[i].e) { slot = &slots[i]; break; }
+        }
+        if (!slot) {
+            slot = &slots[g_tls_next % XCACHE_TLS_SLOTS];
+            g_tls_next++;
+            if (slot->e == e) {
+                /* same entry already memoized: refresh only */
+                memcpy(slot->expr, expr, expr_len);
+                slot->expr[expr_len] = '\0';
+                slot->len = expr_len;
+                LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
+                return r;
+            }
+            xcache_tls_slot_release_locked(slot);
+        }
+        memcpy(slot->expr, expr, expr_len);
+        slot->expr[expr_len] = '\0';
+        slot->len = expr_len;
+        slot->e = e;
+        xcache_pin_inc(&e->pins);   /* slot pin */
+    }
     LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
     return r;
 }
@@ -443,8 +599,54 @@ XPathASTNode* xpath_ast_cache_insert(const char* expr, size_t expr_len, XPathAST
 }
 
 void xpath_ast_cache_release(XPathASTNode* ast) {
+    if (!ast) return;
+    XcacheTlsSlot* slots = g_tls_slot;
+    xpath_ast_cache_entry* slot_e = NULL;
+    for (int i = 0; i < XCACHE_TLS_SLOTS; i++) {
+        if (slots[i].e && slots[i].e->ast == ast) {
+            slot_e = slots[i].e;
+            break;
+        }
+    }
+    if (slot_e) {
+        /* Fast release: the slot pin keeps `slot_e` alive; decrement
+         * the caller pin atomically and only take the lock when this
+         * was the last pin and an eviction may have parked the entry. */
+        int left = xcache_pin_dec(&slot_e->pins);
+        if (left > 0) return;
+        LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
+        /* Never dereference `slot_e` here: a concurrent eviction may
+         * have freed it when it observed pins == 0; match by AST
+         * pointer in the graveyard instead. */
+        for (xpath_ast_cache_entry** pp = &g_graveyard; *pp;
+             pp = &(*pp)->gray_next) {
+            if ((*pp)->ast == ast) {
+                xpath_ast_cache_entry* g = *pp;
+                if (xcache_pin_load(&g->pins) == 0) {
+                    *pp = g->gray_next;
+                    ptr_unlink_locked(g);
+                    entry_free_locked(g);
+                }
+                break;
+            }
+        }
+        LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
+        return;
+    }
     LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
     cache_release_locked(ast);
+    LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
+}
+
+/* Thread-exit drain (leptris_thread_cleanup): release the slot pins. */
+void xpath_ast_cache_tls_drain(void) {
+    int any = 0;
+    for (int i = 0; i < XCACHE_TLS_SLOTS; i++)
+        if (g_tls_slot[i].e) { any = 1; break; }
+    if (!any) return;
+    LEPTRIS_MUTEX_LOCK(&g_cache_mutex);
+    for (int i = 0; i < XCACHE_TLS_SLOTS; i++)
+        xcache_tls_slot_release_locked(&g_tls_slot[i]);
     LEPTRIS_MUTEX_UNLOCK(&g_cache_mutex);
 }
 

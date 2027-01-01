@@ -360,22 +360,36 @@ void leptris_copy_census_cr_neon(char* dst, const char* src, size_t len,
         p += 32;
         q += 32;
     }
-    *saw_high = vmaxvq_u8(acc_h) != 0;
-    *amp_any = vmaxvq_u8(acc_a) != 0;
-    *ctlws_any = vmaxvq_u8(acc_w) != 0;
-    *cr_any = vmaxvq_u8(acc_c) != 0;
-    while (p < end) {
-        unsigned char ch = (unsigned char)*p;
-        *q = (char)ch;
-        if (ch >= 0x80) *saw_high = 1;
-        if (ch == '&') *amp_any = 1;
-        if (ch < 0x20) {
-            *ctlws_any = 1;
-            if (ch == '\r') *cr_any = 1;
-        }
-        p++;
-        q++;
+    /* #2604: 16-byte tail step before the scalar remainder — the
+     * canonical 281-byte fixture ends 25 bytes past the last 32-byte
+     * chunk, and the per-byte branch chain was half the kernel's cost.
+     * The remaining <16 bytes accumulate branchlessly. */
+    while (end - p >= 16) {
+        uint8x16_t v = vld1q_u8((const uint8_t*)p);
+        vst1q_u8((uint8_t*)q, v);
+        acc_a = vorrq_u8(acc_a, vceqq_u8(v, kamp));
+        acc_w = vorrq_u8(acc_w, vcltq_u8(v, kctl));
+        acc_c = vorrq_u8(acc_c, vceqq_u8(v, kcr));
+        acc_h = vorrq_u8(acc_h, vshrq_n_u8(v, 7));
+        p += 16;
+        q += 16;
     }
+    int h = vmaxvq_u8(acc_h) != 0;
+    int a = vmaxvq_u8(acc_a) != 0;
+    int w = vmaxvq_u8(acc_w) != 0;
+    int c = vmaxvq_u8(acc_c) != 0;
+    while (p < end) {
+        unsigned char ch = (unsigned char)*p++;
+        *q++ = (char)ch;
+        h |= (ch >> 7);
+        a |= (ch == '&');
+        w |= (ch < 0x20);
+        c |= (ch == '\r');
+    }
+    *saw_high = h;
+    *amp_any = a;
+    *ctlws_any = w;
+    *cr_any = c;
 }
 
 /* #2569: fused clean-text copy — copy + text-escape presence in one

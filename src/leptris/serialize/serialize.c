@@ -1479,6 +1479,35 @@ static LEPTRIS_ALWAYS_INLINE char* ser_emit_text_cr_fast(char* out,
         }
         p += 8;
     }
+    /* #2604: short tail (2..7 B) — pack the remaining bytes into a word
+     * with a fallthrough ladder, test all four escapes in one SWAR pass
+     * and store 8 bytes (every caller reserved 5*n+8 ≥ 8 bytes ahead of
+     * out; the extra bytes are overwritten by the following markup).
+     * A single-byte tail stays on the class table: one lookup beats the
+     * SWAR ladder. (SWAR wins from 2 bytes up — threshold 4 was ~10%
+     * slower on medium.xml's 3-byte whitespace runs.) */
+    size_t rem = (size_t)(end - p);
+    if (rem >= 2 && rem < 8) {
+        uint64_t w = 0;
+        switch (rem) {
+            case 7: w |= (uint64_t)(unsigned char)p[6] << 48; /* fallthrough */
+            case 6: w |= (uint64_t)(unsigned char)p[5] << 40; /* fallthrough */
+            case 5: w |= (uint64_t)(unsigned char)p[4] << 32; /* fallthrough */
+            case 4: w |= (uint64_t)(unsigned char)p[3] << 24; /* fallthrough */
+            case 3: w |= (uint64_t)(unsigned char)p[2] << 16; /* fallthrough */
+            case 2: w |= (uint64_t)(unsigned char)p[1] << 8;  /* fallthrough */
+            case 1: w |= (uint64_t)(unsigned char)p[0];       /* fallthrough */
+            default: break;
+        }
+        uint64_t m = ser_has_byte8(w, 0x2626262626262626ULL) |
+                     ser_has_byte8(w, 0x3C3C3C3C3C3C3C3CULL) |
+                     ser_has_byte8(w, 0x3E3E3E3E3E3E3E3EULL) |
+                     ser_has_byte8(w, 0x0D0D0D0D0D0D0D0DULL);
+        if (m == 0) {
+            memcpy(out, &w, 8);
+            return out + rem;
+        }
+    }
     while (p < end) {
         unsigned c = *p++;
         unsigned cls = leptris_text_escape_class[c];
@@ -3396,6 +3425,18 @@ char* leptris_document_serialize_ex(struct leptris_document* doc,
     size_t seed = (doc->xml_buffer_len > INITIAL_BUFFER_CAPACITY)
         ? (doc->xml_buffer_len + DOCUMENT_SEED_SLACK)
         : INITIAL_BUFFER_CAPACITY;
+    /* #2604: a parsed sub-KB document serializes to ~its input length;
+     * a fixed 1024-byte buffer landed in the large xzone class and its
+     * per-call malloc/free (the serialbench generation row allocates
+     * and frees the output every iteration) cost ~10% of the row on
+     * macOS. Size the seed to the document instead (construction-built
+     * documents keep the 1024 default — their output can be much
+     * larger than any input buffer). */
+    if (indent_spaces == 0 && doc->xml_buffer_len > 0 &&
+        doc->xml_buffer_len <= INITIAL_BUFFER_CAPACITY) {
+        seed = doc->xml_buffer_len + 64;
+        if (seed < 128) seed = 128;
+    }
     /* #2534: pretty output grows with depth (newline + indent per
      * line), so the input-sized seed forced a realloc + full-buffer
      * memcpy mid-document on the pretty-tree shape. Grow the seed by

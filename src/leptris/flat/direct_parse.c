@@ -1299,7 +1299,12 @@ static LEPTRIS_NOINLINE LeptrisElement dp_elem_refill(DParser* p) {
             p->pool, sizeof(struct leptris_element));
         if (!blk) return NULL;
     }
-    memset(blk, 0, n * sizeof(struct leptris_element));
+    /* #2604: no whole-page memset — the classic lane zeroes each
+     * element it carves from the page (dp_fill_classic_elem), and the
+     * unused tail slots of this page are never handed to the page loop
+     * (which owns separate raw_elem pages and initializes every field
+     * itself). A 32-slot tiny page was 1.15 KB of memset per parse for
+     * the one or two elements the classic lane actually creates. */
     p->elem_end = blk + n;
     p->elem_cursor = blk + 1;
     p->elem_count++;
@@ -4660,6 +4665,18 @@ static LEPTRIS_ALWAYS_INLINE int dp_pl_name_eq(const char* a, const char* b,
     return memcmp(a, b, len) == 0;
 }
 
+/* Page-loop edge stores: every pointer (node page slot, scratch, doc)
+ * lies inside the single arena span, and dp_page_loop only runs while
+ * arena->size < 0x70000000 (< INT32_MAX), so the self-relative int32
+ * delta cannot overflow. The general encoder's two-compare range probe
+ * was ~4.6% of the small-doc parse (one per node edge); skip it here.
+ * Callers pass non-NULL endpoints (a NULL target still encodes 0
+ * through the general encoder where nullability is possible). */
+static LEPTRIS_ALWAYS_INLINE int32_t dp_pl_edge(const void* base,
+                                                const void* target) {
+    return (int32_t)((const char*)target - (const char*)base);
+}
+
 static LEPTRIS_ALWAYS_INLINE void dp_pl_init_text(
     LeptrisTextNode* LEPTRIS_RESTRICT tn,
     LeptrisElement LEPTRIS_RESTRICT parent,
@@ -4671,13 +4688,14 @@ static LEPTRIS_ALWAYS_INLINE void dp_pl_init_text(
     tn->base.eflags = 0;
     tn->base.aux = 0;
     tn->base.line = line_off;
-    tn->parent_off = leptris_compact_int32_encode_doc_inline(
-        tn, parent, &tn->parent_off, doc);
+    tn->parent_off = dp_pl_edge(tn, parent);
     tn->next_sibling_off = 0;
-    leptris_textnode_set_content_ptr_doc(tn, content, clen, doc);
+    if (DP_UNLIKELY(clen == 0))
+        tn->content_off = LEPTRIS_COMPACT_INT32_EMPTY;
+    else
+        tn->content_off = dp_pl_edge(tn, content);
     tn->content_len = (uint32_t)clen;
-    tn->owner_doc_off = leptris_compact_int32_encode_doc_inline(
-        tn, doc, &tn->owner_doc_off, doc);
+    tn->owner_doc_off = dp_pl_edge(tn, doc);
 }
 
 static LEPTRIS_ALWAYS_INLINE void dp_pl_init_elem(
@@ -4685,19 +4703,18 @@ static LEPTRIS_ALWAYS_INLINE void dp_pl_init_elem(
     LeptrisElement LEPTRIS_RESTRICT parent,
     const char* name_start, size_t name_len, uint32_t line_off,
     struct leptris_document* doc) {
+    (void)doc;
     elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
     elem->base.frozen = 1;
     elem->base.raw = 0;
     elem->base.eflags = 0;
     elem->base.aux = 0;
     elem->base.line = line_off;
-    elem->parent_off = leptris_compact_int32_encode_doc_inline(
-        elem, parent, &elem->parent_off, doc);
+    elem->parent_off = dp_pl_edge(elem, parent);
     elem->next_sibling_off = 0;
     elem->first_child_off = 0;
     elem->first_attribute_off = 0;
-    elem->name_off = leptris_compact_int32_encode_doc_inline(
-        elem, (void*)name_start, &elem->name_off, doc);
+    elem->name_off = dp_pl_edge(elem, name_start);
     elem->ns_cache_off = 0;
     elem->name_hash = 0;
     elem->attr_count = 0;
@@ -4759,6 +4776,32 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
         p->tiny_pages ? DP_TINY_PAGE_SLOTS : DP_ATTR_PAGE_CAP;
     const size_t raw_chunk = p->tiny_pages ? DP_TINY_RAW_CHUNK : 128u;
 
+    /* #2604: dp_pl_edge (unchecked intra-arena edges) is only sound
+     * while every pointer an edge derives from sits inside the primary
+     * arena span. A document whose sizing estimate overflowed into the
+     * pool's grow chain / big-alloc lane (doc, scratch, or an
+     * already-open classic-lane ancestor outside the arena) may place
+     * endpoints >2 GB apart on ASLR layouts where the general encoder
+     * would spill to the overflow table — hand such parses to the
+     * classic lane (returns 1, no mutation yet). */
+    {
+        const char* abase = arena->base;
+        const char* aend = abase + arena->size;
+        int safe = ((const char*)doc >= abase &&
+                    (const char*)doc < aend &&
+                    buf >= abase && buf < aend);
+        for (int i = 0; safe && i < depth; i++) {
+            if ((const char*)open_stack[i] < abase ||
+                (const char*)open_stack[i] >= aend)
+                safe = 0;
+        }
+        if (safe && cur_last &&
+            ((const char*)cur_last < abase ||
+             (const char*)cur_last >= aend))
+            safe = 0;
+        if (!safe) return 1;
+    }
+
     while (pos < end) {
         if (*pos != '<') {
             /* #2544: a text run following a text child (entity-frame
@@ -4801,13 +4844,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 if (cur_last) {
                     int32_t* sib_f =
                         &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
-                    *sib_f = leptris_compact_int32_encode_doc_inline(
-                        cur_last, tn, sib_f, doc);
+                    *sib_f = dp_pl_edge(cur_last, tn);
                 } else {
-                    cur_parent->first_child_off =
-                        leptris_compact_int32_encode_doc_inline(
-                            cur_parent, tn, &cur_parent->first_child_off,
-                            doc);
+                    cur_parent->first_child_off = dp_pl_edge(cur_parent, tn);
                 }
                 cur_last = (LeptrisNode*)tn;
             }
@@ -4891,13 +4930,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 if (cur_last) {
                     int32_t* sib_f =
                         &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
-                    *sib_f = leptris_compact_int32_encode_doc_inline(
-                        cur_last, elem, sib_f, doc);
+                    *sib_f = dp_pl_edge(cur_last, elem);
                 } else {
-                    cur_parent->first_child_off =
-                        leptris_compact_int32_encode_doc_inline(
-                            cur_parent, elem, &cur_parent->first_child_off,
-                            doc);
+                    cur_parent->first_child_off = dp_pl_edge(cur_parent, elem);
                 }
                 cur_last = (LeptrisNode*)elem;
                 elem_child_count_inc(cur_parent);
@@ -4946,9 +4981,7 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                         dp_pl_init_text(tn, elem, after_gt,
                                         (size_t)(lt - after_gt),
                                         (uint32_t)(after_gt - buf) + 1u, doc);
-                        elem->first_child_off =
-                            leptris_compact_int32_encode_doc_inline(
-                                elem, tn, &elem->first_child_off, doc);
+                        elem->first_child_off = dp_pl_edge(elem, tn);
 
                         if (DP_LIKELY(lt < end && lt[1] == '/' &&
                                       (size_t)(end - lt) >= name_len + 3 &&
@@ -5018,13 +5051,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                 if (cur_last) {
                     int32_t* sib_f =
                         &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
-                    *sib_f = leptris_compact_int32_encode_doc_inline(
-                        cur_last, elem, sib_f, doc);
+                    *sib_f = dp_pl_edge(cur_last, elem);
                 } else {
-                    cur_parent->first_child_off =
-                        leptris_compact_int32_encode_doc_inline(
-                            cur_parent, elem, &cur_parent->first_child_off,
-                            doc);
+                    cur_parent->first_child_off = dp_pl_edge(cur_parent, elem);
                 }
                 cur_last = (LeptrisNode*)elem;
                 elem_child_count_inc(cur_parent);
@@ -5139,22 +5168,18 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
 
                 dp_pl_init_elem(elem, cur_parent, name_start, name_len,
                                 (uint32_t)(tag_lt - buf) + 1u, doc);
-                elem_set_raw_journal_doc(elem, ra, doc);
-                elem->first_attribute_off =
-                    leptris_compact_int32_encode_doc_inline(
-                        elem, attr, &elem->first_attribute_off, doc);
+                elem->ns_cache_off = dp_pl_edge(
+                    elem, (const void*)((uintptr_t)ra |
+                                        LEPTRIS_RAW_JOURNAL_TAG));
+                elem->first_attribute_off = dp_pl_edge(elem, attr);
                 elem->attr_count = 1;
 
                 if (cur_last) {
                     int32_t* sib_f =
                         &((LeptrisTreeNodeHdr*)cur_last)->next_sibling_off;
-                    *sib_f = leptris_compact_int32_encode_doc_inline(
-                        cur_last, elem, sib_f, doc);
+                    *sib_f = dp_pl_edge(cur_last, elem);
                 } else {
-                    cur_parent->first_child_off =
-                        leptris_compact_int32_encode_doc_inline(
-                            cur_parent, elem, &cur_parent->first_child_off,
-                            doc);
+                    cur_parent->first_child_off = dp_pl_edge(cur_parent, elem);
                 }
                 cur_last = (LeptrisNode*)elem;
                 elem_child_count_inc(cur_parent);
@@ -5218,13 +5243,9 @@ static LEPTRIS_NOINLINE LEPTRIS_HOT int dp_page_loop(
                         int32_t* sib_f =
                             &((LeptrisTreeNodeHdr*)cur_last)
                                  ->next_sibling_off;
-                        *sib_f = leptris_compact_int32_encode_doc_inline(
-                            cur_last, elem, sib_f, doc);
+                        *sib_f = dp_pl_edge(cur_last, elem);
                     } else {
-                        cur_parent->first_child_off =
-                            leptris_compact_int32_encode_doc_inline(
-                                cur_parent, elem,
-                                &cur_parent->first_child_off, doc);
+                        cur_parent->first_child_off = dp_pl_edge(cur_parent, elem);
                     }
                     cur_last = (LeptrisNode*)elem;
                     elem_child_count_inc(cur_parent);
@@ -5831,6 +5852,22 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
     }
     p.doc_start = p.pos;
 
+    /* #2604: canonical declaration fast path. The exact
+     * `<?xml version="1.0" encoding="UTF-8"?>` head (what every
+     * serializer emits) is consumed here instead of through the
+     * classic `<?xml` handler's target scan + memchr('?') +
+     * shape-table match (~5-10 ns on the 281-byte fixture). Same
+     * NUL cells and value offsets dp_decl_canonical writes. */
+    if ((size_t)(p.end - p.pos) >= 38 &&
+        memcmp(p.pos, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>", 38) == 0) {
+        p.had_declaration = 1;
+        p.pos[18] = '\0';   /* closing quote of "1.0" */
+        p.pos[35] = '\0';   /* closing quote of "UTF-8" */
+        p.version = p.pos + 15;
+        p.encoding = p.pos + 30;
+        p.pos += 38;
+    }
+
     /* #1842 A4 slice: the loop-invariant DParser fields hoisted to
      * const locals — written once above, never inside the loop, but
      * every per-node read pays a memory load because the compiler
@@ -6418,6 +6455,10 @@ static LEPTRIS_HOT struct leptris_document* direct_parse_internal(char* buf, siz
                 p.elem_cursor = elem + 1;
                 p.elem_count++;
             }
+            /* #2604: zero the carved element here (dp_elem_refill no
+             * longer memsets the whole page); the field-init below
+             * relies on zeroed edges/flags for the classic lane. */
+            memset(elem, 0, sizeof(struct leptris_element));
             elem->base.type = LEPTRIS_NODE_TYPE_ELEMENT;
             elem->base.line = elem_off;
             /* Parse-built trees are frozen (immutable until a

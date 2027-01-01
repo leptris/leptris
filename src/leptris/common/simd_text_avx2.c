@@ -247,17 +247,40 @@ void leptris_copy_census_cr_avx2(char* dst, const char* src, size_t len,
         p += 32;
         q += 32;
     }
-    while (p < end) {
-        unsigned char ch = (unsigned char)*p;
-        *q = (char)ch;
-        if (ch >= 0x80) h = 1;
-        if (ch == '&') acc_a |= 1;
-        if (ch < 0x20) {
-            acc_w |= 1;
-            if (ch == '\r') acc_c |= 1;
+    /* #2604: 16-byte SSE tail step + branchless scalar remainder — the
+     * NEON mirror. The old per-byte branch tail was half the kernel on
+     * the 281-byte fixture. */
+    {
+        const __m128i kamp16 = _mm_set1_epi8('&');
+        const __m128i kcr16 = _mm_set1_epi8('\r');
+        const __m128i kmask16 = _mm_set1_epi8((char)0xE0);
+        const __m128i zero16 = _mm_setzero_si128();
+        while (end - p >= 16) {
+            __m128i v = _mm_loadu_si128((const __m128i*)p);
+            _mm_storeu_si128((__m128i*)q, v);
+            acc_a |= (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, kamp16));
+            acc_w |= (uint32_t)_mm_movemask_epi8(
+                _mm_cmpeq_epi8(_mm_and_si128(v, kmask16), zero16));
+            acc_c |= (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, kcr16));
+            h |= (_mm_movemask_epi8(_mm_cmpgt_epi8(zero16, v)) != 0);
+            p += 16;
+            q += 16;
         }
-        p++;
-        q++;
+    }
+    {
+        int hh = h, aa = acc_a != 0, ww = acc_w != 0, cc = acc_c != 0;
+        while (p < end) {
+            unsigned char ch = (unsigned char)*p++;
+            *q++ = (char)ch;
+            hh |= (ch >> 7);
+            aa |= (ch == '&');
+            ww |= (ch < 0x20);
+            cc |= (ch == '\r');
+        }
+        h = hh;
+        acc_a = (uint32_t)aa;
+        acc_w = (uint32_t)ww;
+        acc_c = (uint32_t)cc;
     }
     *saw_high = h;
     *amp_any = acc_a != 0;
