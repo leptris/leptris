@@ -48,10 +48,49 @@
  * only ever reports the violations listed above.
  *
  * Slice-3 scope (leptris#2607): XML 1.1 prefix undeclaration and XML 1.1
- * NEL/LS line-end normalization in namespace/attribute values. XML 1.1
- * line-end normalization in document text, IRI character tables and
- * DTD/entity semantics stay with the parser proper and the DTD
- * subsystem. */
+ * NEL/LS line-end normalization in namespace/attribute values.
+ *
+ * Slice-4 scope (leptris#2607): DTD/entity well-formedness constraints
+ * (XML 1.0 §2.8, §3.1, §4.1, §4.2.2, §4.5, §4.6):
+ *
+ *   - WFC: Entity Declared (§4.1): with standalone="yes" an entity
+ *     reference must be declared in the internal subset even when an
+ *     external subset is named; an ATTLIST default value must not
+ *     reference a general entity declared only later (or undeclared in
+ *     a self-contained document); entity values in a self-contained
+ *     internal subset may not reference undeclared entities; a
+ *     parameter entity reference must name a parameter entity declared
+ *     earlier (when no external subset can supply it);
+ *   - WFC: Parsed Entity (§4.1): an entity reference (content,
+ *     attribute value, ATTLIST default, entity value, directly or
+ *     indirectly through replacement text) must not name an unparsed
+ *     (NDATA) entity;
+ *   - WFC: No External Entity References (§3.1): attribute values
+ *     (start tags and ATTLIST defaults) must not contain direct or
+ *     indirect entity references to external entities;
+ *   - WFC: No < in Attribute Values (§3.1): the replacement text of an
+ *     entity referred to directly or indirectly in an attribute value
+ *     must not contain '<' (character references in the entity value
+ *     are decoded first: `&#60;` yields `<`, while `&#38;#60;` yields
+ *     the five characters `&#60;`, which are allowed);
+ *   - WFC: No Recursion (§4.1): direct/indirect recursive general
+ *     entities (declaration-time graph, including references formed by
+ *     character references in entity values) are rejected;
+ *   - §4.6 Predefined Entities: redeclaring amp/lt/gt/apos/quot must
+ *     use the prescribed replacement text (lt/amp a character
+ *     reference to the character; gt/apos/quot the character or a
+ *     character reference to it);
+ *   - §2.8 doctypedecl placement: at most one DOCTYPE, before the root
+ *     element.
+ *
+ * Validity constraints stay with the DTD validator and are NOT
+ * enforced here: root element type matching the DOCTYPE name, NDATA
+ * notation declaration, NOTATION attribute value membership.
+ *
+ * XML 1.1 line-end normalization in document text and DTD literals,
+ * external-subset/PE expansion, and XML 1.1 restricted character
+ * references inside DTD literals stay with the parser proper and the
+ * DTD subsystem. */
 #include "../leptris_internal.h"
 
 #include <stdint.h>
@@ -68,14 +107,41 @@ typedef struct {
     size_t len;
 } SwfSpan;
 
-/* Internal-subset general entity: name span + literal replacement text
- * span (has_val == 0 for an entity whose value is not a plain literal,
- * e.g. SYSTEM/PUBLIC or an entity whose value carries markup). */
+/* Internal-subset general/parameter entity declaration: name span,
+ * literal value span (has_val == 1 for an EntityValue literal; 0 for
+ * SYSTEM/PUBLIC or external entities), NDATA flag (unparsed), and the
+ * declaration sequence number used for ordering rules. */
 typedef struct {
     SwfSpan name;
     SwfSpan val;
+    size_t decl_off; /* offset of the declared name (error anchor) */
+    size_t seq;
     int has_val;
+    int is_external;
+    int is_unparsed;
+    int is_pe;
+    int rep_lt; /* derived: decoded replacement text contains '<' */
+    int rep_ready;
 } SwfEnt;
+
+/* An ATTLIST default AttValue, in declaration order. */
+typedef struct {
+    SwfSpan val;
+    size_t seq;
+} SwfDefVal;
+
+/* A parameter-entity reference in the internal subset. */
+typedef struct {
+    SwfSpan name;
+    size_t off;
+    size_t seq;
+} SwfPeRef;
+
+/* Attribution callback for references found in a literal/replacement
+ * text. Returns 1 to continue, 0 to stop after setting the error. */
+typedef struct SwfCtx SwfCtx;
+typedef int (*SwfRefCb)(SwfCtx* c, const char* name, size_t nlen,
+                        size_t off, void* ud);
 
 typedef struct {
     const char* pfx;
@@ -96,11 +162,12 @@ typedef struct {
     size_t local_len;
 } SwfAttr;
 
-typedef struct {
+struct SwfCtx {
     const char* s;
     size_t len;
     int utf8;
     int xml11; /* XML declaration says version="1.1" */
+    int standalone_yes; /* XML declaration says standalone="yes" */
     /* open element names (stack of spans into s) */
     SwfSpan* elems;
     size_t elem_n;
@@ -119,17 +186,30 @@ typedef struct {
     /* duplicate-expanded-name hash table (index+1, 0 = empty) */
     size_t* ht;
     size_t ht_cap;
-    /* general entities declared in the internal subset */
+    /* general/parameter entities declared in the internal subset */
     SwfEnt* ents;
     size_t ent_n;
     size_t ent_cap;
+    /* ordered ATTLIST defaults and parameter-entity references */
+    SwfDefVal* defvals;
+    size_t defval_n;
+    size_t defval_cap;
+    SwfPeRef* perefs;
+    size_t peref_n;
+    size_t peref_cap;
+    size_t decl_seq;
+    /* scratch visited map for entity graph walks */
+    unsigned char* ent_vis;
+    size_t ent_vis_cap;
     /* owned buffers for normalized attribute values (freed on ctx free) */
     char** bufs;
     size_t buf_n;
     size_t buf_cap;
     int has_external_subset;
-    int lenient_entities; /* parameter entity present: declarations opaque */
-} SwfCtx;
+    int lenient_entities; /* PE reference present: declarations opaque */
+    int has_doctype;
+    int root_started;
+};
 
 /* ---------------------------------------------------------------------- */
 /* Allocation                                                              */
@@ -155,6 +235,9 @@ static void swf_ctx_free(SwfCtx* c) {
     free(c->attrs);
     free(c->ht);
     free(c->ents);
+    free(c->defvals);
+    free(c->perefs);
+    free(c->ent_vis);
     for (size_t i = 0; i < c->buf_n; i++) free(c->bufs[i]);
     free(c->bufs);
 }
@@ -624,13 +707,350 @@ static int swf_check_chars(const char* xml, size_t len, int utf8, int xml11) {
 }
 
 /* ---------------------------------------------------------------------- */
+/* Entity table helpers                                                    */
+/* ---------------------------------------------------------------------- */
+
+static int swf_is_predef(const char* s, size_t len) {
+    return swf_span_is(s, len, "amp") || swf_span_is(s, len, "lt") ||
+           swf_span_is(s, len, "gt") || swf_span_is(s, len, "apos") ||
+           swf_span_is(s, len, "quot");
+}
+
+/* First declaration of `name` (general or parameter) — XML 1.0 §4.2:
+ * the first declaration encountered is binding. */
+static size_t swf_ent_find(SwfCtx* c, const char* name, size_t nlen,
+                           int is_pe) {
+    for (size_t k = 0; k < c->ent_n; k++) {
+        SwfEnt* e = &c->ents[k];
+        if (e->is_pe != is_pe) continue;
+        if (swf_span_eq(name, nlen, c->s + e->name.off, e->name.len))
+            return k;
+    }
+    return SWF_NONE;
+}
+
+static int swf_ent_effective(SwfCtx* c, size_t idx) {
+    SwfEnt* e = &c->ents[idx];
+    return swf_ent_find(c, c->s + e->name.off, e->name.len, e->is_pe) ==
+           idx;
+}
+
+/* True when the document's internal subset must be self-sufficient for
+ * entity declarations (XML 1.0 §4.1 WFC: Entity Declared): no external
+ * subset or PE references, or standalone="yes". PE references keep the
+ * declarations opaque regardless (the pass cannot expand PEs). */
+static int swf_strict_unknown(SwfCtx* c) {
+    return !c->lenient_entities &&
+           (!c->has_external_subset || c->standalone_yes);
+}
+
+/* Parse a CharRef at v[pos] == '&', v[pos+1] == '#'. Returns 1 with *cp
+ * (0xFFFFFFFF on overflow) and *next past ';'; 0 when malformed. */
+static int swf_parse_charref(const char* v, size_t vl, size_t pos,
+                             uint32_t* cp, size_t* next) {
+    size_t i = pos + 2;
+    int hex = i < vl && v[i] == 'x';
+    if (hex) i++;
+    size_t ds = i;
+    uint32_t val = 0;
+    int overflow = 0;
+    while (i < vl && v[i] != ';') {
+        int d = swf_digit(v[i], hex);
+        if (d < 0) return 0;
+        if (val > 0x10FFFFu) {
+            overflow = 1;
+        } else {
+            val = val * (hex ? 16u : 10u) + (uint32_t)d;
+            if (val > 0x10FFFFu) overflow = 1;
+        }
+        i++;
+    }
+    if (i >= vl || i == ds) return 0;
+    *cp = overflow ? 0xFFFFFFFFu : val;
+    *next = i + 1;
+    return 1;
+}
+
+/* True when t[0..tl) is exactly a character reference to `want`. */
+static int swf_is_charref_to(const char* t, size_t tl, uint32_t want) {
+    uint32_t cp;
+    size_t nxt;
+    if (tl < 4 || t[0] != '&' || t[1] != '#') return 0;
+    if (!swf_parse_charref(t, tl, 0, &cp, &nxt)) return 0;
+    return nxt == tl && cp == want;
+}
+
+/* Build the decoded replacement text of an internal entity (XML 1.0
+ * §4.5): character references are replaced by the referenced character
+ * and general entity references are bypassed (left as `&name;`). The
+ * parallel offs array maps each decoded byte to its source offset so a
+ * reference composed by a character reference (`&#38;foo;` -> `&foo;`)
+ * anchors at the `&` of its origin. */
+static int swf_rep_decode(SwfCtx* c, const SwfEnt* e, SwfBuf* out,
+                          size_t** offs_out) {
+    const char* v = c->s + e->val.off;
+    size_t vl = e->val.len;
+    size_t* offs = NULL;
+    size_t offs_cap = 0;
+    size_t i = 0;
+    while (i < vl) {
+        size_t src = e->val.off + i;
+        if (v[i] == '&' && i + 1 < vl && v[i + 1] == '#') {
+            uint32_t cp;
+            size_t nxt;
+            if (swf_parse_charref(v, vl, i, &cp, &nxt)) {
+                unsigned char enc[4];
+                int n = swf_encode_utf8(cp, enc);
+                if (n > 0) {
+                    for (int k = 0; k < n; k++) {
+                        if (!swf_buf_putc(out, (char)enc[k])) goto oom;
+                        if (!swf_grow((void**)&offs, &offs_cap, out->n,
+                                      sizeof(size_t)))
+                            goto oom;
+                        offs[out->n - 1] = src;
+                    }
+                    i = nxt;
+                    continue;
+                }
+            }
+        }
+        if (!swf_buf_putc(out, v[i])) goto oom;
+        if (!swf_grow((void**)&offs, &offs_cap, out->n, sizeof(size_t)))
+            goto oom;
+        offs[out->n - 1] = src;
+        i++;
+    }
+    *offs_out = offs;
+    return 1;
+oom:
+    free(offs);
+    return 0;
+}
+
+/* Call cb for every EntityRef token in a raw literal (char references
+ * and malformed references skipped). `base` is the source offset of
+ * v[0]. Returns the callback's verdict. */
+static int swf_raw_refs(const char* v, size_t vl, size_t base,
+                        SwfRefCb cb, SwfCtx* c, void* ud) {
+    size_t i = 0;
+    while (i < vl) {
+        if (v[i] != '&') {
+            i++;
+            continue;
+        }
+        if (i + 1 < vl && v[i + 1] == '#') {
+            uint32_t cp;
+            size_t nxt;
+            if (swf_parse_charref(v, vl, i, &cp, &nxt)) {
+                i = nxt;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        size_t ns = i + 1;
+        size_t j = ns;
+        while (j < vl) {
+            unsigned char b = (unsigned char)v[j];
+            if (b == ';') break;
+            if (b <= 0x20 || b == '<' || b == '&' || b == '>' || b == '=' ||
+                b == '/' || b == '"' || b == '\'')
+                break;
+            j++;
+        }
+        if (j < vl && v[j] == ';' && j > ns) {
+            int r = cb(c, v + ns, j - ns, base + i, ud);
+            if (r <= 0) return r;
+            i = j + 1;
+            continue;
+        }
+        i++;
+    }
+    return 1;
+}
+
+/* Call cb for every EntityRef token in a decoded replacement text.
+ * Character references in the replacement text stay character data
+ * (their result is never re-scanned as a reference or markup). */
+static int swf_rep_refs(SwfCtx* c, const char* t, size_t tl,
+                        const size_t* offs, SwfRefCb cb, void* ud) {
+    size_t i = 0;
+    while (i < tl) {
+        if (t[i] != '&') {
+            i++;
+            continue;
+        }
+        size_t j = i + 1;
+        if (j < tl && t[j] == '#') {
+            j++;
+            if (j < tl && t[j] == 'x') j++;
+            while (j < tl && t[j] != ';') j++;
+            if (j < tl) j++;
+            i = j;
+            continue;
+        }
+        size_t ns = j;
+        while (j < tl && t[j] != ';' && t[j] != '&' && t[j] != '<') j++;
+        if (j < tl && t[j] == ';' && j > ns) {
+            size_t off = offs ? offs[i] : 0;
+            int r = cb(c, t + ns, j - ns, off, ud);
+            if (r <= 0) return r;
+            i = j + 1;
+            continue;
+        }
+        i++;
+    }
+    return 1;
+}
+
+/* Cached `<` test over an internal entity's decoded replacement text. */
+static int swf_ent_rep_lt(SwfCtx* c, size_t idx) {
+    SwfEnt* e = &c->ents[idx];
+    if (e->rep_ready) return e->rep_lt;
+    e->rep_lt = 0;
+    if (!e->has_val) {
+        e->rep_ready = 1;
+        return 0;
+    }
+    SwfBuf b;
+    memset(&b, 0, sizeof b);
+    size_t* offs = NULL;
+    if (swf_rep_decode(c, e, &b, &offs)) {
+        for (size_t i = 0; i < b.n; i++)
+            if (b.p[i] == '<') {
+                e->rep_lt = 1;
+                break;
+            }
+    }
+    free(b.p);
+    free(offs);
+    e->rep_ready = 1;
+    return e->rep_lt;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Attribute/content entity-reference walks                                */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    SwfCtx* c;
+    int attr;
+    int depth;
+    unsigned char* vis;
+} SwfWalk;
+
+static int swf_walk_ref(SwfWalk* w, const char* name, size_t nlen,
+                        size_t off);
+
+typedef struct {
+    SwfWalk* w;
+} SwfWalkUd;
+
+static int swf_walk_cb(SwfCtx* c, const char* name, size_t nlen, size_t off,
+                       void* ud) {
+    (void)c;
+    SwfWalkUd* u = (SwfWalkUd*)ud;
+    return swf_walk_ref(u->w, name, nlen, off);
+}
+
+/* Validate a reference to `name` at source offset `off` in the walk's
+ * context. Checks WFC Parsed Entity, No External Entity References and
+ * No < in Attribute Values on the entity, then recurses into internal
+ * replacement text for nested references. Returns 1 ok, 0 error set. */
+static int swf_walk_ref(SwfWalk* w, const char* name, size_t nlen,
+                        size_t off) {
+    SwfCtx* c = w->c;
+    if (swf_is_predef(name, nlen)) return 1;
+    size_t idx = swf_ent_find(c, name, nlen, 0);
+    if (idx == SWF_NONE) {
+        if (!swf_strict_unknown(c)) return 1;
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "entity reference to undeclared entity '%.*s'",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        return swf_err(c, off, msg);
+    }
+    SwfEnt* e = &c->ents[idx];
+    if (e->is_unparsed) {
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "entity reference to unparsed entity '%.*s'",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        return swf_err(c, off, msg);
+    }
+    if (e->is_external) {
+        if (!w->attr) return 1;
+        char msg[160];
+        snprintf(msg, sizeof msg,
+                 "attribute value references external entity '%.*s'",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        return swf_err(c, off, msg);
+    }
+    if (!e->has_val) return 1;
+    if (w->attr && swf_ent_rep_lt(c, idx)) {
+        char msg[192];
+        snprintf(msg, sizeof msg,
+                 "entity '%.*s' referenced in an attribute value must not "
+                 "contain '<'",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        return swf_err(c, off, msg);
+    }
+    if (w->vis) {
+        if (w->vis[idx]) return 1;
+        w->vis[idx] = 1;
+    }
+    if (w->depth > 256) return 1;
+    SwfBuf b;
+    memset(&b, 0, sizeof b);
+    size_t* offs = NULL;
+    if (!swf_rep_decode(c, e, &b, &offs)) {
+        free(b.p);
+        return 1;
+    }
+    SwfWalkUd ud;
+    ud.w = w;
+    w->depth++;
+    int r = swf_rep_refs(c, b.p, b.n, offs, swf_walk_cb, &ud);
+    w->depth--;
+    free(b.p);
+    free(offs);
+    return r;
+}
+
+/* Walk the entity named by the reference at `off` in the requested
+ * context (attribute value vs content). Returns 1 ok, 0 error set. */
+static int swf_walk_top(SwfCtx* c, const char* name, size_t nlen, size_t off,
+                        int attr) {
+    SwfWalk w;
+    memset(&w, 0, sizeof w);
+    w.c = c;
+    w.attr = attr;
+    if (c->ent_n) {
+        if (c->ent_vis_cap < c->ent_n) {
+            unsigned char* nv =
+                (unsigned char*)realloc(c->ent_vis, c->ent_n);
+            if (nv) {
+                c->ent_vis = nv;
+                c->ent_vis_cap = c->ent_n;
+            }
+        }
+        if (c->ent_vis && c->ent_vis_cap >= c->ent_n) {
+            memset(c->ent_vis, 0, c->ent_n);
+            w.vis = c->ent_vis;
+        }
+    }
+    return swf_walk_ref(&w, name, nlen, off);
+}
+
+/* ---------------------------------------------------------------------- */
 /* References: XML 1.0 §4.1 CharRef / EntityRef targets                    */
 /* ---------------------------------------------------------------------- */
 
 /* Check the reference starting at s[off] == '&'. Returns 1 and sets
  * *next past ';', 0 when malformed (defer to parser), -1 when invalid
- * (error channel set). */
-static int swf_ref_check(SwfCtx* c, size_t off, size_t* next) {
+ * (error channel set). `in_attr` selects the attribute-value WFCs
+ * (No External Entity References, No < in Attribute Values). */
+static int swf_ref_check(SwfCtx* c, size_t off, int in_attr, size_t* next) {
     const char* s = c->s;
     size_t len = c->len;
     size_t i = off + 1;
@@ -688,24 +1108,16 @@ static int swf_ref_check(SwfCtx* c, size_t off, size_t* next) {
     size_t nlen = i - ns;
     i++;
     const char* nm = s + ns;
-    if (swf_span_is(nm, nlen, "amp") || swf_span_is(nm, nlen, "lt") ||
-        swf_span_is(nm, nlen, "gt") || swf_span_is(nm, nlen, "quot") ||
-        swf_span_is(nm, nlen, "apos")) {
+    if (swf_is_predef(nm, nlen)) {
         *next = i;
         return 1;
     }
-    if (c->has_external_subset || c->lenient_entities) {
-        *next = i;
-        return 1;
-    }
-    for (size_t k = 0; k < c->ent_n; k++) {
-        if (swf_span_eq(nm, nlen, s + c->ents[k].name.off,
-                        c->ents[k].name.len)) {
+    size_t idx = swf_ent_find(c, nm, nlen, 0);
+    if (idx == SWF_NONE) {
+        if (!swf_strict_unknown(c)) {
             *next = i;
             return 1;
         }
-    }
-    {
         char msg[128];
         snprintf(msg, sizeof msg,
                  "entity reference to undeclared entity '%.*s'",
@@ -713,124 +1125,657 @@ static int swf_ref_check(SwfCtx* c, size_t off, size_t* next) {
         swf_err(c, off, msg);
         return -1;
     }
+    if (!swf_walk_top(c, nm, nlen, off, in_attr)) return -1;
+    *next = i;
+    return 1;
 }
 
 /* ---------------------------------------------------------------------- */
-/* DOCTYPE: extent + declared general entity names                         */
+/* DOCTYPE: extent + internal-subset declarations                          */
 /* ---------------------------------------------------------------------- */
 
-static int swf_doctype_scan(SwfCtx* c, size_t off, size_t* next) {
+/* Scan a quoted literal at s[i] ('"' or "'"). Returns 1 with the inner
+ * span and *next past the closing quote; 0 when unterminated. */
+static int swf_scan_quoted(const char* s, size_t len, size_t i,
+                           size_t* start, size_t* vlen, size_t* next) {
+    if (i >= len || (s[i] != '"' && s[i] != '\'')) return 0;
+    char q = s[i++];
+    size_t v0 = i;
+    while (i < len && s[i] != q) i++;
+    if (i >= len) return 0;
+    *start = v0;
+    *vlen = i - v0;
+    *next = i + 1;
+    return 1;
+}
+
+static int swf_dtd_record_default(SwfCtx* c, size_t vs, size_t vl) {
+    if (!swf_grow((void**)&c->defvals, &c->defval_cap, c->defval_n + 1,
+                  sizeof(SwfDefVal)))
+        return 0;
+    SwfDefVal* d = &c->defvals[c->defval_n++];
+    d->val.off = vs;
+    d->val.len = vl;
+    d->seq = c->decl_seq++;
+    return 1;
+}
+
+/* GEDecl | PEDecl (XML 1.0 §4.2 [70]-[74], [76]). Records the entity
+ * (including duplicates, in declaration order; lookup keeps the first
+ * declaration binding) and leaves *pos past '>'. Returns 0 to defer to
+ * the parser proper on syntax this scanner does not model. */
+static int swf_dtd_entity_decl(SwfCtx* c, size_t* pos) {
     const char* s = c->s;
     size_t len = c->len;
-    size_t i = off + 9; /* past "<!DOCTYPE" */
-    int in_subset = 0;
+    size_t i = *pos + 8; /* past "<!ENTITY" */
+    if (i >= len || !swf_is_ws(s[i])) return 0;
+    while (i < len && swf_is_ws(s[i])) i++;
+    int is_pe = 0;
+    if (i < len && s[i] == '%') {
+        is_pe = 1;
+        i++;
+        if (i >= len || !swf_is_ws(s[i])) return 0;
+        while (i < len && swf_is_ws(s[i])) i++;
+    }
+    size_t ns = i;
     while (i < len) {
-        char ch = s[i];
-        if (ch == '"' || ch == '\'') {
-            char q = ch;
+        unsigned char b = (unsigned char)s[i];
+        if (b <= 0x20 || b == '>' || b == '<' || b == '%' || b == '"' ||
+            b == '\'' || b == '[' || b == ']' || b == '&')
+            break;
+        i++;
+    }
+    if (i == ns) return 0;
+    size_t nlen = i - ns;
+    if (i >= len || !swf_is_ws(s[i])) return 0;
+    while (i < len && swf_is_ws(s[i])) i++;
+    if (i >= len) return 0;
+    int has_val = 0, is_external = 0, is_unparsed = 0;
+    size_t vs = 0, vl = 0;
+    if (s[i] == '"' || s[i] == '\'') {
+        if (!swf_scan_quoted(s, len, i, &vs, &vl, &i)) return 0;
+        has_val = 1;
+    } else if (i + 6 < len && memcmp(s + i, "SYSTEM", 6) == 0 &&
+               swf_is_ws(s[i + 6])) {
+        is_external = 1;
+        i += 6;
+        while (i < len && swf_is_ws(s[i])) i++;
+        size_t ds, dl;
+        if (!swf_scan_quoted(s, len, i, &ds, &dl, &i)) return 0;
+    } else if (i + 6 < len && memcmp(s + i, "PUBLIC", 6) == 0 &&
+               swf_is_ws(s[i + 6])) {
+        is_external = 1;
+        i += 6;
+        while (i < len && swf_is_ws(s[i])) i++;
+        size_t ds, dl;
+        if (!swf_scan_quoted(s, len, i, &ds, &dl, &i)) return 0;
+        if (i >= len || !swf_is_ws(s[i])) return 0;
+        while (i < len && swf_is_ws(s[i])) i++;
+        if (!swf_scan_quoted(s, len, i, &ds, &dl, &i)) return 0;
+    } else {
+        return 0;
+    }
+    /* NDataDecl: S 'NDATA' S Name — external general entities only. */
+    {
+        size_t q = i;
+        while (q < len && swf_is_ws(s[q])) q++;
+        if (is_external && q > i && q + 5 < len &&
+            memcmp(s + q, "NDATA", 5) == 0 && swf_is_ws(s[q + 5])) {
+            is_unparsed = 1;
+            i = q + 5;
+            while (i < len && swf_is_ws(s[i])) i++;
+            size_t ns2 = i;
+            while (i < len) {
+                unsigned char b = (unsigned char)s[i];
+                if (b <= 0x20 || b == '>' || b == '<' || b == '"' ||
+                    b == '\'' || b == '[' || b == ']')
+                    break;
+                i++;
+            }
+            if (i == ns2) return 0;
+        } else {
+            i = q;
+        }
+    }
+    while (i < len && swf_is_ws(s[i])) i++;
+    if (i >= len || s[i] != '>') return 0;
+    i++;
+    if (!swf_grow((void**)&c->ents, &c->ent_cap, c->ent_n + 1,
+                  sizeof(SwfEnt)))
+        return 0;
+    SwfEnt* e = &c->ents[c->ent_n++];
+    memset(e, 0, sizeof *e);
+    e->name.off = ns;
+    e->name.len = nlen;
+    e->val.off = vs;
+    e->val.len = vl;
+    e->decl_off = ns;
+    e->seq = c->decl_seq++;
+    e->has_val = has_val;
+    e->is_external = is_external;
+    e->is_unparsed = is_unparsed;
+    e->is_pe = is_pe;
+    *pos = i;
+    return 1;
+}
+
+/* AttlistDecl (XML 1.0 §3.3 [52]-[60]): records every default AttValue
+ * (including #FIXED) in declaration order. Other declaration parts are
+ * skipped; malformed shapes defer to the parser proper. */
+static int swf_dtd_attlist_decl(SwfCtx* c, size_t* pos) {
+    const char* s = c->s;
+    size_t len = c->len;
+    size_t i = *pos + 9; /* past "<!ATTLIST" */
+    if (i >= len || !swf_is_ws(s[i])) return 0;
+    while (i < len && swf_is_ws(s[i])) i++;
+    size_t ns = i;
+    while (i < len) {
+        unsigned char b = (unsigned char)s[i];
+        if (b <= 0x20 || b == '>' || b == '<' || b == '"' || b == '\'' ||
+            b == '[' || b == ']' || b == '%' || b == '&')
+            break;
+        i++;
+    }
+    if (i == ns) return 0;
+    for (;;) {
+        int had_ws = 0;
+        while (i < len && swf_is_ws(s[i])) {
             i++;
+            had_ws = 1;
+        }
+        if (i >= len) return 0;
+        if (s[i] == '>') {
+            i++;
+            break;
+        }
+        if (!had_ws) return 0;
+        /* attribute name */
+        size_t an = i;
+        while (i < len) {
+            unsigned char b = (unsigned char)s[i];
+            if (b <= 0x20 || b == '>' || b == '<' || b == '"' ||
+                b == '\'' || b == '%' || b == '&' || b == '(' || b == ')')
+                break;
+            i++;
+        }
+        if (i == an) return 0;
+        if (i >= len || !swf_is_ws(s[i])) return 0;
+        while (i < len && swf_is_ws(s[i])) i++;
+        /* AttType */
+        if (i < len && s[i] == '(') {
+            i++;
+            while (i < len && s[i] != ')') i++;
+            if (i >= len) return 0;
+            i++;
+        } else if (i + 8 < len && memcmp(s + i, "NOTATION", 8) == 0 &&
+                   swf_is_ws(s[i + 8])) {
+            i += 8;
+            while (i < len && swf_is_ws(s[i])) i++;
+            if (i >= len || s[i] != '(') return 0;
+            i++;
+            while (i < len && s[i] != ')') i++;
+            if (i >= len) return 0;
+            i++;
+        } else {
+            static const char* const types[] = {
+                "CDATA", "IDREFS", "IDREF", "ID",
+                "ENTITIES", "ENTITY", "NMTOKENS", "NMTOKEN"};
+            int matched = 0;
+            for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+                size_t tl = strlen(types[t]);
+                if (i + tl <= len && memcmp(s + i, types[t], tl) == 0 &&
+                    (i + tl == len || swf_is_ws(s[i + tl]) ||
+                     s[i + tl] == '>')) {
+                    i += tl;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (!matched) return 0;
+        }
+        if (i >= len || !swf_is_ws(s[i])) return 0;
+        while (i < len && swf_is_ws(s[i])) i++;
+        /* DefaultDecl */
+        if (i < len && s[i] == '#') {
+            if (i + 9 <= len && memcmp(s + i, "#REQUIRED", 9) == 0) {
+                i += 9;
+            } else if (i + 8 <= len && memcmp(s + i, "#IMPLIED", 8) == 0) {
+                i += 8;
+            } else if (i + 6 <= len && memcmp(s + i, "#FIXED", 6) == 0) {
+                i += 6;
+                if (i >= len || !swf_is_ws(s[i])) return 0;
+                while (i < len && swf_is_ws(s[i])) i++;
+                size_t vs, vl, nxt;
+                if (!swf_scan_quoted(s, len, i, &vs, &vl, &nxt)) return 0;
+                if (!swf_dtd_record_default(c, vs, vl)) return 0;
+                i = nxt;
+            } else {
+                return 0;
+            }
+        } else if (i < len && (s[i] == '"' || s[i] == '\'')) {
+            size_t vs, vl, nxt;
+            if (!swf_scan_quoted(s, len, i, &vs, &vl, &nxt)) return 0;
+            if (!swf_dtd_record_default(c, vs, vl)) return 0;
+            i = nxt;
+        } else {
+            return 0;
+        }
+    }
+    *pos = i;
+    return 1;
+}
+
+/* Skip a markup declaration (<!ELEMENT ...>, <!NOTATION ...>) up to
+ * its '>' outside quoted literals. */
+static int swf_dtd_skip_decl(const char* s, size_t len, size_t* pos) {
+    size_t i = *pos + 1;
+    while (i < len) {
+        if (s[i] == '"' || s[i] == '\'') {
+            char q = s[i++];
             while (i < len && s[i] != q) i++;
             if (i >= len) return 0;
             i++;
             continue;
         }
-        if (ch == '<' && i + 4 <= len && memcmp(s + i, "<!--", 4) == 0) {
-            i += 4;
-            while (i + 3 <= len && memcmp(s + i, "-->", 3) != 0) i++;
-            if (i + 3 > len) return 0;
-            i += 3;
-            continue;
+        if (s[i] == '>') {
+            *pos = i + 1;
+            return 1;
         }
-        if (ch == '<' && i + 2 <= len && s[i + 1] == '?') {
-            i += 2;
-            while (i + 2 <= len &&
-                   !(s[i] == '?' && s[i + 1] == '>'))
-                i++;
-            if (i + 2 > len) return 0;
-            i += 2;
-            continue;
-        }
-        if (!in_subset) {
-            if (ch == '[') {
-                in_subset = 1;
-                i++;
-                continue;
-            }
-            if (ch == '>') {
-                *next = i + 1;
-                return 1;
-            }
-            if (i + 6 <= len &&
-                (memcmp(s + i, "SYSTEM", 6) == 0 ||
-                 memcmp(s + i, "PUBLIC", 6) == 0) &&
-                (i == off + 9 || swf_is_ws(s[i - 1])) &&
-                (i + 6 == len || swf_is_ws(s[i + 6]) || s[i + 6] == '"' ||
-                 s[i + 6] == '\'')) {
-                c->has_external_subset = 1;
-                i += 6;
-                continue;
-            }
-            i++;
-            continue;
-        }
-        /* Inside the internal subset. */
-        if (ch == ']') {
-            in_subset = 0;
-            i++;
-            continue;
-        }
-        if (ch == '%') {
-            /* Parameter entity reference/declaration: the internal subset
-             * is no longer statically enumerable. */
-            c->lenient_entities = 1;
-            i++;
-            continue;
-        }
-        if (ch == '<' && i + 8 <= len && memcmp(s + i, "<!ENTITY", 8) == 0 &&
-            (i + 8 == len || swf_is_ws(s[i + 8]) || s[i + 8] == '%')) {
-            size_t j = i + 8;
-            while (j < len && swf_is_ws(s[j])) j++;
-            if (j < len && s[j] == '%') {
-                c->lenient_entities = 1;
-                i = j + 1;
-                continue;
-            }
-            size_t ns = j;
-            while (j < len && !swf_is_ws(s[j]) && s[j] != '>') j++;
-            if (j > ns) {
-                /* Literal replacement text (EntityValue in quotes) when
-                 * the declaration has one; SYSTEM/PUBLIC entities keep
-                 * has_val = 0 and are not expanded by normalization. */
-                size_t vs = 0, vl = 0;
-                int has_val = 0;
-                size_t k = j;
-                while (k < len && swf_is_ws(s[k])) k++;
-                if (k < len && (s[k] == '"' || s[k] == '\'')) {
-                    char q = s[k++];
-                    size_t v0 = k;
-                    while (k < len && s[k] != q) k++;
-                    if (k < len) {
-                        vs = v0;
-                        vl = k - v0;
-                        has_val = 1;
-                    }
-                }
-                if (!swf_grow((void**)&c->ents, &c->ent_cap, c->ent_n + 1,
-                              sizeof(SwfEnt)))
-                    return 0;
-                c->ents[c->ent_n].name.off = ns;
-                c->ents[c->ent_n].name.len = j - ns;
-                c->ents[c->ent_n].val.off = vs;
-                c->ents[c->ent_n].val.len = vl;
-                c->ents[c->ent_n].has_val = has_val;
-                c->ent_n++;
-            }
-            i = j;
-            continue;
-        }
+        if (s[i] == '<') return 0;
         i++;
     }
     return 0;
+}
+
+/* Predefined entity targets (XML 1.0 §4.6). need_charref = 1 when the
+ * replacement text must be a character reference (lt, amp); otherwise
+ * the single character or a character reference is allowed. */
+static int swf_predef_target(const char* n, size_t nl, uint32_t* want,
+                             int* need_charref) {
+    if (swf_span_is(n, nl, "amp")) {
+        *want = '&';
+        *need_charref = 1;
+        return 1;
+    }
+    if (swf_span_is(n, nl, "lt")) {
+        *want = '<';
+        *need_charref = 1;
+        return 1;
+    }
+    if (swf_span_is(n, nl, "gt")) {
+        *want = '>';
+        *need_charref = 0;
+        return 1;
+    }
+    if (swf_span_is(n, nl, "apos")) {
+        *want = '\'';
+        *need_charref = 0;
+        return 1;
+    }
+    if (swf_span_is(n, nl, "quot")) {
+        *want = '"';
+        *need_charref = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int swf_check_predef_decl(SwfCtx* c, size_t idx) {
+    SwfEnt* e = &c->ents[idx];
+    uint32_t want;
+    int need_ref;
+    if (!swf_predef_target(c->s + e->name.off, e->name.len, &want,
+                           &need_ref))
+        return 1;
+    int ok = 0;
+    if (e->has_val) {
+        SwfBuf b;
+        memset(&b, 0, sizeof b);
+        size_t* offs = NULL;
+        if (swf_rep_decode(c, e, &b, &offs)) {
+            if (need_ref) {
+                ok = swf_is_charref_to(b.p, b.n, want);
+            } else if (b.n == 1 && (unsigned char)b.p[0] == (unsigned char)want) {
+                ok = 1;
+            } else {
+                ok = swf_is_charref_to(b.p, b.n, want);
+            }
+        }
+        free(b.p);
+        free(offs);
+    }
+    if (ok) return 1;
+    char msg[192];
+    if (need_ref) {
+        snprintf(msg, sizeof msg,
+                 "predefined entity '%.*s' can only be declared as a "
+                 "character reference to '%c'",
+                 (int)e->name.len, c->s + e->name.off, (char)want);
+    } else {
+        snprintf(msg, sizeof msg,
+                 "predefined entity '%.*s' can only be declared as its "
+                 "character or a character reference to it",
+                 (int)e->name.len, c->s + e->name.off);
+    }
+    swf_err(c, e->decl_off, msg);
+    return 0;
+}
+
+/* Declaration-time recursion detection over effective internal general
+ * entities (WFC: No Recursion, XML 1.0 §4.1). */
+typedef struct {
+    SwfCtx* c;
+    unsigned char* color; /* 0 unvisited, 1 on stack, 2 done */
+    int depth;
+} SwfCycle;
+
+static int swf_cycle_visit(SwfCycle* cy, size_t idx);
+
+static int swf_cycle_cb(SwfCtx* c, const char* name, size_t nlen,
+                        size_t off, void* ud) {
+    SwfCycle* cy = (SwfCycle*)ud;
+    if (swf_is_predef(name, nlen)) return 1;
+    size_t j = swf_ent_find(c, name, nlen, 0);
+    if (j == SWF_NONE) return 1;
+    SwfEnt* ej = &c->ents[j];
+    if (ej->is_pe || ej->is_external || ej->is_unparsed || !ej->has_val)
+        return 1;
+    if (cy->color[j] == 1) {
+        char msg[192];
+        snprintf(msg, sizeof msg,
+                 "entity '%.*s' contains a recursive reference to itself",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        swf_err(c, off, msg);
+        return 0;
+    }
+    if (cy->color[j] == 2) return 1;
+    if (cy->depth > 256) return 1;
+    return swf_cycle_visit(cy, j);
+}
+
+static int swf_cycle_visit(SwfCycle* cy, size_t idx) {
+    SwfCtx* c = cy->c;
+    SwfEnt* e = &c->ents[idx];
+    cy->color[idx] = 1;
+    cy->depth++;
+    SwfBuf b;
+    memset(&b, 0, sizeof b);
+    size_t* offs = NULL;
+    int r = 1;
+    if (swf_rep_decode(c, e, &b, &offs))
+        r = swf_rep_refs(c, b.p, b.n, offs, swf_cycle_cb, cy);
+    free(b.p);
+    free(offs);
+    cy->depth--;
+    cy->color[idx] = 2;
+    return r;
+}
+
+static int swf_check_cycles(SwfCtx* c) {
+    if (c->ent_n == 0) return 1;
+    unsigned char* color = (unsigned char*)calloc(c->ent_n, 1);
+    if (!color) return 1;
+    SwfCycle cy;
+    cy.c = c;
+    cy.color = color;
+    cy.depth = 0;
+    int ok = 1;
+    for (size_t k = 0; k < c->ent_n && ok; k++) {
+        SwfEnt* e = &c->ents[k];
+        if (e->is_pe || !e->has_val || e->is_external || e->is_unparsed)
+            continue;
+        if (!swf_ent_effective(c, k)) continue;
+        if (color[k] != 0) continue;
+        ok = swf_cycle_visit(&cy, k);
+    }
+    free(color);
+    return ok;
+}
+
+static int swf_entval_ref_cb(SwfCtx* c, const char* name, size_t nlen,
+                             size_t off, void* ud) {
+    (void)ud;
+    if (swf_is_predef(name, nlen)) return 1;
+    size_t j = swf_ent_find(c, name, nlen, 0);
+    if (j == SWF_NONE) {
+        if (!swf_strict_unknown(c)) return 1;
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "entity reference to undeclared entity '%.*s'",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        swf_err(c, off, msg);
+        return 0;
+    }
+    if (c->ents[j].is_unparsed) {
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "entity reference to unparsed entity '%.*s'",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        swf_err(c, off, msg);
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    SwfCtx* c;
+    size_t def_seq;
+} SwfDefUd;
+
+static int swf_def_ref_cb(SwfCtx* c, const char* name, size_t nlen,
+                          size_t off, void* ud) {
+    SwfDefUd* d = (SwfDefUd*)ud;
+    if (swf_is_predef(name, nlen)) return 1;
+    size_t j = swf_ent_find(c, name, nlen, 0);
+    if (j == SWF_NONE) {
+        if (!swf_strict_unknown(c)) return 1;
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "entity reference to undeclared entity '%.*s'",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        swf_err(c, off, msg);
+        return 0;
+    }
+    SwfEnt* e = &c->ents[j];
+    if (e->seq > d->def_seq && swf_strict_unknown(c)) {
+        char msg[192];
+        snprintf(msg, sizeof msg,
+                 "entity '%.*s' must be declared before it is referenced in "
+                 "an attribute default value",
+                 (int)(nlen > 48 ? 48 : nlen), name);
+        swf_err(c, off, msg);
+        return 0;
+    }
+    return swf_walk_top(c, name, nlen, off, 1);
+}
+
+/* Validate the collected internal-subset declarations once the whole
+ * DOCTYPE has been scanned (entity values may forward-reference). */
+static int swf_dtd_finalize(SwfCtx* c) {
+    c->lenient_entities = c->peref_n > 0 ? 1 : 0;
+
+    /* Parameter entity references: declaration must precede use when
+     * the external subset cannot supply the declaration. */
+    for (size_t k = 0; k < c->peref_n; k++) {
+        SwfPeRef* pr = &c->perefs[k];
+        const char* nm = c->s + pr->name.off;
+        size_t nl = pr->name.len;
+        size_t idx = swf_ent_find(c, nm, nl, 1);
+        if (idx != SWF_NONE && c->ents[idx].seq < pr->seq) continue;
+        if (c->has_external_subset && !c->standalone_yes) continue;
+        char msg[192];
+        if (idx != SWF_NONE)
+            snprintf(msg, sizeof msg,
+                     "parameter entity '%.*s' must be declared before it is "
+                     "referenced",
+                     (int)(nl > 48 ? 48 : nl), nm);
+        else
+            snprintf(msg, sizeof msg,
+                     "reference to undeclared parameter entity '%.*s'",
+                     (int)(nl > 48 ? 48 : nl), nm);
+        swf_err(c, pr->off, msg);
+        return 0;
+    }
+
+    /* §4.6 predefined entity redeclarations. */
+    for (size_t k = 0; k < c->ent_n; k++) {
+        SwfEnt* e = &c->ents[k];
+        if (e->is_pe || !swf_ent_effective(c, k)) continue;
+        uint32_t want;
+        int need_ref;
+        if (!swf_predef_target(c->s + e->name.off, e->name.len, &want,
+                               &need_ref))
+            continue;
+        if (!swf_check_predef_decl(c, k)) return 0;
+    }
+
+    /* WFC: No Recursion over the declaration graph. */
+    if (!swf_check_cycles(c)) return 0;
+
+    /* Entity value references: declared/unparsed checks on the raw
+     * EntityRef tokens of effective general entity declarations. */
+    for (size_t k = 0; k < c->ent_n; k++) {
+        SwfEnt* e = &c->ents[k];
+        if (e->is_pe || !e->has_val || !swf_ent_effective(c, k)) continue;
+        const char* v = c->s + e->val.off;
+        if (!swf_raw_refs(v, e->val.len, e->val.off, swf_entval_ref_cb, c,
+                          NULL))
+            return 0;
+    }
+
+    /* ATTLIST default values: ordering + attribute-value WFCs. */
+    for (size_t k = 0; k < c->defval_n; k++) {
+        SwfDefVal* d = &c->defvals[k];
+        SwfDefUd ud;
+        ud.c = c;
+        ud.def_seq = d->seq;
+        const char* v = c->s + d->val.off;
+        if (!swf_raw_refs(v, d->val.len, d->val.off, swf_def_ref_cb, c, &ud))
+            return 0;
+    }
+    return 1;
+}
+
+/* Scan `<!DOCTYPE ...>` (XML 1.0 §2.8 [28]): extent, external ID, and
+ * internal-subset declarations. Returns 1 with *next past '>', 0 to
+ * defer to the parser proper (malformed syntax), -1 after setting the
+ * error channel (a DTD/entity WFC violation). */
+static int swf_doctype_scan(SwfCtx* c, size_t off, size_t* next) {
+    const char* s = c->s;
+    size_t len = c->len;
+    size_t i = off + 9; /* past "<!DOCTYPE" */
+    if (i >= len || !swf_is_ws(s[i])) return 0;
+    while (i < len && swf_is_ws(s[i])) i++;
+    /* Name */
+    size_t ns = i;
+    while (i < len) {
+        unsigned char b = (unsigned char)s[i];
+        if (b <= 0x20 || b == '[' || b == '>' || b == '<' || b == '"' ||
+            b == '\'' || b == '&' || b == '%')
+            break;
+        i++;
+    }
+    if (i == ns) return 0;
+    /* Optional ExternalID */
+    {
+        size_t q = i;
+        while (q < len && swf_is_ws(s[q])) q++;
+        if (q + 6 <= len &&
+            (memcmp(s + q, "SYSTEM", 6) == 0 ||
+             memcmp(s + q, "PUBLIC", 6) == 0)) {
+            if (q == i || q + 6 >= len || !swf_is_ws(s[q + 6])) return 0;
+            int pub = memcmp(s + q, "PUBLIC", 6) == 0;
+            c->has_external_subset = 1;
+            i = q + 6;
+            while (i < len && swf_is_ws(s[i])) i++;
+            size_t vs, vl;
+            if (!swf_scan_quoted(s, len, i, &vs, &vl, &i)) return 0;
+            if (pub) {
+                if (i >= len || !swf_is_ws(s[i])) return 0;
+                while (i < len && swf_is_ws(s[i])) i++;
+                if (!swf_scan_quoted(s, len, i, &vs, &vl, &i)) return 0;
+            }
+        } else {
+            i = q;
+        }
+    }
+    while (i < len && swf_is_ws(s[i])) i++;
+    if (i < len && s[i] == '[') {
+        i++;
+        for (;;) {
+            while (i < len && swf_is_ws(s[i])) i++;
+            if (i >= len) return 0;
+            if (s[i] == ']') {
+                i++;
+                break;
+            }
+            if (s[i] == '%') {
+                size_t ps = i;
+                size_t j = i + 1;
+                size_t ns2 = j;
+                while (j < len) {
+                    unsigned char b = (unsigned char)s[j];
+                    if (b <= 0x20 || b == ';' || b == '>' || b == '<' ||
+                        b == '%' || b == '&' || b == '"' || b == '\'' ||
+                        b == '[' || b == ']')
+                        break;
+                    j++;
+                }
+                if (j == ns2 || j >= len || s[j] != ';') return 0;
+                if (!swf_grow((void**)&c->perefs, &c->peref_cap,
+                              c->peref_n + 1, sizeof(SwfPeRef)))
+                    return 0;
+                SwfPeRef* pr = &c->perefs[c->peref_n++];
+                pr->name.off = ns2;
+                pr->name.len = j - ns2;
+                pr->off = ps;
+                pr->seq = c->decl_seq++;
+                i = j + 1;
+                continue;
+            }
+            if (s[i] != '<') return 0;
+            if (i + 4 <= len && memcmp(s + i, "<!--", 4) == 0) {
+                size_t end = swf_find_seq(s, len, i + 4, "-->", 3);
+                if (end == SWF_NONE) return 0;
+                i = end + 3;
+                continue;
+            }
+            if (i + 2 <= len && s[i + 1] == '?') {
+                size_t end = swf_find_seq(s, len, i + 2, "?>", 2);
+                if (end == SWF_NONE) return 0;
+                i = end + 2;
+                continue;
+            }
+            if (i + 8 <= len && memcmp(s + i, "<!ENTITY", 8) == 0 &&
+                (i + 8 == len || swf_is_ws(s[i + 8]) || s[i + 8] == '%')) {
+                size_t p = i;
+                if (!swf_dtd_entity_decl(c, &p)) return 0;
+                i = p;
+                continue;
+            }
+            if (i + 9 <= len && memcmp(s + i, "<!ATTLIST", 9) == 0 &&
+                (i + 9 == len || swf_is_ws(s[i + 9]))) {
+                size_t p = i;
+                if (!swf_dtd_attlist_decl(c, &p)) return 0;
+                i = p;
+                continue;
+            }
+            if ((i + 9 <= len && memcmp(s + i, "<!ELEMENT", 9) == 0) ||
+                (i + 10 <= len && memcmp(s + i, "<!NOTATION", 10) == 0)) {
+                size_t p = i;
+                if (!swf_dtd_skip_decl(s, len, &p)) return 0;
+                i = p;
+                continue;
+            }
+            return 0; /* unknown markup declaration: defer to parser */
+        }
+    }
+    while (i < len && swf_is_ws(s[i])) i++;
+    if (i >= len || s[i] != '>') return 0;
+    i++;
+    if (!swf_dtd_finalize(c)) return -1;
+    *next = i;
+    return 1;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -955,7 +1900,7 @@ static int swf_scan_start_tag(SwfCtx* c, size_t lt, size_t* next) {
         while (i < len && s[i] != q) {
             if (s[i] == '&') {
                 size_t nxt;
-                int r = swf_ref_check(c, i, &nxt);
+                int r = swf_ref_check(c, i, 1, &nxt);
                 if (r < 0) return -1;
                 if (r == 0) return 0;
                 i = nxt;
@@ -1222,7 +2167,7 @@ static int swf_scan(SwfCtx* c) {
         if (s[i] != '<') {
             if (s[i] == '&') {
                 size_t nxt;
-                int r = swf_ref_check(c, i, &nxt);
+                int r = swf_ref_check(c, i, 0, &nxt);
                 if (r < 0) return 0;
                 if (r == 0) return 1;
                 i = nxt;
@@ -1247,10 +2192,24 @@ static int swf_scan(SwfCtx* c) {
                 continue;
             }
             if (i + 9 <= len && memcmp(s + i, "<!DOCTYPE", 9) == 0) {
+                /* XML 1.0 §2.8: at most one doctypedecl, before the root
+                 * element. */
+                if (c->has_doctype) {
+                    swf_err(c, i,
+                            "multiple DOCTYPE declarations are not allowed");
+                    return 0;
+                }
+                if (c->root_started) {
+                    swf_err(c, i,
+                            "DOCTYPE declaration must precede the root "
+                            "element");
+                    return 0;
+                }
                 size_t nxt;
                 int r = swf_doctype_scan(c, i, &nxt);
                 if (r < 0) return 0;
                 if (r == 0) return 1;
+                c->has_doctype = 1;
                 i = nxt;
                 continue;
             }
@@ -1282,17 +2241,20 @@ static int swf_scan(SwfCtx* c) {
             int r = swf_scan_start_tag(c, i, &nxt);
             if (r < 0) return 0;
             if (r == 0) return 1;
+            c->root_started = 1;
             i = nxt;
         }
     }
     return 1;
 }
 
-/* XML 1.1 when the XML declaration's VersionInfo is exactly "1.1".
- * The declaration must open the document (after an optional UTF-8 BOM);
- * malformed declarations fall through to the parser proper's diagnostic
- * and are judged by the XML 1.0 rules here. */
-static int swf_doc_is_xml11(const char* s, size_t len) {
+/* Returns 1 when the XML declaration's VersionInfo is exactly "1.1",
+ * and reports standalone="yes" via *standalone_yes. The declaration must
+ * open the document (after an optional UTF-8 BOM); malformed
+ * declarations fall through to the parser proper's diagnostic and are
+ * judged by the XML 1.0 rules here. */
+static int swf_doc_probe(const char* s, size_t len, int* standalone_yes) {
+    *standalone_yes = 0;
     size_t i = 0;
     if (len >= 3 && (unsigned char)s[0] == 0xEF &&
         (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
@@ -1302,8 +2264,10 @@ static int swf_doc_is_xml11(const char* s, size_t len) {
     size_t end = swf_find_seq(s, len, i + 5, "?>", 2);
     if (end == SWF_NONE || end - i > 512) return 0;
     size_t j = i + 5;
+    int is11 = 0;
     while (j < end) {
         while (j < end && swf_is_ws(s[j])) j++;
+        if (j >= end) break;
         size_t ns = j;
         while (j < end && ((s[j] >= 'a' && s[j] <= 'z') ||
                            (s[j] >= 'A' && s[j] <= 'Z')))
@@ -1320,11 +2284,13 @@ static int swf_doc_is_xml11(const char* s, size_t len) {
         if (j >= end) return 0;
         size_t vl = j - vs;
         j++;
-        if (nl == 7 && memcmp(s + ns, "version", 7) == 0)
-            return vl == 3 && memcmp(s + vs, "1.1", 3) == 0;
         if (nl == 0) return 0;
+        if (nl == 7 && memcmp(s + ns, "version", 7) == 0)
+            is11 = vl == 3 && memcmp(s + vs, "1.1", 3) == 0;
+        else if (nl == 10 && memcmp(s + ns, "standalone", 10) == 0)
+            *standalone_yes = vl == 3 && memcmp(s + vs, "yes", 3) == 0;
     }
-    return 0;
+    return is11;
 }
 
 int leptris_strict_wf_validate(const char* xml, size_t len, int utf8_input) {
@@ -1334,7 +2300,7 @@ int leptris_strict_wf_validate(const char* xml, size_t len, int utf8_input) {
     c.s = xml;
     c.len = len;
     c.utf8 = utf8_input;
-    c.xml11 = swf_doc_is_xml11(xml, len);
+    c.xml11 = swf_doc_probe(xml, len, &c.standalone_yes);
     if (!swf_check_chars(xml, len, utf8_input, c.xml11)) {
         swf_ctx_free(&c);
         return 0;

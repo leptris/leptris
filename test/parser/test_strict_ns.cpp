@@ -683,4 +683,416 @@ TEST(StrictWf, Xml11NelLsNormalizeInNamespaceValues) {
         "p:k=\"1\" q:k=\"2\"/>");
 }
 
+/* ------------------------------------------------------------------ */
+/* DTD/entity well-formedness constraints — #2607 slice 4              */
+/* ------------------------------------------------------------------ */
+
+TEST(StrictWf, RejectsReferenceToUnparsedEntity) {
+    const std::string unparsed =
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY logo SYSTEM \"l.gif\" NDATA g>]>";
+    /* WFC: Parsed Entity (XML 1.0 §4.1) — content and attribute values. */
+    expect_strict_fail(unparsed + "<r>&logo;</r>", "&logo;",
+                       "entity reference to unparsed entity 'logo'");
+    expect_strict_fail(unparsed + "<r a=\"&logo;\"/>", "&logo;",
+                       "entity reference to unparsed entity 'logo'");
+    /* ATTLIST default value. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY logo SYSTEM \"l.gif\" NDATA g>"
+        "<!ATTLIST r a CDATA \"&logo;\">]><r/>",
+        "&logo;", "entity reference to unparsed entity 'logo'");
+    /* Entity value (the reference itself is forbidden). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY u SYSTEM \"u.gif\" NDATA g>"
+        "<!ENTITY a \"&u;\">]><r/>",
+        "&u;", "entity reference to unparsed entity 'u'");
+    /* Indirect through internal replacement text (content and attr). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY u SYSTEM \"u.gif\" NDATA g>"
+        "<!ENTITY a \"&u;\">]><r>&a;</r>",
+        "&u;", "entity reference to unparsed entity 'u'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY u SYSTEM \"u.gif\" NDATA g>"
+        "<!ENTITY a \"&u;\">]><r x=\"&a;\"/>",
+        "&u;", "entity reference to unparsed entity 'u'");
+    /* Reference composed by a character reference in the entity value. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY u SYSTEM \"u.gif\" NDATA g>"
+        "<!ENTITY a \"&#38;u;\">]><r>&a;</r>",
+        "&#38;u;", "entity reference to unparsed entity 'u'");
+    /* Naming the unparsed entity literally (not as a reference) is legal. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY logo SYSTEM \"l.gif\" NDATA g>"
+        "<!ATTLIST r a ENTITY #IMPLIED>]><r a=\"logo\"/>");
+    /* Unreferenced unparsed entity declaration is legal. */
+    expect_strict_ok(unparsed + "<r/>");
+}
+
+TEST(StrictWf, RejectsExternalEntityReferenceInAttributeValue) {
+    /* WFC: No External Entity References (XML 1.0 §3.1). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">]><r a=\"&ext;\"/>",
+        "&ext;", "attribute value references external entity 'ext'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">"
+        "<!ENTITY a \"&ext;\">]><r x=\"&a;\"/>",
+        "&ext;", "attribute value references external entity 'ext'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&#38;ext;\">"
+        "<!ENTITY ext SYSTEM \"x\">]><r x=\"&a;\"/>",
+        "&#38;ext;", "attribute value references external entity 'ext'");
+    /* Namespace declaration values are attribute values too. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">]><r xmlns:p=\"&ext;\"/>",
+        "&ext;", "attribute value references external entity 'ext'");
+    /* ATTLIST default values (direct and indirect). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">"
+        "<!ATTLIST r a CDATA \"&ext;\">]><r/>",
+        "&ext;", "attribute value references external entity 'ext'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">"
+        "<!ENTITY a \"y&ext;\"><!ATTLIST r a CDATA \"&a;\">]><r/>",
+        "&ext;", "attribute value references external entity 'ext'");
+    /* External entity references in content are allowed. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">]><r>&ext;</r>");
+    /* Replacement text without '<' or external refs stays legal in attrs. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY a \"&#38;#60;\">]><r x=\"&a;\"/>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&lt;\">]><r a=\"&e;\"/>");
+}
+
+TEST(StrictWf, RejectsLtInEntityReplacementTextInAttributeValues) {
+    /* WFC: No < in Attribute Values (XML 1.0 §3.1). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<b/>\">]><r a=\"&e;\"/>", "&e;",
+        "entity 'e' referenced in an attribute value must not contain '<'");
+    /* Character reference in the entity value decodes to '<' in the
+     * replacement text (§4.5). */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#60;\">]><r a=\"&e;\"/>", "&e;",
+        "entity 'e' referenced in an attribute value must not contain '<'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"&#60;\">]"
+        "><r a=\"&a;\"/>",
+        "&b;",
+        "entity 'b' referenced in an attribute value must not contain '<'");
+    /* ATTLIST default values. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"<b/>\">"
+        "<!ATTLIST r a CDATA \"&e;\">]><r/>",
+        "&e;",
+        "entity 'e' referenced in an attribute value must not contain '<'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY e \"&#60;\">"
+        "<!ATTLIST r a CDATA \"&e;\">]><r/>",
+        "&e;",
+        "entity 'e' referenced in an attribute value must not contain '<'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"&#60;\">"
+        "<!ATTLIST r a CDATA \"&a;\">]><r/>",
+        "&b;",
+        "entity 'b' referenced in an attribute value must not contain '<'");
+    /* Double-escaped: replacement text is the five characters "&#60;",
+     * which contains no '<' and is legal in an attribute value. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&#38;#60;\">]><r a=\"&e;\"/>");
+    /* A char reference directly in the attribute value is legal. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"&#60;\">]><r a=\"&#60;\"/>");
+    /* < in replacement text is fine in content (it is markup there). */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"<b/>\">]><r>&e;</r>");
+}
+
+TEST(StrictWf, RejectsUndeclaredEntityInEntityValue) {
+    /* WFC: Entity Declared (XML 1.0 §4.1) on internal-subset EntityValue. */
+    expect_strict_fail("<!DOCTYPE r [<!ENTITY e \"&foo;\">]><r/>", "&foo;",
+                       "entity reference to undeclared entity 'foo'");
+    expect_strict_fail(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\" [<!ENTITY e \"&foo;\">]><r/>",
+        "&foo;", "entity reference to undeclared entity 'foo'");
+    /* Forward references in entity values are allowed (only default
+     * values have the declaration-precedes rule). */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&f;\"><!ENTITY f \"x\">]><r>&e;</r>");
+    /* Predefined entities need no declaration. */
+    expect_strict_ok("<!DOCTYPE r [<!ENTITY e \"&amp;&lt;&gt;&apos;&quot;\">"
+                     "]> <r>&e;</r>");
+    /* External subset present and not standalone: declarations may be
+     * external, so the name stays opaque. */
+    expect_strict_ok(
+        "<!DOCTYPE r SYSTEM \"x.dtd\" [<!ENTITY e \"&foo;\">]><r/>");
+    /* Character-reference-composed reference is checked at expansion. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&#38;foo;\">]><r>&a;</r>", "&#38;foo;",
+        "entity reference to undeclared entity 'foo'");
+}
+
+TEST(StrictWf, RejectsStandaloneYesUndeclaredEntityWithExternalSubset) {
+    /* WFC: Entity Declared — standalone="yes" requires internal-subset
+     * declarations even when an external subset is declared. */
+    expect_strict_fail(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\"><r>&ext;</r>",
+        "&ext;", "entity reference to undeclared entity 'ext'");
+    expect_strict_fail(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\"><r a=\"&ext;\"/>",
+        "&ext;", "entity reference to undeclared entity 'ext'");
+    expect_strict_fail(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\" [<!ATTLIST r a CDATA \"&e;\">]><r/>",
+        "&e;", "entity reference to undeclared entity 'e'");
+    /* Internal declaration satisfies standalone="yes". */
+    expect_strict_ok(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\" [<!ENTITY e \"x\">]><r>&e;</r>");
+    /* standalone="no" / omitted keeps the external subset opaque. */
+    expect_strict_ok(
+        "<?xml version=\"1.0\" standalone=\"no\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\"><r>&ext;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r SYSTEM \"x.dtd\"><r a=\"&ext;\"/>");
+    /* A PE reference keeps the declarations opaque even under
+     * standalone="yes" (an internal PE may declare the entity). */
+    expect_strict_ok(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r [<!ENTITY % pe \"<!ENTITY e 'x'>\"> %pe;]><r>&e;</r>");
+}
+
+TEST(StrictWf, RejectsAtlistDefaultEntityOrdering) {
+    /* WFC: Entity Declared — the declaration of a general entity MUST
+     * precede any reference to it in an attribute-list default value. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"&e;\"><!ENTITY e \"x\">]><r/>",
+        "&e;",
+        "entity 'e' must be declared before it is referenced in an "
+        "attribute default value");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA #FIXED \"&e;\">"
+        "<!ENTITY e \"x\">]><r/>",
+        "&e;",
+        "entity 'e' must be declared before it is referenced in an "
+        "attribute default value");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"&foo;\">]><r/>", "&foo;",
+        "entity reference to undeclared entity 'foo'");
+    /* Declared before the ATTLIST is fine, as is a later duplicate. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"v\"><!ATTLIST r a CDATA \"&e;\">]><r/>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"v\"><!ATTLIST r a CDATA \"&e;\">"
+        "<!ENTITY e \"w\">]><r/>");
+    /* Predefined entities need no declaration. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ATTLIST r a CDATA \"&amp;\">]><r/>");
+    /* Indirect reference through an earlier entity: the direct reference
+     * precedes, so the WFC is met (the indirect ordering rule is a
+     * validity constraint, §4.1 VC: Entity Declared). */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"&f;\"><!ATTLIST r a CDATA \"&e;\">"
+        "<!ENTITY f \"x\">]><r/>");
+}
+
+TEST(StrictWf, RejectsParameterEntityReferenceWithoutPriorDeclaration) {
+    /* WFC/VC Entity Declared and §2.8: a PE reference in the internal
+     * subset must resolve to a declaration (which must precede it) when
+     * no external subset can supply it. */
+    expect_strict_fail("<!DOCTYPE r [%pe;]><r/>", "%pe;",
+                       "reference to undeclared parameter entity 'pe'");
+    expect_strict_fail("<!DOCTYPE r [%pe; <!ENTITY % pe \"\">]><r/>", "%pe;",
+                       "parameter entity 'pe' must be declared before it is "
+                       "referenced");
+    expect_strict_fail(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\" [%pe;]><r/>",
+        "%pe;", "reference to undeclared parameter entity 'pe'");
+    expect_strict_fail(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r SYSTEM \"x.dtd\" [%pe; <!ENTITY % pe \"\">]><r/>",
+        "%pe;",
+        "parameter entity 'pe' must be declared before it is referenced");
+    /* An external subset may supply the PE declaration when not
+     * standalone — accepted. */
+    expect_strict_ok(
+        "<!DOCTYPE r SYSTEM \"x.dtd\" [%pe;]><r/>");
+    /* A PE declaration without any reference does not make content
+     * entity references opaque. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY % pe SYSTEM \"x.dtd\">]><r>&e;</r>", "&e;",
+        "entity reference to undeclared entity 'e'");
+    /* Declared before use, with or without standalone. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY % pe \"\"> %pe;]><r/>");
+    expect_strict_ok(
+        "<?xml version=\"1.0\" standalone=\"yes\"?>"
+        "<!DOCTYPE r [<!ENTITY % pe \"\"> %pe;]><r/>");
+}
+
+TEST(StrictWf, RejectsRecursiveEntityDeclarations) {
+    /* WFC: No Recursion (XML 1.0 §4.1). */
+    expect_strict_fail("<!DOCTYPE r [<!ENTITY a \"&a;\">]><r/>", "&a;",
+                       "entity 'a' contains a recursive reference to itself");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"&a;\">]><r/>", "&a;",
+        "entity 'a' contains a recursive reference to itself");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"&c;\">"
+        "<!ENTITY c \"&a;\">]><r/>",
+        "&a;", "entity 'a' contains a recursive reference to itself");
+    /* Character references in the entity value produce a reference in
+     * the replacement text (§4.5). */
+    expect_strict_fail("<!DOCTYPE r [<!ENTITY a \"&#38;a;\">]><r/>",
+                       "&#38;a;",
+                       "entity 'a' contains a recursive reference to itself");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&#38;b;\"><!ENTITY b \"&a;\">]><r/>",
+        "&a;", "entity 'a' contains a recursive reference to itself");
+    /* First declaration is binding: a recursive first declaration stays
+     * recursive despite a later duplicate. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY a \"&a;\"><!ENTITY a \"x\">]><r/>", "&a;",
+        "entity 'a' contains a recursive reference to itself");
+    /* A later duplicate cannot make the first (non-recursive) binding
+     * recursive. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY a \"x\"><!ENTITY a \"&a;\">]><r>&a;</r>");
+    /* Non-recursive chains and external entities are fine. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b \"x\">]><r>&a;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY a SYSTEM \"x\"><!ENTITY b \"&a;\">]><r/>");
+    /* A character reference to '&' followed by literal text is a
+     * character reference in the replacement text, not a new entity
+     * reference. */
+    expect_strict_ok("<!DOCTYPE r [<!ENTITY a \"&#38;#38;\">]><r/>");
+}
+
+TEST(StrictWf, RejectsInvalidPredefinedEntityRedeclarations) {
+    /* XML 1.0 §4.6: redeclaring amp/lt must use a character reference
+     * to the character; gt/apos/quot the character or a character
+     * reference to it. */
+    expect_strict_fail("<!DOCTYPE r [<!ENTITY amp \"x\">]><r/>",
+                       "amp \"x\"",
+                       "predefined entity 'amp' can only be declared as a "
+                       "character reference to '&'");
+    expect_strict_fail("<!DOCTYPE r [<!ENTITY lt \"&#60;\">]><r/>",
+                       "lt \"&#60;\"",
+                       "predefined entity 'lt' can only be declared as a "
+                       "character reference to '<'");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY amp SYSTEM \"x\">]><r/>", "amp SYSTEM",
+        "predefined entity 'amp' can only be declared as a character "
+        "reference to '&'");
+    expect_strict_fail("<!DOCTYPE r [<!ENTITY gt \"ab\">]><r/>", "gt \"ab\"",
+                       "predefined entity 'gt' can only be declared as its "
+                       "character or a character reference to it");
+    expect_strict_fail("<!DOCTYPE r [<!ENTITY quot \"x\">]><r/>",
+                       "quot \"x\"",
+                       "predefined entity 'quot' can only be declared as its "
+                       "character or a character reference to it");
+    /* Prescribed forms (decimal, hex, single character). */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY amp \"&#38;#38;\">]><r>&amp;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY lt \"&#38;#x3C;\">]><r>&lt;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY gt \">\">]><r>&gt;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY apos \"'\">]><r>&apos;</r>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY quot \"&#34;\">]><r>&quot;</r>");
+    /* A parameter entity named like a predefined entity is unrelated. */
+    expect_strict_ok("<!DOCTYPE r [<!ENTITY % amp \"x\">]><r/>");
+}
+
+TEST(StrictWf, RejectsMisplacedOrDuplicateDoctype) {
+    /* XML 1.0 §2.8 doctypedecl placement. */
+    expect_strict_fail("<!DOCTYPE r><!DOCTYPE r><r/>", "<!DOCTYPE r><r/>",
+                       "multiple DOCTYPE declarations are not allowed");
+    expect_strict_fail(
+        "<!DOCTYPE r><!--x--><!DOCTYPE r><r/>", "<!DOCTYPE r><r/>",
+        "multiple DOCTYPE declarations are not allowed");
+    expect_strict_fail("<r/><!DOCTYPE r>", "<!DOCTYPE r>",
+                       "DOCTYPE declaration must precede the root element");
+    expect_strict_fail("<r></r><!DOCTYPE r>", "<!DOCTYPE r>",
+                       "DOCTYPE declaration must precede the root element");
+    /* A DOCTYPE nested inside the internal subset is not a markup
+     * declaration (deferred to the parser proper's DTD grammar). */
+    expect_strict_fail("<!DOCTYPE r [<!DOCTYPE x>]><r/>", "<!DOCTYPE x",
+                       "invalid markup declaration");
+    /* Misc before the single DOCTYPE stays legal. */
+    expect_strict_ok("<!-- c --><?pi x?><!DOCTYPE r><r/>");
+}
+
+TEST(StrictWf, DuplicateDeclarationFirstBindingWins) {
+    /* XML 1.0 §4.2: the first declaration encountered is binding. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"a\"><!ENTITY e \"b\">]><r>&e;</r>");
+    /* First declaration is unparsed: still an unparsed entity. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY u SYSTEM \"u.gif\" NDATA g><!ENTITY u \"x\">]><r>&u;</r>",
+        "&u;", "entity reference to unparsed entity 'u'");
+    /* First declaration is parsed: the later NDATA duplicate is ignored. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!ENTITY u \"x\"><!ENTITY u SYSTEM \"u.gif\" NDATA g>]><r>&u;</r>");
+    /* A duplicate's value is not validated as the binding declaration. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY e \"a\"><!ENTITY e \"&undecl;\">]><r>&e;</r>");
+}
+
+TEST(StrictWf, PEsInInternalSubsetWithinMarkupDeclarationsRejected) {
+    /* WFC: PEs in Internal Subset (XML 1.0 §2.8) — the parser proper
+     * owns the DTD grammar diagnostics. */
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY % pe \"x\">"
+        "<!ENTITY e \"a%pe;b\">]><r>&e;</r>",
+        "%pe;", "PEReferences forbidden in internal subset");
+    expect_strict_fail(
+        "<!DOCTYPE r [<!ENTITY % pe \"x\"> <!ELEMENT r (%pe;)>]><r/>",
+        "%pe;", "ContentDecl");
+}
+
+TEST(StrictWf, Xml11DocumentWithDtdUsesSameEntityRules) {
+    const std::string decl = "<?xml version=\"1.1\"?>";
+    expect_strict_ok(decl +
+                     "<!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>");
+    expect_strict_fail(
+        decl + "<!DOCTYPE r [<!ENTITY a \"&a;\">]><r/>", "&a;",
+        "entity 'a' contains a recursive reference to itself");
+    expect_strict_fail(
+        decl + "<!DOCTYPE r [<!ENTITY ext SYSTEM \"x\">]><r a=\"&ext;\"/>",
+        "&ext;", "attribute value references external entity 'ext'");
+}
+
+TEST(StrictWf, ValidityConstraintsAreNotWellFormednessErrors) {
+    /* The strict-WF mode stays within well-formedness constraints; these
+     * are validity constraints owned by the DTD validator. */
+    /* VC: Root Element Type (§2.8). */
+    expect_strict_ok("<!DOCTYPE a [<!ENTITY e \"x\">]><r>&e;</r>");
+    /* VC: Notation Declared (§4.2.2) — NDATA notation undeclared. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ENTITY logo SYSTEM \"l.gif\" NDATA g>]><r/>");
+    /* VC: Notation Attributes (§3.3.1) — value not in the NOTATION
+     * enumeration / notation undeclared. */
+    expect_strict_ok(
+        "<!DOCTYPE r [<!NOTATION g SYSTEM \"gif\">"
+        "<!NOTATION h SYSTEM \"h\">"
+        "<!ATTLIST r x NOTATION (g) #IMPLIED>]><r x=\"h\"/>");
+    expect_strict_ok(
+        "<!DOCTYPE r [<!ATTLIST r x NOTATION (g) #IMPLIED>]><r x=\"g\"/>");
+}
+
 }  // namespace
