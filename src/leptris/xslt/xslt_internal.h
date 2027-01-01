@@ -251,6 +251,12 @@ typedef struct xslt_lattr {
      * parse time so the exec path can hand a literal straight to the
      * serializer instead of re-scanning and re-copying it per element. */
     int has_avt;
+    /* §7.1.4: an xsl:attribute inside xsl:attribute-set takes its
+     * value from its CONTENT sequence constructor (value-of,
+     * xsl:text, copy-of, literal text) evaluated at the use site —
+     * NOT from the element's static text snapshot. Compiled once at
+     * parse time; NULL for literal-result-element attributes. */
+    struct xslt_instr* content;
     struct xslt_lattr* next;
 } XsltLAttr;
 

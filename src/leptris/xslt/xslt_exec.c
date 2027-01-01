@@ -955,7 +955,27 @@ typedef struct {
     char** names;
     char** values;
     size_t n, cap;
+    /* Dynamic (AVT) names evaluated from xsl:attribute-set
+     * xsl:attribute/@name: owned until xslt_apply_attr_sets ends
+     * (attrvec_set borrows the name pointer). */
+    char** owned_names;
+    size_t owned_n, owned_cap;
 } AttrVec;
+
+/* Take ownership of a dynamically evaluated attribute name so it
+ * outlives every NameBag/AttrVec reference in the current apply. */
+static int attrvec_own(AttrVec* v, char* nm) {
+    if (!nm) return 0;
+    if (v->owned_n == v->owned_cap) {
+        size_t cap = v->owned_cap ? v->owned_cap * 2 : 4;
+        char** g = (char**)realloc(v->owned_names, cap * sizeof(*g));
+        if (!g) return 0;
+        v->owned_names = g;
+        v->owned_cap = cap;
+    }
+    v->owned_names[v->owned_n++] = nm;
+    return 1;
+}
 
 static size_t attrvec_find(const AttrVec* v, const char* nm) {
     for (size_t i = 0; i < v->n; i++)
@@ -1059,12 +1079,27 @@ static void apply_named_set(XsltExec* ex, const char* name,
             for (j = na; j-- > 0;) {
                 const XsltLAttr* a = rev[j];
                 if (!a->name) continue;
-                name_bag_add(&own, a->name);
-                if (name_bag_has(&locked, a->name)) continue;
-                char* v = eval_avt(ex, a->value, node);
-                if (v) attrvec_set(vec, a->name, v);
+                /* §7.1.4: the xsl:attribute name is an AVT (it may
+                 * reference variables/params) and its value is the
+                 * string value of its content sequence constructor,
+                 * evaluated here at the use site. */
+                char* dyn_nm = NULL;
+                const char* nm = a->name;
+                if (strchr(a->name, '{')) {
+                    dyn_nm = eval_avt(ex, a->name, node);
+                    if (!dyn_nm) continue;
+                    if (!attrvec_own(vec, dyn_nm)) { free(dyn_nm); continue; }
+                    nm = dyn_nm;
+                }
+                if (!*nm) continue;
+                name_bag_add(&own, nm);
+                if (name_bag_has(&locked, nm)) continue;
+                char* v = a->content
+                    ? xslt_capture_children_text(ex, a->content, node)
+                    : eval_avt(ex, a->value, node);
+                if (v) attrvec_set(vec, nm, v);
                 else free(v);
-                name_bag_add(written, a->name);
+                name_bag_add(written, nm);
             }
             free(rev);
         }
@@ -1084,7 +1119,7 @@ static void apply_named_set(XsltExec* ex, const char* name,
 void xslt_apply_attr_sets(XsltExec* ex, const XsltInstr* in,
                           LeptrisElement target, LeptrisElement node) {
     if (!ex || !ex->sheet || !target || !in || in->attr_set_count == 0) return;
-    AttrVec vec = {NULL, NULL, 0, 0};
+    AttrVec vec = {NULL, NULL, 0, 0, NULL, 0, 0};
     NameBag written = {NULL, 0, 0};
     for (size_t i = 0; i < in->attr_set_count; i++) {
         if (!in->attr_set_names[i]) continue;
@@ -1101,6 +1136,8 @@ void xslt_apply_attr_sets(XsltExec* ex, const XsltInstr* in,
     for (size_t i = 0; i < vec.n; i++) free(vec.values[i]);
     free(vec.names);
     free(vec.values);
+    for (size_t i = 0; i < vec.owned_n; i++) free(vec.owned_names[i]);
+    free(vec.owned_names);
     free(written.names);
 }
 
