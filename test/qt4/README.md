@@ -52,6 +52,12 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/parse-uri.xml` | 76 | `fn:parse-uri` (F&O 4.0 §7.6.2; uri-structure-record) |
 | `fn/build-uri.xml` | 58 | `fn:build-uri` (F&O 4.0 §7.6.3) |
 | `fn/partial-apply.xml` | 20 | `fn:partial-apply` (XPath 4.0 function-item partial application) |
+| `fn/substring-before-last.xml` | 29 | `fn:substring-before-last` (F&O 4.0, collations) |
+| `fn/substring-after-last.xml` | 29 | `fn:substring-after-last` (F&O 4.0, collations) |
+| `fn/drop-while.xml` | 18 | `fn:drop-while` (F&O 4.0, HOF) |
+| `fn/while-do.xml` | 30 | `fn:while-do` (F&O 4.0, HOF loop) |
+| `fn/do-until.xml` | 25 | `fn:do-until` (F&O 4.0, HOF loop) |
+| `fn/void.xml` | 5 | `fn:void` (F&O 4.0) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
@@ -159,9 +165,15 @@ widening the adopted set.
 | `ForClause.member` | 48 | 43 | 5 | — |
 | `ForClause.map` | 65 | 63 | 0 | 2 |
 | `element-to-map` (`fn/element-to-map`) | 233 | 167 | 17 | 49 (37 specimen schema env + 12 assert-wrap) |
-| **total** | **1904** | **1697** | **135** | **72** |
+| `substring-before-last` | 29 | 29 | 0 | — |
+| `substring-after-last` | 29 | 29 | 0 | — |
+| `drop-while` | 18 | 18 | 0 | — |
+| `while-do` | 30 | 25 | 5 | — |
+| `do-until` | 25 | 22 | 3 | — |
+| `void` | 5 | 5 | 0 | — |
+| **total** | **2040** | **1825** | **143** | **72** |
 
-The 1904 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2040 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -466,6 +478,30 @@ XPTY0004 (`for-map-key-019`, `for-map-value-019` adopt). Every other
 annotation stays advisory (array members keep an untyped lexical:
 `for-member-029`/`-030` remain excluded with the element-to-map-507
 carrier limitation).
+
+Slice 21 additions (totals 2040 vendored / 1825 adopted / 143
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 54/54,
+`test_xpath40` 83/83): the F&O 4.0 string-search functions **fn:substring-before-last**
+and **fn:substring-after-last** (last occurrence of $pattern under the
+effective collation: explicit 3rd-argument URI, the XQuery prolog's
+`declare default collation`, html-ascii-case-insensitive, the F&O 4.0
+**unicode-case-insensitive** collation — a new `LEPTRIS_COLL_UNICODE_CI`
+kind in the collation module using full Unicode case folding — and UCA,
+including `alternate=blanked`, via the new **fn:collation($options)**
+map-to-URI builder); strict `xs:string?` argument typing (numeric and
+boolean atomics raise XPTY0004), empty-sequence arguments and the empty
+pattern at the end of the value; and the F&O 4.0 higher-order loop
+family **fn:drop-while** (prefix drop with 0/1/2-arity predicate),
+**fn:while-do** / **fn:do-until** (value/position callbacks, empty or
+boolean predicate results, an implementation iteration guard raising
+XPDY0130 on runaway loops) and **fn:void**. Adopted:
+`substring-before-last` 29/29, `substring-after-last` 29/29,
+`drop-while` 18/18, `while-do` 25/30, `do-until` 22/25, `void` 5/5. The
+12 named exclusions are the type-toggle loops (`while-do-013`,
+`do-until-011/012`: typed numeric subtype marks do not survive the
+callback argument channel — value-model P3) and the annotation-error
+cases (`while-do-error-001..004`, `do-until-023`: inline-function
+parameter type annotations are advisory on the callback channel).
 
 ### P4 (XQuery 4.0) scoping note
 

@@ -1949,4 +1949,147 @@ TEST(XPath40FlworAndSeq, Slice20Fixes) {
     leptris_document_free(doc);
 }
 
+/* Slice 21: F&O 4.0 string-search functions fn:substring-before-last /
+ * fn:substring-after-last (collation-aware: explicit 3rd URI, the
+ * default collation, html-ascii-case-insensitive, unicode-case-
+ * insensitive and UCA via fn:collation($options)), plus the F&O 4.0
+ * higher-order loop family fn:drop-while / fn:while-do / fn:do-until
+ * and fn:void. */
+TEST(XPath40Functions, SubstringBeforeAfterLast) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_string(doc, "substring-before-last('a/b/c', '/')"), "a/b");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('tattoo', 't')"), "tat");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('aaa', 'aa')"), "a");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('abcabc', 'abc')"),
+              "abc");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('abc', 'x')"), "");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('abc', '')"), "abc");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('abc', ())"), "abc");
+    EXPECT_EQ(eval_string(doc, "substring-before-last((), ())"), "");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('abc/', '/')"), "abc");
+    EXPECT_EQ(eval_string(doc, "substring-before-last('.abc', '.')"), "");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('a/b/c', '/')"), "c");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('archive.tar.gz', '.')"),
+              "gz");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('aaa', 'aa')"), "");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('abcabcd', 'abc')"), "d");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('abc', '')"), "");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('abc', ())"), "");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('abc/', '/')"), "");
+    EXPECT_EQ(eval_string(doc, "substring-after-last('/abc', '/')"), "abc");
+    /* strict xs:string? arguments: numeric atomics are XPTY0004 */
+    EXPECT_TRUE(eval_fails(doc, "substring-before-last(12321, '2')"));
+    EXPECT_TRUE(eval_fails(doc, "substring-after-last(12321, '2')"));
+    /* explicit 3-arg collation URIs */
+    EXPECT_EQ(eval_string(doc,
+        "substring-before-last('A-b-B-c', 'b', 'http://www.w3.org/2005/"
+        "xpath-functions/collation/html-ascii-case-insensitive')"), "A-b-");
+    EXPECT_EQ(eval_string(doc,
+        "substring-before-last('A-b-B-c', 'b', "
+        "'http://www.w3.org/2005/xpath-functions/collation/codepoint')"),
+        "A-");
+    EXPECT_EQ(eval_string(doc,
+        "substring-before-last('aXbxc', 'X', 'http://www.w3.org/2005/"
+        "xpath-functions/collation/unicode-case-insensitive')"), "aXb");
+    EXPECT_EQ(eval_string(doc,
+        "substring-after-last('A-b-B-c', 'b', 'http://www.w3.org/2005/"
+        "xpath-functions/collation/html-ascii-case-insensitive')"), "-c");
+    EXPECT_EQ(eval_string(doc,
+        "substring-after-last('A-b-B-c', 'b', "
+        "'http://www.w3.org/2005/xpath-functions/collation/codepoint')"),
+        "-B-c");
+    EXPECT_EQ(eval_string(doc,
+        "substring-after-last('aXbxc', 'X', 'http://www.w3.org/2005/"
+        "xpath-functions/collation/unicode-case-insensitive')"), "c");
+    EXPECT_TRUE(eval_fails(doc,
+        "substring-before-last('abc', 'b', 'http://www.example.com/unknown')"));
+    EXPECT_TRUE(eval_fails(doc,
+        "substring-after-last('abc', 'b', 'http://www.example.com/unknown')"));
+    /* UCA alternate=blanked (explicit URI and fn:collation(map)) */
+    EXPECT_EQ(eval_string(doc,
+        "substring-before-last('a-a-a-ab', 'aa', 'http://www.w3.org/2013/"
+        "collation/UCA?lang=en;alternate=blanked')"), "a-a-");
+    EXPECT_EQ(eval_string(doc,
+        "substring-after-last('a-a-a-ab', 'aa', 'http://www.w3.org/2013/"
+        "collation/UCA?lang=en;alternate=blanked')"), "b");
+    EXPECT_EQ(eval_string(doc,
+        "substring-before-last('P-bQ-bR-bS-bT-b', '-b', "
+        "collation({'lang':'en', 'alternate':'blanked'}))"),
+        "P-bQ-bR-bS-bT-");
+    EXPECT_EQ(eval_string(doc,
+        "substring-after-last('P-bQ-bR-bS-bT-b-Z', '-b-', "
+        "collation({'lang':'en', 'alternate':'blanked'}))"), "-Z");
+    EXPECT_EQ(eval_string(doc,
+        "contains(collation({'lang':'en', 'alternate':'blanked'}), "
+        "'alternate=blanked')"), "true");
+    /* the default collation declared in an XQuery prolog applies to the
+     * 2-argument forms */
+    EXPECT_EQ(xq40_string(doc,
+        "declare default collation 'http://www.w3.org/2005/xpath-functions/"
+        "collation/html-ascii-case-insensitive'; "
+        "substring-before-last('A-b-B-c', 'b')"), "A-b-");
+    EXPECT_EQ(xq40_string(doc,
+        "declare default collation 'http://www.w3.org/2005/xpath-functions/"
+        "collation/html-ascii-case-insensitive'; "
+        "substring-after-last('A-b-B-c', 'b')"), "-c");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Functions, DropWhileWhileDoDoUntilVoid) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* drop-while drops the longest prefix whose predicate is true */
+    EXPECT_EQ(eval_items(doc, "drop-while((1, 5, 2, 6), fn{ . lt 4 })"),
+              "5 2 6");
+    EXPECT_EQ(eval_items(doc, "drop-while((1, 2, 3), fn{ . gt 100 })"),
+              "1 2 3");
+    EXPECT_EQ(eval_items(doc, "drop-while((), true#0)"), "");
+    EXPECT_EQ(eval_items(doc, "drop-while((1, 2, 3), fn{ () })"), "1 2 3");
+    EXPECT_EQ(eval_items(doc,
+        "drop-while((10, 11, 12, 13, 14), fn($num, $pos) { $pos lt 3 })"),
+        "12 13 14");
+    EXPECT_TRUE(eval_fails(doc, "drop-while((1, 2), fn{ . })"));
+    EXPECT_TRUE(eval_fails(doc, "drop-while((1, 2), fn($a, $b, $c){true()})"));
+    EXPECT_TRUE(eval_fails(doc, "drop-while((1, 2), ())"));
+    /* while-do: predicate(value, position) until false/empty */
+    EXPECT_EQ(eval_items(doc,
+        "while-do(1, fn($x) { $x lt 4 }, fn($x) { $x + 1 })"), "4");
+    EXPECT_EQ(eval_items(doc,
+        "while-do(1, not#1, function($_) { error() })"), "1");
+    EXPECT_EQ(eval_items(doc,
+        "while-do((1, 2), fn($x, $p) { $p lt 2 }, identity#1)"), "1 2");
+    EXPECT_EQ(eval_items(doc,
+        "while-do(1, fn($_, $p) { $p le 5 }, op('*'))"), "120");
+    EXPECT_EQ(eval_items(doc,
+        "while-do(1, fn($x) { if ($x lt 4) then true() else () }, "
+        "fn($x) { $x + 1 })"), "4");
+    EXPECT_EQ(eval_items(doc,
+        "while-do(1, fn($x) { () }, fn($x) { error() })"), "1");
+    EXPECT_TRUE(eval_fails(doc, "while-do(1, fn{ . }, identity#1)"));
+    EXPECT_TRUE(eval_fails(doc,
+        "while-do(1, fn($a, $b, $c) { true() }, identity#1)"));
+    /* do-until: action first, then predicate(value, position) until true */
+    EXPECT_EQ(eval_items(doc,
+        "do-until(1, fn($x) { $x + 1 }, fn($x) { $x ge 10 })"), "10");
+    EXPECT_EQ(eval_items(doc, "do-until(1, identity#1, exists#1)"), "1");
+    EXPECT_EQ(eval_items(doc, "do-until((), string#1, exists#1)"), "");
+    EXPECT_EQ(eval_items(doc,
+        "do-until(1, op('*'), fn($_, $p) { $p ge 5 })"), "120");
+    EXPECT_EQ(eval_items(doc,
+        "do-until(1, fn($x) { $x, $x }, fn($x) { count($x) ge 3 })"),
+        "1 1 1 1");
+    EXPECT_EQ(eval_items(doc,
+        "do-until(1, fn($x) { $x + 1 }, "
+        "fn($x) { if ($x ge 4) then true() else () })"), "4");
+    EXPECT_TRUE(eval_fails(doc,
+        "do-until(1, identity#1, fn{ . })"));
+    /* void returns the empty sequence for 0 or 1 arguments */
+    EXPECT_EQ(eval_items(doc, "void('Hi there!')"), "");
+    EXPECT_EQ(eval_items(doc, "void()"), "");
+    EXPECT_EQ(eval_string(doc, "string(empty(void()))"), "true");
+    EXPECT_EQ(eval_string(doc, "string(empty(void(1 to 3)))"), "true");
+    leptris_document_free(doc);
+}
+
 }  // namespace

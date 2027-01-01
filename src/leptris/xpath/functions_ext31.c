@@ -12973,6 +12973,327 @@ static struct leptris_xpath_result* fn_take_while(XPathContext* ctx,
     return out;
 }
 
+/* ---- fn:drop-while (F&O 4.0) ---- */
+
+static struct leptris_xpath_result* fn_drop_while(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    size_t cnt = 0;
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
+    if (!items) return NULL;
+    char* cc = fn_item_content(ctx, args, 1);
+    if (!cc) {
+        free_items(items, cnt);
+        return fn40_err(ctx, "XPTY0004",
+                        "drop-while() requires a function item predicate");
+    }
+    int arity = fn40_item_arity(cc);
+    if (arity < 0 || arity > 2) {
+        free(cc);
+        free_items(items, cnt);
+        return fn40_err(ctx, "XPTY0004",
+                        "drop-while() predicate must take one or two arguments");
+    }
+    struct leptris_xpath_result* out = seq_new();
+    if (out) {
+        int dropping = 1;
+        for (size_t k = 0; k < cnt; k++) {
+            if (!dropping) {
+                fn40_push_raw(out, items[k]);
+                continue;
+            }
+            char posbuf[32];
+            snprintf(posbuf, sizeof(posbuf), "\x03N%zu", k + 1);
+            char* argv2[2];
+            struct leptris_xpath_result* r = NULL;
+            if (arity == 0) {
+                r = xpath_call_function_item(ctx, cc, NULL, 0);
+            } else if (arity == 1) {
+                argv2[0] = items[k];
+                r = xpath_call_function_item(ctx, cc, argv2, 1);
+            } else {
+                argv2[0] = items[k];
+                argv2[1] = posbuf;
+                r = xpath_call_function_item(ctx, cc, argv2, 2);
+            }
+            if (!r) {
+                xpath_result_free(out);
+                free(cc);
+                free_items(items, cnt);
+                return NULL;
+            }
+            int bc = fn40_bool_class(r);
+            xpath_result_free(r);
+            if (bc == -2) {
+                xpath_result_free(out);
+                free(cc);
+                free_items(items, cnt);
+                return fn40_err(ctx, "XPTY0004",
+                                "drop-while() predicate must return a boolean");
+            }
+            if (bc == 1) continue;   /* true: keep dropping */
+            dropping = 0;            /* false or empty: keep from here on */
+            fn40_push_raw(out, items[k]);
+        }
+    }
+    free(cc);
+    free_items(items, cnt);
+    return out;
+}
+
+/* ---- fn:while-do / fn:do-until (F&O 4.0) ----
+ *
+ * Iterate a value through $action while ($while-do) or until
+ * ($do-until) $predicate holds. The callbacks take one argument (the
+ * current value as a sequence) or two (value, iteration position
+ * starting at 1); the predicate result is boolean or empty (empty
+ * stops), anything else is XPTY0004. */
+
+static struct leptris_xpath_result* fn40_loop_call(XPathContext* ctx,
+        const char* cc, int arity, const char* value, size_t pos) {
+    char posbuf[32];
+    snprintf(posbuf, sizeof(posbuf), "\x03N%zu", pos);
+    char* argv[2];
+    if (arity == 0) return xpath_call_function_item(ctx, cc, NULL, 0);
+    argv[0] = (char*)value;
+    if (arity == 1) return xpath_call_function_item(ctx, cc, argv, 1);
+    argv[1] = posbuf;
+    return xpath_call_function_item(ctx, cc, argv, 2);
+}
+
+static int fn40_loop_setup(XPathContext* ctx, XPathASTNode** args,
+                           char** state_out, char** pred_out,
+                           char** act_out, int* pred_arity, int* act_arity) {
+    struct leptris_xpath_result* init = xpath_evaluate(ctx, args[0]);
+    if (!init) return 0;
+    char* state = fn_item_arg_string(init);
+    xpath_result_free(init);
+    char* pred = fn_item_content(ctx, args, 1);
+    char* act = fn_item_content(ctx, args, 2);
+    if (!state || !pred || !act) {
+        free(state);
+        free(pred);
+        free(act);
+        fn40_err(ctx, "XPTY0004", "loop requires function items");
+        return 0;
+    }
+    int par = fn40_item_arity(pred);
+    int aar = fn40_item_arity(act);
+    if (par < 0 || par > 2 || aar < 0 || aar > 2) {
+        free(state);
+        free(pred);
+        free(act);
+        fn40_err(ctx, "XPTY0004",
+                 "loop callbacks must take at most two arguments");
+        return 0;
+    }
+    *state_out = state;
+    *pred_out = pred;
+    *act_out = act;
+    *pred_arity = par;
+    *act_arity = aar;
+    return 1;
+}
+
+static struct leptris_xpath_result* fn_while_do(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    char* state = NULL;
+    char* pred = NULL;
+    char* act = NULL;
+    int par = 0, aar = 0;
+    if (!fn40_loop_setup(ctx, args, &state, &pred, &act, &par, &aar))
+        return NULL;
+    size_t pos = 1;
+    for (;;) {
+        struct leptris_xpath_result* pr =
+            fn40_loop_call(ctx, pred, par, state, pos);
+        if (!pr) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        int bc = fn40_bool_class(pr);
+        xpath_result_free(pr);
+        if (bc == -2) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPTY0004",
+                            "while-do() predicate must return a boolean");
+        }
+        if (bc != 1) break;
+        struct leptris_xpath_result* ar =
+            fn40_loop_call(ctx, act, aar, state, pos);
+        if (!ar) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        char* ns = fn_item_arg_string(ar);
+        xpath_result_free(ar);
+        free(state);
+        state = ns ? ns : leptris_strdup("");
+        if (!state) {
+            free(pred); free(act);
+            return NULL;
+        }
+        pos++;
+        if (pos > 1000000) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPDY0130",
+                            "while-do(): iteration limit exceeded");
+        }
+    }
+    struct leptris_xpath_result* out = fold_result_of(state);
+    free(pred);
+    free(act);
+    return out;
+}
+
+static struct leptris_xpath_result* fn_do_until(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    char* state = NULL;
+    char* pred = NULL;
+    char* act = NULL;
+    int par = 0, aar = 0;
+    if (!fn40_loop_setup(ctx, args, &state, &pred, &act, &par, &aar))
+        return NULL;
+    /* do-until takes (value, action, predicate): swap the setup's
+     * while-do (predicate, action) assignment. */
+    {
+        char* tmp = pred;
+        pred = act;
+        act = tmp;
+        int ti = par;
+        par = aar;
+        aar = ti;
+    }
+    size_t pos = 1;
+    for (;;) {
+        struct leptris_xpath_result* ar =
+            fn40_loop_call(ctx, act, aar, state, pos);
+        if (!ar) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        char* ns = fn_item_arg_string(ar);
+        xpath_result_free(ar);
+        free(state);
+        state = ns ? ns : leptris_strdup("");
+        if (!state) {
+            free(pred); free(act);
+            return NULL;
+        }
+        struct leptris_xpath_result* pr =
+            fn40_loop_call(ctx, pred, par, state, pos);
+        if (!pr) {
+            free(state); free(pred); free(act);
+            return NULL;
+        }
+        int bc = fn40_bool_class(pr);
+        xpath_result_free(pr);
+        if (bc == -2) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPTY0004",
+                            "do-until() predicate must return a boolean");
+        }
+        if (bc == 1) break;
+        pos++;
+        if (pos > 1000000) {
+            free(state); free(pred); free(act);
+            return fn40_err(ctx, "XPDY0130",
+                            "do-until(): iteration limit exceeded");
+        }
+    }
+    struct leptris_xpath_result* out = fold_result_of(state);
+    free(pred);
+    free(act);
+    return out;
+}
+
+/* ---- fn:void (F&O 4.0): discard the argument, return () ---- */
+
+static struct leptris_xpath_result* fn_void(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    if (n == 1) {
+        struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+        if (!r) return NULL;
+        xpath_result_free(r);
+    }
+    return seq_new();
+}
+
+/* ---- fn:collation($options as map(*)) (F&O 4.0) ----
+ * Build the UCA collation URI from an options map: known UCA
+ * parameters become `key=value` pairs joined with ';'; the assembled
+ * URI is validated by the collation module (unsupported option or
+ * value is FOCH0002). */
+static struct leptris_xpath_result* fn_collation(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    struct leptris_xpath_result* rr = xpath_evaluate(ctx, args[0]);
+    if (!rr) return NULL;
+    const char* carrier = NULL;
+    if (rr->type == XPATH_RESULT_NODESET && rr->value.nodeset_value &&
+        rr->value.nodeset_value->count == 1) {
+        void* nd = rr->value.nodeset_value->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && strncmp(c, "\x03MAP", 4) == 0) carrier = c;
+        }
+    }
+    if (!carrier) {
+        xpath_result_free(rr);
+        return fn40_err(ctx, "XPTY0004", "collation() requires a map");
+    }
+    MapEntries e = {0};
+    map_entries_decode(&e, carrier + 4);
+    xpath_result_free(rr);
+    static const char* kBase = "http://www.w3.org/2013/collation/UCA";
+    size_t cap = strlen(kBase) + 64;
+    for (size_t i = 0; i < e.n; i++)
+        cap += strlen(e.k[i] ? e.k[i] : "") + strlen(e.v[i] ? e.v[i] : "") + 4;
+    char* uri = (char*)malloc(cap);
+    if (!uri) {
+        map_entries_free(&e);
+        return NULL;
+    }
+    strcpy(uri, kBase);
+    size_t len = strlen(uri);
+    for (size_t i = 0; i < e.n; i++) {
+        const char* k = e.k[i] ? e.k[i] : "";
+        const char* v = e.v[i] ? e.v[i] : "";
+        if (v[0] == '\x03' && v[1] && v[2]) v += 2;   /* strip type mark */
+        if (strchr(k, '=') || strchr(k, ';') || strchr(k, '?') ||
+            strchr(v, '=') || strchr(v, ';') || strchr(v, '&')) {
+            free(uri);
+            map_entries_free(&e);
+            return fn40_err(ctx, "FOCH0002",
+                            "collation() option contains a delimiter");
+        }
+        uri[len++] = i == 0 ? '?' : ';';
+        size_t kl = strlen(k);
+        memcpy(uri + len, k, kl);
+        len += kl;
+        uri[len++] = '=';
+        size_t vl = strlen(v);
+        memcpy(uri + len, v, vl);
+        len += vl;
+    }
+    uri[len] = '\0';
+    map_entries_free(&e);
+    leptris_collation probe;
+    if (len && leptris_collation_from_uri(uri, &probe) != 0) {
+        free(uri);
+        return fn40_err(ctx, "FOCH0002", "collation() unsupported options");
+    }
+    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) {
+        free(uri);
+        return NULL;
+    }
+    out->value.string_value = uri;
+    return out;
+}
+
 /* ---- fn:index-where (F&O 4.0) ---- */
 
 static struct leptris_xpath_result* fn_index_where(XPathContext* ctx,
@@ -15574,6 +15895,11 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "replicate", fn_replicate, 2, 2);
     xpath_function_registry_register(registry, "items-at", fn_items_at, 2, 2);
     xpath_function_registry_register(registry, "take-while", fn_take_while, 2, 2);
+    xpath_function_registry_register(registry, "drop-while", fn_drop_while, 2, 2);
+    xpath_function_registry_register(registry, "while-do", fn_while_do, 3, 3);
+    xpath_function_registry_register(registry, "do-until", fn_do_until, 3, 3);
+    xpath_function_registry_register(registry, "void", fn_void, 0, 1);
+    xpath_function_registry_register(registry, "collation", fn_collation, 1, 1);
     xpath_function_registry_register(registry, "generate", fn_generate, 2, 2);
     xpath_function_registry_register(registry, "index-where",
                                      fn_index_where, 2, 2);

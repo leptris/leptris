@@ -174,6 +174,24 @@ char* leptris_unicode_to_lower(const char* str, size_t len, size_t* out_len) {
 }
 
 /**
+ * Case-fold a UTF-8 string (full Unicode case folding, composed form)
+ */
+char* leptris_unicode_casefold(const char* str, size_t len, size_t* out_len) {
+    if (!str || !out_len) {
+        return NULL;
+    }
+    utf8proc_uint8_t* result = NULL;
+    utf8proc_ssize_t n = utf8proc_map(
+        (const utf8proc_uint8_t*)str, (utf8proc_ssize_t)len, &result,
+        UTF8PROC_STABLE | UTF8PROC_CASEFOLD | UTF8PROC_COMPOSE);
+    if (n < 0) {
+        return NULL;
+    }
+    *out_len = (size_t)n;
+    return (char*)result;
+}
+
+/**
  * Case-insensitive comparison of two UTF-8 strings
  */
 int leptris_unicode_casecmp(const char* str1, size_t len1,
@@ -200,6 +218,8 @@ int leptris_unicode_casecmp(const char* str1, size_t len1,
     }
     char* norm1 = (char*)f1;
     char* norm2 = (char*)f2;
+    norm1_len = (size_t)n1;
+    norm2_len = (size_t)n2;
     (void)0;
 
     if (!norm1 || !norm2) {
