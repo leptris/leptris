@@ -687,4 +687,13 @@ int xsd_facet_value_valid(const char* type, const char* facet,
 int xsd_facet_value_compare(const char* type, const char* a,
                             const char* b);
 
+/* #2685: schema-aware XSLT — run the instance validator and report
+ * every resolved element's assessed type name to `fn` (is_attr=0 for
+ * elements; attributes are not reported yet). Returns the normal
+ * validate result (1 valid, 0 invalid). */
+typedef void (*XsdAnnotateFn)(void* ud, const void* node,
+                              const char* type_name, int is_attr);
+int xsd_validate_annotate(struct leptris_xsd_schema* s, LeptrisDocument doc,
+                          XsdAnnotateFn fn, void* ud);
+
 #endif /* LEPTRIS_XSD_INTERNAL_H */

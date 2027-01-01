@@ -257,3 +257,67 @@ TEST(XsltSchemaAware, ValidateSourceWithoutSchemaIsRejected) {
     leptris_document_free(d);
     leptris_xslt_free(x);
 }
+
+// ---- S1: typed annotations + typed atomization ---------------------
+
+namespace {
+// A schema-aware stylesheet whose inline schema types <n> as integer,
+// <d> as date, <b> as boolean and <s> as string; the template prints
+// typed-atomization verdicts from data().
+std::string typed_data_sheet(bool with_schema) {
+    const char* schema =
+        "<xsl:import-schema><xs:schema>"
+        "<xs:element name='doc'><xs:complexType><xs:sequence>"
+        "<xs:element name='n' type='xs:integer'/>"
+        "<xs:element name='d' type='xs:date'/>"
+        "<xs:element name='b' type='xs:boolean'/>"
+        "<xs:element name='s' type='xs:string'/>"
+        "</xs:sequence></xs:complexType></xs:element>"
+        "</xs:schema></xsl:import-schema>";
+    std::string s = std::string("<xsl:stylesheet ") + KXSL3 +
+        " exclude-result-prefixes='xs' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>";
+    if (with_schema) s += schema;
+    s +=
+        "<xsl:template match='/'>"
+        "<out>"
+        "<int><xsl:value-of select=\"data(/doc/n) instance of "
+        "xs:integer\"/></int>"
+        "<date><xsl:value-of select=\"data(/doc/d) instance of "
+        "xs:date\"/></date>"
+        "<bool><xsl:value-of select=\"data(/doc/b) instance of "
+        "xs:boolean\"/></bool>"
+        "<str><xsl:value-of select=\"data(/doc/s) instance of "
+        "xs:string\"/></str>"
+        "<plus><xsl:value-of select=\"data(/doc/n) + 1\"/></plus>"
+        "<eq><xsl:value-of select=\"data(/doc/n) = 7\"/></eq>"
+        "</out></xsl:template></xsl:stylesheet>";
+    return s;
+}
+const char* kTypedDoc =
+    "<doc><n>7</n><d>2020-01-02</d><b>true</b><s>hi</s></doc>";
+}  // namespace
+
+TEST(XsltSchemaAware, TypedDataAtomization) {
+    std::string sheet = typed_data_sheet(true);
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(leptris_xslt_is_schema_aware(x), 1);
+    EXPECT_EQ(apply_sheet(x, kTypedDoc),
+              "<out><int>true</int><date>true</date><bool>true</bool>"
+              "<str>true</str><plus>8</plus><eq>true</eq></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltSchemaAware, UntypedDataAtomizationUnchanged) {
+    std::string sheet = typed_data_sheet(false);
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(leptris_xslt_is_schema_aware(x), 0);
+    // Without a schema the node atomizes as untypedAtomic: not an
+    // xs:integer (lexical heuristic would say nothing typed).
+    std::string out = apply_sheet(x, kTypedDoc);
+    EXPECT_NE(out.find("<int>false</int>"), std::string::npos) << out;
+    leptris_xslt_free(x);
+}
+

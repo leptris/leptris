@@ -903,6 +903,9 @@ typedef struct xslt_exec {
      * registration's user_data. */
     void** host_states;
     size_t host_state_count;
+    /* #2685: schema-aware type annotations of the source document
+     * (xslt_types.c); NULL outside schema-aware transforms. */
+    struct xslt_type_map* types;
 } XsltExec;
 
 /* xslt_exec.c — public transform entry. xslt_transform_doc_params
@@ -955,6 +958,17 @@ XsltStylesheet* xslt_stylesheet_parse_root_ex(
     LeptrisDocument doc, LeptrisElement root,
     const LeptrisXsltCompileOptions* opts);
 void xslt_stylesheet_free(XsltStylesheet* sheet);
+
+/* xslt_types.c — schema-aware type annotations (#2685). */
+typedef struct xslt_type_map XsltTypeMap;
+XsltTypeMap* xslt_type_map_new(void);
+void xslt_type_map_free(XsltTypeMap* m);
+void xslt_type_map_set(XsltTypeMap* m, const void* node,
+                       const char* type_name);
+const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
+                                              LeptrisDocument doc);
+int xslt_annotate_source(const XsltStylesheet* sheet, LeptrisDocument doc,
+                         XsltTypeMap* map);
 
 /* xslt_pattern.c — pattern matching (§5.2). ns carries the owning
  * template's in-scope bindings so prefixed name tests resolve by

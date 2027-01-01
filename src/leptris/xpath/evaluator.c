@@ -161,6 +161,8 @@ void xpath_context_init(XPathContext* context,
      * bytes from a previous (flagged) eval must not suppress
      * comments for ordinary queries */
     context->assert_data_model = 0;
+    /* #2685: schema-aware type annotations active on this document. */
+    context->doc_types = leptris_doc_type_map(document);
 
     context->input = NULL;
     context->input_len = 0;

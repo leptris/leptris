@@ -212,6 +212,63 @@ static char* import_schema_read(SheetParser* sp, const char* location,
     return data;
 }
 
+/* Collect the namespace prefixes used by an inline schema subtree
+ * (element/attribute QName prefixes, skipping xmlns declarations). */
+static void schema_collect_prefix(LeptrisElement e, char seen[][32],
+                                  int* nseen) {
+    const char* p = leptris_element_prefix(e);
+    if (p && *p && strcmp(p, "xml") != 0 && strcmp(p, "xmlns") != 0) {
+        int have = 0;
+        for (int i = 0; i < *nseen; i++)
+            if (strcmp(seen[i], p) == 0) { have = 1; break; }
+        if (!have && *nseen < 64 && strlen(p) < 32)
+            snprintf(seen[(*nseen)++], 32, "%s", p);
+    }
+    size_t ac = leptris_element_attribute_count(e);
+    for (size_t i = 0; i < ac; i++) {
+        const char* an = leptris_element_attribute_name_at(e, i);
+        if (!an || strncmp(an, "xmlns", 5) == 0) continue;
+        const char* c = strchr(an, ':');
+        if (!c || c == an) continue;
+        size_t l = (size_t)(c - an);
+        char buf[32];
+        if (l >= sizeof(buf)) continue;
+        memcpy(buf, an, l);
+        buf[l] = '\0';
+        if (strcmp(buf, "xml") == 0) continue;
+        int have = 0;
+        for (int k = 0; k < *nseen; k++)
+            if (strcmp(seen[k], buf) == 0) { have = 1; break; }
+        if (!have && *nseen < 64) snprintf(seen[(*nseen)++], 32, "%s", buf);
+    }
+    for (LeptrisElement ch = leptris_element_first_child_any(e); ch;
+         ch = leptris_element_next_sibling_any(ch))
+        schema_collect_prefix(ch, seen, nseen);
+}
+
+/* The serializer emits only declarations made on the element itself;
+ * bind any prefix the subtree uses that is in scope from ancestor
+ * stylesheet elements (xs: nearly always lives on xsl:stylesheet). */
+static void schema_bind_inherited_prefixes(LeptrisElement schema) {
+    char seen[64][32];
+    int nseen = 0;
+    schema_collect_prefix(schema, seen, &nseen);
+    size_t dc = leptris_element_namespace_count(schema);
+    for (int i = 0; i < nseen; i++) {
+        int declared = 0;
+        for (size_t d = 0; d < dc; d++) {
+            const char* dp =
+                leptris_element_namespace_decl_prefix(schema, d);
+            if (dp && strcmp(dp, seen[i]) == 0) { declared = 1; break; }
+        }
+        if (declared) continue;
+        const char* uri =
+            leptris_element_namespace_for_prefix(schema, seen[i]);
+        if (uri && *uri)
+            leptris_element_add_namespace_definition(schema, seen[i], uri);
+    }
+}
+
 static void parse_import_schema(SheetParser* sp, LeptrisElement e) {
     const char* ns = leptris_element_attribute(e, "namespace");
     const char* loc = leptris_element_attribute(e, "schema-location");
@@ -237,6 +294,7 @@ static void parse_import_schema(SheetParser* sp, LeptrisElement e) {
     char* text = NULL;
     size_t text_len = 0;
     if (inline_schema) {
+        schema_bind_inherited_prefixes(inline_schema);
         text = leptris_element_serialize(inline_schema, NULL);
         if (!text) {
             sp_error(sp, "XTSE0215: xsl:import-schema: cannot serialize "

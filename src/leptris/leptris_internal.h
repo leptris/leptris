@@ -1121,6 +1121,13 @@ typedef struct xpath_context {
      * content is true). Set by the XSD assert/assertion evaluator. */
     int assert_data_model;
 
+    /* Schema-aware XSLT (#2685): per-transform pointer → assessed XSD
+     * type name map (xslt/xslt_types.c), resolved from the document's
+     * active transform state by xpath_context_init. NULL outside a
+     * schema-aware transform — every hook is gated on it, so
+     * untyped/host parses see zero change. */
+    const void* doc_types;
+
     /* XQuery `declare base-uri` — the query's static base URI
      * (#2183): fn:doc resolves a relative URI against it (the XSD
      * assertion lane anchors the schema document's directory).
@@ -1442,5 +1449,19 @@ void leptris_extract_context_snippet(
     char* out_buffer,
     size_t buffer_size
 );
+
+/* ---- xslt/xslt_types.c — schema-aware type annotations (#2685) ---- */
+
+/* The type-annotation map of the transform currently running on `doc`
+ * (doc->xslt_state), or NULL when none is active / schema-aware. */
+const void* leptris_doc_type_map(struct leptris_document* doc);
+
+/* Assessed XSD type name for a node pointer in a type map, or NULL. */
+const char* xslt_type_map_lookup(const void* map, const void* node);
+
+/* xpath/evaluator_operators.c — the \x03 typed-atom mark for a builtin
+ * XSD type name ("xs:integer" → 'N', "xs:date" → 'E', …), 0 when the
+ * type has no mark (xs:string family). */
+char xpath_atomic_mark_for_type(const char* type);
 
 #endif /* LEPTRIS_INTERNAL_H */
