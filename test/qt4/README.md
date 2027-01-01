@@ -58,11 +58,13 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/while-do.xml` | 30 | `fn:while-do` (F&O 4.0, HOF loop) |
 | `fn/do-until.xml` | 25 | `fn:do-until` (F&O 4.0, HOF loop) |
 | `fn/void.xml` | 5 | `fn:void` (F&O 4.0) |
+| `fn/reverse.xml` | 70 | `fn:reverse` (XQuery ordered/unordered, `declare ordering` prolog) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
 | `fn/transitive-closure/xpath-grammar.xml` | — | `trans-A` environment document |
 | `prod/AxisStep/TreeCompass.xml` | — | `compass` environment document (siblings) |
 | `docs/staff.xml`, `docs/works.xml`, `docs/works-mod.xml` | — | catalog `staff` / `works` / `works-mod` environments |
 | `docs/fsx.xml`, `docs/nw_Customers.xml`, `docs/acme_corp.xml`, `docs/xq311A.xml` | — | `BracedActions.xml` environments (`fsx`, `nw_Customers`, `acme_corp`, `xq311A`) |
+| `docs/auction.xml` | — | catalog `auction` environment (fn/reverse `.` role) |
 
 The 78 MB upstream suite (~40,000 cases, ~1,100 files) is NOT vendored:
 it is cloned on demand when widening the adoption set (the runner only
@@ -171,9 +173,10 @@ widening the adopted set.
 | `while-do` | 30 | 25 | 5 | — |
 | `do-until` | 25 | 22 | 3 | — |
 | `void` | 5 | 5 | 0 | — |
-| **total** | **2040** | **1825** | **143** | **72** |
+| `reverse` | 70 | 70 | 0 | — |
+| **total** | **2110** | **1895** | **143** | **72** |
 
-The 2040 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2110 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -502,6 +505,19 @@ XPDY0130 on runaway loops) and **fn:void**. Adopted:
 callback argument channel — value-model P3) and the annotation-error
 cases (`while-do-error-001..004`, `do-until-023`: inline-function
 parameter type annotations are advisory on the callback channel).
+
+Slice 22 additions (totals 2110 vendored / 1895 adopted / 143
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 55/55,
+`test_xpath40` 85/85): the full **fn:reverse** set — 70/70 adopt. The
+set exercises reverse() across the numeric type constructors
+(xs:int/long/short/byte/unsigned*/nonNegative/positive/negative/
+nonPositiveInteger, decimal, double, float), node sequences, predicates
+over the reversed result, arity errors, the `auction` catalog
+environment (now vendored as `docs/auction.xml`), XQuery
+`ordered{}`/`unordered{}` expressions, direct element constructors and
+the `declare ordering ordered|unordered;` prolog (accepted as an
+order-preserving no-op — new XQuery prolog declaration; invalid
+ordering values remain parse errors).
 
 ### P4 (XQuery 4.0) scoping note
 
