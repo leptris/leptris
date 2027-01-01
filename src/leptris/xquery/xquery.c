@@ -78,8 +78,12 @@ typedef struct {
     char* var;
     char* var2;        /* key/value second binding variable (kind 6) */
     char* pos_var;     /* XQuery `for $x at $i` — NULL if none */
-    char* type1;       /* `as` sequence type text (advisory except node-kind tests) */
+    char* type1;       /* `as` sequence type text (canonical; advisory
+                        * except node-kind tests and let/pattern checks) */
     char* type2;       /* `as` type of the key … value second binding */
+    int pat_kind;      /* XQuery 4.0 let destructuring: 0 plain let,
+                        * 1 sequence $(), 2 array $[], 3 map ${} */
+    char* pat_vars;    /* pattern entries '\x01'-joined "name\x02type" */
     int allowing_empty;/* regular for `allowing empty` */
     XPathASTNode* expr;
     XqWindow win;
@@ -124,16 +128,16 @@ static void scan_ws(Scan* s) {
     for (;;) {
         while (s->p < s->end && isspace((unsigned char)*s->p)) s->p++;
         /* XQuery comments (: ... :) — nestable. */
-        if (s->p + 1 < s->end && s->p[0] == ':' && s->p[1] == '(') {
+        if (s->p + 1 < s->end && s->p[0] == '(' && s->p[1] == ':') {
             int depth = 1;
             s->p += 2;
             while (s->p < s->end && depth > 0) {
-                if (s->p + 1 < s->end && s->p[0] == ':' &&
-                    s->p[1] == '(') {
+                if (s->p + 1 < s->end && s->p[0] == '(' &&
+                    s->p[1] == ':') {
                     depth++;
                     s->p += 2;
-                } else if (s->p + 1 < s->end && s->p[0] == ')' &&
-                           s->p[1] == ':') {
+                } else if (s->p + 1 < s->end && s->p[0] == ':' &&
+                           s->p[1] == ')') {
                     depth--;
                     s->p += 2;
                 } else {
@@ -241,6 +245,12 @@ static void scan_expr_segment(Scan* s, int stop_at_comma,
      * allow_bare_flwor arms the check for the first word only. */
     int flwor_nest = 0;
     int seen_token = 0;   /* any non-space token consumed yet? */
+    /* Typeswitch nesting: a `typeswitch (E) case … return E … default
+     * return E` expression carries `return` keywords that are NOT
+     * FLWOR clause boundaries. State: 0 none, 1 expect an arm's
+     * `return`, 2 inside an arm expression. */
+    int ts_state = 0;
+    int ts_brace = 0;
     const char* base = s->p;
     while (s->p < s->end) {
         char c = *s->p;
@@ -257,12 +267,17 @@ static void scan_expr_segment(Scan* s, int stop_at_comma,
             continue;
         }
         if (c == '(' || c == '[' || c == '{') {
+            if (depth == 0 && c == '{' && ts_state != 0) ts_brace = 1;
             depth++;
             seen_token = 1;
         }
         else if (c == ')' || c == ']' || c == '}') {
             if (depth == 0) return;   /* segment boundary */
             depth--;
+            if (depth == 0 && c == '}' && ts_brace) {
+                ts_state = 0;
+                ts_brace = 0;
+            }
             seen_token = 1;
         } else if (c == ',' && depth == 0 && stop_at_comma) {
             return;
@@ -278,6 +293,33 @@ static void scan_expr_segment(Scan* s, int stop_at_comma,
                 const char* pp = wstart;
                 while (pp > base && isspace((unsigned char)pp[-1])) pp--;
                 char prev_sig = pp > base ? pp[-1] : 0;
+                if (ts_state == 0 &&
+                    (at_boundary ||
+                     (after < s->end && *after == '(')) &&
+                    word_is(w, wl, "typeswitch") &&
+                    prev_sig != '/' && prev_sig != '@' &&
+                    prev_sig != ':' && prev_sig != '$' &&
+                    prev_sig != '?') {
+                    ts_state = 1;
+                    seen_token = 1;
+                    s->p += wl;
+                    continue;
+                }
+                if (ts_state != 0 && at_boundary &&
+                    (word_is(w, wl, "case") ||
+                     word_is(w, wl, "default"))) {
+                    ts_state = 1;
+                    seen_token = 1;
+                    s->p += wl;
+                    continue;
+                }
+                if (ts_state == 1 && at_boundary &&
+                    word_is(w, wl, "return")) {
+                    ts_state = 2;
+                    seen_token = 1;
+                    s->p += wl;
+                    continue;
+                }
                 if (is_flwor_clause_word(w, wl, after, s->end,
                                          seen_token, prev_sig)) {
                     /* A clause keyword only at a word boundary followed
@@ -661,6 +703,7 @@ static void xq_free(struct LeptrisXQueryInternal* q) {
         free(q->clauses[i].pos_var);
         free(q->clauses[i].type1);
         free(q->clauses[i].type2);
+        free(q->clauses[i].pat_vars);
         if (q->clauses[i].expr) ast_node_free(q->clauses[i].expr);
         if (q->clauses[i].is_for == 2) {
             XqWindow* w = &q->clauses[i].win;
@@ -696,6 +739,9 @@ static void xq_clause_partial_free(XqClause* c) {
         free(c->var);
         free(c->var2);
         free(c->pos_var);
+        free(c->type1);
+        free(c->type2);
+        free(c->pat_vars);
         if (c->expr) ast_node_free(c->expr);
         return;
     }
@@ -715,14 +761,189 @@ static char* parse_dollar_name(Scan* s) {
     scan_ws(s);
     if (s->p >= s->end || *s->p != '$') return NULL;
     s->p++;
-    /* Variable names are QNames — include ':' ($p:weight). */
+    /* Variable names are QNames — a ':' belongs to the name only when
+     * an NCName follows (`$p:weight`); `$x:=1` leaves the ':' as the
+     * binding operator (no-space `:=` spelling). */
     const char* w = s->p;
     while (s->p < s->end &&
            (isalnum((unsigned char)*s->p) || *s->p == '_' ||
-            *s->p == '-' || *s->p == '.' || *s->p == ':'))
+            *s->p == '-' || *s->p == '.'))
         s->p++;
+    while (s->p + 1 < s->end && *s->p == ':' &&
+           (isalpha((unsigned char)s->p[1]) || s->p[1] == '_')) {
+        s->p++;
+        while (s->p < s->end &&
+               (isalnum((unsigned char)*s->p) || *s->p == '_' ||
+                *s->p == '-' || *s->p == '.'))
+            s->p++;
+    }
     if (s->p == w) return NULL;
     return span_dup(w, s->p);
+}
+
+/* Scan an optional `as SequenceType` on a let binding / destructuring
+ * pattern: the type runs to a depth-0 ':=' (quotes/brackets/parens
+ * aware). Returns the canonical type spelling (malloc) and advances
+ * `s` past the type; returns NULL when there is no `as` or the type
+ * is malformed (cursor unchanged in the latter case, so the caller's
+ * `:=` check fails cleanly). */
+static char* xq_parse_let_as_type(Scan* s) {
+    Scan at = *s;
+    scan_ws(&at);
+    const char* aw;
+    size_t awl = scan_word(&at, &aw);
+    if (!awl || !word_is(aw, awl, "as")) return NULL;
+    at.p = aw + awl;
+    int td = 0;
+    const char* start = at.p;
+    while (at.p < at.end) {
+        char tc = *at.p;
+        if (tc == '\'' || tc == '"') {
+            scan_string(&at);
+            continue;
+        }
+        if (tc == '(' || tc == '[' || tc == '{') {
+            td++;
+            at.p++;
+            continue;
+        }
+        if (tc == ')' || tc == ']' || tc == '}') {
+            if (td == 0) break;
+            td--;
+            at.p++;
+            continue;
+        }
+        if (td == 0 && tc == ':' && at.p + 1 < at.end &&
+            at.p[1] == '=')
+            break;
+        at.p++;
+    }
+    if (td != 0 || at.p <= start) return NULL;
+    const char* te = at.p;
+    while (start < te && isspace((unsigned char)*start)) start++;
+    while (te > start && isspace((unsigned char)te[-1])) te--;
+    if (te <= start) return NULL;
+    char* raw = span_dup(start, te);
+    if (!raw) return NULL;
+    char* canon = xpath_canonical_sequence_type(raw);
+    free(raw);
+    if (!canon) return NULL;
+    s->p = at.p;
+    return canon;
+}
+
+/* XQuery 4.0 destructuring let pattern: `$(` seq, `$[` array, `${`
+ * map — entries `$name [as SequenceType]`, comma-separated, no empty
+ * pattern. Returns 1 and fills kind/vars (vars '\x01'-joined
+ * "name\x02type"), 0 when the cursor does not start a pattern, -1 on
+ * a syntax error. */
+static int xq_try_parse_let_pattern(Scan* s, int* kind_out,
+                                    char** vars_out) {
+    *kind_out = 0;
+    *vars_out = NULL;
+    Scan p = *s;
+    if (p.p >= p.end || *p.p != '$') return 0;
+    p.p++;
+    scan_ws(&p);
+    if (p.p >= p.end) return 0;
+    char open = *p.p;
+    int kind = open == '(' ? 1 : open == '[' ? 2 : open == '{' ? 3 : 0;
+    if (!kind) return 0;
+    char close = open == '(' ? ')' : open == '[' ? ']' : '}';
+    p.p++;
+    Buf b;
+    memset(&b, 0, sizeof(b));
+    scan_ws(&p);
+    if (p.p < p.end && *p.p == close) {
+        free(b.s);
+        return -1;   /* empty pattern is XPST0003 */
+    }
+    for (;;) {
+        scan_ws(&p);
+        if (p.p >= p.end || *p.p != '$') {
+            free(b.s);
+            return -1;
+        }
+        char* name = parse_dollar_name(&p);
+        if (!name) {
+            free(b.s);
+            return -1;
+        }
+        scan_ws(&p);
+        char* ty = NULL;
+        {
+            Scan at = p;
+            const char* aw;
+            size_t awl = scan_word(&at, &aw);
+            if (awl && word_is(aw, awl, "as")) {
+                at.p = aw + awl;
+                int td = 0;
+                const char* ts = at.p;
+                while (at.p < at.end) {
+                    char tc = *at.p;
+                    if (tc == '\'' || tc == '"') {
+                        scan_string(&at);
+                        continue;
+                    }
+                    if (tc == '(' || tc == '[' || tc == '{') {
+                        td++;
+                        at.p++;
+                        continue;
+                    }
+                    if (tc == ')' || tc == ']' || tc == '}') {
+                        if (td == 0) break;
+                        td--;
+                        at.p++;
+                        continue;
+                    }
+                    if (td == 0 && tc == ',') break;
+                    at.p++;
+                }
+                const char* te = at.p;
+                while (ts < te && isspace((unsigned char)*ts)) ts++;
+                while (te > ts && isspace((unsigned char)te[-1])) te--;
+                if (te > ts) {
+                    char* raw = span_dup(ts, te);
+                    ty = raw ? xpath_canonical_sequence_type(raw)
+                             : NULL;
+                    free(raw);
+                    if (!ty) {
+                        free(name);
+                        free(b.s);
+                        return -1;
+                    }
+                    p = at;
+                } else {
+                    free(name);
+                    free(b.s);
+                    return -1;
+                }
+                scan_ws(&p);
+            }
+        }
+        if (b.len) buf_put(&b, "\x01", 1);
+        buf_str(&b, name);
+        buf_put(&b, "\x02", 1);
+        if (ty) buf_str(&b, ty);
+        free(name);
+        free(ty);
+        if (p.p < p.end && *p.p == ',') {
+            p.p++;
+            continue;
+        }
+        break;
+    }
+    scan_ws(&p);
+    if (p.p >= p.end || *p.p != close) {
+        free(b.s);
+        return -1;
+    }
+    p.p++;
+    *kind_out = kind;
+    *vars_out = b.s ? b.s : (char*)calloc(1, 1);
+    if (!*vars_out) return -1;
+    *s = p;
+    return 1;
 }
 
 /* Skip an optional `as SequenceType`; when `out` is non-NULL the type
@@ -1372,12 +1593,12 @@ static const char* xq_enclosed_end(const char* p, const char* end) {
             if (i < end) i++;
             continue;
         }
-        if (i + 1 < end && i[0] == ':' && i[1] == '(') {
+        if (i + 1 < end && i[0] == '(' && i[1] == ':') {
             i += 2;
             int cd = 1;
             while (i + 1 < end && cd > 0) {
-                if (i[0] == ':' && i[1] == '(') { cd++; i += 2; }
-                else if (i[0] == ')' && i[1] == ':') { cd--; i += 2; }
+                if (i[0] == '(' && i[1] == ':') { cd++; i += 2; }
+                else if (i[0] == ':' && i[1] == ')') { cd--; i += 2; }
                 else i++;
             }
             continue;
@@ -1585,12 +1806,12 @@ static char* xq_hoist_ctor_flwor(const char* q, size_t len,
                 if (c < se) c++;
                 continue;
             }
-            if (c + 1 < se && c[0] == ':' && c[1] == '(') {
+            if (c + 1 < se && c[0] == '(' && c[1] == ':') {
                 c += 2;
                 int cd = 1;
                 while (c + 1 < se && cd > 0) {
-                    if (c[0] == ':' && c[1] == '(') { cd++; c += 2; }
-                    else if (c[0] == ')' && c[1] == ':') { cd--; c += 2; }
+                    if (c[0] == '(' && c[1] == ':') { cd++; c += 2; }
+                    else if (c[0] == ':' && c[1] == ')') { cd--; c += 2; }
                     else c++;
                 }
                 continue;
@@ -1825,6 +2046,56 @@ int leptris_xquery_functions_resolve(LeptrisXQuery query,
             return 0;
     return xq_ast_functions_resolve(q->return_ast, q, pfx, uri, n, bad,
                                     cap, 0);
+}
+
+/* Does a FLWOR `return` expression span carry a depth-0 comma? An
+ * ExprSingle ends at a top-level comma: `FLWOR return A, B` is the
+ * outer sequence `(FLWOR), B`, where B cannot see the FLWOR
+ * bindings (K-LetExprWithout-1 / let-seq-019 expect XPST0008) —
+ * reject it as a parse error. Direct constructors and string
+ * templates are skipped opaquely so their content commas never
+ * count. */
+static int xq_return_tail_has_comma(const char* a, const char* b) {
+    int depth = 0;
+    const char* p = a;
+    while (p < b) {
+        if (*p == '\'' || *p == '"') {
+            char q = *p++;
+            while (p < b && *p != q) p++;
+            if (p < b) p++;
+            continue;
+        }
+        if (*p == '`') {
+            const char* e = xq_ctor_end(p + 1, b);
+            p = e ? e + 1 : b;
+            continue;
+        }
+        if (*p == '<' && p + 1 < b) {
+            if (p[1] == '!' || p[1] == '?') {
+                const char* e = xq_pi_comment_end(p, b);
+                if (e) {
+                    p = e;
+                    continue;
+                }
+            }
+            if (xq_is_name_start(p[1])) {
+                const char* e = xq_elem_ctor_end(p, b);
+                if (e) {
+                    p = e;
+                    continue;
+                }
+            }
+        }
+        if (*p == '(' || *p == '[' || *p == '{') {
+            depth++;
+        } else if (*p == ')' || *p == ']' || *p == '}') {
+            if (depth > 0) depth--;
+        } else if (*p == ',' && depth == 0) {
+            return 1;
+        }
+        p++;
+    }
+    return 0;
 }
 
 LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
@@ -2123,6 +2394,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         char* pos_var = NULL;
                         char* type1 = NULL;
                         char* type2 = NULL;
+                        int pat_kind = 0;
+                        char* pat_vars = NULL;
                         int allowing_empty = 0;
                         scan_ws(&s);
                         if (is_for) {
@@ -2139,14 +2412,12 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                 kind = 4;
                                 s.p = bw + bwl;
                             }
-                        }
-                        var = parse_dollar_name(&s);
-                        if (!var) {
-                            xq_free(q);
-                            return NULL;
-                        }
-                        scan_ws(&s);
-                        if (is_for) {
+                            var = parse_dollar_name(&s);
+                            if (!var) {
+                                xq_free(q);
+                                return NULL;
+                            }
+                            scan_ws(&s);
                             xq_skip_as_type(&s, &type1);
                             if (kind == 4) {
                                 /* key [value $v] */
@@ -2271,58 +2542,35 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                 s.p = iw + iwl;
                             }
                         } else {
-                            /* optional `as SequenceType` — accepted
-                             * and ignored (value model is dynamic).
-                             * Bracket-aware skip: the type may carry
-                             * nested parens/quotes (`record(a as
-                             * xs:string, b?)`, `(xs:integer |
-                             * xs:string)`, `enum("a","b")`,
-                             * `function(item()*) as item()*`). */
-                            {
-                                Scan at2 = s;
-                                const char* aw2;
-                                size_t aw2l = scan_word(&at2, &aw2);
-                                if (aw2l && word_is(aw2, aw2l, "as")) {
-                                    int td = 0;
-                                    at2.p = aw2 + aw2l;
-                                    while (at2.p < at2.end) {
-                                        char tc = *at2.p;
-                                        if (tc == '\'' || tc == '"') {
-                                            scan_string(&at2);
-                                            continue;
-                                        }
-                                        if (tc == '(' || tc == '[' ||
-                                            tc == '{') {
-                                            td++;
-                                            at2.p++;
-                                            continue;
-                                        }
-                                        if (tc == ')' || tc == ']' ||
-                                            tc == '}') {
-                                            if (td == 0) break;
-                                            td--;
-                                            at2.p++;
-                                            continue;
-                                        }
-                                        if (td == 0 && tc == ':' &&
-                                            at2.p + 1 < at2.end &&
-                                            at2.p[1] == '=')
-                                            break;
-                                        at2.p++;
-                                    }
-                                    if (td == 0 && at2.p > aw2 + aw2l) {
-                                        s = at2;
-                                        scan_ws(&s);
-                                    }
-                                }
+                            /* XQuery 4.0 destructuring patterns:
+                             * `let $($x, $y) := E`, `let $[$x] := E`,
+                             * `let ${$x} := E` — each variable carries
+                             * an optional `as SequenceType`; the whole
+                             * pattern may carry a trailing `as
+                             * SequenceType`. Plain lets also capture
+                             * their `as SequenceType` (canonical). */
+                            int pk = xq_try_parse_let_pattern(
+                                &s, &pat_kind, &pat_vars);
+                            if (pk < 0) {
+                                free(pat_vars);
+                                xq_free(q);
+                                return NULL;
                             }
+                            if (pk == 0) {
+                                var = parse_dollar_name(&s);
+                                if (!var) {
+                                    xq_free(q);
+                                    return NULL;
+                                }
+                                scan_ws(&s);
+                            }
+                            type1 = xq_parse_let_as_type(&s);
+                            scan_ws(&s);
                             if (s.p + 1 >= s.end || s.p[0] != ':' ||
                                 s.p[1] != '=') {
                                 free(var);
-                                free(var2);
-                                free(pos_var);
                                 free(type1);
-                                free(type2);
+                                free(pat_vars);
                                 xq_free(q);
                                 return NULL;
                             }
@@ -2337,6 +2585,7 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             free(pos_var);
                             free(type1);
                             free(type2);
+                            free(pat_vars);
                             xq_free(q);
                             return NULL;
                         }
@@ -2349,6 +2598,7 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             free(pos_var);
                             free(type1);
                             free(type2);
+                            free(pat_vars);
                             ast_node_free(expr);
                             xq_free(q);
                             return NULL;
@@ -2362,6 +2612,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         q->clauses[q->nclauses].pos_var = pos_var;
                         q->clauses[q->nclauses].type1 = type1;
                         q->clauses[q->nclauses].type2 = type2;
+                        q->clauses[q->nclauses].pat_kind = pat_kind;
+                        q->clauses[q->nclauses].pat_vars = pat_vars;
                         q->clauses[q->nclauses].allowing_empty =
                             allowing_empty;
                         q->clauses[q->nclauses].expr = expr;
@@ -2675,6 +2927,10 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         break;
                     }
                 } else if (word_is(kw, kwl, "return")) {
+                    if (xq_return_tail_has_comma(s.p, s.end)) {
+                        xq_free(q);
+                        return NULL;
+                    }
                     q->return_ast = parse_expr_span(s.p, s.end);
                     if (!q->return_ast) {
                         xq_free(q);
@@ -3016,6 +3272,36 @@ static void xq_tuple_free(XqTuple* t) {
     free(t->keys);
 }
 
+/* Number of variables in a destructuring pattern spec
+ * ('\x01'-joined "name\x02type"). */
+static size_t xq_pat_var_count(const char* pv) {
+    size_t n = 0;
+    if (!pv) return 0;
+    for (const char* p = pv; *p;) {
+        n++;
+        const char* e = strchr(p, '\x01');
+        if (!e) break;
+        p = e + 1;
+    }
+    return n;
+}
+
+/* Duplicate the i-th pattern variable name. */
+static char* xq_pat_var_name(const char* pv, size_t i) {
+    for (const char* p = pv; p && *p;) {
+        const char* e = strchr(p, '\x01');
+        const char* end = e ? e : p + strlen(p);
+        if (i == 0) {
+            const char* sep =
+                (const char*)memchr(p, '\x02', (size_t)(end - p));
+            return span_dup(p, sep ? sep : end);
+        }
+        i--;
+        p = e ? e + 1 : NULL;
+    }
+    return NULL;
+}
+
 static void xq_unbind_all(XPathContext* ctx, XqClause* clauses,
                           size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -3041,6 +3327,17 @@ static void xq_unbind_all(XPathContext* ctx, XqClause* clauses,
                     w->e_pos_var);
             continue;
         }
+        if (clauses[i].pat_kind) {
+            size_t np = xq_pat_var_count(clauses[i].pat_vars);
+            for (size_t k = 0; k < np; k++) {
+                char* pn = xq_pat_var_name(clauses[i].pat_vars, k);
+                if (!pn) continue;
+                xpath_variable_set_remove(
+                    (XPathVariableSet*)ctx->variable_set, pn);
+                free(pn);
+            }
+            continue;
+        }
         xpath_variable_set_remove((XPathVariableSet*)ctx->variable_set,
                                   clauses[i].var);
         if (clauses[i].var2)
@@ -3056,13 +3353,23 @@ static void xq_unbind_all(XPathContext* ctx, XqClause* clauses,
 /* Snapshot the current clause bindings. */
 static int xq_snapshot(XPathContext* ctx, XqClause* clauses, size_t n,
                        XqTuple* t) {
-    /* var + optional pos var per clause; windows carry up to 5 */
-    t->names = (char**)calloc(6 * n + 1, sizeof(char*));
-    t->contents = (char***)calloc(6 * n + 1, sizeof(char**));
-    t->nodes = (void***)calloc(6 * n + 1, sizeof(void**));
+    /* var + optional pos var per clause; windows carry up to 5;
+     * destructuring patterns carry one per pattern variable. */
+    size_t max_entries = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (clauses[i].is_for == 2)
+            max_entries += 5;
+        else if (clauses[i].pat_kind)
+            max_entries += xq_pat_var_count(clauses[i].pat_vars) + 1;
+        else
+            max_entries += 3;
+    }
+    t->names = (char**)calloc(max_entries, sizeof(char*));
+    t->contents = (char***)calloc(max_entries, sizeof(char**));
+    t->nodes = (void***)calloc(max_entries, sizeof(void**));
     t->owns_node =
-        (unsigned char**)calloc(6 * n + 1, sizeof(unsigned char*));
-    t->counts = (size_t*)calloc(6 * n + 1, sizeof(size_t));
+        (unsigned char**)calloc(max_entries, sizeof(unsigned char*));
+    t->counts = (size_t*)calloc(max_entries, sizeof(size_t));
     t->n = 0;
     t->keys = NULL;
     t->nkeys = 0;
@@ -3070,6 +3377,49 @@ static int xq_snapshot(XPathContext* ctx, XqClause* clauses, size_t n,
         !t->counts)
         return 0;
     for (size_t i = 0; i < n; i++) {
+        if (clauses[i].pat_kind) {
+            size_t np = xq_pat_var_count(clauses[i].pat_vars);
+            for (size_t k = 0; k < np; k++) {
+                char* pn = xq_pat_var_name(clauses[i].pat_vars, k);
+                if (!pn) continue;
+                int dup = 0;
+                for (size_t q = 0; q < t->n; q++)
+                    if (t->names[q] &&
+                        strcmp(t->names[q], pn) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                if (dup || t->n + 1 >= max_entries) {
+                    free(pn);
+                    continue;
+                }
+                XPathVariable* var = xpath_variable_set_get(
+                    (XPathVariableSet*)ctx->variable_set, pn);
+                XPathNodeSet* ns =
+                    (var && var->value.type == XPATH_VAR_TYPE_NODE_SET)
+                        ? var->value.v.nodeset_value
+                        : NULL;
+                size_t cnt = ns ? ns->count : 0;
+                t->names[t->n] = pn;
+                t->contents[t->n] =
+                    (char**)calloc(cnt ? cnt : 1, sizeof(char*));
+                t->nodes[t->n] =
+                    (void**)calloc(cnt ? cnt : 1, sizeof(void*));
+                t->owns_node[t->n] =
+                    (unsigned char*)calloc(cnt ? cnt : 1, 1);
+                t->counts[t->n] = cnt;
+                if (!t->contents[t->n] || !t->nodes[t->n] ||
+                    !t->owns_node[t->n])
+                    return 0;
+                for (size_t m = 0; m < cnt; m++)
+                    xq_capture_member(ns->nodes[m],
+                                      &t->contents[t->n][m],
+                                      &t->nodes[t->n][m],
+                                      &t->owns_node[t->n][m]);
+                t->n++;
+            }
+            continue;
+        }
         if (clauses[i].is_for == 2) {
             /* window: $w is the whole member list; the boundary
              * vars are single members. */
@@ -3771,9 +4121,30 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
     }
     if (!c->is_for) {
         /* LET: evaluated per enclosing-FOR tuple — later clause
-         * domains may reference it. */
+         * domains may reference it. XQuery 4.0: pattern bindings
+         * `$($x, $y)` / `$[$x]` / `${$x}` destructure the value; a
+         * plain `as SequenceType` is enforced (XPTY0004). */
         struct leptris_xpath_result* v = evaluate_expr(ctx, c->expr);
         if (!v) return 0;
+        if (c->pat_kind) {
+            size_t np = 0;
+            char** pn = xpath_let_pattern_bind(
+                ctx, c->pat_kind, c->pat_vars, c->type1, v, &np);
+            xpath_result_free(v);
+            if (!pn) return 0;
+            int r = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                                 counters);
+            for (size_t i = 0; i < np; i++)
+                xpath_variable_set_remove(
+                    (XPathVariableSet*)ctx->variable_set, pn[i]);
+            xpath_let_pattern_free_names(pn, np);
+            return r;
+        }
+        if (c->type1 && c->type1[0] &&
+            !xpath_let_check_type(ctx, c->type1, v)) {
+            xpath_result_free(v);
+            return 0;
+        }
         int ok = xq_bind(ctx, c->var, v);
         xpath_result_free(v);
         if (!ok) return 0;
@@ -4249,6 +4620,28 @@ static int xq_build_decimal_formats(struct LeptrisXQueryInternal* q,
         tail = &df->next;
     }
     *out = head;
+    return 0;
+}
+
+/* Synthetic-text content carrying an atomic type mark that must
+ * survive a FLWOR return (numeric / boolean / typed-atomic items):
+ * literals, `let as` coercions and `instance of` probes read the 2-byte
+ * mark back. Aggregate (\x03MAP/\x03LST), function (\x03FN/\x03FR/
+ * \x03FP/\x03FB), attribute (\x03A), pointer (\x03P) and empty-marker
+ * (\x03E) payloads are NOT preserved — their consumers decode them. */
+static int xq_keep_mark(const char* c) {
+    if (!c || c[0] != '\x03' || !c[1]) return 0;
+    char m = c[1];
+    if (m == 'F') {
+        if (c[2] == 'N' && c[3] == '\x02') return 0;
+        if (c[2] == 'R' || c[2] == 'P' || c[2] == 'B') return 0;
+        return 1;
+    }
+    if (m == 'N' || m == 'O' || m == 'D' || m == 'B' || m == 'U')
+        return 1;
+    if (m != 'E' && m != 'A' && m != 'P' && m != 'M' && m != 'L' &&
+        strchr("TtYJKQHXWZd", m))
+        return 1;
     return 0;
 }
 
@@ -4917,13 +5310,26 @@ static LeptrisXPathResult xq_eval_impl(
                                             xpath_nodeset_add(out, nd);
                                             kept = 1;
                                         } else if (rn->count > 1) {
-                                            char* s2 = get_node_text(nd);
-                                            XPathTextNode* tn =
-                                                xpath_synth_text(
+                                            const char* raw = NULL;
+                                            if (kty ==
+                                                (int)LEPTRIS_NODE_TEXT)
+                                                raw =
+                                                    ((XPathTextNode*)nd)
+                                                        ->content;
+                                            XPathTextNode* tn = NULL;
+                                            if (xq_keep_mark(raw)) {
+                                                tn = xpath_synth_text(
+                                                    raw,
+                                                    strlen(raw));
+                                            } else {
+                                                char* s2 =
+                                                    get_node_text(nd);
+                                                tn = xpath_synth_text(
                                                     s2 ? s2 : "",
                                                     s2 ? strlen(s2)
                                                        : 0);
-                                            free(s2);
+                                                free(s2);
+                                            }
                                             if (tn)
                                                 xpath_nodeset_add(out,
                                                                   tn);
@@ -4932,6 +5338,47 @@ static LeptrisXPathResult xq_eval_impl(
                                     }
                                 }
                                 if (!kept && !spread) {
+                                        /* A single synthetic atomic
+                                         * member keeps its type mark
+                                         * (booleans stay falsy,
+                                         * `instance of` probes see
+                                         * numbers/dates). */
+                                        int placed = 0;
+                                        if (r->type ==
+                                                XPATH_RESULT_NODESET &&
+                                            r->value.nodeset_value &&
+                                            r->value.nodeset_value
+                                                    ->count == 1) {
+                                            void* nd =
+                                                r->value.nodeset_value
+                                                    ->nodes[0];
+                                            int kty =
+                                                nd
+                                                    ? (int)XPATH_NODE_TYPE(
+                                                          nd)
+                                                    : -1;
+                                            if (kty ==
+                                                (int)LEPTRIS_NODE_TEXT) {
+                                                const char* raw =
+                                                    ((XPathTextNode*)nd)
+                                                        ->content;
+                                                if (xq_keep_mark(raw)) {
+                                                    XPathTextNode* tn =
+                                                        xpath_synth_text(
+                                                            raw,
+                                                            strlen(
+                                                                raw));
+                                                    if (tn) {
+                                                        xpath_nodeset_add(
+                                                            out, tn);
+                                                        placed = 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (placed) {
+                                            /* mark preserved */
+                                        } else {
                                         /* Atomic returns render with
                                          * the XQuery number spelling
                                          * (xq_number_to_string), not
@@ -4952,6 +5399,7 @@ static LeptrisXPathResult xq_eval_impl(
                                         free(s);
                                         if (tn)
                                             xpath_nodeset_add(out, tn);
+                                        }
                                 }
                                 xpath_result_free(r);
                             }
