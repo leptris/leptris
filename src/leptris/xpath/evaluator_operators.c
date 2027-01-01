@@ -7089,6 +7089,11 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (!buf) return NULL;
         memcpy(buf, "\x03MAP", 4);
         len = 4;
+        /* Keep the carrier NUL-terminated at every step: the
+         * duplicate-key scan below walks entries with a C-string
+         * scan, and reading past `len` hit uninitialized heap
+         * (ASAN heap-buffer-overflow; GCC PGO false XQDY0137). */
+        buf[len] = '\0';
         for (size_t i = 0; i + 1 < ast->child_count; i += 2) {
             struct leptris_xpath_result* kr =
                 evaluate_expr(ctx, ast->children[i]);
@@ -7143,6 +7148,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (kn) { memcpy(buf + len, k, kn); len += kn; }
             buf[len++] = '\x01';
             if (vn) { memcpy(buf + len, v, vn); len += vn; }
+            buf[len] = '\0';
             free(k);
             free(v);
         }
