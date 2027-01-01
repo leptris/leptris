@@ -313,7 +313,7 @@ row vs fast-xml-parser stays visible as the one structural JS loss.
   (ILP32 x86 -m32, s390x big-endian qemu, arm64, macOS Intel/arm,
   windows) rides every train.
 - E3 v1.0.0 through the release workflow — v1.0.0 shipped; the current
-  line is **v1.10.32** (patch trains only: standing rule — never a new
+  line is **v1.10.38** (patch trains only: standing rule — never a new
   minor/major).
 
 ---
@@ -333,7 +333,7 @@ row vs fast-xml-parser stays visible as the one structural JS loss.
 | Performance Gate | `.github/workflows/perf-gate.yml` | 2026-12-17 | **green** |
 | XSD 1.1 manifest | `test_xsd11_conformance` | 2026-12-17 | **green — 2211/2211** |
 | WHATWG | `test_html5lib` corpus (tree + verdict) | 2026-12-17 | **green — 1555/1555 both** |
-| libxslt | `LibxsltSuite` | 2026-12-17 | **204 pass + 1 macOS skip (205 total)** |
+| libxslt | `LibxsltSuite` | 2027-01-01 | **203 pass + 2 skip (205 total)** — bug-175 adopted via XSLT 2.0 `xsl:function` (#2708) |
 | QT3 | `test_qt3` | 2026-12-17 | **1723 pins dispositioned, green** |
 | XPath 1.0 | W3C suite | 2026-12-17 | **438/438** |
 | Rides v1.10.3 | rubygems / PyPI / npm / crates | 2026-12-18 | **1.10.3.0 / 1.10.3.0 / 0.1.111 / 1.10.0** (registry-verified) |
@@ -364,6 +364,11 @@ row vs fast-xml-parser stays visible as the one structural JS loss.
 | Issues | all repos | 2026-12-31 | every leptris-family issue closed — leptris #2601 fixed in v1.10.32 (PR #2602, serializer fast-walker NUL-terminator heap-buffer-overflow); leptris-ruby#840 closed (root cause + fix), leptris-ruby#841 fixed (PR #842, source-gem iconv build on MSVC mswin); the v1.10.31 follow-up SAX xml:space #2599 shipped in v1.10.32 |
 | 2027 roadmap wave engine PRs | leptris/leptris #2618 #2621 #2623 #2624 #2625 #2626 #2627 #2628 #2631 #2632 #2635 #2636 #2637 | 2027-01-01 | all merged on main — QT4 slices 1–3 + qt4tests harness; structural index mode (16.00 B/tag); html_uri_attr overflow fix; CRA SBOM/attestation/reproducible CI; packaging drafts; XSD 1.1 disposition ledger; `LEPTRIS_PARSE_STRICT_WF`; DROP_WS_TEXT areBlanks; C14N 1.1 + XInclude 1.1; batch subtree/tree construction |
 | 2027 roadmap wave binding PRs | ruby #850 #851 #852 #853 #854 · py #477 #478 · ts #170 #171 · rs #199 #200 · site #309 · leptris/.github #41 | 2027-01-01 | all merged — parity gate enforced on all four bindings; element_children fast lane; small-document fixed-cost fast lanes; batch-construction face; CRA SECURITY/SUPPORT/SBOM in all four bindings; site policy links; mswin gem shim |
+| Build manifest | `v1.10.37/build-manifest.json` | 2027-01-01 | **attached** — release run 53159349692 green (19/19): PGO proof + all 4 PGO tarballs + `sbom.cdx.json` + 4 `SHA256SUMS` + build-provenance/SBOM attestations; v1.10.36 superseded (Windows UTF8PROC=OFF link fix in v1.10.37) |
+| Rides v1.10.33–v1.10.37 | rubygems / PyPI / npm / crates | 2027-01-01 | **crates 1.10.40 registry-verified** (engine v1.10.37 vendor, Rust XSLT ext/schema API, wasm pthread_once fix); npm 0.1.143 / PyPI 1.10.37.0 / gem 1.10.37.0 publish trains queued behind runner starvation at record time (budget bump #178, caller-side pypi-publish fix #485) |
+| Rides v1.10.38 | rubygems / PyPI / npm / crates | 2027-01-01 | **ruby #864 (1.10.38.0), py #488 (1.10.38.0), ts #179 (0.1.144), rs crate 1.10.41** — ride PRs merged on tag v1.10.38; registry verification tracked in wave log |
+| 2027 roadmap wave 2 — XSLT 3.0 + QT4 engine PRs | leptris/leptris #2695 #2697 #2698 #2700 #2701 #2702 #2706 #2707 #2708 #2710–#2719 #2720–#2725 | 2027-01-01 | merged in v1.10.35–v1.10.38 — transform-scoped extension functions; streaming S0–S6 (modes + grounded checker, pull walker, accumulators, serializer completeness + CLI `--stream`, 150-case self-hosted conformance runner + 32 MiB bounded-memory test at ~4.7 MB RSS delta); schema-aware S0–S5 + `xsl:validate` + chameleon `xs:include`/`xs:import`; XML writer C API; QT4 slices 4–24 (58 sets / 2158 vendored / 1942 adopted / 0 red); XSLT 2.0 `xsl:function`; `fn:serialize` JSON; UTF8PROC=OFF collation build fix; arrolio/Metanorma variable/param/RTF/attribute-set/DOE/parent-axis fixes (#2717 #2720 #2721 #2722 #2725, tracker #2718) |
+| 2027 roadmap wave 2 — binding PRs | ruby #861 #862 #863 #864 · py #484 #485 #486 #487 #488 · ts #176 #177 #178 #179 · rs #212 #213 #211 #217 #219 | 2027-01-01 | merged — XSLT ext function hooks (ruby/py), streaming XSLT Rust wrappers (`apply_stream`), `XmlWriter` + chunk-feed `SaxParser` wrappers (crate 1.10.41 / engine v1.10.38), engine rides v1.10.35–v1.10.38, wasm size budget raised to 2,397,938 B (engine 1.10.37 measured + 5%) |
 
 ---
 
