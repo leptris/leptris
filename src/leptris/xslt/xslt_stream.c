@@ -3998,6 +3998,11 @@ static int stream_exec_one(XsltStream* S, const XsltInstr* in, XsltSFrame* f,
             if (in->child)
                 return stream_exec_instrs(S, in->child, f, mode, tmpl);
             return 0;
+        case XSLT_INSTR_EXTENSION:
+            return sfail(S, "XTSE3430: extension instruction %s:%s is not "
+                            "streamable",
+                         in->ns_uri ? in->ns_uri : "",
+                         in->name ? in->name : "");
         case XSLT_INSTR_WITH_PARAM:
         case XSLT_INSTR_WHEN:
         case XSLT_INSTR_OTHERWISE:

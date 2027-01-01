@@ -61,6 +61,9 @@ static const char* const k_extension_ns_uris[] = {
     /* libxslt's OWN extension namespace: stylesheets bind it under
      * any prefix and call libxslt:node-set() (bug-65). */
     "http://xmlsoft.org/XSLT/namespace",
+    /* Xalan's extension namespace (#2693): xalan:nodeset() and the
+     * compatibility aliases registered by the XSLT bridge. */
+    "http://xml.apache.org/xalan",
     NULL };
 
 /* Namespace support functions (v0.8.0) */
@@ -1444,6 +1447,37 @@ int xpath_uri_is_function_ns(const char* uri) {
     return 0;
 }
 
+/* Canonical registry prefix for a known extension-function namespace
+ * (#2693): the bridge registers its handlers under canonical prefixes
+ * (str:tokenize, exslt:node-set, xalan:nodeset), so a call bound to
+ * ANY prefix on the same namespace resolves to the same handler. */
+const char* xpath_function_ns_canonical_prefix(const char* uri) {
+    if (!uri) return NULL;
+    static const struct { const char* uri; const char* prefix; }
+        k_canonical[] = {
+            { "http://exslt.org/common", "exslt" },
+            { "http://exslt.org/sets", "set" },
+            { "http://exslt.org/strings", "str" },
+            { "http://exslt.org/math", "math" },
+            { "http://exslt.org/date", "date" },
+            { "http://exslt.org/regexp", "regexp" },
+            { "http://exslt.org/dynamic", "dyn" },
+            { "http://www.w3.org/2005/xpath-functions", "fn" },
+            { "http://www.w3.org/2005/xpath-functions/math", "math" },
+            { "http://www.w3.org/2005/xpath-functions/map", "map" },
+            { "http://www.w3.org/2005/xpath-functions/array", "array" },
+            { "http://www.w3.org/2001/XMLSchema", "xs" },
+            { "http://www.w3.org/1999/XSL/Transform", "xsl" },
+            { "http://xmlsoft.org/XSLT/namespace", "libxslt" },
+            { "http://xml.apache.org/xalan", "xalan" },
+            { NULL, NULL }
+        };
+    for (int i = 0; k_canonical[i].uri; i++)
+        if (strcmp(uri, k_canonical[i].uri) == 0)
+            return k_canonical[i].prefix;
+    return NULL;
+}
+
 /**
  * Evaluate function call AST node
  */
@@ -1574,8 +1608,24 @@ static struct leptris_xpath_result* evaluate_function_call_impl(XPathContext* ct
             if (ext) {
                 char local[128];
                 snprintf(local, sizeof(local), "%s", colon + 1);
-                func_def =
-                    xpath_function_registry_get(registry, local);
+                /* Canonical prefix first (str:tokenize, exslt:node-set,
+                 * xalan:nodeset ...): resolves the handler regardless of
+                 * the prefix the stylesheet chose, and avoids a bare
+                 * local-name collision with a core function (s:concat
+                 * must not hit the built-in concat). */
+                const char* cpfx =
+                    xpath_function_ns_canonical_prefix(uri);
+                if (cpfx) {
+                    char canonical[160];
+                    if (snprintf(canonical, sizeof(canonical), "%s:%s",
+                                 cpfx, local) <
+                        (int)sizeof(canonical))
+                        func_def = xpath_function_registry_get(registry,
+                                                               canonical);
+                }
+                if (!func_def)
+                    func_def =
+                        xpath_function_registry_get(registry, local);
             }
         }
     }

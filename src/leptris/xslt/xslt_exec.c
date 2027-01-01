@@ -78,10 +78,10 @@ static int xslt_ci_eq(const char* a, const char* b) {
     return *a == 0 && *b == 0;
 }
 
-static XsltInstrFn g_ops[XSLT_INSTR_UNKNOWN_XSL + 1];
+static XsltInstrFn g_ops[XSLT_INSTR_EXTENSION + 1];
 
 void xslt_register_op(XsltInstrKind kind, XsltInstrFn fn) {
-    if ((int)kind >= 0 && kind <= XSLT_INSTR_UNKNOWN_XSL) {
+    if ((int)kind >= 0 && kind <= XSLT_INSTR_EXTENSION) {
         g_ops[kind] = fn;
     }
 }
@@ -4882,6 +4882,249 @@ static int op_unknown_xsl(XsltExec* ex, const XsltInstr* in,
     return xslt_exec_instrs(ex, in->child, node);
 }
 
+/* ---- Extension instructions and output sinks (#2693) ---- */
+
+struct leptris_xslt_ext_instr_call {
+    XsltExec* ex;
+    const XsltInstr* in;
+    LeptrisElement node;
+    char* avt_value;        /* last attribute_avt() result (callback-owned) */
+    char* content;          /* cached serialized body content */
+    int content_done;
+    int failed;
+    char error_code[64];
+    char error_message[256];
+};
+
+static const XsltHostExtInstr* ext_instr_lookup(const XsltStylesheet* sheet,
+                                                const char* ns_uri,
+                                                const char* name) {
+    if (!sheet || !sheet->host_ext_instrs || !name) return NULL;
+    const XsltHostExtInstrReg* reg =
+        (const XsltHostExtInstrReg*)sheet->host_ext_instrs;
+    const char* uri = ns_uri ? ns_uri : "";
+    for (const XsltHostExtInstr* e = reg->head; e; e = e->next)
+        if (strcmp(e->ns_uri ? e->ns_uri : "", uri) == 0 &&
+            e->name && strcmp(e->name, name) == 0)
+            return e;
+    return NULL;
+}
+
+static const XsltHostOutputSink* output_sink_lookup(
+        const XsltStylesheet* sheet, const char* destination) {
+    if (!sheet || !sheet->host_output_sinks || !destination) return NULL;
+    const XsltHostOutputSinkReg* reg =
+        (const XsltHostOutputSinkReg*)sheet->host_output_sinks;
+    const XsltHostOutputSink* best = NULL;
+    size_t best_len = 0;
+    size_t dlen = strlen(destination);
+    for (const XsltHostOutputSink* e = reg->head; e; e = e->next) {
+        if (!e->scheme || !e->write) continue;
+        size_t sl = strlen(e->scheme);
+        if (sl > dlen) continue;
+        if (strncmp(destination, e->scheme, sl) != 0) continue;
+        if (!best || sl > best_len) {
+            best = e;
+            best_len = sl;
+        }
+    }
+    return best;
+}
+
+static char* ext_instr_capture_content(XsltExec* ex, const XsltInstr* child,
+                                       LeptrisElement node) {
+    if (!child) return leptris_strdup("");
+    LeptrisDocument saved_res = ex->result;
+    LeptrisElement saved_pp = ex->pending_parent;
+    ex->result = leptris_document_create();
+    ex->pending_parent = NULL;
+    if (!ex->result) {
+        ex->result = saved_res;
+        ex->pending_parent = saved_pp;
+        return NULL;
+    }
+    int saved_err = ex->eval_error;
+    int saved_term = ex->terminated;
+    xslt_exec_instrs(ex, child, node);
+    int failed = ex->eval_error || ex->terminated;
+    LeptrisDocument rd = ex->result;
+    ex->result = saved_res;
+    ex->pending_parent = saved_pp;
+    if (failed) {
+        ex->eval_error = saved_err ? 1 : ex->eval_error;
+        ex->terminated = saved_term;
+        leptris_document_free(rd);
+        return NULL;
+    }
+    LeptrisSerializeOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.xml_declaration = 0;
+    opts.encoding = "UTF-8";
+    char* out = leptris_document_serialize(rd, &opts);
+    leptris_document_free(rd);
+    if (out) {
+        char* mapped = xslt_apply_output_charmaps(ex->sheet, out);
+        if (mapped) {
+            free(out);
+            out = mapped;
+        }
+    }
+    return out;
+}
+
+static int op_extension(XsltExec* ex, const XsltInstr* in,
+                        LeptrisElement node) {
+    const XsltHostExtInstr* h =
+        ext_instr_lookup(ex->sheet, in->ns_uri, in->name);
+    if (!h) {
+        /* §15: no handler registered — run the xsl:fallback body. */
+        if (in->fallback) return xslt_exec_instrs(ex, in->fallback, node);
+        return 0;
+    }
+    struct leptris_xslt_ext_instr_call view;
+    memset(&view, 0, sizeof(view));
+    view.ex = ex;
+    view.in = in;
+    view.node = node;
+    int rc = h->callback(&view, h->user_data);
+    free(view.avt_value);
+    free(view.content);
+    if (rc != 0 || view.failed) {
+        const char* msg = view.error_message[0]
+            ? view.error_message
+            : "extension instruction callback failed";
+        ex->eval_error = 1;
+        if (view.error_code[0])
+            snprintf(ex->error, sizeof(ex->error), "%s: %s",
+                     view.error_code, msg);
+        else
+            snprintf(ex->error, sizeof(ex->error), "%s", msg);
+        return 1;
+    }
+    return 0;
+}
+
+LEPTRIS_API const char* leptris_xslt_ext_instr_namespace_uri(
+        LeptrisXsltExtInstrCall call) {
+    if (!call || !call->in) return NULL;
+    return call->in->ns_uri ? call->in->ns_uri : "";
+}
+
+LEPTRIS_API const char* leptris_xslt_ext_instr_local_name(
+        LeptrisXsltExtInstrCall call) {
+    if (!call || !call->in) return NULL;
+    return call->in->name;
+}
+
+LEPTRIS_API size_t leptris_xslt_ext_instr_attribute_count(
+        LeptrisXsltExtInstrCall call) {
+    if (!call || !call->in) return 0;
+    size_t n = 0;
+    for (const XsltLAttr* a = call->in->attrs; a; a = a->next) n++;
+    return n;
+}
+
+static const XsltLAttr* ext_instr_attr_at(const XsltInstr* in, size_t index) {
+    if (!in) return NULL;
+    size_t i = 0;
+    for (const XsltLAttr* a = in->attrs; a; a = a->next, i++)
+        if (i == index) return a;
+    return NULL;
+}
+
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute_name(
+        LeptrisXsltExtInstrCall call, size_t index) {
+    const XsltLAttr* a = call ? ext_instr_attr_at(call->in, index) : NULL;
+    return a ? a->name : NULL;
+}
+
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute_value(
+        LeptrisXsltExtInstrCall call, size_t index) {
+    const XsltLAttr* a = call ? ext_instr_attr_at(call->in, index) : NULL;
+    return a ? a->value : NULL;
+}
+
+static const XsltLAttr* ext_instr_attr_find(const XsltInstr* in,
+                                            const char* qname) {
+    if (!in || !qname) return NULL;
+    for (const XsltLAttr* a = in->attrs; a; a = a->next)
+        if (a->name && strcmp(a->name, qname) == 0) return a;
+    return NULL;
+}
+
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute(
+        LeptrisXsltExtInstrCall call, const char* qname) {
+    const XsltLAttr* a = call ? ext_instr_attr_find(call->in, qname) : NULL;
+    return a ? a->value : NULL;
+}
+
+LEPTRIS_API const char* leptris_xslt_ext_instr_attribute_avt(
+        LeptrisXsltExtInstrCall call, const char* qname) {
+    if (!call || !call->ex) return NULL;
+    const XsltLAttr* a = ext_instr_attr_find(call->in, qname);
+    if (!a) return NULL;
+    if (!a->has_avt) return a->value;
+    free(call->avt_value);
+    call->avt_value = eval_avt(call->ex, a->value, call->node);
+    return call->avt_value;
+}
+
+LEPTRIS_API const char* leptris_xslt_ext_instr_content(
+        LeptrisXsltExtInstrCall call) {
+    if (!call || !call->ex || !call->in) return NULL;
+    if (!call->content_done) {
+        call->content =
+            ext_instr_capture_content(call->ex, call->in->child,
+                                      call->node);
+        call->content_done = 1;
+    }
+    return call->content;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_ext_instr_write_output(
+        LeptrisXsltExtInstrCall call, const char* destination,
+        const char* data, size_t len) {
+    if (!call || !call->ex || !destination || (!data && len > 0))
+        return LEPTRIS_ERROR_NULL_ARG;
+    const XsltHostOutputSink* sink =
+        output_sink_lookup(call->ex->sheet, destination);
+    if (!sink) return LEPTRIS_ERROR_NOT_FOUND;
+    const char* bytes = data ? data : "";
+    size_t consumed = sink->write(sink->user_data, destination, bytes, len);
+    if (consumed != len) {
+        call->failed = 1;
+        snprintf(call->error_code, sizeof(call->error_code), "%s",
+                 "FOER0000");
+        snprintf(call->error_message, sizeof(call->error_message),
+                 "output sink for destination '%s' wrote %zu of %zu bytes",
+                 destination, consumed, len);
+        return LEPTRIS_ERROR_IO;
+    }
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_ext_instr_close_output(
+        LeptrisXsltExtInstrCall call, const char* destination) {
+    if (!call || !call->ex || !destination) return LEPTRIS_ERROR_NULL_ARG;
+    const XsltHostOutputSink* sink =
+        output_sink_lookup(call->ex->sheet, destination);
+    if (!sink) return LEPTRIS_ERROR_NOT_FOUND;
+    if (sink->close_destination)
+        sink->close_destination(sink->user_data, destination);
+    return LEPTRIS_OK;
+}
+
+LEPTRIS_API void leptris_xslt_ext_instr_fail(
+        LeptrisXsltExtInstrCall call, const char* code, const char* message) {
+    if (!call) return;
+    call->failed = 1;
+    if (code)
+        snprintf(call->error_code, sizeof(call->error_code), "%s", code);
+    if (message)
+        snprintf(call->error_message, sizeof(call->error_message), "%s",
+                 message);
+}
+
 static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
                               LeptrisElement node) {
     int rc = 0;
@@ -6258,6 +6501,7 @@ static void register_ops(void) {
     g_ops[XSLT_INSTR_ATTR_SET_REF] = op_attr_set_ref;
     g_ops[XSLT_INSTR_APPLY_IMPORTS] = op_apply_imports;
     g_ops[XSLT_INSTR_UNKNOWN_XSL] = op_unknown_xsl;
+    g_ops[XSLT_INSTR_EXTENSION] = op_extension;
     g_ops[XSLT_INSTR_FUNC_RESULT] = op_func_result;
     xslt_ops_ready_store(1);
     LEPTRIS_MUTEX_UNLOCK(&g_ops_mutex);

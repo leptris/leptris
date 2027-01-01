@@ -105,8 +105,11 @@ typedef enum {
                                      element/attribute operands against
                                      the imported schema set and emit
                                      annotated copies */
-    XSLT_INSTR_UNKNOWN_XSL        /* forwards-compat container: executes
+    XSLT_INSTR_UNKNOWN_XSL,       /* forwards-compat container: executes
                                       its xsl:fallback children (§15) */
+    XSLT_INSTR_EXTENSION          /* extension instruction (#2693):
+                                      name + ns_uri + attrs + body child,
+                                      fallback = §15 fallback children */
 } XsltInstrKind;
 
 struct xslt_styles;  /* fwd */
@@ -135,6 +138,7 @@ typedef struct xslt_instr {
     XsltInstrKind kind;
     struct xslt_instr* next;        /* sibling */
     struct xslt_instr* child;       /* first child (body / content) */
+    struct xslt_instr* fallback;    /* EXTENSION: xsl:fallback body (§15) */
 
     /* Expressions (compiled once). */
     LeptrisXPathCompiled test;     /* IF / WHEN */
@@ -702,6 +706,11 @@ struct xslt_styles {
      * wrapper, freed by leptris_xslt_free). NULL for stylesheets
      * parsed outside leptris_xslt_parse (internal callers). */
     void* host_fns;
+
+    /* Extension-instruction and output-sink registries (#2693), also
+     * BORROWED from the LeptrisXslt wrapper (NULL when unused). */
+    void* host_ext_instrs;
+    void* host_output_sinks;
 };
 
 typedef struct xslt_styles XsltStylesheet;
@@ -732,6 +741,38 @@ typedef struct xslt_host_fns {
 } XsltHostFns;
 
 void xslt_host_fns_free(XsltHostFns* reg);
+
+/* ---- Extension-instruction and output-sink registries (#2693) ---- */
+typedef struct xslt_host_ext_instr {
+    char* ns_uri;
+    char* name;
+    LeptrisXsltExtInstrCallback callback;
+    void* user_data;
+    LeptrisXsltFnFreeUserData free_user_data;
+    struct xslt_host_ext_instr* next;
+} XsltHostExtInstr;
+
+typedef struct xslt_host_ext_instrs {
+    XsltHostExtInstr* head;
+    size_t count;
+} XsltHostExtInstrReg;
+
+typedef struct xslt_host_output_sink {
+    char* scheme;
+    LeptrisXsltOutputSinkWrite write;
+    LeptrisXsltOutputSinkClose close_destination;
+    void* user_data;
+    LeptrisXsltFnFreeUserData free_user_data;
+    struct xslt_host_output_sink* next;
+} XsltHostOutputSink;
+
+typedef struct xslt_host_output_sinks {
+    XsltHostOutputSink* head;
+    size_t count;
+} XsltHostOutputSinkReg;
+
+void xslt_host_ext_instrs_free(XsltHostExtInstrReg* reg);
+void xslt_host_output_sinks_free(XsltHostOutputSinkReg* reg);
 
 /* xslt_exec.c — §16.1 character-map substitution on a serialized
  * result string (NULL when no active map matches). Used by the
