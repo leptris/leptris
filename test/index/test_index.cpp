@@ -1594,4 +1594,220 @@ TEST(StructuralIndex, LongNameMiddleMismatchRejected) {
     leptris_index_free(single);
 }
 
+/* ------------------------------------------------------------------ */
+/* Phase 10: fragment parallel parse (arbitrary token-boundary chunks, */
+/* inherited-stack reconciliation, single-thread fallback)             */
+/* ------------------------------------------------------------------ */
+
+/* Compare single-thread and parallel (2/3/4/8 threads, copy + borrow)
+ * on a document that exercises non-root-depth chunk boundaries. */
+static void expect_parallel_tables_same(const std::string& xml,
+                                        const char* what) {
+    LeptrisIndex* base = parse_ok(xml);
+    ASSERT_NE(base, nullptr) << what;
+    const unsigned threads[] = {2, 3, 4, 8};
+    for (unsigned nt : threads) {
+        LeptrisIndex* par = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(xml.data(), xml.size(), 0, nt,
+                                               &par),
+                  LEPTRIS_OK)
+            << what << " threads=" << nt;
+        ASSERT_NE(par, nullptr) << what;
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(base, par))
+            << what << " threads=" << nt;
+        leptris_index_free(par);
+    }
+    LeptrisIndex* bor = nullptr;
+    ASSERT_EQ(leptris_index_parse_parallel(xml.data(), xml.size(),
+                                           LEPTRIS_INDEX_BORROW_INPUT, 4,
+                                           &bor),
+              LEPTRIS_OK)
+        << what;
+    ASSERT_NE(bor, nullptr) << what;
+    EXPECT_EQ(leptris_index_buffer(bor), xml.data()) << what;
+    EXPECT_NO_FATAL_FAILURE(expect_same_index(base, bor)) << what;
+    leptris_index_free(bor);
+    leptris_index_free(base);
+}
+
+TEST(StructuralIndex, ParallelFragmentArbitraryBoundaries) {
+    /* (a) Deep chain + a long text run full of raw '>' near every split
+     * target: the boundary search must reject the text '>' bytes (not a
+     * markup-token end), snap to close tags at depth > 1, and the next
+     * chunk must pop many inherited elements (multi-pop / cross-chunk
+     * close matching) before the epilog. */
+    {
+        std::string d = "<r>";
+        const int depth = 40;
+        for (int i = 0; i < depth; i++)
+            d += "<n" + std::to_string(i) + ">";
+        d += "text > > > ";
+        while (d.size() < 140u * 1024u) d += "a > b > c > ";
+        for (int i = depth - 1; i >= 0; i--)
+            d += "</n" + std::to_string(i) + ">";
+        d += "</r>\n<!-- epilog > -->\n";
+        ASSERT_GT(d.size(), 64u * 1024u);
+        expect_parallel_tables_same(d, "deep + text-gt");
+    }
+
+    /* (b) '>' inside quoted attribute values, comments, PIs and CDATA
+     * with look-alike markup; UTF-8 names and values. */
+    {
+        std::string d =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!-- prolog <fake> > -->\n<root>\n";
+        for (int i = 0; i < 480; i++) {
+            const std::string n = "n" + std::to_string(i % 5);
+            d += "  <item id=\"" + std::to_string(i) +
+                 "\" a=\"1>2\" b='3>4'>alpha > beta &amp; "
+                 "\xC3\xA9l\xC3\xA9ment";
+            d += "<![CDATA[not > a tag]]><!-- c > d --><?pi a > b?>";
+            d += "<" + n + " k=\"v>w\">\xE2\x82\xAC</" + n + ">";
+            d += "<\xC3\xA9l\xC3\xA9ment/>";
+            d += "</item>\n";
+        }
+        d += "</root>\n<!-- epilog > -->\n";
+        ASSERT_GT(d.size(), 64u * 1024u);
+        expect_parallel_tables_same(d, "quotes/comments/cdata/utf8");
+    }
+
+    /* (c) Large prolog comment + DOCTYPE, big root, large epilog comment
+     * run: splits land in the prolog and the epilog (H == 0 chunks whose
+     * document-level text must be dropped and whose misc owners must be
+     * NONE). */
+    {
+        std::string prolog = "<!-- " + std::string(30u * 1024u, 'p') + " -->\n";
+        std::string epilog;
+        for (int i = 0; i < 40; i++)
+            epilog += "<!-- " + std::string(900, 'e') + " " +
+                      std::to_string(i) + " -->\n";
+        std::string d = "<?xml version=\"1.0\"?>\n" + prolog;
+        d += "<!DOCTYPE root [<!ENTITY e \"v\">]>\n<root>\n";
+        for (int i = 0; i < 300; i++)
+            d += "  <item k=\"v\"><![CDATA[raw " + std::to_string(i) +
+                 "]]>t</item>\n";
+        d += "</root>\n" + epilog;
+        ASSERT_GT(d.size(), 64u * 1024u);
+        expect_parallel_tables_same(d, "prolog/doctype/epilog");
+    }
+
+    /* (d) Self-closed root with a huge epilog (only comments/whitespace):
+     * every chunk after the root has H == 0. */
+    {
+        std::string d = "<r/>\n";
+        for (int i = 0; i < 1200; i++)
+            d += "<!-- e" + std::to_string(i) + " " +
+                 std::string(48, ' ') + " -->\n";
+        ASSERT_GT(d.size(), 64u * 1024u);
+        expect_parallel_tables_same(d, "self-closed root + epilog");
+    }
+
+    /* (e) BOM + UTF-8 declaration + long attribute-heavy body. */
+    {
+        std::string d = "\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        d += "<\xD0\xB4\xD0\xB0>";
+        for (int i = 0; i < 900; i++) {
+            d += "<\xD1\x8D\xD0\xBB k=\"\xD0\xB7\xD0\xBD\xE2\x84\x96" +
+                 std::to_string(i) + "\" m=\"a>b\">" +
+                 std::string(48, 'x') + "</\xD1\x8D\xD0\xBB>";
+        }
+        d += "</\xD0\xB4\xD0\xB0>";
+        ASSERT_GT(d.size(), 64u * 1024u);
+        expect_parallel_tables_same(d, "bom+utf8");
+    }
+}
+
+TEST(StructuralIndex, ParallelFragmentMalformedRejected) {
+    struct Case {
+        const char* what;
+        std::string xml;
+    };
+    Case cases[] = {
+        /* boundary after the comment leaves <a> open for the next chunk,
+         * whose first token is the mismatched </b> (cross-chunk pop). */
+        {"cross-chunk close mismatch",
+         "<r><a>" + std::string(70u * 1024u, 'x') + "<!--c--></b></r>"},
+        /* unclosed chain at EOF (pending opens never popped). */
+        {"unclosed element",
+         "<r><a>" + std::string(70u * 1024u, 'x') + "<!--c-->"},
+        /* extra close tag with an empty global stack. */
+        {"extra close tag",
+         "<r/>" + std::string(70u * 1024u, ' ') + "</r>"},
+        /* second document element after a self-closed root. */
+        {"second root",
+         "<r/>" + std::string(70u * 1024u, ' ') + "<s/>"},
+        /* non-whitespace character data at document level after root. */
+        {"doc-level text",
+         "<r/>" + std::string(70u * 1024u, ' ') + "x><!--c-->"},
+        /* CDATA at document level after root. */
+        {"doc-level cdata",
+         "<r/>" + std::string(70u * 1024u, ' ') + "<![CDATA[x]]>"},
+        /* DOCTYPE nested inside an element. */
+        {"nested doctype",
+         "<r><a/>" + std::string(70u * 1024u, ' ') +
+             "<!DOCTYPE x></r>"},
+    };
+    for (const Case& c : cases) {
+        ASSERT_GT(c.xml.size(), 64u * 1024u) << c.what;
+        LeptrisIndex* single = nullptr;
+        EXPECT_EQ(leptris_index_parse(c.xml.data(), c.xml.size(), 0, &single),
+                  LEPTRIS_ERROR_PARSE)
+            << c.what;
+        EXPECT_EQ(single, nullptr) << c.what;
+        for (unsigned nt : {2u, 4u, 8u}) {
+            LeptrisIndex* par = reinterpret_cast<LeptrisIndex*>(1);
+            EXPECT_EQ(leptris_index_parse_parallel(c.xml.data(), c.xml.size(),
+                                                   0, nt, &par),
+                      LEPTRIS_ERROR_PARSE)
+                << c.what << " threads=" << nt;
+            EXPECT_EQ(par, nullptr) << c.what << " threads=" << nt;
+        }
+    }
+}
+
+/* A valid CDATA section whose content contains a look-alike tag can make
+ * the boundary search accept a split inside the CDATA; that chunk scan
+ * fails and the parallel entry point must fall back to the exact
+ * single-thread parse (identical tables, no error). */
+TEST(StructuralIndex, SizeCeilingRejected) {
+    /* Offsets are uint32_t: inputs larger than 0xFFFFFF00 are rejected
+     * up front without reading the buffer (all three entry points agree). */
+    const size_t over = (size_t)0xFFFFFF01u;
+    const char dummy = '\0';
+    LeptrisIndex* ix = reinterpret_cast<LeptrisIndex*>(1);
+    EXPECT_EQ(leptris_index_parse(&dummy, over, 0, &ix),
+              LEPTRIS_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(ix, nullptr);
+    ix = reinterpret_cast<LeptrisIndex*>(1);
+    EXPECT_EQ(leptris_index_parse_parallel(&dummy, over, 0, 4, &ix),
+              LEPTRIS_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(ix, nullptr);
+    ix = reinterpret_cast<LeptrisIndex*>(1);
+    EXPECT_EQ(leptris_index_parse_parallel(&dummy, over,
+                                           LEPTRIS_INDEX_BORROW_INPUT, 4, &ix),
+              LEPTRIS_ERROR_NOT_SUPPORTED);
+    EXPECT_EQ(ix, nullptr);
+    LeptrisIndexValue v;
+    std::memset(&v, 0, sizeof v);
+    EXPECT_EQ(leptris_index_stream_eval(&dummy, over, "count(//a)", &v),
+              LEPTRIS_ERROR_NOT_SUPPORTED);
+}
+
+TEST(StructuralIndex, ParallelFragmentAmbiguousBoundaryFallsBack) {
+    /* Position the first split target (len/4) exactly inside the
+     * look-alike tag text of a CDATA section: the token-end search sees
+     * "<x>" and accepts a boundary right after it, which leaves the
+     * CDATA section unterminated in chunk 0. The chunk scan must fail
+     * and the parallel entry point must fall back to the exact
+     * single-thread parse (identical tables, LEPTRIS_OK). */
+    const std::string head = "<r><![CDATA[";
+    const size_t a_len = 24987;          /* '<' of "<x>" at offset 24999 */
+    const size_t c_len = 74995;          /* pads total length to 100004 */
+    std::string d = head + std::string(a_len, 'a') + "<x>" +
+                    std::string(c_len, 'b') + "]]></r>";
+    ASSERT_EQ(d.size(), 100004u);
+    ASSERT_EQ(d.find("<x>"), 24999u);
+    expect_parallel_tables_same(d, "cdata look-alike");
+}
+
 }  // namespace

@@ -35,10 +35,10 @@
  * LEPTRIS_INDEX_BORROW_INPUT borrows the caller's bytes instead.
  *
  * Parse modes: leptris_index_parse (single-thread, copied or borrowed
- * input), leptris_index_parse_parallel (chunked at root-child
- * boundaries across threads; result identical to the single-thread
- * index), and leptris_index_stream_eval (one-scan scalar pushdown
- * with no tables).
+ * input), leptris_index_parse_parallel (chunked at markup-token
+ * boundaries across threads with inherited-stack merge; result
+ * identical to the single-thread index), and leptris_index_stream_eval
+ * (one-scan scalar pushdown with no tables).
  *
  * Query facade: leptris_index_eval evaluates a small, documented
  * XPath 1.0 subset directly over the index (no DOM): "//name" (and the
@@ -209,9 +209,9 @@ typedef struct LeptrisIndexValue {
  * By default the input is copied into a parser-owned buffer; with
  * LEPTRIS_INDEX_BORROW_INPUT in flags the caller's buffer is borrowed
  * instead (see that flag). Every view in the index is a range into that
- * buffer and stays valid until leptris_index_free. Inputs of 2 GiB or
- * more are rejected (LEPTRIS_ERROR_NOT_SUPPORTED): every offset is a
- * uint32_t.
+ * buffer and stays valid until leptris_index_free. Inputs larger than
+ * 0xFFFFFF00 bytes (4 GiB - 256) are rejected up front
+ * (LEPTRIS_ERROR_NOT_SUPPORTED): every offset is a uint32_t.
  *
  * @param xml   Input bytes (need not be NUL-terminated)
  * @param len   Input length in bytes
@@ -232,15 +232,19 @@ LEPTRIS_API LeptrisStatus leptris_index_parse(const char* xml, size_t len,
 
 /**
  * Parse with up to n_threads worker threads (leptris/leptris#2611
- * phase 3): a light pre-scan finds the byte offsets between the
- * document element's children, the chunks are scanned in parallel and
- * merged into one index.
- *
- * The result is IDENTICAL to leptris_index_parse (same tag order,
- * name ids, parents, attribute/text/misc tables, root) whatever the
- * thread count: same flags semantics (including
- * LEPTRIS_INDEX_BORROW_INPUT). Documents below ~64 KiB, with a single
- * child or not splittable at root-child boundaries fall back to the
+ * phase 3, phase 10 fragment design): the input is split at up to
+ * n_threads-1 even-ish byte targets, each snapped to the next genuine
+ * markup-token boundary (no pre-scan pass); the chunks are scanned in
+ * parallel without knowing the open-element context at their start
+ * (references to elements opened in an earlier chunk are resolved from
+ * a global stack replay during the merge), then the tables are merged
+ * into flat exact-size arrays in parallel. Any mismatch — malformed
+ * input, an unlucky boundary — makes the call fall back to the exact
+ * single-thread scanner, so the result is IDENTICAL to
+ * leptris_index_parse (same tag order, name ids, parents,
+ * attribute/text/misc tables, root) whatever the thread count: same
+ * flags semantics (including LEPTRIS_INDEX_BORROW_INPUT). Documents
+ * below ~64 KiB, or with no usable token boundary, fall back to the
  * single-thread scan internally. n_threads <= 1 is the single-thread
  * path; n_threads is clamped to 16.
  *

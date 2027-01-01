@@ -40,6 +40,10 @@
 #include <windows.h>
 #else
 #include <sys/resource.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "leptris.h"
@@ -184,12 +188,40 @@ static int parse_leptris_index_borrow(const char* data, size_t len, uint64_t* ou
     return 0;
 }
 
-// Phase 3: parallel index parse (4 worker threads, chunked at root-child
-// boundaries; identical result to the single-thread index).
-static int parse_leptris_index_par(const char* data, size_t len, uint64_t* out) {
+// Phase 3: parallel index parse (4 worker threads, chunked at markup-token
+// boundaries; identical result to the single-thread index). Phase 10 adds
+// 2- and 8-thread rows for the scaling table.
+static int parse_leptris_index_par_n(const char* data, size_t len,
+                                     unsigned threads, uint64_t* out) {
     LeptrisIndex* ix = NULL;
     LeptrisStatus st =
-        leptris_index_parse_parallel(data, len, 0, 4, &ix);
+        leptris_index_parse_parallel(data, len, 0, threads, &ix);
+    if (st == LEPTRIS_ERROR_NOT_SUPPORTED) return 2;
+    if (st != LEPTRIS_OK || !ix) return 1;
+    *out = (uint64_t)leptris_index_tag_count(ix);
+    leptris_index_free(ix);
+    return 0;
+}
+
+static int parse_leptris_index_par(const char* data, size_t len, uint64_t* out) {
+    return parse_leptris_index_par_n(data, len, 4, out);
+}
+
+static int parse_leptris_index_par2(const char* data, size_t len, uint64_t* out) {
+    return parse_leptris_index_par_n(data, len, 2, out);
+}
+
+static int parse_leptris_index_par8(const char* data, size_t len, uint64_t* out) {
+    return parse_leptris_index_par_n(data, len, 8, out);
+}
+
+// Phase 10: 4-thread parallel parse over borrowed input (no copy).
+static int parse_leptris_index_par_borrow(const char* data, size_t len,
+                                          uint64_t* out) {
+    LeptrisIndex* ix = NULL;
+    LeptrisStatus st =
+        leptris_index_parse_parallel(data, len, LEPTRIS_INDEX_BORROW_INPUT, 4,
+                                     &ix);
     if (st == LEPTRIS_ERROR_NOT_SUPPORTED) return 2;
     if (st != LEPTRIS_OK || !ix) return 1;
     *out = (uint64_t)leptris_index_tag_count(ix);
@@ -733,11 +765,141 @@ static void run_query_tool(QueryTool* qt, const char* tool, const char* file,
                 wmed, cmed, cmin, mbps, eval_only ? "evalonly" : "e2e", K, (int)wall_per.size());
 }
 
+// bigquery (phase 10): mmap'd large-file end-to-end rows. Parses with
+// LEPTRIS_INDEX_BORROW_INPUT over the mapped bytes (no input copy), times
+// parse and eval separately, and prints median/min wall + CPU per round
+// (one parse per round, no calibration). Variants:
+//   leptris_index_mmap      single-thread borrow parse + eval
+//   leptris_index_mmap_par  parallel borrow parse (--threads, default 4) + eval
+//   leptris_index_stream    streaming scalar pushdown (scalar expressions)
+static int run_bigquery(const char* file, const char* expr, const char* label,
+                        unsigned threads, int rounds) {
+#ifdef _WIN32
+    (void)file; (void)expr; (void)label; (void)threads; (void)rounds;
+    std::fprintf(stderr, "bigquery (mmap) is not supported on Windows\n");
+    return 2;
+#else
+    if (rounds < 1) rounds = 1;
+    int fd = open(file, O_RDONLY);
+    if (fd < 0) { std::fprintf(stderr, "cannot open %s\n", file); return 2; }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || fst.st_size <= 0) {
+        close(fd);
+        std::fprintf(stderr, "cannot stat %s\n", file);
+        return 2;
+    }
+    size_t len = (size_t)fst.st_size;
+    void* map = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) { std::fprintf(stderr, "mmap failed\n"); return 2; }
+    const char* data = (const char*)map;
+
+    bool stream_ok = true;
+    {
+        LeptrisIndexValue v;
+        std::memset(&v, 0, sizeof v);
+        LeptrisStatus ps = leptris_index_stream_eval("<p/>", 4, expr, &v);
+        if (v.string) leptris_free_string(v.string);
+        if (ps != LEPTRIS_OK) stream_ok = false;
+    }
+    char valbuf[64];
+    auto summarize = [&](LeptrisIndexValue& v, std::string& val) -> bool {
+        switch (v.type) {
+            case LEPTRIS_INDEX_VALUE_NODESET:
+                val = "nodeset:" + std::to_string(v.count);
+                return true;
+            case LEPTRIS_INDEX_VALUE_NUMBER:
+                std::snprintf(valbuf, sizeof valbuf, "%.6g", v.number);
+                val = valbuf;
+                return true;
+            case LEPTRIS_INDEX_VALUE_BOOLEAN:
+                val = v.boolean ? "true" : "false";
+                return true;
+            case LEPTRIS_INDEX_VALUE_STRING: {
+                std::snprintf(valbuf, sizeof valbuf, "len=%zu", v.string_len);
+                val = valbuf;
+                if (v.string) { leptris_free_string(v.string); v.string = NULL; }
+                return true;
+            }
+            default:
+                return false;
+        }
+    };
+
+    for (int variant = 0; variant < 3; variant++) {
+        const char* tool = variant == 0 ? "leptris_index_stream"
+                           : variant == 1 ? "leptris_index_mmap"
+                                          : "leptris_index_mmap_par";
+        if (variant == 0 && !stream_ok) {
+            std::printf("bigquery\t%s\t%s\t%s\t%s\t%zu\t-\t-\t-\t-\t-\t-\t-\tunsupported\n",
+                        tool, label, expr, file, len);
+            continue;
+        }
+        std::vector<double> pw, ew, tw, wmin, cp;
+        std::string val;
+        bool bad = false;
+        LeptrisStatus st = LEPTRIS_OK;
+        for (int rd = 0; rd < rounds; rd++) {
+            double t0 = wall_ms(), c0 = cpu_ms();
+            double t1 = t0, t2 = t0;
+            st = LEPTRIS_OK;
+            if (variant == 0) {
+                LeptrisIndexValue v;
+                std::memset(&v, 0, sizeof v);
+                st = leptris_index_stream_eval(data, len, expr, &v);
+                t1 = wall_ms();
+                if (st != LEPTRIS_OK || !summarize(v, val)) bad = true;
+                t2 = t1;
+            } else {
+                LeptrisIndex* ix = NULL;
+                st = variant == 1
+                    ? leptris_index_parse(data, len, LEPTRIS_INDEX_BORROW_INPUT, &ix)
+                    : leptris_index_parse_parallel(data, len, LEPTRIS_INDEX_BORROW_INPUT,
+                                                   threads, &ix);
+                t1 = wall_ms();
+                if (st != LEPTRIS_OK || !ix) {
+                    bad = true;
+                } else {
+                    LeptrisIndexValue v;
+                    std::memset(&v, 0, sizeof v);
+                    LeptrisStatus es = leptris_index_eval(ix, expr, NULL, 0, &v);
+                    t2 = wall_ms();
+                    if (es != LEPTRIS_OK || !summarize(v, val)) bad = true;
+                    leptris_index_free(ix);
+                }
+            }
+            double t3 = wall_ms(), c3 = cpu_ms();
+            if (bad) break;
+            pw.push_back(t1 - t0);
+            ew.push_back(t2 - t1);
+            tw.push_back(t3 - t0);
+            wmin.push_back(t3 - t0);
+            cp.push_back(c3 - c0);
+        }
+        if (bad || tw.empty()) {
+            std::printf("bigquery\t%s\t%s\t%s\t%s\t%zu\t-\t-\t-\t-\t-\t-\t%s\n",
+                        tool, label, expr, file, len,
+                        (st == LEPTRIS_ERROR_NOT_SUPPORTED ? "unsupported" : "error"));
+            continue;
+        }
+        double pmed = variant == 0 ? 0.0 : median_of(pw);
+        double emed = median_of(ew);
+        double twmed = median_of(tw), twmin = min_of(wmin), cmed = median_of(cp);
+        std::printf("bigquery\t%s\t%s\t%s\t%s\t%zu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%s\tok\n",
+                    tool, label, expr, file, len, pmed, emed, twmed, twmin, cmed,
+                    val.c_str());
+    }
+    munmap(map, len);
+    return 0;
+#endif
+}
+
 static void usage() {
     std::fprintf(stderr,
         "usage: bench_simdxml parse <file> [--label L] [--rounds R] [--tools a,b,c]\n"
         "       bench_simdxml query <file> <expr> [--label L] [--rounds R] [--tools a,b,c] [--eval-only] [--timebox SECS]\n"
         "       bench_simdxml index <file> [--label L]\n"
+        "       bench_simdxml bigquery <file> <expr> [--label L] [--rounds R] [--threads N]\n"
         "       bench_simdxml sizes\n");
 }
 
@@ -755,6 +917,21 @@ int main(int argc, char** argv) {
         std::printf("sizes\tLeptrisIndexMisc\t%zu\n", sizeof(LeptrisIndexMisc));
         std::printf("sizes\tLeptrisIndexName\t%zu\n", sizeof(LeptrisIndexName));
         return 0;
+    }
+    if (cmd == "bigquery") {
+        if (argc < 4) { usage(); return 2; }
+        const char* bf = argv[2];
+        const char* bexpr = argv[3];
+        const char* blabel = bf;
+        unsigned bthreads = 4;
+        int brounds = 3;
+        for (int i = 4; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "--label" && i + 1 < argc) blabel = argv[++i];
+            else if (a == "--threads" && i + 1 < argc) bthreads = (unsigned)std::atoi(argv[++i]);
+            else if (a == "--rounds" && i + 1 < argc) brounds = std::atoi(argv[++i]);
+        }
+        return run_bigquery(bf, bexpr, blabel, bthreads, brounds);
     }
     if (cmd == "index") {
         // structural index stats: parse once and report counts + bytes/tag
@@ -842,6 +1019,9 @@ int main(int argc, char** argv) {
             {"leptris_index", parse_leptris_index},
             {"leptris_index_borrow", parse_leptris_index_borrow},
             {"leptris_index_par", parse_leptris_index_par},
+            {"leptris_index_par2", parse_leptris_index_par2},
+            {"leptris_index_par8", parse_leptris_index_par8},
+            {"leptris_index_par_borrow", parse_leptris_index_par_borrow},
 #ifdef HAVE_PUGIXML
             {"pugixml", parse_pugixml},
 #endif

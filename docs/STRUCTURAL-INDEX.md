@@ -86,8 +86,8 @@ Namespaces are not resolved: names are the qualified names as written.
 Malformed input — mismatched or missing end tag, unclosed element, unterminated
 quote / comment / CDATA / PI / DOCTYPE, second root element, non-whitespace
 text outside the root, malformed start tag — returns `LEPTRIS_ERROR_PARSE`.
-Inputs of 2 GiB or more return `LEPTRIS_ERROR_NOT_SUPPORTED` (offsets are
-`uint32_t`).
+Inputs larger than 0xFFFFFF00 bytes (4 GiB - 256) return
+`LEPTRIS_ERROR_NOT_SUPPORTED` (offsets are `uint32_t`).
 
 ## Query facade (first slice)
 
@@ -1001,3 +1001,323 @@ byte-identical to single-thread via `expect_same_index`.
   parse speedups automatically).
 
 
+
+---
+
+## Phase 10 — pre-scan-free parallel parse (fragment chunks + inherited-stack merge), parallel merge, 4 GB DBLP end-to-end
+
+### Diagnosis — where the phase-9 parallel wall time went
+
+Temporary stage timers around `leptris_index_parse_parallel` on
+`pubmed_like_195mb.xml` (204.5 MB, M5 Max, 4 parts) split the old 81–95 ms
+wall into:
+
+| stage | wall (ms) |
+|---|---|
+| `idx_prescan` (serial, whole document) | **46.5–48.0** |
+| spawn + copy + 4 chunk scans | 20.8–29.3 |
+| `idx_merge_parts` (serial exact-size copy + name re-intern) | 12.5–18.8 |
+| `idx_pick_bounds` + free | ~0.1 |
+
+The single-thread scan was 61–64 ms, so the pre-scan alone (a second
+whole-document pass) made the 4-thread row slower in wall time than one
+thread. The pre-scan's 16-byte NEON block state machine with four
+`idx_mask16` reductions ran at only ~4.4 GB/s — barely faster than the
+full scanner.
+
+### Levers shipped
+
+1. **Arbitrary markup-token chunk boundaries — no pre-scan.**
+   `idx_token_end` returns the true end of the markup token starting at a
+   `<` (quote-aware start tag via `idx_skip_tag`, end tag, PI, comment,
+   CDATA, DOCTYPE). `idx_find_boundary` snaps each even byte target to the
+   first token end at/after it: the token containing the target is tried
+   first (a target inside a long tag/comment/CDATA resolves to that
+   token's end), then tokens are walked with `memchr('<')` jumps. `>` bytes
+   in text, attribute values, comments or CDATA cost nothing extra, and a
+   text run is never split (a `>` in character data is not a token end).
+   Boundary choice is linear (one backward scan + forward token walk per
+   split); a failed token candidate advances to the next `<`.
+2. **Fragment scanner (`IDX_PART_FRAG`) with inherited-stack references.**
+   A chunk can start at ANY token boundary — not only between the root's
+   children — so its scanner does not know the open-element stack at its
+   start. A reference to an element opened in an earlier chunk (or the
+   document level) is encoded as `IDX_INHERITED(c)` (tagged high bit +
+   31-bit inherited-pop count); the scanner records inherited close tags
+   in `ix->pops` (`name_off/name_len/end_off`) and the local elements left
+   open at the chunk end in `ix->opens`. Local close tags keep the fused
+   byte compare; static `IDX_PART_FULL`/`IDX_PART_FRAG` call sites with
+   `always_inline` on `idx_scan_range` let the compiler fold every mode
+   test away (the single-thread FULL codegen stays at parity; a
+   runtime-mode version regressed FULL 2–4 % and was replaced).
+3. **Two-phase parallel merge.**
+   - Sequential metadata (`idx_merge_meta`): intern the parts' names in
+     document order (unchanged name-id order), replay the global
+     open-element stack across chunk boundaries — every inherited close
+     is matched against the tag it closes (name bytes + length) and its
+     `end_off` recorded — snapshot each part's start stack (H global tag
+     indices), and compute exact table offsets. Pops/opens are O(chunks ×
+     nesting depth), so this pass is tiny.
+   - Parallel text count/validate: a text at local depth 0 resolves
+     against the part's start stack; the document-level case (`c == H`)
+     must be whitespace-only character data and is dropped (CDATA or
+     non-whitespace at document level is a parse error). Offsets for the
+     kept runs are then exact.
+   - Parallel copy/resolve: each worker copies and resolves its part's
+     tags (name-id remap, parent placeholder), attrs (owner base shift),
+     texts (owner resolve; document-level dropped) and miscs (owner
+     resolve; DOCTYPE must resolve to the document level) directly into
+     the exact-size destination arrays. A tag whose parent resolves to
+     the document level must be global tag 0 (single document element);
+     the root tag's parent is checked after copy. Pop `end_off` fixups
+     are applied from the metadata list.
+   - **Fallback:** any chunk scan failure, boundary ambiguity (e.g. a
+     look-alike `<x>` inside CDATA accepted as a token), merge mismatch,
+     unclosed element, extra close tag, second root, doc-level text/CDATA
+     or nested DOCTYPE frees the parts and runs the exact single-thread
+     `leptris_index_parse`, which decides the result and reports errors.
+     Parallel can therefore never return tables that differ from the
+     single-thread scanner; valid-doc fallbacks are rare and only cost
+     speed.
+4. **Input copy distributed over the workers.** In copy mode each chunk
+   job copies its own `[start, end)` slice of `dst->buf` before scanning
+   (the last worker writes the NUL), instead of the calling thread doing
+   a full-buffer `memcpy` before/while the workers scan; borrow mode has
+   no copy.
+5. **Bench additions:** parse rows `leptris_index_par2`,
+   `leptris_index_par8`, `leptris_index_par_borrow`; `bench_simdxml
+   bigquery` (mmap'd file, borrow parse, parse/eval timed separately).
+
+### Measured — parse-only, single-thread before/after
+
+Apple M5 Max (18 cores), macOS, Release + thin LTO; base = `origin/main`
+archived and built identically; interleaved base/new process pairs,
+median of 3 (small shapes, 5 rounds each) or 5 cycles (large shapes, 3
+rounds each); host load ~9–18 on the shared machine, so ratios are the
+signal and absolute numbers drift with load. CPU-time med/min, ms:
+
+| shape | tool | base med / min | phase-10 med / min | change |
+|---|---|---|---|---|
+| tiger_69kb.svg | `leptris_index` | 0.0205 / 0.0203 | 0.0206 / 0.0205 | neutral |
+| tiger_69kb.svg | `leptris_index_borrow` | 0.0192 / 0.0190 | 0.0194 / 0.0193 | neutral |
+| patent_1mb.xml | `leptris_index` | 0.1337 / 0.1325 | 0.1344 / 0.1326 | neutral |
+| patent_1mb.xml | `leptris_index_borrow` | 0.1192 / 0.1168 | 0.1194 / 0.1188 | neutral |
+| attrheavy_1mb.xml | `leptris_index` | 0.3392 / 0.3353 | 0.3378 / 0.3353 | neutral |
+| attrheavy_1mb.xml | `leptris_index_borrow` | 0.3230 / 0.3224 | 0.3200 / 0.3189 | +0.9 % |
+| attrheavy_10mb.xml | `leptris_index` | 3.3972 / 3.3733 | 3.3771 / 3.3643 | +0.6 % |
+| attrheavy_10mb.xml | `leptris_index_borrow` | 3.2250 / 3.2203 | 3.2042 / 3.1978 | +0.6 % |
+| textheavy_1mb.xml | `leptris_index` | 0.0396 / 0.0390 | 0.0394 / 0.0389 | neutral |
+| textheavy_1mb.xml | `leptris_index_borrow` | 0.0253 / 0.0251 | 0.0255 / 0.0254 | neutral |
+| pubmed_like_195mb.xml | `leptris_index` | 63.99 / 63.17 | 64.00 / 62.90 | neutral |
+| pubmed_like_195mb.xml | `leptris_index_borrow` | 60.79 / 59.80 | 60.82 / 60.07 | neutral |
+| dblp_like_256mb.xml | `leptris_index` | 113.82 / 110.70 | 115.79 / 114.43 | −1.7 % |
+| dblp_like_256mb.xml | `leptris_index_borrow` | 109.14 / 106.40 | 111.57 / 109.83 | −2.2 % |
+
+The FULL scanner's algorithm is unchanged (always-inline mode
+specialization restored pubmed and small shapes to parity; dblp's ~2 %
+is LTO code-layout wobble — the copy row was within 0.6 % on a re-run
+after moving the new struct fields after the name ring). No large-shape
+regression is accepted from the parallel work: the parallel result feeds
+single-thread tables unchanged.
+
+### Measured — parallel scaling (single vs 2/4/8 threads) and old vs new
+
+Release + thin LTO; wall-clock medians, ms (CPU-time medians in the
+4-thread column); base = `origin/main` old pre-scan parallel. `par`
+rows are copy mode; `par_borrow` is 4 threads with
+`LEPTRIS_INDEX_BORROW_INPUT`.
+
+| shape | base par4 wall / cpu | new par2 wall | new par4 wall / cpu | new par8 wall | new par4 borrow wall | 4T wall speedup vs base | 4T vs new single |
+|---|---|---|---|---|---|---|---|
+| tiger_69kb.svg | 0.0537 / 0.0978 | 0.0556 | 0.1062 / 0.1836 | 0.1740 | 0.0933 | 0.51× | slower (tiny) |
+| patent_1mb.xml | 0.2715 / 0.3948 | 0.1398 | 0.1554 / 0.3328 | 0.2238 | 0.1364 | 1.75× | 0.86× |
+| attrheavy_1mb.xml | 0.4201 / 0.6984 | 0.2584 | **0.2035** / 0.5792 | 0.2750 | **0.1947** | 2.06× | **1.64×** |
+| attrheavy_10mb.xml | 3.9643 / 6.4750 | 2.2071 | **1.4572** / 4.9517 | 0.9136 | 1.2005 | 2.72× | **2.30×** |
+| textheavy_1mb.xml | 0.2052 / 0.2540 | 0.0675 | 0.0954 / 0.1967 | 0.1560 | 0.0885 | 2.15× | 0.41× |
+| pubmed_like_195mb.xml | 73.313 / 116.532 | 36.4906 | **20.5706** / 76.934 | **12.5023** | **18.5620** | 3.56× (5.86× @8T) | **3.11×** |
+| dblp_like_256mb.xml | 143.708 / 222.930 | 75.7878 | **37.8283** / 144.622 | **22.4036** | **35.3597** | 3.80× (6.41× @8T) | **3.06×** |
+
+- **PubMed-size wall-clock now wins clearly**: 195 MB single-thread
+  64.0 ms (borrow 60.8) → 4-thread **20.6 ms** (borrow **18.6 ms**),
+  8-thread **12.5 ms**; CPU sum at 4 threads 76.9 ms is 1.20× the
+  single-thread scan (old: 1.90×). That is under the issue's ≤88 ms
+  PubMed 4-thread target with wide margin on this M5 host.
+- **DBLP 256 MB**: 115.8 ms single → **37.8 ms** 4-thread → **22.4 ms**
+  8-thread; 4-thread CPU 144.6 ms = 1.25× single (old 1.93×).
+- **attrheavy_1mb** 4-thread wall **0.2035 ms** (borrow 0.1947 ms) meets
+  the issue's ≤210 µs parse target on this host; single-thread remains
+  0.32 ms.
+- **Small shapes**: below ~1 MB the thread spawn + merge overhead loses
+  to the single-thread scan (`tiger_69kb` 71 KB: 0.106 ms vs 0.021 ms;
+  `textheavy_1mb` 0.095 vs 0.039 ms). `IDX_PARALLEL_MIN_LEN` stays at
+  64 KiB so the existing >64 KiB correctness tests keep exercising the
+  parallel path; callers can pass `n_threads <= 1` for small inputs.
+- Copy vs borrow at 4 threads: +2.0 ms on pubmed 195 MB, +2.5 ms on
+  dblp 256 MB (the distributed slice copy).
+
+### Measured — query end-to-end (single-thread, unchanged)
+
+LTO, interleaved base/new, 2 cycles × 3 rounds, wall med ms:
+
+| shape, expression | tool | base | phase 10 |
+|---|---|---|---|
+| attrheavy_10mb `//record` | `leptris_index` | 3.409 | 3.382 |
+| attrheavy_10mb `count(//record)` | `leptris_index` | 3.419 | 3.377 |
+| attrheavy_10mb `count(//record)` | `leptris_index_stream` | 3.820 | 3.834 |
+| pubmed `//MeshHeading` | `leptris_index` | 65.421 | 67.019 |
+| pubmed `count(//MeshHeading)` | `leptris_index` | 66.133 | 66.436 |
+| pubmed `count(//MeshHeading)` | `leptris_index_stream` | 48.653 | 49.047 |
+| pubmed `contains(string(//MeshHeading[1]), 'x')` | `leptris_index_stream` | 0.001 | 0.001 |
+| dblp `//article` | `leptris_index` | 124.011 | 123.769 |
+| dblp `count(//article)` | `leptris_index` | 120.242 | 121.913 |
+| dblp `count(//article)` | `leptris_index_stream` | 84.137 | 84.671 |
+
+Neutral within ±2 % shared-host noise (the query path is unchanged).
+
+### Measured — 4 GB synthetic DBLP end-to-end (`bench_simdxml bigquery`)
+
+`dblp_like_4gb.xml` = 15 copies of the `dblp_like_256mb` body wrapped in
+one `<dblp>` root: **4,026,535,989 bytes**, 11,949,210 `<article>`
+elements (superset of the 256 MB shape; generated under `build/`, not
+committed). mmap'd read-only, `LEPTRIS_INDEX_BORROW_INPUT` (no input
+copy), warm page cache, one parse per round in fresh LTO processes,
+wall ms:
+
+| query | variant | parse | eval | e2e (runs) |
+|---|---|---|---|---|
+| `//article` | single-thread index (mmap borrow) | 2091–2171 | 130–144 | **2221–2315** |
+| `//article` | 4-thread parallel (mmap borrow) | 718–763 | 69–71 | **787–834** (2.8×) |
+| `count(//article)` | single-thread index | 2029 | 122 | 2151 |
+| `count(//article)` | 4-thread parallel | 678 | 30 | 708 |
+| `count(//article)` | streaming pushdown (no tables) | — | — | 1747 |
+
+- **5.1 GB target caveat — the index cannot accept a real 5.1 GB file.**
+  Every offset in the structural index is a `uint32_t`; all three entry
+  points reject lengths above `0xFFFFFF00` (4 GiB − 256) up front with
+  `LEPTRIS_ERROR_NOT_SUPPORTED` (verified on a sparse 4,294,967,041-byte
+  file: `parse`, `parse_parallel` and `stream_eval` all return
+  `NOT_SUPPORTED`; `SizeCeilingRejected` pins this). The 4.03 GB row
+  above is the largest supported synthetic DBLP; a linear extrapolation
+  to 5.1 GB would be ~2.8–2.9 s single-thread, **~1.0–1.06 s** 4-thread
+  parallel and ~2.2 s streaming `count`, all under the ≤3.1 s target —
+  but only if the real file fits, which requires 64-bit offsets /
+  segmented indexing (new design, not done here). The docs previously
+  said "2 GiB or more"; corrected to the actual 4 GiB − 256 guard.
+- On the 4 GB shape the parallel path's memory peak is ~2× the tables
+  (part arrays + destination arrays, ~9.4 GB), so multi-round runs in
+  one process show page-fault/compressor pressure (par wall drifted to
+  ~2 s); fresh-process warm-cache rounds are reported above and a
+  direct-write/streaming merge is the memory fix (remaining).
+
+### CLI over the index (`--index-threads 4`)
+
+`leptris xpath --index[--index-threads 4]` automatically rides the new
+parallel parse (CLI reads the file into its buffer and borrows it).
+attrheavy_10mb, CLI wall med of 3 runs:
+`count(//record)` 8.55 ms single → **6.66 ms** 4-thread (Phase 8's old
+prescan path measured 10.3 → 21.7 ms on M1 Max); `//record`
+68.3 → 64.0 ms (the printer dominates). `CliXpath.*` 12/12 on the LTO
+build run from the build directory.
+
+### Measured and rejected (phase 10)
+
+- **Runtime-mode shared scanner** (first version of `IDX_PART_FRAG` in
+  the shared `idx_scan_range` with a runtime `mode`): interleaved LTO
+  A/B showed **2–4 % single-thread regression** on tiger/patent/pubmed/
+  dblp (per-text mode/depth branches in FULL). Fixed with
+  `LEPTRIS_ALWAYS_INLINE` on `idx_scan_range` + constant mode at both
+  call sites; pubmed/attrheavy/small shapes back to parity.
+- **Per-candidate backward boundary validation** (`idx_boundary_ok` on
+  every `>` candidate): O(text × `>`) on text containing many `>` bytes
+  — the 140 KB text-gt test took **2.7 s** in test_index. Replaced by
+  token-end jumping (`idx_token_end` + `idx_find_boundary`); test suite
+  back to 23 ms total.
+- **Boundary search that only looks at the next `<` after the target**
+  (considered): would miss the clean boundary when a target sits inside
+  a long tag/comment/CDATA and push splits into look-alike markup. The
+  shipped search tries the containing token's end first, then walks
+  forward.
+- **Raising `IDX_PARALLEL_MIN_LEN`** (e.g. 256 KB–1 MB to avoid small
+  shape overhead): not done — existing >64 KB tests are written against
+  the 64 KB threshold; recorded as a remaining ergonomic knob.
+- **Single-thread attrheavy micro-opts:** not attempted (phase 9's
+  rejects stand); the parallel path is the new lever for attrheavy
+  (1 MB 4-thread 0.20 ms, 10 MB 4-thread 1.46 ms / 8-thread 0.91 ms).
+- **Memory-peak reduction** (direct-write merge / freeing part arrays
+  into destination early): not done; part tables stay alive until the
+  parallel copy finishes (~2× table footprint for huge inputs).
+
+### Tests added (phase 10, `test/index/test_index.cpp`, 30 → 34)
+
+- `ParallelFragmentArbitraryBoundaries`: five >64 KiB documents whose
+  split targets exercise non-root-depth chunks: (a) a 40-deep element
+  chain over a 140 KB text run full of raw `>` bytes (boundary search
+  must reject text `>` and snap to close tags at depth > 1; later chunks
+  pop dozens of inherited elements), (b) `>` in quoted attribute values,
+  comments, PIs and CDATA plus UTF-8 names/values, (c) a 30 KB prolog
+  comment + DOCTYPE and a 40-comment epilog (H == 0 chunks: doc-level
+  text dropped, misc owners NONE), (d) self-closed root + 1,200-comment
+  epilog, (e) BOM + UTF-8 declaration and long attribute-heavy body.
+  Every doc is compared single-thread vs parallel 2/3/4/8 (copy) plus
+  4-thread borrow via `expect_same_index`; all take the fragment fast
+  path (verified with temporary fallback instrumentation).
+- `ParallelFragmentMalformedRejected`: seven >64 KiB malformed docs —
+  cross-chunk close mismatch (pop name check), unclosed element, extra
+  close tag, second root, document-level non-whitespace text,
+  document-level CDATA, DOCTYPE nested inside an element — must return
+  `LEPTRIS_ERROR_PARSE` on single-thread and parallel 2/4/8.
+- `ParallelFragmentAmbiguousBoundaryFallsBack`: lengths chosen so the
+  len/4 split target lands inside `<x>` in a CDATA section; the token
+  search accepts a boundary right after it, chunk 0's scan fails (CDATA
+  unterminated) and the valid document must still produce identical
+  tables through the single-thread fallback (verified `scan_ok=0`).
+- `SizeCeilingRejected`: length `0xFFFFFF01` is rejected up front by
+  `leptris_index_parse`, `leptris_index_parse_parallel` (copy and
+  borrow) and `leptris_index_stream_eval` without reading the buffer.
+
+### Correctness verification
+
+- Byte-identical tables (tags/attrs/texts/miscs/names/root, copy and
+  borrow, 2/4/8 threads) verified on all eight generated shapes
+  including `pubmed_like_195mb.xml` and `dblp_like_256mb.xml` with a
+  standalone probe comparing every table with `memcmp`.
+- Release + thin LTO: `test_index` **34/34**, `test_parser` 128/128,
+  `test_abi` 18/18, `test_xpath` 121/121, `test_cli` `CliXpath.*`
+  12/12 (from the build dir, where `cli/leptris` resolves).
+  Release (LTO off) same suites: `test_index` 34/34, `test_parser`
+  128/128, `test_abi` 18/18, `test_xpath` 121/121.
+- Build warnings: `grep -c "error:"` = 0 on the Release (LTO off) and
+  LTO builds; `index.c` warning-clean for `-arch arm64`,
+  `-arch x86_64` (SSE2) and `-arch x86_64 -mavx2` (cross-compile only;
+  no x86 hardware and no Rosetta on this host, so the AVX2 branch is
+  still not executed/timed on hardware).
+
+### Footprint
+
+Core `LeptrisIndexTag` is still **16.00 B/tag** (`_Static_assert`); the
+single-thread tables are byte-identical to phase 9. The new fragment
+bookkeeping fields were appended after the recent-name ring so the
+hot `struct leptris_index` layout is unchanged; `pops`/`opens` exist
+only on transient part objects during a parallel parse and are freed
+with the parts.
+
+### Remaining toward #2611
+
+- **5.1 GB DBLP** needs a layout beyond the uint32 offset ceiling
+  (`0xFFFFFF00` = 4 GiB − 256; enforced by `SizeCeilingRejected`);
+  64-bit offsets or a segmented/streamed index design. At 4.03 GB the
+  targets are met with margin (single 2.2–2.3 s, 4-thread 0.79–0.83 s,
+  `count` stream 1.75 s).
+- **attrheavy_1mb single-thread** still 0.320 ms borrow / 0.337 ms copy
+  vs the ≤0.210 ms target; the 4-thread fragment parse reaches
+  0.195–0.204 ms wall on this host, but the single-thread per-attribute
+  chain / 24 B fill needs a cheaper NEON↔GPR path or the AVX2-only fast
+  path timed on x86 hardware.
+- **tiger_69kb** 19.4 µs borrow (20.6 µs copy) vs ≤19 µs — at the
+  boundary; small-input parallel overhead (71 KB) is above single.
+- **Parallel memory peak**: part tables + destination tables ≈ 2× for
+  huge inputs (4 GB shape ~9.4 GB transient); direct-write or streaming
+  merge would cut peak and the remaining ~1.2× CPU overhead.
+- **AVX2 hardware execution/timing** (cross-compile clean only) and an
+  idle-host 4/8-thread verification (this run shared an 18-core host at
+  load ~7–18).

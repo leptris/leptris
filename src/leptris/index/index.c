@@ -71,10 +71,28 @@
 _Static_assert(sizeof(LeptrisIndexTag) == 16, "LeptrisIndexTag must stay 16 bytes");
 #endif
 
-/* Sentinel owner used by the fragment scanners (parallel parse): the
- * owner is the document root, which a non-head chunk does not contain.
- * Remapped to the global root tag index during the merge. */
-#define IDX_OWNER_ROOT 0xFFFFFFFEu
+/* Fragment scanners (parallel parse). A chunk may start at ANY markup
+ * token boundary — not only between the document element's children —
+ * so the open-element stack at a chunk start is unknown to its
+ * scanner. A reference to an element opened in an earlier chunk (or to
+ * the document level) is encoded as a tagged 31-bit "inherited pop
+ * count": IDX_INHERITED(c) means "the top of the inherited stack after
+ * c inherited closes". The merge resolves it against the global stack
+ * snapshot at the chunk start (H entries): start_stack[H - c - 1] when
+ * c < H, and the document level (LEPTRIS_INDEX_NONE) when c == H. A
+ * local tag index is always < IDX_INHERITED_FLAG. */
+#define IDX_INHERITED_FLAG 0x80000000u
+#define IDX_INHERITED(c) (IDX_INHERITED_FLAG | (uint32_t)(c))
+
+/* One close tag in a fragment chunk that closes an element opened in an
+ * earlier chunk (a "pop" off the inherited stack). The merge validates
+ * the name against the global stack top and writes end_off into that
+ * tag's record. */
+typedef struct IdxPop {
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t end_off;
+} IdxPop;
 
 struct leptris_index {
     char* buf;              /* input bytes (owned copy, or the caller's borrowed buffer) */
@@ -88,12 +106,18 @@ struct leptris_index {
     uint32_t* name_slots;   /* open addressing: id + 1, 0 = empty */
     size_t name_cap;
     uint32_t root;          /* root tag index, or LEPTRIS_INDEX_NONE */
-    uint32_t root_end_off;  /* TAIL part: offset past the root close tag */
     /* Recent-name cache for idx_intern (id + 1; 0 = empty slot): a
      * direct-mapped 32-slot table keyed by (first byte, length) — the
      * phase-3 4-slot linear ring only hit 32 % on the PubMed-like name
-     * stream; this one hits ~71 % with a single probe. */
+     * stream; this one hits ~71 % with a single probe. (Keep this block
+     * before the fragment fields so the hot single-thread struct layout
+     * stays identical to the pre-phase-10 one.) */
     uint32_t ring_off[32], ring_len[32], ring_id[32];
+    /* Fragment-scan bookkeeping (parallel parse, IDX_PART_FRAG): the
+     * inherited close tags in document order and the local tag indices
+     * of the elements left open at the chunk end (bottom to top). */
+    IdxPop* pops; size_t npops, cpops;
+    uint32_t* opens; size_t nopens, copens;
 };
 
 /* ------------------------------------------------------------------ */
@@ -1068,34 +1092,41 @@ typedef struct IdxOpen {
     uint32_t name_len;
 } IdxOpen;
 
-/* Scanner modes. FULL is the whole-document single-thread scan; the
- * three part modes scan a byte range of the document for the parallel
- * parser (see leptris_index_parse_parallel): */
-#define IDX_PART_FULL 0  /* full document */
-#define IDX_PART_HEAD 1  /* prolog + root start tag + children; root left open */
-#define IDX_PART_MID  2  /* a run of complete root children */
-#define IDX_PART_TAIL 3  /* a run of complete root children + root close + epilog */
+/* Scanner modes. FULL scans a whole document. FRAG scans a byte range
+ * [start, end) of a document whose boundaries were chosen at markup
+ * token boundaries (parallel parse): the open-element stack at `start`
+ * is unknown to the scanner, so references to elements opened in an
+ * earlier chunk / the document level use the IDX_INHERITED encoding,
+ * inherited close tags are recorded in ix->pops and the elements left
+ * open at `end` in ix->opens (resolved by the merge). */
+#define IDX_PART_FULL 0
+#define IDX_PART_FRAG 1
 
-static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
-                                    int mode, uint32_t rn_off, uint32_t rn_len) {
+/* Kept always-inline with a constant `mode` at both call sites (full
+ * document scan, fragment chunk scan) so the compiler folds every
+ * mode test away and the single-thread FULL codegen stays identical to
+ * the pre-fragment scanner. */
+static LEPTRIS_ALWAYS_INLINE LeptrisStatus idx_scan_range(
+                                    LeptrisIndex* ix, size_t start, size_t end,
+                                    int mode) {
     const char* buf = ix->buf;
     size_t len = end;   /* every scan is bounded by the part's end offset;
                          * all offsets stay absolute into buf */
     size_t pos = start;
-    int epilog = 0;     /* TAIL: the root close tag has been consumed */
-    int is_full_head = (mode == IDX_PART_FULL || mode == IDX_PART_HEAD);
-    if (is_full_head && len >= 3 && (unsigned char)buf[0] == 0xEF &&
+    int at_doc_start = (mode == IDX_PART_FULL) ||
+                       (mode == IDX_PART_FRAG && start == 0);
+    if (at_doc_start && len >= 3 && (unsigned char)buf[0] == 0xEF &&
         (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF)
         pos = 3;
-    const size_t markup_start = is_full_head ? pos : (size_t)-1;
+    const size_t markup_start = at_doc_start ? pos : (size_t)-1;
 
     IdxOpen* stack = NULL;
     size_t depth = 0, scap = 0;
+    size_t pops_count = 0;   /* FRAG: inherited close tags seen so far */
 
 #define IDX_FAIL_(st) do { free(stack); return (st); } while (0)
-#define IDX_OWNER_AT(d) ((d) ? stack[(d) - 1].tag :                                   \
-    ((mode == IDX_PART_MID || (mode == IDX_PART_TAIL && !epilog))                     \
-         ? IDX_OWNER_ROOT : LEPTRIS_INDEX_NONE))
+#define IDX_OWNER_AT(d) ((d) ? stack[(d) - 1].tag :                                  \
+    (mode == IDX_PART_FRAG ? IDX_INHERITED(pops_count) : LEPTRIS_INDEX_NONE))
     const size_t rlen = end - start;
 #define IDX_ENSURE_TAGS() do { \
     if (ix->ntags == ix->ctags && \
@@ -1129,32 +1160,20 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
     while (pos < len) {
         unsigned char c = (unsigned char)buf[pos];
         if (c != '<') {
-            if (depth == 0) {
-                if (is_full_head || (mode == IDX_PART_TAIL && epilog)) {
-                    if (!idx_ws(c)) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-                    pos++;
-                    continue;
-                }
-                /* MID / TAIL before the root close: character data
-                 * inside the root whose owner is the root (outside this
-                 * chunk) — recorded with the root sentinel. */
-                size_t tend = idx_find_lt(buf, len, pos);
-                if (tend > pos) {
-                    IDX_ENSURE_TEXTS();
-                    LeptrisIndexText* t = &ix->texts[ix->ntexts++];
-                    t->owner = IDX_OWNER_ROOT;
-                    t->off = (uint32_t)pos;
-                    t->len = (uint32_t)(tend - pos);
-                    t->kind = LEPTRIS_INDEX_TEXT_CHARACTER;
-                }
-                pos = tend;
+            if (depth == 0 && mode == IDX_PART_FULL) {
+                /* Document-level text: whitespace only, not recorded. */
+                if (!idx_ws(c)) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                pos++;
                 continue;
             }
+            /* Inside an element, or a fragment's local depth 0 (the
+             * owner may be an inherited element or the document level —
+             * the merge validates and drops the document-level runs). */
             size_t tend = idx_find_lt(buf, len, pos);
             if (tend > pos) {
                 IDX_ENSURE_TEXTS();
                 LeptrisIndexText* t = &ix->texts[ix->ntexts++];
-                t->owner = stack[depth - 1].tag;
+                t->owner = IDX_OWNER_AT(depth);
                 t->off = (uint32_t)pos;
                 t->len = (uint32_t)(tend - pos);
                 t->kind = LEPTRIS_INDEX_TEXT_CHARACTER;
@@ -1194,8 +1213,7 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
                 pos = (size_t)end + 3;
             } else if (len - pos >= 9 &&
                        memcmp(buf + pos, "<![CDATA[", 9) == 0) {
-                if (depth == 0 &&
-                    (is_full_head || (mode == IDX_PART_TAIL && epilog)))
+                if (depth == 0 && mode == IDX_PART_FULL)
                     IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 long end = idx_find_seq(buf, len, pos + 9, "]]>", 3);
                 if (end < 0) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
@@ -1208,7 +1226,7 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
                 pos = (size_t)end + 3;
             } else if (len - pos >= 9 &&
                        memcmp(buf + pos, "<!DOCTYPE", 9) == 0) {
-                if (depth != 0 || !is_full_head)
+                if (depth != 0)
                     IDX_FAIL_(LEPTRIS_ERROR_PARSE);
                 size_t after = pos;
                 LeptrisStatus st = idx_scan_doctype(buf, len, pos, &after);
@@ -1216,7 +1234,7 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
                 IDX_ENSURE_MISCS();
                 LeptrisIndexMisc* m = &ix->miscs[ix->nmiscs++];
                 m->kind = LEPTRIS_INDEX_MISC_DOCTYPE;
-                m->owner = LEPTRIS_INDEX_NONE;
+                m->owner = IDX_OWNER_AT(0);
                 m->off = (uint32_t)pos;
                 m->len = (uint32_t)(after - pos);
                 pos = after;
@@ -1224,24 +1242,43 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
                 IDX_FAIL_(LEPTRIS_ERROR_PARSE);
             }
         } else if (c1 == '/') {
-            /* End tag: compare the bytes directly against the expected
-             * open-tag name (the stack top, or the pre-scanned root name
-             * in the TAIL part) instead of scanning the name and then
-             * comparing — the close name must be byte-identical, so a
-             * mismatch fails at the same place either way. The byte
+            size_t ns = pos + 2;
+            if (depth == 0) {
+                if (mode == IDX_PART_FULL)
+                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                /* Fragment: close tag of an element opened in an earlier
+                 * chunk. Record the name + end offset; the merge matches
+                 * it against the global open-element stack. */
+                size_t ne = idx_scan_name_end(buf, len, ns);
+                if (ne == ns) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                size_t p = ne;
+                while (p < len && idx_ws((unsigned char)buf[p])) p++;
+                if (p >= len || buf[p] != '>')
+                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
+                if (ix->npops == ix->cpops) {
+                    size_t ncap = ix->cpops ? ix->cpops * 2 : 8;
+                    IdxPop* np =
+                        (IdxPop*)realloc(ix->pops, ncap * sizeof(IdxPop));
+                    if (!np) IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
+                    ix->pops = np;
+                    ix->cpops = ncap;
+                }
+                IdxPop* pop = &ix->pops[ix->npops++];
+                pop->name_off = (uint32_t)ns;
+                pop->name_len = (uint32_t)(ne - ns);
+                pop->end_off = (uint32_t)(p + 1);
+                pops_count++;
+                pos = p + 1;
+                continue;
+            }
+            /* Local end tag: compare the bytes directly against the
+             * open-tag name on the stack instead of scanning the name
+             * and then comparing — the close name must be byte-identical,
+             * so a mismatch fails at the same place either way. The byte
              * after the expected name must not be a name character (a
              * longer close name is a mismatch). */
-            size_t ns = pos + 2;
-            uint32_t want_off, want_len;
-            if (depth == 0) {
-                if (mode != IDX_PART_TAIL || epilog || rn_len == 0)
-                    IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-                want_off = rn_off;
-                want_len = rn_len;
-            } else {
-                want_off = stack[depth - 1].name_off;
-                want_len = stack[depth - 1].name_len;
-            }
+            uint32_t want_off = stack[depth - 1].name_off;
+            uint32_t want_len = stack[depth - 1].name_len;
             if ((size_t)want_len > len - ns)
                 IDX_FAIL_(LEPTRIS_ERROR_PARSE);
             if (!((ns + 8 <= len && (size_t)want_off + 8 <= len)
@@ -1253,32 +1290,23 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
                 IDX_FAIL_(LEPTRIS_ERROR_PARSE);
             while (p < len && idx_ws((unsigned char)buf[p])) p++;
             if (p >= len || buf[p] != '>') IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-            if (depth == 0) {
-                ix->root_end_off = (uint32_t)(p + 1);
-                epilog = 1;
-                pos = p + 1;
-                continue;
-            }
             ix->tags[stack[depth - 1].tag].end_off = (uint32_t)(p + 1);
             depth--;
             pos = p + 1;
         } else {
             /* start tag */
             if (!idx_name_start(c1)) IDX_FAIL_(LEPTRIS_ERROR_PARSE);
-            if (depth == 0) {
-                if (is_full_head) {
-                    if (ix->root != LEPTRIS_INDEX_NONE)
-                        IDX_FAIL_(LEPTRIS_ERROR_PARSE); /* second document element */
-                } else if (epilog) {
-                    IDX_FAIL_(LEPTRIS_ERROR_PARSE); /* content after root close */
-                }
-            }
+            if (depth == 0 && mode == IDX_PART_FULL &&
+                ix->root != LEPTRIS_INDEX_NONE)
+                IDX_FAIL_(LEPTRIS_ERROR_PARSE); /* second document element */
             size_t ns = pos + 1;
             size_t ne = idx_scan_name_end(buf, len, ns);
             uint32_t name_id = 0;
             if (!idx_intern(ix, (uint32_t)ns, (uint32_t)(ne - ns), &name_id))
                 IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
-            uint32_t parent = depth ? stack[depth - 1].tag : LEPTRIS_INDEX_NONE;
+            uint32_t parent = depth ? stack[depth - 1].tag :
+                (mode == IDX_PART_FRAG ? IDX_INHERITED(pops_count)
+                                       : LEPTRIS_INDEX_NONE);
             IDX_ENSURE_TAGS();
             uint32_t tagidx = (uint32_t)ix->ntags;
             {
@@ -1288,7 +1316,7 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
                 tg->open_off = (uint32_t)pos;
                 tg->end_off = 0;
             }
-            if (depth == 0 && is_full_head) ix->root = tagidx;
+            if (depth == 0 && mode == IDX_PART_FULL) ix->root = tagidx;
             if (depth == scap &&
                 !idx_grow((void**)&stack, &scap, depth + 1, sizeof(IdxOpen)))
                 IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
@@ -1375,29 +1403,29 @@ static LeptrisStatus idx_scan_range(LeptrisIndex* ix, size_t start, size_t end,
 #undef IDX_ENSURE_TEXTS
 #undef IDX_ENSURE_ATTRS
 #undef IDX_ENSURE_MISCS
-#undef IDX_FAIL_
 
-    int bad;
-    switch (mode) {
-    case IDX_PART_HEAD:
-        bad = (depth != 1 || ix->root != 0);
-        break;
-    case IDX_PART_MID:
-        bad = (depth != 0);
-        break;
-    case IDX_PART_TAIL:
-        bad = (depth != 0 || !epilog);
-        break;
-    default:
+    int bad = 0;
+    if (mode == IDX_PART_FULL) {
         bad = (depth != 0 || ix->root == LEPTRIS_INDEX_NONE);
-        break;
+    } else if (depth) {
+        /* Fragment: the local open elements form the pending-open list. */
+        if (depth > ix->copens) {
+            uint32_t* no =
+                (uint32_t*)realloc(ix->opens, depth * sizeof(uint32_t));
+            if (!no) IDX_FAIL_(LEPTRIS_ERROR_MEMORY);
+            ix->opens = no;
+            ix->copens = depth;
+        }
+        for (size_t k = 0; k < depth; k++)
+            ix->opens[ix->nopens++] = stack[k].tag;
     }
+#undef IDX_FAIL_
     free(stack);
     return bad ? LEPTRIS_ERROR_PARSE : LEPTRIS_OK;
 }
 
 static LeptrisStatus idx_scan(LeptrisIndex* ix, size_t len) {
-    return idx_scan_range(ix, 0, len, IDX_PART_FULL, 0, 0);
+    return idx_scan_range(ix, 0, len, IDX_PART_FULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1450,6 +1478,8 @@ LEPTRIS_API void leptris_index_free(LeptrisIndex* idx) {
     free(idx->miscs);
     free(idx->names);
     free(idx->name_slots);
+    free(idx->pops);
+    free(idx->opens);
     if (idx->buf_owned) free(idx->buf);
     free(idx);
 }
@@ -1458,29 +1488,10 @@ LEPTRIS_API void leptris_index_free(LeptrisIndex* idx) {
 /* Parallel parse (leptris_index_parse_parallel)                      */
 /* ------------------------------------------------------------------ */
 
-/* Below this input size the pre-scan + thread hand-off does not pay
- * off; the single-thread path runs instead. */
+/* Below this input size the thread hand-off + merge does not pay off;
+ * the single-thread path runs instead. */
 #define IDX_PARALLEL_MIN_LEN (64u * 1024u)
 #define IDX_PARALLEL_MAX_THREADS 16u
-
-typedef struct IdxSplit {
-    size_t* bounds;       /* offsets between document-element children */
-    size_t nbounds, cbounds;
-    uint32_t root_name_off, root_name_len;
-    int root_selfclosed;
-} IdxSplit;
-
-static int idx_split_push(IdxSplit* sp, size_t off) {
-    if (sp->nbounds == sp->cbounds) {
-        size_t ncap = sp->cbounds ? sp->cbounds * 2 : 64;
-        size_t* nb = (size_t*)realloc(sp->bounds, ncap * sizeof(size_t));
-        if (!nb) return 0;
-        sp->bounds = nb;
-        sp->cbounds = ncap;
-    }
-    sp->bounds[sp->nbounds++] = off;
-    return 1;
-}
 
 /* Skip the rest of a start tag whose name ends at *ppos. A 16-byte
  * block SIMD state machine over the quote characters and '>' (only the
@@ -1568,310 +1579,102 @@ static int idx_skip_tag(const char* buf, size_t len, size_t* ppos,
     return 0;
 }
 
-/* Lightweight pre-scan (no tables): finds the document element's name
- * and the offsets at which a depth-1 child element ends — the only
- * positions the parallel parser splits at, so every chunk boundary
- * falls between complete root children. Returns 1 when the document is
- * splittable enough to report (even with zero boundaries / self-closed
- * root); 0 means "fall back to the single-thread scan", which is also
- * how malformed input is reported. */
-/* Root-content structural scan for the parallel pre-scan: 16-byte SIMD
- * blocks carry a tiny state machine (in-tag / quote / close-vs-open
- * tag); only the '<' '>' quote events of a block are iterated, so the
- * pre-scan's per-token cost is a bit-test rather than a libc call.
- * Records the depth-1 child boundaries and returns 1 when the root
- * closed cleanly (0 = fall back to the single-thread scan). */
-static int idx_prescan_content(const char* buf, size_t len, size_t pos,
-                               IdxSplit* sp) {
-    size_t level = 1;
-    int in_tag = 0, close_tag = 0;
-    unsigned char quote = 0;
-    size_t tag_start = 0;
-
-    while (pos < len) {
-        if (pos + 16 <= len) {
-            const uint8_t* bp = (const uint8_t*)(buf + pos);
-            uint32_t lt, gt, dq, sq;
-#if defined(IDX_SIMD_SSE2)
-            __m128i c = _mm_loadu_si128((const __m128i*)bp);
-            lt = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('<')));
-            gt = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('>')));
-            dq = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('"')));
-            sq = idx_mask16(_mm_cmpeq_epi8(c, _mm_set1_epi8('\'')));
-#elif defined(IDX_SIMD_NEON)
-            uint8x16_t c = vld1q_u8(bp);
-            lt = idx_mask16(vceqq_u8(c, vdupq_n_u8('<')));
-            gt = idx_mask16(vceqq_u8(c, vdupq_n_u8('>')));
-            dq = idx_mask16(vceqq_u8(c, vdupq_n_u8('"')));
-            sq = idx_mask16(vceqq_u8(c, vdupq_n_u8('\'')));
-#else
-            lt = gt = dq = sq = 0;
-            for (uint32_t k = 0; k < 16; k++) {
-                unsigned char ch = bp[k];
-                if (ch == '<') lt |= 1u << k;
-                else if (ch == '>') gt |= 1u << k;
-                else if (ch == '"') dq |= 1u << k;
-                else if (ch == '\'') sq |= 1u << k;
-            }
-#endif
-            uint32_t ev = lt | gt | dq | sq;
-            int jumped = 0;
-            while (ev) {
-                uint32_t b = (uint32_t)LEPTRIS_CTZ(ev);
-                uint32_t bit = 1u << b;
-                size_t q = pos + b;
-                ev &= ev - 1u;
-                if (!in_tag) {
-                    if (!(lt & bit)) continue;
-                    if (q + 1 >= len) return 0;
-                    unsigned char c1 = (unsigned char)buf[q + 1];
-                    if (c1 == '?') {
-                        long e = idx_find_seq(buf, len, q + 2, "?>", 2);
-                        if (e < 0) return 0;
-                        pos = (size_t)e + 2;
-                        jumped = 1;
-                        break;
-                    }
-                    if (c1 == '!') {
-                        if (len - q >= 4 && memcmp(buf + q, "<!--", 4) == 0) {
-                            long e = idx_find_seq(buf, len, q + 4, "-->", 3);
-                            if (e < 0) return 0;
-                            pos = (size_t)e + 3;
-                            jumped = 1;
-                            break;
-                        }
-                        if (len - q >= 9 && memcmp(buf + q, "<![CDATA[", 9) == 0) {
-                            long e = idx_find_seq(buf, len, q + 9, "]]>", 3);
-                            if (e < 0) return 0;
-                            pos = (size_t)e + 3;
-                            jumped = 1;
-                            break;
-                        }
-                        if (len - q >= 9 && memcmp(buf + q, "<!DOCTYPE", 9) == 0) {
-                            size_t after = q;
-                            if (idx_scan_doctype(buf, len, q, &after) != LEPTRIS_OK)
-                                return 0;
-                            pos = after;
-                            jumped = 1;
-                            break;
-                        }
-                        return 0;
-                    }
-                    if (c1 == '/') {
-                        in_tag = 1;
-                        close_tag = 1;
-                        quote = 0;
-                        tag_start = q;
-                    } else {
-                        if (!idx_name_start(c1)) return 0;
-                        in_tag = 1;
-                        close_tag = 0;
-                        quote = 0;
-                        tag_start = q;
-                    }
-                    continue;
-                }
-                if (dq & bit) {
-                    if (quote == '"') quote = 0;
-                    else if (!quote) quote = '"';
-                } else if (sq & bit) {
-                    if (quote == '\'') quote = 0;
-                    else if (!quote) quote = '\'';
-                } else if ((gt & bit) && !quote) {
-                    in_tag = 0;
-                    size_t after = q + 1;
-                    if (close_tag) {
-                        level--;
-                        if (level == 0) return 1;   /* root closed */
-                        if (level == 1 && !idx_split_push(sp, after)) return 0;
-                    } else {
-                        int selfclose = (q > tag_start && buf[q - 1] == '/');
-                        if (selfclose) {
-                            if (level == 1 && !idx_split_push(sp, after)) return 0;
-                        } else {
-                            level++;
-                        }
-                    }
-                }
-            }
-            if (jumped) {
-                in_tag = 0;
-                close_tag = 0;
-                quote = 0;
-                continue;
-            }
-            pos += 16;
-            continue;
-        }
-        /* scalar tail (and the portable path) */
-        {
-            unsigned char c = (unsigned char)buf[pos];
-            if (!in_tag) {
-                if (c != '<') {
-                    pos++;
-                    continue;
-                }
-                if (pos + 1 >= len) return 0;
-                unsigned char c1 = (unsigned char)buf[pos + 1];
-                if (c1 == '?') {
-                    long e = idx_find_seq(buf, len, pos + 2, "?>", 2);
-                    if (e < 0) return 0;
-                    pos = (size_t)e + 2;
-                    continue;
-                }
-                if (c1 == '!') {
-                    if (len - pos >= 4 && memcmp(buf + pos, "<!--", 4) == 0) {
-                        long e = idx_find_seq(buf, len, pos + 4, "-->", 3);
-                        if (e < 0) return 0;
-                        pos = (size_t)e + 3;
-                        continue;
-                    }
-                    if (len - pos >= 9 && memcmp(buf + pos, "<![CDATA[", 9) == 0) {
-                        long e = idx_find_seq(buf, len, pos + 9, "]]>", 3);
-                        if (e < 0) return 0;
-                        pos = (size_t)e + 3;
-                        continue;
-                    }
-                    if (len - pos >= 9 && memcmp(buf + pos, "<!DOCTYPE", 9) == 0) {
-                        size_t after = pos;
-                        if (idx_scan_doctype(buf, len, pos, &after) != LEPTRIS_OK)
-                            return 0;
-                        pos = after;
-                        continue;
-                    }
-                    return 0;
-                }
-                if (c1 == '/') {
-                    in_tag = 1;
-                    close_tag = 1;
-                    quote = 0;
-                    tag_start = pos;
-                } else {
-                    if (!idx_name_start(c1)) return 0;
-                    in_tag = 1;
-                    close_tag = 0;
-                    quote = 0;
-                    tag_start = pos;
-                }
-                pos++;
-                continue;
-            }
-            if (quote) {
-                if (c == quote) quote = 0;
-            } else if (c == '"' || c == '\'') {
-                quote = c;
-            } else if (c == '>') {
-                in_tag = 0;
-                size_t after = pos + 1;
-                if (close_tag) {
-                    level--;
-                    if (level == 0) return 1;
-                    if (level == 1 && !idx_split_push(sp, after)) return 0;
-                } else {
-                    int selfclose = (pos > tag_start && buf[pos - 1] == '/');
-                    if (selfclose) {
-                        if (level == 1 && !idx_split_push(sp, after)) return 0;
-                    } else {
-                        level++;
-                    }
-                }
-            }
-            pos++;
-        }
+/* End offset of the markup token starting at q (the byte at q is '<'),
+ * or 0 when it is not a complete token before len. Covers every token
+ * kind: start tag (quote-aware), end tag, PI, comment, CDATA, DOCTYPE.
+ * A q that only looks like a token start (inside a comment/CDATA) is
+ * resolved best-effort; a split chosen there makes that chunk's scan
+ * fail and fall back to the single-thread parse, never a silent
+ * difference. */
+static size_t idx_token_end(const char* buf, size_t len, size_t q) {
+    if (q + 1 >= len) return 0;
+    unsigned char c1 = (unsigned char)buf[q + 1];
+    if (c1 == '?') {
+        long e = idx_find_seq(buf, len, q + 2, "?>", 2);
+        return e >= 0 ? (size_t)e + 2 : 0;
     }
-    return 0;
+    if (c1 == '!') {
+        if (len - q >= 4 && memcmp(buf + q, "<!--", 4) == 0) {
+            long e = idx_find_seq(buf, len, q + 4, "-->", 3);
+            return e >= 0 ? (size_t)e + 3 : 0;
+        }
+        if (len - q >= 9 && memcmp(buf + q, "<![CDATA[", 9) == 0) {
+            long e = idx_find_seq(buf, len, q + 9, "]]>", 3);
+            return e >= 0 ? (size_t)e + 3 : 0;
+        }
+        if (len - q >= 9 && memcmp(buf + q, "<!DOCTYPE", 9) == 0) {
+            size_t after = q;
+            if (idx_scan_doctype(buf, len, q, &after) != LEPTRIS_OK) return 0;
+            return after;
+        }
+        return 0;
+    }
+    if (c1 == '/') {
+        long e = idx_find_seq(buf, len, q + 2, ">", 1);
+        return e >= 0 ? (size_t)e + 1 : 0;
+    }
+    if (!idx_name_start(c1)) return 0;
+    {
+        size_t p = q + 1;
+        int selfclose = 0;
+        if (!idx_skip_tag(buf, len, &p, &selfclose)) return 0;
+        return p;
+    }
 }
 
-static int idx_prescan(const char* buf, size_t len, IdxSplit* sp) {
-    size_t pos = 0;
-    if (len >= 3 && (unsigned char)buf[0] == 0xEF &&
-        (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF)
-        pos = 3;
-    /* prolog: find the root start tag */
-    for (;;) {
-        if (pos >= len) return 0;
-        unsigned char c = (unsigned char)buf[pos];
-        if (c != '<') {
-            if (!idx_ws(c)) return 0;
-            pos++;
-            continue;
-        }
-        if (pos + 1 >= len) return 0;
-        unsigned char c1 = (unsigned char)buf[pos + 1];
-        if (c1 == '?') {
-            long e = idx_find_seq(buf, len, pos + 2, "?>", 2);
-            if (e < 0) return 0;
-            pos = (size_t)e + 2;
-            continue;
-        }
-        if (c1 == '!') {
-            if (len - pos >= 4 && memcmp(buf + pos, "<!--", 4) == 0) {
-                long e = idx_find_seq(buf, len, pos + 4, "-->", 3);
-                if (e < 0) return 0;
-                pos = (size_t)e + 3;
-                continue;
+/* Find a genuine markup-token boundary at/after target (and beyond
+ * `from`): the first token end at/after target. The token containing
+ * target (target inside a long tag/comment/CDATA) is tried first — its
+ * end is the nearest boundary — then tokens are walked forward from
+ * target with '<' jumps, so '>' bytes in text, attribute values,
+ * comments or CDATA cost nothing extra and the search stays linear. */
+static int idx_find_boundary(const char* buf, size_t len, size_t target,
+                             size_t from, size_t* out) {
+    if (target >= len) return 0;
+    {
+        size_t i = target;
+        while (i > 0 && buf[i] != '<') i--;
+        if (buf[i] == '<') {
+            size_t e = idx_token_end(buf, len, i);
+            if (e > target && e < len && e > from + 16) {
+                *out = e;
+                return 1;
             }
-            if (len - pos >= 9 && memcmp(buf + pos, "<!DOCTYPE", 9) == 0) {
-                size_t after = pos;
-                if (idx_scan_doctype(buf, len, pos, &after) != LEPTRIS_OK)
-                    return 0;
-                pos = after;
-                continue;
-            }
-            return 0;
         }
-        if (c1 == '/' || !idx_name_start(c1)) return 0;
-        {
-            size_t ns = pos + 1, ne = ns;
-            while (ne < len && idx_name_char((unsigned char)buf[ne])) ne++;
-            if (ne == ns) return 0;
-            sp->root_name_off = (uint32_t)ns;
-            sp->root_name_len = (uint32_t)(ne - ns);
-            size_t p = ne;
-            int selfclose = 0;
-            if (!idx_skip_tag(buf, len, &p, &selfclose)) return 0;
-            if (selfclose) {
-                sp->root_selfclosed = 1;
-                return 1;   /* empty root: nothing to split */
-            }
-            pos = p;
-        }
-        break;
     }
-    return idx_prescan_content(buf, len, pos, sp);
-}
-
-/* Choose up to want-1 split boundaries closest to even byte targets. */
-static size_t idx_pick_bounds(const IdxSplit* sp, size_t len, unsigned want,
-                              size_t* out) {
-    size_t chosen = 0, prev = 0, k = 0;
-    for (unsigned j = 1; j < want; j++) {
-        size_t target = (size_t)(((double)len * (double)j) / (double)want);
-        while (k < sp->nbounds && sp->bounds[k] < target) k++;
-        size_t idx = (k < sp->nbounds) ? k : sp->nbounds - 1;
-        if (k > 0 && k < sp->nbounds &&
-            (target - sp->bounds[k - 1]) < (sp->bounds[k] - target))
-            idx = k - 1;
-        while (idx < sp->nbounds && sp->bounds[idx] <= prev) idx++;
-        if (idx >= sp->nbounds) break;
-        out[chosen++] = sp->bounds[idx];
-        prev = sp->bounds[idx];
-        k = idx + 1;
+    {
+        size_t q = target;
+        for (;;) {
+            const char* lt = (const char*)memchr(buf + q, '<', len - q);
+            size_t sp, e;
+            if (!lt) return 0;
+            sp = (size_t)(lt - buf);
+            e = idx_token_end(buf, len, sp);
+            if (e && e < len && e > target && e > from + 16) {
+                *out = e;
+                return 1;
+            }
+            q = sp + 1;
+        }
     }
-    return chosen;
 }
 
 typedef struct IdxPartJob {
     size_t start, end;
-    int mode;
-    uint32_t root_name_off, root_name_len;
+    const char* src;       /* non-NULL when the job also copies the input slice */
+    char* dst;
+    size_t total_len;
     LeptrisIndex* part;
     LeptrisStatus st;
 } IdxPartJob;
 
 static void idx_run_job(IdxPartJob* j) {
-    j->st = idx_scan_range(j->part, j->start, j->end, j->mode,
-                           j->root_name_off, j->root_name_len);
+    if (j->src) {
+        if (j->end > j->start)
+            memcpy(j->dst + j->start, j->src + j->start, j->end - j->start);
+        if (j->end == j->total_len) j->dst[j->total_len] = '\0';
+    }
+    j->st = idx_scan_range(j->part, j->start, j->end, IDX_PART_FRAG);
 }
 
 #if defined(IDX_PTHREADS)
@@ -1895,98 +1698,344 @@ static void idx_free_parts(LeptrisIndex** parts, unsigned nparts) {
     }
 }
 
-/* Concatenate the chunk tables into dst (exact-size arrays): tag
- * indices shift by the chunk base, chunk-local name ids remap through
- * a shared interner (document first-encounter order preserved), the
- * root sentinel / NONE parents resolve against the global root (tag 0,
- * the HEAD chunk's local root). */
-static int idx_merge_parts(LeptrisIndex* dst, LeptrisIndex** parts,
-                           unsigned nparts) {
-    size_t ntags = 0, nattrs = 0, ntexts = 0, nmiscs = 0;
+/* ---- merge ----
+ *
+ * The fragment chunks tile the document at markup-token boundaries in
+ * document order, so their tables concatenate in chunk order. A
+ * fragment tag's parent / attribute / text / misc owner is either a
+ * local tag index or an IDX_INHERITED(c) reference; the sequential
+ * metadata pass replays the global open-element stack across the part
+ * boundaries to snapshot each part's start stack (H entries) and
+ * validate every inherited close tag; the parallel phases then resolve
+ * the references and copy the tables into exact-size arrays. Any
+ * mismatch (malformed input, a boundary that only coincidentally
+ * parsed, ...) lets the exact single-thread scanner decide. */
+
+typedef struct IdxGEntry {
+    uint32_t gtag;
+    uint32_t name_off;
+    uint32_t name_len;
+} IdxGEntry;
+
+typedef struct IdxPopFix {
+    uint32_t gtag;
+    uint32_t end_off;
+} IdxPopFix;
+
+typedef struct IdxPartMeta {
+    size_t base;           /* global tag index of this part's first tag */
+    uint32_t H;            /* global open-stack depth at the part start */
+    uint32_t* start_stack; /* H global tag indices (bottom to top) */
+    uint32_t* nmap;        /* local name id -> global name id */
+    size_t attr_dst;
+    size_t text_dst;
+    size_t misc_dst;
+    size_t kept_texts;
+} IdxPartMeta;
+
+typedef struct IdxMergeCtx {
+    LeptrisIndex* dst;
+    LeptrisIndex** parts;
+    IdxPartMeta* meta;
+    unsigned nparts;
+} IdxMergeCtx;
+
+static void idx_free_meta(IdxPartMeta* meta, unsigned nparts) {
+    for (unsigned i = 0; i < nparts; i++) {
+        free(meta[i].start_stack);
+        free(meta[i].nmap);
+    }
+}
+
+/* Resolve a fragment reference to a global tag index (LEPTRIS_INDEX_NONE
+ * = document level when allow_none). Returns 0 on an invalid reference. */
+static inline int idx_resolve_ref(uint32_t ref, const IdxPartMeta* m,
+                                  int allow_none, uint32_t* out) {
+    if (ref & IDX_INHERITED_FLAG) {
+        if (ref == LEPTRIS_INDEX_NONE) return 0;
+        uint32_t c = ref & ~IDX_INHERITED_FLAG;
+        if (c > m->H) return 0;
+        if (c == m->H) {
+            if (!allow_none) return 0;
+            *out = LEPTRIS_INDEX_NONE;
+        } else {
+            *out = m->start_stack[m->H - c - 1];
+        }
+        return 1;
+    }
+    *out = (uint32_t)(m->base + ref);
+    return 1;
+}
+
+/* A document-level text run must be character data that is all
+ * whitespace (it is dropped; the single-thread scanner skips it). CDATA
+ * and non-whitespace text at the document level are parse errors. */
+static int idx_text_doc_level_ok(const char* buf, const LeptrisIndexText* t) {
+    if (t->kind != LEPTRIS_INDEX_TEXT_CHARACTER) return 0;
+    const char* p = buf + t->off;
+    for (uint32_t i = 0; i < t->len; i++)
+        if (!idx_ws((unsigned char)p[i])) return 0;
+    return 1;
+}
+
+/* Sequential metadata pass: intern the parts' names in document order,
+ * replay the global open-element stack across the chunk boundaries
+ * (matching every inherited close tag against the tag it closes and
+ * recording its end offset), snapshot each part's start stack, and
+ * compute the tag/attr/misc destination offsets. Returns 0 on any
+ * structural mismatch. */
+static int idx_merge_meta(IdxMergeCtx* c, IdxPopFix** out_fix,
+                          size_t* out_nfix, size_t* out_ntags,
+                          size_t* out_nattrs, size_t* out_nmiscs) {
+    LeptrisIndex* dst = c->dst;
+    unsigned nparts = c->nparts;
+    IdxGEntry* stack = NULL;
+    size_t nst = 0, cst = 0;
+    IdxPopFix* fix = NULL;
+    size_t nfix = 0, cfix = 0;
+    size_t base = 0, attr_dst = 0, misc_dst = 0;
+    int ok = 0;
+
     for (unsigned p = 0; p < nparts; p++) {
-        ntags += parts[p]->ntags;
-        nattrs += parts[p]->nattrs;
-        ntexts += parts[p]->ntexts;
-        nmiscs += parts[p]->nmiscs;
-    }
-    if (ntags == 0 || ntags > 0xFFFFFFFFu || nattrs > 0xFFFFFFFFu ||
-        ntexts > 0xFFFFFFFFu || nmiscs > 0xFFFFFFFFu)
-        return 0;
-    dst->tags = (LeptrisIndexTag*)malloc(ntags * sizeof(LeptrisIndexTag));
-    if (!dst->tags) return 0;
-    if (nattrs) {
-        dst->attrs = (LeptrisIndexAttr*)malloc(nattrs * sizeof(LeptrisIndexAttr));
-        if (!dst->attrs) return 0;
-    }
-    if (ntexts) {
-        dst->texts = (LeptrisIndexText*)malloc(ntexts * sizeof(LeptrisIndexText));
-        if (!dst->texts) return 0;
-    }
-    if (nmiscs) {
-        dst->miscs = (LeptrisIndexMisc*)malloc(nmiscs * sizeof(LeptrisIndexMisc));
-        if (!dst->miscs) return 0;
-    }
-    dst->ctags = ntags;
-    dst->cattrs = nattrs;
-    dst->ctexts = ntexts;
-    dst->cmiscs = nmiscs;
-    dst->ntags = dst->nattrs = dst->ntexts = dst->nmiscs = 0;
-    dst->root = 0;
-    const uint32_t root_tag = 0;
-    uint32_t base = 0;
-    for (unsigned p = 0; p < nparts; p++) {
-        LeptrisIndex* part = parts[p];
-        uint32_t* nmap = NULL;
+        LeptrisIndex* part = c->parts[p];
+        IdxPartMeta* m = &c->meta[p];
+        if (part->ntags > 0xFFFFFFFFu - base) goto done;
+        m->base = base;
+        m->attr_dst = attr_dst;
+        m->misc_dst = misc_dst;
+        m->H = (uint32_t)nst;
+        if (nst) {
+            m->start_stack = (uint32_t*)malloc(nst * sizeof(uint32_t));
+            if (!m->start_stack) goto done;
+            for (size_t i = 0; i < nst; i++)
+                m->start_stack[i] = stack[i].gtag;
+        }
         if (part->nnames) {
-            nmap = (uint32_t*)malloc(part->nnames * sizeof(uint32_t));
-            if (!nmap) return 0;
+            m->nmap = (uint32_t*)malloc(part->nnames * sizeof(uint32_t));
+            if (!m->nmap) goto done;
             for (size_t i = 0; i < part->nnames; i++) {
                 uint32_t gid = 0;
                 if (!idx_intern(dst, part->names[i].off, part->names[i].len,
-                                &gid)) {
-                    free(nmap);
-                    return 0;
-                }
-                nmap[i] = gid;
+                                &gid))
+                    goto done;
+                m->nmap[i] = gid;
             }
         }
-        for (size_t t = 0; t < part->ntags; t++) {
-            const LeptrisIndexTag* s = &part->tags[t];
-            LeptrisIndexTag* d = &dst->tags[base + t];
-            d->name_id = nmap ? nmap[s->name_id] : 0;
-            if (s->parent == LEPTRIS_INDEX_NONE)
-                d->parent = (p == 0) ? LEPTRIS_INDEX_NONE : root_tag;
-            else
-                d->parent = base + s->parent;
-            d->open_off = s->open_off;
-            d->end_off = s->end_off;
+        for (size_t k = 0; k < part->npops; k++) {
+            const IdxPop* pop = &part->pops[k];
+            IdxGEntry e;
+            if (nst == 0) goto done;
+            e = stack[--nst];
+            if (e.name_len != pop->name_len ||
+                !idx_memeq(dst->buf + e.name_off, dst->buf + pop->name_off,
+                           pop->name_len))
+                goto done;
+            if (nfix == cfix) {
+                size_t ncap = cfix ? cfix * 2 : 8;
+                IdxPopFix* nf =
+                    (IdxPopFix*)realloc(fix, ncap * sizeof(IdxPopFix));
+                if (!nf) goto done;
+                fix = nf;
+                cfix = ncap;
+            }
+            fix[nfix].gtag = e.gtag;
+            fix[nfix].end_off = pop->end_off;
+            nfix++;
         }
-        for (size_t a = 0; a < part->nattrs; a++) {
-            LeptrisIndexAttr* d = &dst->attrs[dst->nattrs++];
-            *d = part->attrs[a];
-            d->owner = base + part->attrs[a].owner;
+        for (size_t k = 0; k < part->nopens; k++) {
+            uint32_t t = part->opens[k];
+            uint32_t nid;
+            if (t >= part->ntags) goto done;
+            nid = part->tags[t].name_id;
+            if (nid >= part->nnames) goto done;
+            if (nst == cst) {
+                size_t ncap = cst ? cst * 2 : 16;
+                IdxGEntry* ns =
+                    (IdxGEntry*)realloc(stack, ncap * sizeof(IdxGEntry));
+                if (!ns) goto done;
+                stack = ns;
+                cst = ncap;
+            }
+            stack[nst].gtag = (uint32_t)(base + t);
+            stack[nst].name_off = part->names[nid].off;
+            stack[nst].name_len = part->names[nid].len;
+            nst++;
         }
-        for (size_t x = 0; x < part->ntexts; x++) {
-            LeptrisIndexText* d = &dst->texts[dst->ntexts++];
-            *d = part->texts[x];
-            if (d->owner == IDX_OWNER_ROOT) d->owner = root_tag;
-            else d->owner = base + d->owner;
-        }
-        for (size_t m = 0; m < part->nmiscs; m++) {
-            LeptrisIndexMisc* d = &dst->miscs[dst->nmiscs++];
-            *d = part->miscs[m];
-            if (d->owner == IDX_OWNER_ROOT) d->owner = root_tag;
-            else if (d->owner != LEPTRIS_INDEX_NONE) d->owner = base + d->owner;
-        }
-        free(nmap);
-        base += (uint32_t)part->ntags;
+        base += part->ntags;
+        attr_dst += part->nattrs;
+        misc_dst += part->nmiscs;
+        if (base > 0xFFFFFFFFu || attr_dst > 0xFFFFFFFFu ||
+            misc_dst > 0xFFFFFFFFu)
+            goto done;
     }
-    dst->ntags = ntags;
-    /* The document element's end offset comes from the TAIL part's root
-     * close tag (the HEAD part leaves the root open). */
-    if (parts[nparts - 1]->root_end_off)
-        dst->tags[root_tag].end_off = parts[nparts - 1]->root_end_off;
+    if (nst != 0 || base == 0) goto done;   /* unclosed root / no root */
+    if (out_fix) *out_fix = fix;
+    *out_nfix = nfix;
+    *out_ntags = base;
+    *out_nattrs = attr_dst;
+    *out_nmiscs = misc_dst;
+    fix = NULL;
+    ok = 1;
+done:
+    free(stack);
+    free(fix);
+    return ok;
+}
+
+/* Count (and validate) the text runs kept per part: a text whose
+ * placeholder resolves to the document level is dropped (and must be
+ * whitespace-only character data). */
+static void idx_count_texts_part(IdxMergeCtx* c, unsigned p, int* ok) {
+    const LeptrisIndex* part = c->parts[p];
+    const IdxPartMeta* m = &c->meta[p];
+    const char* buf = part->buf;
+    size_t kept = 0;
+    for (size_t i = 0; i < part->ntexts; i++) {
+        const LeptrisIndexText* t = &part->texts[i];
+        uint32_t cc;
+        if (!(t->owner & IDX_INHERITED_FLAG)) {
+            kept++;
+            continue;
+        }
+        if (t->owner == LEPTRIS_INDEX_NONE) { *ok = 0; return; }
+        cc = t->owner & ~IDX_INHERITED_FLAG;
+        if (cc > m->H) { *ok = 0; return; }
+        if (cc == m->H) {
+            if (!idx_text_doc_level_ok(buf, t)) { *ok = 0; return; }
+            continue;   /* document-level whitespace: dropped */
+        }
+        kept++;
+    }
+    c->meta[p].kept_texts = kept;
+}
+
+/* Copy + resolve one part's tables into the destination arrays. */
+static int idx_copy_part(IdxMergeCtx* c, unsigned p) {
+    LeptrisIndex* dst = c->dst;
+    const LeptrisIndex* part = c->parts[p];
+    const IdxPartMeta* m = &c->meta[p];
+    size_t base = m->base;
+
+    for (size_t t = 0; t < part->ntags; t++) {
+        const LeptrisIndexTag* s = &part->tags[t];
+        LeptrisIndexTag* d = &dst->tags[base + t];
+        uint32_t par;
+        if (!idx_resolve_ref(s->parent, m, 1, &par)) return 0;
+        if (par == LEPTRIS_INDEX_NONE && base + t != 0) return 0;
+        d->name_id = m->nmap ? m->nmap[s->name_id] : 0;
+        d->parent = par;
+        d->open_off = s->open_off;
+        d->end_off = s->end_off;
+    }
+    for (size_t a = 0; a < part->nattrs; a++) {
+        const LeptrisIndexAttr* s = &part->attrs[a];
+        LeptrisIndexAttr* d = &dst->attrs[m->attr_dst + a];
+        if (s->owner >= part->ntags) return 0;
+        *d = *s;
+        d->owner = (uint32_t)(base + s->owner);
+    }
+    {
+        const LeptrisIndexText* xs = part->texts;
+        LeptrisIndexText* xd = dst->texts + m->text_dst;
+        for (size_t i = 0; i < part->ntexts; i++) {
+            const LeptrisIndexText* s = &xs[i];
+            uint32_t o;
+            if (!idx_resolve_ref(s->owner, m, 1, &o)) return 0;
+            if (o == LEPTRIS_INDEX_NONE) continue;   /* doc-level: dropped */
+            *xd = *s;
+            xd->owner = o;
+            xd++;
+        }
+    }
+    for (size_t i = 0; i < part->nmiscs; i++) {
+        const LeptrisIndexMisc* s = &part->miscs[i];
+        LeptrisIndexMisc* d = &dst->miscs[m->misc_dst + i];
+        uint32_t o;
+        if (!idx_resolve_ref(s->owner, m, 1, &o)) return 0;
+        if (s->kind == LEPTRIS_INDEX_MISC_DOCTYPE &&
+            o != LEPTRIS_INDEX_NONE)
+            return 0;
+        *d = *s;
+        d->owner = o;
+    }
     return 1;
+}
+
+typedef struct IdxMergeJob {
+    IdxMergeCtx* ctx;
+    unsigned p;
+    int ok;
+    int count_only;
+} IdxMergeJob;
+
+static void idx_merge_run(IdxMergeJob* j) {
+    if (j->count_only) {
+        int ok = 1;
+        idx_count_texts_part(j->ctx, j->p, &ok);
+        j->ok = ok;
+    } else {
+        j->ok = idx_copy_part(j->ctx, j->p);
+    }
+}
+
+#if defined(IDX_PTHREADS)
+static void* idx_merge_main(void* arg) {
+    idx_merge_run((IdxMergeJob*)arg);
+    return NULL;
+}
+#elif defined(IDX_WIN_THREADS)
+static DWORD WINAPI idx_merge_main(LPVOID arg) {
+    idx_merge_run((IdxMergeJob*)arg);
+    return 0;
+}
+#endif
+
+static int idx_run_merge_phase(IdxMergeCtx* c, int count_only) {
+    IdxMergeJob jobs[IDX_PARALLEL_MAX_THREADS];
+    unsigned nparts = c->nparts;
+    int ok = 1;
+    for (unsigned i = 0; i < nparts; i++) {
+        jobs[i].ctx = c;
+        jobs[i].p = i;
+        jobs[i].ok = 1;
+        jobs[i].count_only = count_only;
+    }
+#if defined(IDX_PTHREADS)
+    {
+        pthread_t tids[IDX_PARALLEL_MAX_THREADS];
+        int spawned[IDX_PARALLEL_MAX_THREADS];
+        memset(spawned, 0, sizeof(spawned));
+        for (unsigned i = 1; i < nparts; i++) {
+            if (pthread_create(&tids[i], NULL, idx_merge_main, &jobs[i]) == 0)
+                spawned[i] = 1;
+        }
+        idx_merge_run(&jobs[0]);
+        for (unsigned i = 1; i < nparts; i++) {
+            if (spawned[i]) pthread_join(tids[i], NULL);
+            else idx_merge_run(&jobs[i]);
+        }
+    }
+#elif defined(IDX_WIN_THREADS)
+    {
+        HANDLE hs[IDX_PARALLEL_MAX_THREADS];
+        for (unsigned i = 1; i < nparts; i++)
+            hs[i] = CreateThread(NULL, 0, idx_merge_main, &jobs[i], 0, NULL);
+        idx_merge_run(&jobs[0]);
+        for (unsigned i = 1; i < nparts; i++) {
+            if (hs[i]) {
+                WaitForSingleObject(hs[i], INFINITE);
+                CloseHandle(hs[i]);
+            } else {
+                idx_merge_run(&jobs[i]);
+            }
+        }
+    }
+#else
+    for (unsigned i = 0; i < nparts; i++) idx_merge_run(&jobs[i]);
+#endif
+    for (unsigned i = 0; i < nparts; i++)
+        if (!jobs[i].ok) ok = 0;
+    return ok;
 }
 
 LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
@@ -2006,16 +2055,21 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
     if (n_threads > IDX_PARALLEL_MAX_THREADS)
         n_threads = IDX_PARALLEL_MAX_THREADS;
 
-    IdxSplit sp;
-    memset(&sp, 0, sizeof(sp));
-    int ok = idx_prescan(xml, len, &sp);
-    if (!ok || sp.root_selfclosed || sp.nbounds == 0) {
-        free(sp.bounds);
-        return leptris_index_parse(xml, len, flags, out);
-    }
+    /* Split at up to n_threads-1 even-ish byte targets, snapping each
+     * target forward to the next genuine markup-token boundary. Any
+     * boundary works: the fragment scanners resolve the open-element
+     * context across the chunk boundary in the merge (no pre-scan). */
     size_t bounds[IDX_PARALLEL_MAX_THREADS];
-    size_t nb = idx_pick_bounds(&sp, len, n_threads, bounds);
-    free(sp.bounds);
+    size_t nb = 0, prev = 0;
+    for (unsigned j = 1; j < n_threads; j++) {
+        size_t target =
+            (size_t)(((double)len * (double)j) / (double)n_threads);
+        size_t b = 0;
+        if (target <= prev + 16) continue;
+        if (!idx_find_boundary(xml, len, target, prev, &b)) continue;
+        bounds[nb++] = b;
+        prev = b;
+    }
     if (nb == 0) return leptris_index_parse(xml, len, flags, out);
     unsigned nparts = (unsigned)nb + 1u;
 
@@ -2026,9 +2080,6 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
         dst->buf = (char*)xml;
         dst->buf_owned = 0;
     } else {
-        /* Allocated now; the copy itself runs on the calling thread after
-         * the workers are launched — they scan the caller's bytes (same
-         * offsets), so the copy overlaps the chunk scans. */
         dst->buf = (char*)malloc(len + 1);
         if (!dst->buf) {
             free(dst);
@@ -2040,8 +2091,10 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
 
     IdxPartJob jobs[IDX_PARALLEL_MAX_THREADS];
     LeptrisIndex* parts[IDX_PARALLEL_MAX_THREADS];
+    IdxPartMeta meta[IDX_PARALLEL_MAX_THREADS];
     memset(jobs, 0, sizeof(jobs));
     memset(parts, 0, sizeof(parts));
+    memset(meta, 0, sizeof(meta));
     int oom = 0;
     for (unsigned i = 0; i < nparts; i++) {
         LeptrisIndex* part = (LeptrisIndex*)calloc(1, sizeof(*part));
@@ -2049,9 +2102,8 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
             oom = 1;
             break;
         }
-        /* Workers scan the caller's bytes (identical offsets to the copy
-         * dst->buf receives on the calling thread); merge interns names
-         * against dst->buf once the copy is complete. */
+        /* Workers scan the caller's bytes (same offsets as the copy
+         * dst->buf receives) and copy their slice while scanning. */
         part->buf = (char*)xml;
         part->buf_len = len;
         part->buf_owned = 0;
@@ -2059,11 +2111,9 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
         parts[i] = part;
         jobs[i].start = (i == 0) ? 0 : bounds[i - 1];
         jobs[i].end = (i == nparts - 1) ? len : bounds[i];
-        jobs[i].mode = (i == 0) ? IDX_PART_HEAD
-                                : (i == nparts - 1 ? IDX_PART_TAIL
-                                                   : IDX_PART_MID);
-        jobs[i].root_name_off = sp.root_name_off;
-        jobs[i].root_name_len = sp.root_name_len;
+        jobs[i].src = dst->buf_owned ? xml : NULL;
+        jobs[i].dst = dst->buf_owned ? dst->buf : NULL;
+        jobs[i].total_len = len;
         jobs[i].part = part;
         jobs[i].st = LEPTRIS_OK;
     }
@@ -2081,10 +2131,6 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
         if (pthread_create(&tids[i], NULL, idx_part_main, &jobs[i]) == 0)
             spawned[i] = 1;
     }
-    if (dst->buf_owned) {
-        if (len) memcpy(dst->buf, xml, len);
-        dst->buf[len] = '\0';
-    }
     idx_run_job(&jobs[0]);
     for (unsigned i = 1; i < nparts; i++) {
         if (spawned[i]) pthread_join(tids[i], NULL);
@@ -2094,10 +2140,6 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
     HANDLE hs[IDX_PARALLEL_MAX_THREADS];
     for (unsigned i = 1; i < nparts; i++)
         hs[i] = CreateThread(NULL, 0, idx_part_main, &jobs[i], 0, NULL);
-    if (dst->buf_owned) {
-        if (len) memcpy(dst->buf, xml, len);
-        dst->buf[len] = '\0';
-    }
     idx_run_job(&jobs[0]);
     for (unsigned i = 1; i < nparts; i++) {
         if (hs[i]) {
@@ -2108,34 +2150,82 @@ LEPTRIS_API LeptrisStatus leptris_index_parse_parallel(const char* xml,
         }
     }
 #else
-    if (dst->buf_owned) {
-        if (len) memcpy(dst->buf, xml, len);
-        dst->buf[len] = '\0';
-    }
     for (unsigned i = 0; i < nparts; i++) idx_run_job(&jobs[i]);
 #endif
 
-    LeptrisStatus st = LEPTRIS_OK;
-    for (unsigned i = 1; i < nparts; i++) {
-        if (jobs[i].st != LEPTRIS_OK) {
-            st = jobs[i].st;
-            break;
+    int scan_ok = 1;
+    for (unsigned i = 0; i < nparts; i++)
+        if (jobs[i].st != LEPTRIS_OK) scan_ok = 0;
+
+    IdxMergeCtx ctx;
+    ctx.dst = dst;
+    ctx.parts = parts;
+    ctx.meta = meta;
+    ctx.nparts = nparts;
+
+    int merged = 0;
+    IdxPopFix* fix = NULL;
+    size_t nfix = 0, ntags = 0, nattrs = 0, nmiscs = 0;
+    if (scan_ok &&
+        idx_merge_meta(&ctx, &fix, &nfix, &ntags, &nattrs, &nmiscs) &&
+        idx_run_merge_phase(&ctx, 1)) {
+        size_t ntexts = 0;
+        for (unsigned i = 0; i < nparts; i++) {
+            meta[i].text_dst = ntexts;
+            ntexts += meta[i].kept_texts;
+        }
+        int alloc_ok = 1;
+        dst->tags =
+            (LeptrisIndexTag*)malloc(ntags * sizeof(LeptrisIndexTag));
+        if (!dst->tags) alloc_ok = 0;
+        if (alloc_ok && nattrs) {
+            dst->attrs =
+                (LeptrisIndexAttr*)malloc(nattrs * sizeof(LeptrisIndexAttr));
+            if (!dst->attrs) alloc_ok = 0;
+        }
+        if (alloc_ok && ntexts) {
+            dst->texts =
+                (LeptrisIndexText*)malloc(ntexts * sizeof(LeptrisIndexText));
+            if (!dst->texts) alloc_ok = 0;
+        }
+        if (alloc_ok && nmiscs) {
+            dst->miscs =
+                (LeptrisIndexMisc*)malloc(nmiscs * sizeof(LeptrisIndexMisc));
+            if (!dst->miscs) alloc_ok = 0;
+        }
+        if (alloc_ok) {
+            dst->ctags = ntags;
+            dst->cattrs = nattrs;
+            dst->ctexts = ntexts;
+            dst->cmiscs = nmiscs;
+            if (idx_run_merge_phase(&ctx, 0)) {
+                for (size_t k = 0; k < nfix; k++)
+                    dst->tags[fix[k].gtag].end_off = fix[k].end_off;
+                if (ntags > 0 &&
+                    dst->tags[0].parent == LEPTRIS_INDEX_NONE) {
+                    dst->ntags = ntags;
+                    dst->nattrs = nattrs;
+                    dst->ntexts = ntexts;
+                    dst->nmiscs = nmiscs;
+                    dst->root = 0;
+                    merged = 1;
+                }
+            }
         }
     }
-    if (st == LEPTRIS_OK && jobs[0].st != LEPTRIS_OK) st = jobs[0].st;
-    if (st != LEPTRIS_OK) {
+    free(fix);
+    if (merged) {
+        idx_free_meta(meta, nparts);
         idx_free_parts(parts, nparts);
-        leptris_index_free(dst);
-        return st;
+        *out = dst;
+        return LEPTRIS_OK;
     }
-    if (!idx_merge_parts(dst, parts, nparts)) {
-        idx_free_parts(parts, nparts);
-        leptris_index_free(dst);
-        return LEPTRIS_ERROR_MEMORY;
-    }
+    /* Any mismatch (malformed input, an unlucky boundary, ...): the exact
+     * single-thread scanner decides the result and reports the error. */
+    idx_free_meta(meta, nparts);
     idx_free_parts(parts, nparts);
-    *out = dst;
-    return LEPTRIS_OK;
+    leptris_index_free(dst);
+    return leptris_index_parse(xml, len, flags, out);
 }
 
 /* ------------------------------------------------------------------ */

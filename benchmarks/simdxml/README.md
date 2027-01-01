@@ -59,6 +59,22 @@ threads) as parse rows, and `leptris_index_stream`
 `count()`/`string()`/`contains()`, no index tables) as a query row. See
 `docs/STRUCTURAL-INDEX.md` for their measured numbers.
 
+Phase-10 additions:
+- parse rows `leptris_index_par2`, `leptris_index_par8` (2/8 threads) and
+  `leptris_index_par_borrow` (4 threads over borrowed input) — pass them
+  with `--tools`, e.g.
+  `./build/benchmarks/simdxml/bench_simdxml parse FILE --tools leptris_index,leptris_index_par2,leptris_index_par,leptris_index_par8,leptris_index_par_borrow`.
+- `bigquery <file> <expr> [--label L] [--rounds R] [--threads N]`:
+  mmap'd large-file end-to-end rows (POSIX only). Parses with
+  `LEPTRIS_INDEX_BORROW_INPUT` (no input copy), times parse and eval
+  separately, and reports median/min wall + CPU for `leptris_index_mmap`
+  (single-thread), `leptris_index_mmap_par` (default 4 threads) and
+  `leptris_index_stream` (scalar expressions). Used for the 4 GB
+  synthetic DBLP measurement in `docs/STRUCTURAL-INDEX.md` phase 10;
+  inputs above `0xFFFFFF00` bytes are rejected by the index
+  (`LEPTRIS_ERROR_NOT_SUPPORTED`, uint32 offsets), so a bigger file
+  prints `unsupported`.
+
 `run.sh` knobs: `ROUNDS` (default 5), `TIMEBOUND` (wall-clock seconds per
 `bench_simdxml` run, default 180 — passed as `--timebox`), `CLI_TIMEOUT`
 (per-subprocess timeout in `bench_cli.py`, default 60).
