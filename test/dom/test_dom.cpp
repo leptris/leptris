@@ -18,6 +18,10 @@ void leptris_root_doc_memo_prime(LeptrisElement root,
 struct leptris_document* leptris_element_get_document(LeptrisElement elem);
 }
 #include "../leptris/memory/pool.h"
+/* Element-index internals (lazy attribute-value buckets, build gate). */
+extern "C" {
+#include "element_index.h"
+}
 
 #include <cstring>
 #include <string>
@@ -4188,6 +4192,125 @@ TEST(ElementIndex, RenameInvalidatesCachedIndex) {
     ASSERT_NE(ra, nullptr);
     EXPECT_EQ(leptris_xpath_result_count(ra), 0u);
     leptris_xpath_result_free(ra);
+
+    leptris_document_free(doc);
+}
+
+// PDF-A profile fix: the per-value attribute buckets are built LAZILY
+// on the first [@attr='value'] lookup. Eagerly they copied one string
+// + three arrays per distinct attribute value (~500 B/element on
+// id-heavy documents) and dominated the index build profile.
+TEST(ElementIndex, LazyAttrValuesBuiltOnDemand) {
+    const char xml[] =
+        "<r>"
+        "<item id='a' k='1'/>"
+        "<item id='b' k='1'/>"
+        "<item id='a' k='2'/>"
+        "<item/>"
+        "</r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+
+    LeptrisElementIndex* idx = leptris_element_index_build(doc);
+    ASSERT_NE(idx, nullptr);
+    ASSERT_EQ(idx->all_count, 5u);
+    ASSERT_EQ(idx->bucket_count, 2u);       /* r, item */
+    ASSERT_EQ(idx->attr_bucket_count, 2u);  /* id, k */
+
+    /* No value buckets before any value lookup. */
+    for (size_t i = 0; i < idx->attr_bucket_count; i++) {
+        EXPECT_EQ(idx->attr_buckets[i].values_built, 0);
+        EXPECT_EQ(idx->attr_buckets[i].value_count, 0u);
+        EXPECT_EQ(idx->attr_buckets[i].values, nullptr);
+    }
+
+    const LeptrisElementIndexAttrBucket* idb =
+        leptris_element_index_lookup_attr(idx, "id");
+    ASSERT_NE(idb, nullptr);
+    ASSERT_EQ(idb->count, 3u);   /* a, b, a — root has no id */
+    ASSERT_NE(idb->match_positions, nullptr);
+    EXPECT_EQ(idb->match_positions[0], 1u);
+    EXPECT_EQ(idb->match_positions[1], 2u);
+    EXPECT_EQ(idb->match_positions[2], 3u);
+
+    /* First value lookup builds the id value buckets only. */
+    leptris_element_index_ensure_attr_values(idb);
+    EXPECT_EQ(idb->values_built, 1);
+    EXPECT_EQ(idb->value_count, 2u);   /* a, b */
+    const LeptrisElementIndexAttrValue* va =
+        leptris_element_index_attr_lookup_value(idb, "a");
+    ASSERT_NE(va, nullptr);
+    EXPECT_EQ(va->count, 2u);
+    EXPECT_EQ(va->match_positions[0], 1u);
+    EXPECT_EQ(va->match_positions[1], 3u);
+    const LeptrisElementIndexAttrValue* vb =
+        leptris_element_index_attr_lookup_value(idb, "b");
+    ASSERT_NE(vb, nullptr);
+    EXPECT_EQ(vb->count, 1u);
+    EXPECT_EQ(vb->match_positions[0], 2u);
+    EXPECT_EQ(leptris_element_index_attr_lookup_value(idb, "zzz"), nullptr);
+
+    /* Idempotent. */
+    leptris_element_index_ensure_attr_values(idb);
+    EXPECT_EQ(idb->value_count, 2u);
+
+    /* The other attribute's values are still unbuilt. */
+    const LeptrisElementIndexAttrBucket* kb =
+        leptris_element_index_lookup_attr(idx, "k");
+    ASSERT_NE(kb, nullptr);
+    EXPECT_EQ(kb->values_built, 0);
+    EXPECT_EQ(kb->value_count, 0u);
+    leptris_element_index_ensure_attr_values(kb);
+    EXPECT_EQ(kb->value_count, 2u);    /* 1 (x2), 2 (x1) */
+    const LeptrisElementIndexAttrValue* v1 =
+        leptris_element_index_attr_lookup_value(kb, "1");
+    ASSERT_NE(v1, nullptr);
+    EXPECT_EQ(v1->count, 2u);
+
+    leptris_element_index_free(idx);
+    leptris_document_free(doc);
+}
+
+// The axis-query build gate restarts on mutation: a document mutated
+// between queries (append-fragment + eval loops) must not rebuild the
+// whole index on every query (the PDF-A profile's quadratic hotspot).
+TEST(ElementIndex, MutationRestartsBuildThreshold) {
+    const char xml[] = "<r><a/><a/></r>";
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument doc = leptris_parse_string(xml, std::strlen(xml), &st);
+    ASSERT_NE(doc, nullptr);
+
+    for (int i = 0; i < 8; i++) {
+        LeptrisXPathResult q = leptris_xpath_eval(doc, nullptr, "//a");
+        ASSERT_NE(q, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(q), 2u);
+        leptris_xpath_result_free(q);
+    }
+    /* The 8th stable query built the index. */
+    ASSERT_NE(doc->element_index, nullptr);
+
+    /* Append one: the index is invalidated and the next query must
+     * NOT rebuild it (the threshold restarts at 1). */
+    LeptrisElement root = leptris_document_root(doc);
+    LeptrisElement added = leptris_element_create_child(root, "a");
+    ASSERT_NE(added, nullptr);
+    ASSERT_EQ(doc->element_index, nullptr);
+
+    LeptrisXPathResult q = leptris_xpath_eval(doc, nullptr, "//a");
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(q), 3u);
+    leptris_xpath_result_free(q);
+    EXPECT_EQ(doc->element_index, nullptr);   /* walked, not rebuilt */
+
+    /* Seven more stable queries cross the threshold again. */
+    for (int i = 0; i < 7; i++) {
+        LeptrisXPathResult q2 = leptris_xpath_eval(doc, nullptr, "//a");
+        ASSERT_NE(q2, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(q2), 3u);
+        leptris_xpath_result_free(q2);
+    }
+    EXPECT_NE(doc->element_index, nullptr);
 
     leptris_document_free(doc);
 }

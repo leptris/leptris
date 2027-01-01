@@ -9,7 +9,9 @@
  * transitively: the v1.10.27 release PGO proof build failed on this TU
  * ("'isnan' is not a member of 'std'"). */
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -3493,5 +3495,157 @@ TEST(XPathTinyDoc, DescendantWalkMatchesAcrossInlineCapacityBoundary) {
     ASSERT_NE(r, nullptr);
     EXPECT_EQ(leptris_xpath_result_count(r), 22u);
     leptris_xpath_result_free(r);
+    leptris_document_free(doc);
+}
+
+/* PDF-A profile fix: the element index's per-value attribute buckets
+ * are built LAZILY on the first [@attr='value'] lookup. Cold (walk
+ * path) and warm (index path: 7 warm-ups + the query crosses the
+ * 8-query threshold) must agree, including repeated values, multiple
+ * attributes, missing attr/value, exists predicates and subtree
+ * contexts. */
+TEST(XPathAttrIndex, LazyValuePredicatesAgreeWarmAndCold) {
+    std::string xml = "<r>";
+    for (int i = 0; i < 20; i++) {
+        xml += "<item id='id" + std::to_string(i % 5) +
+               "' g='" + std::to_string(i % 3) + "'/>";
+    }
+    xml += "<item/><section><item id='id1' g='9'/></section></r>";
+
+    const char* queries[] = {
+        "//item[@id='id1']",
+        "//item[@id='id9']",
+        "//item[@g='2']",
+        "//item[@missing='x']",
+        "//item[@id]",
+        "count(//item[@id='id1'])",
+        "//section//item[@id='id1']",
+        "//item[@id='id1' and @g='1']",
+    };
+    for (const char* q : queries) {
+        LeptrisStatus st = LEPTRIS_OK;
+        /* Cold: fresh doc, first axis query (walk path). */
+        LeptrisDocument cold =
+            leptris_parse_string(xml.data(), xml.size(), &st);
+        ASSERT_NE(cold, nullptr);
+        LeptrisXPathResult rc = leptris_xpath_eval(cold, nullptr, q);
+        ASSERT_NE(rc, nullptr);
+        LeptrisXPathResultType cold_type = leptris_xpath_result_type(rc);
+        double cold_num = leptris_xpath_result_number(rc);
+        size_t cold_cnt = leptris_xpath_result_count(rc);
+        leptris_xpath_result_free(rc);
+        leptris_document_free(cold);
+
+        /* Warm: 7 warm-ups then q (8th query builds the index; the
+         * value predicate lazily builds the per-value buckets). */
+        LeptrisDocument warm =
+            leptris_parse_string(xml.data(), xml.size(), &st);
+        ASSERT_NE(warm, nullptr);
+        for (int i = 0; i < 7; i++) {
+            LeptrisXPathResult w = leptris_xpath_eval(warm, nullptr, "//absent");
+            ASSERT_NE(w, nullptr);
+            leptris_xpath_result_free(w);
+        }
+        LeptrisXPathResult rw = leptris_xpath_eval(warm, nullptr, q);
+        ASSERT_NE(rw, nullptr);
+        LeptrisXPathResultType warm_type = leptris_xpath_result_type(rw);
+        double warm_num = leptris_xpath_result_number(rw);
+        size_t warm_cnt = leptris_xpath_result_count(rw);
+        leptris_xpath_result_free(rw);
+
+        EXPECT_EQ(cold_type, warm_type) << q;
+        EXPECT_EQ(cold_cnt, warm_cnt) << q;
+        if (cold_type == LEPTRIS_XPATH_NUMBER)
+            EXPECT_DOUBLE_EQ(cold_num, warm_num) << q;
+
+        /* A second warm query (value buckets now cached) agrees too. */
+        LeptrisXPathResult r2 = leptris_xpath_eval(warm, nullptr, q);
+        ASSERT_NE(r2, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(r2), warm_cnt) << q;
+        leptris_xpath_result_free(r2);
+        leptris_document_free(warm);
+    }
+
+    /* Spot-check the counts themselves: id1 occurs 4 times in the loop
+     * (i = 1, 6, 11, 16) plus the section one = 5; g='2' occurs 7 times
+     * (i = 2,5,8,11,14,17 = 6... see below); id exists 21. */
+    {
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisDocument doc =
+            leptris_parse_string(xml.data(), xml.size(), &st);
+        ASSERT_NE(doc, nullptr);
+        for (int i = 0; i < 7; i++) {
+            LeptrisXPathResult w = leptris_xpath_eval(doc, nullptr, "//absent");
+            ASSERT_NE(w, nullptr);
+            leptris_xpath_result_free(w);
+        }
+        LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, "//item[@id='id1']");
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(r), 5u);
+        leptris_xpath_result_free(r);
+        r = leptris_xpath_eval(doc, nullptr, "//item[@g='2']");
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(r), 6u);
+        leptris_xpath_result_free(r);
+        r = leptris_xpath_eval(doc, nullptr, "//item[@id]");
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(r), 21u);
+        leptris_xpath_result_free(r);
+        r = leptris_xpath_eval(doc, nullptr, "//item[@id='nope']");
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(r), 0u);
+        leptris_xpath_result_free(r);
+        r = leptris_xpath_eval(doc, nullptr, "//item[@id='id1' and @g='1']");
+        ASSERT_NE(r, nullptr);
+        EXPECT_EQ(leptris_xpath_result_count(r), 2u);
+        leptris_xpath_result_free(r);
+        leptris_document_free(doc);
+    }
+}
+
+/* Deep document: the iterative index walk and count handle nesting
+ * deeper than a modest recursive walk would (and value buckets stay
+ * lazy for the id-heavy shape). */
+TEST(XPathAttrIndex, DeepDocumentIndexWalkAndLazyValues) {
+    /* Programmatic deep chain: the parser's default nesting cap is
+     * 256, so build the chain with create_child (incremental creation
+     * invalidates the index — the build below happens on the finished
+     * tree with the iterative walk). */
+    LeptrisStatus st = LEPTRIS_OK;
+    const char base[] = "<n id='0'/>";
+    LeptrisDocument doc =
+        leptris_parse_string(base, std::strlen(base), &st);
+    ASSERT_NE(doc, nullptr);
+    LeptrisElement cur = leptris_document_root(doc);
+    ASSERT_NE(cur, nullptr);
+    const int depth = 1300;
+    for (int i = 1; i < depth; i++) {
+        cur = leptris_element_create_child(cur, "n");
+        ASSERT_NE(cur, nullptr);
+        char id[24];
+        std::snprintf(id, sizeof(id), "%d", i);
+        ASSERT_EQ(leptris_element_set_attribute(cur, "id", id), LEPTRIS_OK);
+    }
+
+    for (int i = 0; i < 7; i++) {
+        LeptrisXPathResult w = leptris_xpath_eval(doc, nullptr, "//absent");
+        ASSERT_NE(w, nullptr);
+        leptris_xpath_result_free(w);
+    }
+    /* 8th query: builds the index over the deep tree. */
+    LeptrisXPathResult r = leptris_xpath_eval(doc, nullptr, "//n");
+    ASSERT_NE(r, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(r), (size_t)depth);
+    leptris_xpath_result_free(r);
+
+    /* Value predicate over the deep tree: lazily builds value buckets. */
+    LeptrisXPathResult rv = leptris_xpath_eval(doc, nullptr, "//n[@id='1234']");
+    ASSERT_NE(rv, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(rv), 1u);
+    leptris_xpath_result_free(rv);
+    LeptrisXPathResult rl = leptris_xpath_eval(doc, nullptr, "//n[@id='1199']");
+    ASSERT_NE(rl, nullptr);
+    EXPECT_EQ(leptris_xpath_result_count(rl), 1u);
+    leptris_xpath_result_free(rl);
     leptris_document_free(doc);
 }

@@ -491,7 +491,7 @@ static struct leptris_xpath_result* vm_apply_absolute(XPathContext* ctx,
     /* TODO 190: build on the SECOND axis query. The build costs
      * two tree walks + per-name bucket allocations; a document
      * that sees one query pays less walking directly. */
-    if (!idx && ++ctx_doc->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+    if (!idx && leptris_element_index_should_build(ctx_doc)) {
         idx = leptris_element_index_build(ctx_doc);
         ctx_doc->element_index = idx;
     }
@@ -600,8 +600,7 @@ static struct leptris_xpath_result* vm_apply_absolute_union_names(
     struct leptris_element_index* idx = ctx_doc->element_index;
     /* TODO 190 law: build on the SECOND axis query — the union
      * participates in the same count as single-name queries. */
-    if (!idx &&
-        ++ctx_doc->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+    if (!idx && leptris_element_index_should_build(ctx_doc)) {
         idx = leptris_element_index_build(ctx_doc);
         ctx_doc->element_index = idx;
     }
@@ -1269,7 +1268,7 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
         /* TODO 190: build on the SECOND axis query. The build costs
          * two tree walks + per-name bucket allocations; a document
          * that sees one query pays less walking directly. */
-        if (!idx && ++ctx->document->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+        if (!idx && leptris_element_index_should_build(ctx->document)) {
             idx = leptris_element_index_build(ctx->document);
             ctx->document->element_index = idx;
         }
@@ -1378,7 +1377,7 @@ struct leptris_xpath_result* vm_apply_axis_descendant(XPathContext* ctx, XPathVM
      * hits instead of a subtree walk. */
     if (!wild && ctx && ctx->document && input->count > 0) {
         struct leptris_element_index* idx = ctx->document->element_index;
-        if (!idx && ++ctx->document->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+        if (!idx && leptris_element_index_should_build(ctx->document)) {
             idx = leptris_element_index_build(ctx->document);
             ctx->document->element_index = idx;
         }
@@ -1601,7 +1600,7 @@ static struct leptris_xpath_result* vm_apply_axis_descendant_pred_attr(
         /* TODO 190: build on the SECOND axis query. The build costs
          * two tree walks + per-name bucket allocations; a document
          * that sees one query pays less walking directly. */
-        if (!idx && ++ctx->document->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+        if (!idx && leptris_element_index_should_build(ctx->document)) {
             idx = leptris_element_index_build(ctx->document);
             ctx->document->element_index = idx;
         }
@@ -1618,6 +1617,7 @@ static struct leptris_xpath_result* vm_apply_axis_descendant_pred_attr(
                         xpath_nodeset_add_fast(out, abucket->matches[i]);
                     }
                 } else {
+                    leptris_element_index_ensure_attr_values(abucket);
                     const LeptrisElementIndexAttrValue* vbucket =
                         leptris_element_index_attr_lookup_value(abucket, attr_value);
                     if (vbucket) {
@@ -2223,7 +2223,7 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 struct leptris_element_index* index =
                     (ctx && ctx->document) ? ctx->document->element_index : NULL;
                 if (!index && ctx && ctx->document &&
-                    ++ctx->document->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+                    leptris_element_index_should_build(ctx->document)) {
                     index = leptris_element_index_build(ctx->document);
                     ctx->document->element_index = index;
                 }
@@ -2241,6 +2241,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                     size_t bucket_count = 0;
                     int bucket_valid = 0;
                     if (value) {
+                        if (abucket)
+                            leptris_element_index_ensure_attr_values(abucket);
                         const LeptrisElementIndexAttrValue* vbucket =
                             abucket ? leptris_element_index_attr_lookup_value(abucket, value)
                                     : NULL;
@@ -2577,7 +2579,7 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 struct leptris_element_index* index =
                     (ctx && ctx->document) ? ctx->document->element_index : NULL;
                 if (!index && ctx && ctx->document &&
-                    ++ctx->document->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+                    leptris_element_index_should_build(ctx->document)) {
                     index = leptris_element_index_build(ctx->document);
                     ctx->document->element_index = index;
                 }
@@ -2595,6 +2597,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                     size_t bucket_count = 0;
                     int bucket_valid = 0;
                     if (value) {
+                        if (abucket)
+                            leptris_element_index_ensure_attr_values(abucket);
                         const LeptrisElementIndexAttrValue* vbucket =
                             abucket ? leptris_element_index_attr_lookup_value(abucket, value)
                                     : NULL;
@@ -2729,7 +2733,7 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 struct leptris_element_index* index =
                     (ctx && ctx->document) ? ctx->document->element_index : NULL;
                 if (!index && ctx && ctx->document &&
-                    ++ctx->document->axis_query_count >= LEPTRIS_ELEMENT_INDEX_MIN_QUERIES) {
+                    leptris_element_index_should_build(ctx->document)) {
                     index = leptris_element_index_build(ctx->document);
                     ctx->document->element_index = index;
                 }
@@ -2744,6 +2748,8 @@ static struct leptris_xpath_result* vm_run(LeptrisXPathBytecode* bc,
                 if (index && index->subtree_end) {
                     const LeptrisElementIndexAttrBucket* abucket =
                         leptris_element_index_lookup_attr(index, attr_name);
+                    if (abucket)
+                        leptris_element_index_ensure_attr_values(abucket);
                     const LeptrisElementIndexAttrValue* vbucket = abucket
                         ? leptris_element_index_attr_lookup_value(abucket, value)
                         : NULL;
