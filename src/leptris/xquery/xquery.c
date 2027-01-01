@@ -72,6 +72,8 @@ typedef struct {
     char* var;
     char* var2;        /* key/value second binding variable (kind 6) */
     char* pos_var;     /* XQuery `for $x at $i` — NULL if none */
+    char* type1;       /* `as` sequence type text (advisory except node-kind tests) */
+    char* type2;       /* `as` type of the key … value second binding */
     int allowing_empty;/* regular for `allowing empty` */
     XPathASTNode* expr;
     XqWindow win;
@@ -607,6 +609,8 @@ static void xq_free(struct LeptrisXQueryInternal* q) {
         free(q->clauses[i].var);
         free(q->clauses[i].var2);
         free(q->clauses[i].pos_var);
+        free(q->clauses[i].type1);
+        free(q->clauses[i].type2);
         if (q->clauses[i].expr) ast_node_free(q->clauses[i].expr);
         if (q->clauses[i].is_for == 2) {
             XqWindow* w = &q->clauses[i].win;
@@ -671,12 +675,15 @@ static char* parse_dollar_name(Scan* s) {
     return span_dup(w, s->p);
 }
 
-/* Skip an optional `as SequenceType` (accepted and ignored: the value
+/* Skip an optional `as SequenceType`; when `out` is non-NULL the type
+ * text (trimmed) is captured for the node-kind checks at binding time
+ * (`as node()` etc.); every other annotation stays advisory (the value
  * model is dynamic). Bracket-aware; stops before the clause keywords
  * that can follow a for-binding type (`in`, `at`, `allowing empty`,
  * `value $v`, `key $k`, `member $m`). Advances `s` past the type and
  * trailing whitespace. */
-static void xq_skip_as_type(Scan* s) {
+static void xq_skip_as_type(Scan* s, char** out) {
+    if (out) *out = NULL;
     scan_ws(s);
     Scan at = *s;
     const char* aw;
@@ -709,6 +716,13 @@ static void xq_skip_as_type(Scan* s) {
         at.p++;
     }
     if (td != 0 || at.p <= aw + awl) return;
+    if (out) {
+        const char* ts = aw + awl;
+        const char* te = at.p;
+        while (ts < te && isspace((unsigned char)*ts)) ts++;
+        while (te > ts && isspace((unsigned char)te[-1])) te--;
+        if (te > ts) *out = span_dup(ts, te);
+    }
     *s = at;
     scan_ws(s);
 }
@@ -1934,6 +1948,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         char* var = NULL;
                         char* var2 = NULL;
                         char* pos_var = NULL;
+                        char* type1 = NULL;
+                        char* type2 = NULL;
                         int allowing_empty = 0;
                         scan_ws(&s);
                         if (is_for) {
@@ -1958,7 +1974,7 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         }
                         scan_ws(&s);
                         if (is_for) {
-                            xq_skip_as_type(&s);
+                            xq_skip_as_type(&s, &type1);
                             if (kind == 4) {
                                 /* key [value $v] */
                                 Scan vt = s;
@@ -1970,11 +1986,12 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                     var2 = parse_dollar_name(&s);
                                     if (!var2) {
                                         free(var);
+                                        free(type1);
                                         xq_free(q);
                                         return NULL;
                                     }
                                     scan_ws(&s);
-                                    xq_skip_as_type(&s);
+                                    xq_skip_as_type(&s, &type2);
                                     kind = 6;
                                 }
                             } else if (kind == 3 || kind == 5) {
@@ -1988,6 +2005,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                             word_is(vw, vwl, "member"))) {
                                     free(var);
                                     free(var2);
+                                    free(type1);
+                                    free(type2);
                                     xq_free(q);
                                     return NULL;
                                 }
@@ -2002,6 +2021,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                     if (kind != 1) {
                                         free(var);
                                         free(var2);
+                                        free(type1);
+                                        free(type2);
                                         xq_free(q);
                                         return NULL;
                                     }
@@ -2013,6 +2034,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                     if (!ewl3 || !word_is(ew3, ewl3, "empty")) {
                                         free(var);
                                         free(var2);
+                                        free(type1);
+                                        free(type2);
                                         xq_free(q);
                                         return NULL;
                                     }
@@ -2034,6 +2057,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                     if (!pos_var) {
                                         free(var);
                                         free(var2);
+                                        free(type1);
+                                        free(type2);
                                         xq_free(q);
                                         return NULL;
                                     }
@@ -2051,6 +2076,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                 free(var);
                                 free(var2);
                                 free(pos_var);
+                                free(type1);
+                                free(type2);
                                 xq_free(q);
                                 return NULL;
                             }
@@ -2063,6 +2090,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                     free(var);
                                     free(var2);
                                     free(pos_var);
+                                    free(type1);
+                                    free(type2);
                                     xq_free(q);
                                     return NULL;
                                 }
@@ -2119,6 +2148,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                                 free(var);
                                 free(var2);
                                 free(pos_var);
+                                free(type1);
+                                free(type2);
                                 xq_free(q);
                                 return NULL;
                             }
@@ -2131,6 +2162,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             free(var);
                             free(var2);
                             free(pos_var);
+                            free(type1);
+                            free(type2);
                             xq_free(q);
                             return NULL;
                         }
@@ -2141,6 +2174,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                             free(var);
                             free(var2);
                             free(pos_var);
+                            free(type1);
+                            free(type2);
                             ast_node_free(expr);
                             xq_free(q);
                             return NULL;
@@ -2152,6 +2187,8 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         q->clauses[q->nclauses].var = var;
                         q->clauses[q->nclauses].var2 = var2;
                         q->clauses[q->nclauses].pos_var = pos_var;
+                        q->clauses[q->nclauses].type1 = type1;
+                        q->clauses[q->nclauses].type2 = type2;
                         q->clauses[q->nclauses].allowing_empty =
                             allowing_empty;
                         q->clauses[q->nclauses].expr = expr;
@@ -3099,6 +3136,77 @@ static int xq_result_is_empty(struct leptris_xpath_result* r) {
     return 0;
 }
 
+/* Minimal FLWOR `as` type enforcement (#2612 slice 20): the value
+ * model is dynamic, so only the node-kind tests are decided on the
+ * carrier — node() / element() / text() / comment() /
+ * processing-instruction() / document-node() reject an ATOMIC binding
+ * (kind-8 synthetic text: string/number/boolean, or an array/map
+ * carrier) with XPTY0004 (for-map-key-019 / for-map-value-019). An
+ * empty binding satisfies every test (optionality not enforced) and
+ * every other annotation stays advisory (array members keep an
+ * untyped lexical). */
+static int xq_binding_matches_as_type(XPathContext* ctx, const char* type,
+                                      XPathNodeSet* ns) {
+    if (!type || !type[0]) return 1;
+    size_t tl = strlen(type);
+    if (tl && (type[tl - 1] == '?' || type[tl - 1] == '*' ||
+               type[tl - 1] == '+'))
+        tl--;
+    int want = 0;
+    if (tl == 6 && strncmp(type, "node()", 6) == 0) want = 1;
+    else if (tl >= 8 && strncmp(type, "element(", 8) == 0) want = 2;
+    else if (tl == 6 && strncmp(type, "text()", 6) == 0) want = 3;
+    else if (tl == 9 && strncmp(type, "comment()", 9) == 0) want = 4;
+    else if (tl >= 22 && strncmp(type, "processing-instruction", 22) == 0)
+        want = 5;
+    else if (tl >= 13 && strncmp(type, "document-node", 13) == 0) want = 6;
+    else return 1;
+    if (!ns || ns->count == 0) return 1;
+    for (size_t i = 0; i < ns->count; i++) {
+        void* nd = ns->nodes[i];
+        if (!nd) continue;
+        int ty = (int)XPATH_NODE_TYPE(nd);
+        if (ty == (int)LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            void* cn = c ? xpath_carrier_node_of(c) : NULL;
+            if (!cn) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "for binding does not match declared type");
+                return 0;
+            }
+            ty = (int)XPATH_NODE_TYPE(cn);
+        }
+        int ok = 1;
+        if (want == 2) ok = (ty == (int)LEPTRIS_NODE_ELEMENT);
+        else if (want == 3)
+            ok = (ty == (int)LEPTRIS_NODE_TYPE_TEXT ||
+                  ty == (int)LEPTRIS_NODE_TYPE_CDATA);
+        else if (want == 4) ok = (ty == (int)LEPTRIS_NODE_TYPE_COMMENT);
+        else if (want == 5) ok = (ty == (int)LEPTRIS_NODE_TYPE_PI);
+        else if (want == 6) ok = (ty == (int)LEPTRIS_NODE_TYPE_DOCUMENT);
+        if (!ok) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "for binding does not match declared type");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int xq_check_bound_type(XPathContext* ctx, const char* type,
+                               const char* var) {
+    if (!type || !type[0]) return 1;
+    XPathVariable* v = xpath_variable_set_get(
+        (XPathVariableSet*)ctx->variable_set, var);
+    if (!v || v->value.type != XPATH_VAR_TYPE_NODE_SET) return 1;
+    return xq_binding_matches_as_type(ctx, type,
+                                      v->value.v.nodeset_value);
+}
+
 /* Enumerate tuples (phase 1): recursive clause walker. */
 static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
                         size_t idx, XqTuple** out, size_t* out_n,
@@ -3340,6 +3448,14 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
                             xq_bind_owned_ns(
                                 ctx, c->var2,
                                 xpath_agg_value_result(vals[j]));
+                }
+                if (bound) {
+                    /* `as` node-kind tests (`as node()` etc.) reject an
+                     * atomic binding with XPTY0004 (#2612 slice 20). */
+                    if (!xq_check_bound_type(ctx, c->type1, c->var) ||
+                        (c->is_for == 6 &&
+                         !xq_check_bound_type(ctx, c->type2, c->var2)))
+                        bound = 0;
                 }
                 if (!bound) {
                     ok = 0;
@@ -4092,11 +4208,20 @@ static LeptrisXPathResult xq_eval_impl(
                                 result = r;
                                 adopted = 1;
                             } else {
-                                /* element results keep their NODE
-                                 * identity — the ctor wrap and
-                                 * assert-xml serialize them; text
-                                 * stays a synthetic member */
+                                /* element and document node results
+                                 * keep their NODE identity — the ctor
+                                 * wrap and assert-xml serialize them;
+                                 * text stays a synthetic member. A
+                                 * multi-member sequence spreads one
+                                 * member per item (K2: `return ($i,
+                                 * 2)` is TWO members, not their
+                                 * first) — including its atomic /
+                                 * synthetic members when they sit
+                                 * beside a kept element or document
+                                 * node (`. , 9` in a return keeps
+                                 * both sides). */
                                 int kept = 0;
+                                int spread = 0;
                                 if (r->type == XPATH_RESULT_NODESET &&
                                     r->value.nodeset_value) {
                                     XPathNodeSet* rn =
@@ -4107,43 +4232,13 @@ static LeptrisXPathResult xq_eval_impl(
                                         int kty =
                                             nd ? (int)XPATH_NODE_TYPE(nd)
                                                : -1;
-                                        /* element and document node
-                                         * results keep their NODE
-                                         * identity — the ctor wrap and
-                                         * assert-xml serialize them
-                                         * (index-where-50 returns a
-                                         * document{} result from a
-                                         * FLWOR return); text stays a
-                                         * synthetic member */
                                         if (kty == (int)LEPTRIS_NODE_ELEMENT ||
                                             kty ==
                                                 (int)LEPTRIS_NODE_TYPE_DOCUMENT) {
                                             xpath_nodeset_add(out, nd);
                                             kept = 1;
-                                        }
-                                    }
-                                }
-                                if (!kept) {
-                                    /* a multi-member sequence result
-                                     * spreads one member per item
-                                     * (K2: `return ($i, 2)` is TWO
-                                     * members, not their first) */
-                                    int spread = 0;
-                                    if (r->type ==
-                                            XPATH_RESULT_NODESET &&
-                                        r->value.nodeset_value &&
-                                        r->value.nodeset_value
-                                                ->count > 1) {
-                                        spread = 1;
-                                        for (size_t mi = 0;
-                                             mi <
-                                             r->value.nodeset_value
-                                                     ->count;
-                                             mi++) {
-                                            char* s2 = get_node_text(
-                                                r->value
-                                                    .nodeset_value
-                                                    ->nodes[mi]);
+                                        } else if (rn->count > 1) {
+                                            char* s2 = get_node_text(nd);
                                             XPathTextNode* tn =
                                                 xpath_synth_text(
                                                     s2 ? s2 : "",
@@ -4153,9 +4248,11 @@ static LeptrisXPathResult xq_eval_impl(
                                             if (tn)
                                                 xpath_nodeset_add(out,
                                                                   tn);
+                                            spread = 1;
                                         }
                                     }
-                                    if (!spread) {
+                                }
+                                if (!kept && !spread) {
                                         /* Atomic returns render with
                                          * the XQuery number spelling
                                          * (xq_number_to_string), not
@@ -4176,7 +4273,6 @@ static LeptrisXPathResult xq_eval_impl(
                                         free(s);
                                         if (tn)
                                             xpath_nodeset_add(out, tn);
-                                    }
                                 }
                                 xpath_result_free(r);
                             }

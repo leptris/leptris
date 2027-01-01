@@ -319,6 +319,34 @@ XPathTextNode* xpath_synth_text(const char* content, size_t len) {
  * does not own synthetic text is materialized into a private array
  * first so the flag invariant holds; a private set just takes the
  * flag and appends as before. */
+/* The owns_synthetic_text flag asserts a fact about EVERY kind-8
+ * (LEPTRIS_NODE_TEXT) member: the set owns it. Before an owned
+ * synthetic scalar joins a set that still holds BORROWED kind-8
+ * members (`.` / variable bindings returned as borrowed nodesets),
+ * clone those borrowed members into private synthetic nodes and set
+ * the flag — otherwise freeing the set parks members owned by the
+ * source nodeset (`(1,2,3) ! (., 9)` lost the `.` items; generate-13).
+ * Real DOM nodes and attributes are untouched (dispose skips them
+ * unless the matching attribute/namespace flag is set). */
+static int seq_out_claim_synthetics(XPathNodeSet* out) {
+    if (!out || out->owns_synthetic_text) return 1;
+    if (out->count == 0) return 1;
+    if (out->share && !xpath_nodeset_unshare(out)) return 0;
+    for (size_t i = 0; i < out->count; i++) {
+        void* n = out->nodes[i];
+        if (!n || (int)XPATH_NODE_TYPE(n) != (int)LEPTRIS_NODE_TEXT)
+            continue;
+        XPathTextNode* tn = (XPathTextNode*)n;
+        const char* c = tn->content;
+        XPathTextNode* cn =
+            xpath_synth_text(c ? c : "", c ? strlen(c) : 0);
+        if (!cn) return 0;
+        out->nodes[i] = cn;
+    }
+    out->owns_synthetic_text = 1;
+    return 1;
+}
+
 static void seq_out_add_text(XPathNodeSet* out, XPathTextNode* tn) {
     if (!out || !tn) return;
     if (out->share) {
@@ -328,8 +356,26 @@ static void seq_out_add_text(XPathNodeSet* out, XPathTextNode* tn) {
         }
         if (!xpath_nodeset_unshare(out)) return;
     }
+    if (!out->owns_synthetic_text && out->count > 0) {
+        if (!seq_out_claim_synthetics(out)) return;
+    }
     xpath_nodeset_add(out, tn);
     out->owns_synthetic_text = 1;
+}
+
+/* True when an arithmetic operand is an array/map item (function
+ * items, not numbers): `[1,2,3] + 1` is a TYPE ERROR (XPTY0004), not
+ * NaN (for-member-010). */
+static int op_operand_is_agg(struct leptris_xpath_result* r) {
+    if (!r || r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value)
+        return 0;
+    XPathNodeSet* ns = r->value.nodeset_value;
+    if (ns->count != 1) return 0;
+    void* nd = ns->nodes[0];
+    if (!nd || (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT)
+        return 0;
+    const char* c = ((XPathTextNode*)nd)->content;
+    return c && xpath_carrier_is_agg(c);
 }
 
 /* functions_ext31.c — shared value-level map builder (08). */
@@ -6319,7 +6365,36 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         xpath_nodeset_free(out);
                         return NULL;
                     }
-                    if (is->count) {
+                    /* Ownership mix (see seq_out_claim_synthetics):
+                     * an owned synthetic contributor joining borrowed
+                     * members claims them; a borrowed contributor
+                     * joining an owning set has its kinds-8 members
+                     * cloned so the set's ownership claim stays whole. */
+                    if (is->owns_synthetic_text &&
+                        !out->owns_synthetic_text && out->count > 0) {
+                        if (!seq_out_claim_synthetics(out)) {
+                            xpath_result_free(item);
+                            xpath_nodeset_free(out);
+                            return NULL;
+                        }
+                    }
+                    int clone_is_synth = out->owns_synthetic_text &&
+                                         !is->owns_synthetic_text;
+                    if (clone_is_synth) {
+                        for (size_t mi = 0; mi < is->count; mi++) {
+                            void* mn = is->nodes[mi];
+                            if (mn && (int)XPATH_NODE_TYPE(mn) ==
+                                          (int)LEPTRIS_NODE_TEXT) {
+                                XPathTextNode* st = (XPathTextNode*)mn;
+                                const char* sc = st->content;
+                                XPathTextNode* cn = synth_text(
+                                    sc ? sc : "", sc ? strlen(sc) : 0);
+                                if (cn) xpath_nodeset_add(out, cn);
+                            } else {
+                                xpath_nodeset_add(out, mn);
+                            }
+                        }
+                    } else if (is->count) {
                         size_t base = out->count;
                         if (!xpath_nodeset_reserve(out,
                                                    base + is->count)) {
@@ -6663,6 +6738,17 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     return result;
                 }
             }
+        }
+        /* Arrays/maps are function items: arithmetic on them raises
+         * XPTY0004 (for-member-010) instead of a silent NaN. */
+        if (op_operand_is_agg(left) || op_operand_is_agg(right)) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code),
+                     "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "arithmetic operand must be numeric");
+            xpath_result_free_ctx(ctx, left);
+            xpath_result_free_ctx(ctx, right);
+            return NULL;
         }
         double lval = xpath_to_number(left);
         double rval = xpath_to_number(right);
