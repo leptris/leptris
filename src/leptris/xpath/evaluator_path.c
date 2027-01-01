@@ -103,6 +103,42 @@ static struct leptris_document* xpath_context_document(
     return nd ? nd : ctx->document;
 }
 
+/* #2685 S4: schema-attribute(QName) against a synthetic attribute
+ * node. The attribute's expanded name must match the test's QName and
+ * the node must carry an assessed attribute type in the schema-aware
+ * type map (owner element + local name, the synthetic wrapper pointer
+ * is not a stable key). Without a schema-aware transform no attribute
+ * is annotated, so the test matches nothing. */
+int xpath_schema_attr_matches(XPathContext* ctx, void* node,
+                              XPathASTNode* test) {
+    if (!ctx || !ctx->doc_types || !node || !test || !test->local_name)
+        return 0;
+    if (XPATH_NODE_TYPE(node) != LEPTRIS_NODE_ATTRIBUTE) return 0;
+    LeptrisAttributeNode* an = (LeptrisAttributeNode*)node;
+    if (!an->owner || !an->name) return 0;
+    const char* colon = strchr(an->name, ':');
+    const char* local = colon ? colon + 1 : an->name;
+    if (strcmp(local, test->local_name) != 0) return 0;
+    const char* ns = an->namespace_uri ? an->namespace_uri : "";
+    if (test->prefix && test->prefix[0]) {
+        const char* test_uri = xpath_expr_prefix_uri(
+            ctx, test->prefix, strlen(test->prefix));
+        if (test_uri) {
+            if (strcmp(ns, test_uri) != 0) return 0;
+        } else {
+            /* unbound prefix: literal prefix compare */
+            size_t pl = strlen(test->prefix);
+            if (!colon || (size_t)(colon - an->name) != pl ||
+                strncmp(an->name, test->prefix, pl) != 0)
+                return 0;
+        }
+    } else if (ns[0]) {
+        return 0;   /* unprefixed schema-attribute test = no namespace */
+    }
+    return xslt_type_map_lookup_attr(ctx->doc_types, an->owner,
+                                     test->local_name) != NULL;
+}
+
 int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* node, XPathASTNode* test) {
     if (!node || !test) return 1;  /* No test means match all */
 
@@ -132,6 +168,8 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
                 }
                 return 1;
             }
+            if (strcmp(test->value, "schema-attribute") == 0)
+                return xpath_schema_attr_matches(ctx, (void*)node, test);
         }
         return 0;
     }
@@ -298,39 +336,44 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
             if (test->value) {
                 if (strcmp(test->value, "schema-element") == 0) {
                     /* #2685: schema-element(QName) — the element must
-                     * match the declaration name and carry an assessed
-                     * type annotation from the imported schema (a
-                     * schema-aware transform's type map). Without a
-                     * schema-aware transform no node is annotated, so
-                     * the test matches nothing. */
+                     * carry an assessed type annotation from the
+                     * imported schema (a schema-aware transform's type
+                     * map) and its name must be the declaration or a
+                     * substitution-group member of it (#2685 S5:
+                     * xsd_substitute_member_ns on the stylesheet's
+                     * imported schemas). Without a schema-aware
+                     * transform no node is annotated, so the test
+                     * matches nothing. */
                     if (!test->local_name) return 0;
-                    const char* sname = leptris_element_get_name(elem);
-                    if (!sname || strcmp(sname, test->local_name) != 0)
+                    if (!ctx || !ctx->doc_types) return 0;
+                    if (!xslt_type_map_lookup(ctx->doc_types, elem))
                         return 0;
+                    const char* sname = leptris_element_get_name(elem);
+                    if (!sname) return 0;
+                    const char* nuri =
+                        leptris_element_get_namespace_uri(elem);
+                    if (!nuri) nuri = "";
+                    const char* turi = "";
                     if (test->prefix) {
                         const char* test_uri = xpath_expr_prefix_uri(
                             ctx, test->prefix, strlen(test->prefix));
                         if (test_uri) {
-                            const char* nuri =
-                                leptris_element_get_namespace_uri(elem);
-                            if (!nuri || strcmp(nuri, test_uri) != 0)
-                                return 0;
+                            turi = test_uri;
                         } else {
+                            /* unbound prefix: literal prefix compare */
                             const char* npfx =
                                 leptris_element_get_prefix(elem);
                             if (!npfx || strcmp(npfx, test->prefix) != 0)
                                 return 0;
+                            return strcmp(sname, test->local_name) == 0;
                         }
-                    } else {
-                        const char* nuri =
-                            leptris_element_get_namespace_uri(elem);
-                        if (nuri && nuri[0]) return 0;
                     }
-                    if (!ctx || !ctx->doc_types) return 0;
-                    return xslt_type_map_lookup(ctx->doc_types, elem) != NULL;
+                    return xslt_schema_element_substitutes(
+                        ctx->doc_types, sname, nuri, test->local_name,
+                        turi);
                 }
                 if (strcmp(test->value, "schema-attribute") == 0)
-                    return 0;   /* attributes are not annotated yet */
+                    return 0;   /* attributes: see the non-element branch */
                 if (strcmp(test->value, "node") == 0) return 1;
                 /* text()/comment()/processing-instruction() never
                  * match elements — the non-element branch above tests

@@ -1049,10 +1049,14 @@ int xslt_validate_attr_type(const XsltStylesheet* sheet,
                             char* err, size_t errsz);
 /* Validate a constructed attribute (local name + namespace uri) against
  * the schema's global attribute declaration (validation="strict"|"lax").
- * Returns 1 valid, 0 invalid, -1 no matching declaration/schema. */
+ * When a declaration matches, its assessed type name ("xs:…" spelling,
+ * or "xs:anySimpleType") is copied to out_type (out_sz bytes; "" when
+ * unmatched). Returns 1 valid, 0 invalid, -1 no matching
+ * declaration/schema. */
 int xslt_validate_result_attr(const XsltStylesheet* sheet,
                               const char* local, const char* ns_uri,
-                              const char* value, char* err, size_t errsz);
+                              const char* value, char* out_type,
+                              size_t out_sz, char* err, size_t errsz);
 /* Attribute annotations (S4): keyed by owner element pointer + local
  * attribute name (the XPath attribute node is synthetic per access). */
 void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,

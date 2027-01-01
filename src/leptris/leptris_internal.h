@@ -1459,6 +1459,18 @@ const void* leptris_doc_type_map(struct leptris_document* doc);
 /* Assessed XSD type name for a node pointer in a type map, or NULL. */
 const char* xslt_type_map_lookup(const void* map, const void* node);
 
+/* #2685 S4: assessed XSD type name for an attribute of `owner` (owner
+ * element pointer + attribute local name), or NULL. */
+const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
+                                      const char* local);
+
+/* #2685 S5: substitution-group-aware schema-element() support — 1 when
+ * (local, uri) is the declaration (decl_local, decl_uri) or one of its
+ * substitution-group members in the stylesheet's imported schemas. */
+int xslt_schema_element_substitutes(const void* map, const char* local,
+                                    const char* uri, const char* decl_local,
+                                    const char* decl_uri);
+
 /* xpath/evaluator_operators.c — the \x03 typed-atom mark for a builtin
  * XSD type name ("xs:integer" → 'N', "xs:date" → 'E', …), 0 when the
  * type has no mark (xs:string family). */
