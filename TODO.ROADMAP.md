@@ -69,12 +69,16 @@ Everything below is the task board for those four proofs.
       `test_xpath40` 42/42). Pending: keyword args, partial apply, EQName,
       `for member`/`for key-value`, P3 record/enum types, P4 XQuery 4.0,
       P5 XSLT 4.0.
-- [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–3:
+- [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–4:
       `LEPTRIS_PARSE_STRICT_WF` (PR #2627), XML 1.1 char rules + AVN
       normalization (PR #2644), XML 1.1 prefix undeclaration + NEL/LS
       normalization; ruby/py `strict_wf`, leptris-ts `strictWf`,
-      leptris-rs `parse_flags::STRICT_WF`; `test_strict_ns` 32/32.
-      Pending: DTD/entity deep rules, moxml StrictWF retirement.
+      leptris-rs `parse_flags::STRICT_WF`; slice 4 DTD/entity WFCs
+      (unparsed entities, external entity refs in attrs/defaults, No `<`
+      in attr replacement text, Entity Declared completeness, PE
+      declaration precedence, recursive entity rejection, predefined
+      redeclaration forms, DOCTYPE placement); `test_strict_ns` 46/46.
+      Pending: moxml StrictWF retirement.
 
 Recent engine fixes riding the line: XSLT pattern ladder (#719 →
 3ad1e6c0, v1.10.1); XSD list builtins (#713 → 6c164f68); redefined
