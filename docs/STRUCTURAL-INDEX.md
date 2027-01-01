@@ -737,6 +737,42 @@ threaded path is aimed at the 200 MB+ shapes (phases 3–4).
   attrheavy_10mb ran 232 ms (slower than the DOM 211 ms); after,
   125.7 ms.
 
+### Parse-throughput lever — SWAR short-name / short-text prefixes and wide short-name compare
+
+- **`idx_name_nonmask`** classifies the first 8 bytes of a name with
+  SWAR lane masks (7-bit-lane range tests for `0-9`, `A-Z`, `a-z`, plus
+  equality masks for `-`, `.`, `:`, `_`; bytes ≥ 0x80 are name bytes) —
+  one branch-free test replaces up to eight table-lookup loop
+  iterations at every element name (and the SIMD block classifier
+  still takes over for names longer than 8 bytes).
+- **`idx_find_lt`** finds the next `<` in the first 8 bytes of a text
+  run with the SWAR zero-byte test on `w ^ '<'` before falling through
+  to the unrolled NEON/SSE2/AVX2 block loop.
+- **`idx_memeq_w`** compares short names (< 8 bytes) with two 8-byte
+  loads and an endian-aware shift instead of a per-byte loop, used at
+  the end-tag close compare and the two `idx_intern` ring/hash compare
+  sites when both spans have at least 8 readable bytes (the boundary
+  cases fall back to `idx_memeq`).
+
+Measured CPU-time interleaved A/B (min of 4–8 process pairs, `parse`
+runs of 2–6 rounds; base = phase-7 build; Apple M1 Max, host load
+~100–180 so small deltas are inside the noise band):
+
+| shape / tool | base (ms/parse) | phase 8 (ms/parse) | change |
+|---|---|---|---|
+| pubmed_like_195mb `leptris_index_borrow` | 219.3 | **203.7** | −7.1 % |
+| dblp_like_256mb `leptris_index_borrow` | 450.5 | **432.2** | −4.1 % |
+| dblp_like_256mb `leptris_index` | 475.0 | 472.2 | −0.6 % |
+| attrheavy_10mb `leptris_index_borrow` | 27.3–28.2 | 27.4–29.5 | neutral (±5 % noise; the attribute scanner dominates and is unchanged) |
+| patent_10mb `leptris_index_borrow` | 25.0 | 26.5 | +6 % (one noisy pair-set; text-heavy shapes are unchanged) |
+| textheavy_1mb `leptris_index_borrow` | 4.88 | 4.91 | +0.7 % |
+
+`bench_simdxml parse` single-session minima on the same host confirm the
+pubmed borrow row crossing the 1.5 GB/s mark: **1.64–1.78 GB/s** for the
+204 MB shape (copy ~1.2–1.4 GB/s). `index.c` warning-clean for
+`-arch arm64`, `-arch x86_64` (SSE2) and `-arch x86_64 -mavx2`;
+`test_index` 28/28.
+
 ### Tests (phase 8)
 
 `test/cli/test_cli.cpp` +8 specs: `IndexMatchesDomNodeset` (XML/JSON/
