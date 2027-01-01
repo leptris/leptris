@@ -1,5 +1,5 @@
 /* test/fuzz/fuzz_html.c — libFuzzer harness for the HTML tokenizer
- * surfaces (SOTA C1 #2051): the WHATWG HTML5 face and the legacy
+ * surfaces (hardening C1 #2051): the WHATWG HTML5 face and the legacy
  * HTML4 face over the same bytes, serialize + re-parse on whatever
  * tree comes back. The invariants under fuzz are the memory-safety
  * contracts (no crash under ASan/UBSan, no leak) — the html5lib

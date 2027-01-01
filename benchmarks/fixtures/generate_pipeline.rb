@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Frozen output = false
-# The B3 pipeline-shape corpora (SOTA #2055): four FIXED synthetic
+# The B3 pipeline-shape corpora (#2055): four FIXED synthetic
 # documents, one per consumer shape, committed alongside this
 # generator for provenance. Re-running reproduces them byte-for-byte
 # (deterministic LCG, no srand(Env)).
@@ -44,7 +44,7 @@ end
 rng = Lcg.new(2026_11_16)
 out = +<<~HDR
   <?xml version="1.0" encoding="UTF-8"?>
-  <!-- B3 fixed corpus (SOTA #2055): the metanorma-compile shape. -->
+  <!-- B3 fixed corpus (#2055): the metanorma-compile shape. -->
   <standard version="1.0">
 HDR
 (1..12).each do |c|
@@ -70,7 +70,7 @@ rng = Lcg.new(777_001)
 hosts = %w[web api db cache queue mail cdn auth metrics]
 out = +<<~HDR
   <?xml version="1.0" encoding="UTF-8"?>
-  <!-- B3 fixed corpus (SOTA #2055): the config-validation shape. -->
+  <!-- B3 fixed corpus (#2055): the config-validation shape. -->
   <config env="prod">
     <defaults timeout="30" retries="3"/>
     <services>
@@ -89,7 +89,7 @@ write("pipeline_config.xml", out)
 rng = Lcg.new(424_242)
 out = +<<~HDR
   <?xml version="1.0" encoding="UTF-8"?>
-  <!-- B3 fixed corpus (SOTA #2055): the feed-normalization shape. -->
+  <!-- B3 fixed corpus (#2055): the feed-normalization shape. -->
   <feed>
     <title>the pipeline fixture feed</title>
     <id>urn:leptris:pipeline:feed</id>
@@ -108,7 +108,7 @@ rng = Lcg.new(9_876_543)
 statuses = %w[active active active pending archived]
 out = +<<~HDR
   <?xml version="1.0" encoding="UTF-8"?>
-  <!-- B3 fixed corpus (SOTA #2055): the extract-transform shape. -->
+  <!-- B3 fixed corpus (#2055): the extract-transform shape. -->
   <records>
 HDR
 (1..280).each do |r|

@@ -581,7 +581,7 @@ static void xslt_avt_free(XsltExec* ex) {
     }
 }
 
-/* Compile onto the exec-lifetime chain (finding 6, SOTA C1): the FN
+/* Compile onto the exec-lifetime chain (finding 6, hardening C1): the FN
  * carrier's body is borrowed from its enclosing compiled expression,
  * and a carrier can survive in a variable binding past that
  * expression's natural scope. Transient compiles at the three
@@ -3588,7 +3588,7 @@ static int xslt_bind_param_defaults(XsltExec* ex, const XsltInstr* body,
 static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
                                 LeptrisElement node,
                                 const XsltInstr* with_params) {
-    /* Recursion fence (SOTA C1, nightly 44278536885): an identity
+    /* Recursion fence (hardening C1, nightly 44278536885): an identity
      * template whose apply-templates select re-selects the same node
      * recurses until the OS stack dies. The fence fails the
      * transform cleanly instead. 100 sits far below the C stack even

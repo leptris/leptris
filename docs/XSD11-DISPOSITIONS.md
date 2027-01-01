@@ -27,7 +27,7 @@ above; each matches the ledger's failure entry (i.e. it reproduces
 the 23-row failure set). The full 26,271-case run was **not** re-run
 in this change (the machine was under load average > 200 and there is
 no engine change to re-baseline); the scoreboard numbers in
-`docs/MISSION-PLAN.md` / `TODO.SOTA.md` therefore remain at the
+`docs/MISSION-PLAN.md` / `TODO.ROADMAP.md` therefore remain at the
 lutaml-xsd baseline figure until the rake run below is repeated.
 
 ### Reproducible commands

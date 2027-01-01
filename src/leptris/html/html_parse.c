@@ -6583,7 +6583,7 @@ static LeptrisDocument html_parse_shared(
                  * entity decoding); in HTML content it stays the
                  * bogus-comment skip below. */
                 /* The opener must fully match AND fit: the fuzzer
-                 * (SOTA C1 #2051, fuzz_html) drove a 3-byte "<!x" in
+                 * (hardening C1 #2051, fuzz_html) drove a 3-byte "<!x" in
                  * foreign content here — cs = p + 9 wrapped past end
                  * and clen went negative (ASAN negative-size-param in
                  * leptris_text_create). HTML5 §13.2.5.42: only a

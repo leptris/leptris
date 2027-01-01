@@ -5028,7 +5028,7 @@ TEST(XsltStreamApplyDoc, TopLevelRunKeepsOrderOnBothPaths) {
     }
 }
 
-/* SOTA C1 (leak-f4fb611c, fuzz_xslt): a union match with an EMPTY
+/* hardening C1 (leak-f4fb611c, fuzz_xslt): a union match with an EMPTY
  * alternative ("a| |b") leaked the part string — the loop's empty-
  * continue skipped the tail free. The fix keeps both the semantics
  * (an empty alternative contributes nothing) and the memory. */
@@ -5045,7 +5045,7 @@ TEST(XsltUnionMatch, EmptyAlternativeCompilesAndMatches) {
         << "out=" << out;
 }
 
-/* SOTA C1 (nightly run 43840763745, fuzz_xslt): an empty match=""
+/* hardening C1 (nightly run 43840763745, fuzz_xslt): an empty match=""
  * aborts in add_template AFTER the body and the ns context were
  * built — free(t) dropped both (the literal result instruction via
  * instr_new, the ns set via leptris_xpath_ns_set_new). The refusal
@@ -5061,7 +5061,7 @@ TEST(XsltCompile, EmptyMatchTemplateRefusedWithoutLeak) {
     leptris_xslt_free(x);
 }
 
-/* SOTA C1: the pinned fuzz corpus rides the suite. Every corpus
+/* hardening C1: the pinned fuzz corpus rides the suite. Every corpus
  * input goes through the harness body (parse -> apply to a seed doc
  * -> free), then a fresh predicate-heavy probe document exercises
  * the global xpath caches — the cross-input UAFs surface as stale

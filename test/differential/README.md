@@ -1,4 +1,4 @@
-# Differential corpus (TODO.SOTA A6 / Gate D3)
+# Differential corpus (TODO.ROADMAP A6 / Gate D3)
 
 Universality proof for the four published bindings — **ruby**
 (leptris-ruby), **python** (leptris-py), **typescript/wasm**

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grammar-aware XML seed generator (SOTA C1 #2051): documents whose
+"""Grammar-aware XML seed generator (hardening C1 #2051): documents whose
 SHAPE anchors libFuzzer's parse-family coverage — nesting depth,
 mixed content, CDATA, entity references (predefined and DTD-declared),
 namespaces (default, prefixed, un-declaration), PIs, comments,

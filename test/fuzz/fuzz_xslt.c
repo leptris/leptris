@@ -1,5 +1,5 @@
 /* test/fuzz/fuzz_xslt.c — libFuzzer harness for the XSLT compile
- * surface (SOTA C1 #2051: the grammar-aware family growth). The
+ * surface (hardening C1 #2051: the grammar-aware family growth). The
  * stylesheet input goes through leptris_xslt_parse; a compiled
  * stylesheet (if any) is applied to a fixed minimal document so the
  * transform execution path — template matching, output serialization

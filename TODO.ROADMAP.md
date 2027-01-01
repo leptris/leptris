@@ -1,8 +1,8 @@
-# TODO.SOTA — the vision of done
+# TODO.ROADMAP — the vision of done
 
 The audit underneath this board: an XML stack is an **epistemic
 instrument** — it decides what a document means. Its purpose is
-trustworthy interpretation, made affordable everywhere. SOTA is
+trustworthy interpretation, made affordable everywhere. The bar is
 therefore not a feeling but four provable claims, each with a
 measurement command whose output is the verdict:
 
@@ -31,7 +31,7 @@ Everything below is the task board for those four proofs.
 > 2026-12-31 at v1.10.32** (#2492 Gate B re-baseline + the #2567–#2577,
 > #2591–#2602 waves): every measured number is in
 > `docs/MISSION-PLAN.md`'s scoreboard of record; the packaging recipes
-> are bumped to the current tag. **Updated 2027-01-01 — SOTA-2027 wave**
+> are bumped to the current tag. **Updated 2027-01-01 — 2027 roadmap wave**
 > (#2611–#2617, #2607, #2609, #2604): QT4 4.0 slices 1–3, C14N 1.1 +
 > XInclude 1.1, `LEPTRIS_PARSE_STRICT_WF`, structural index mode, CRA
 > artifacts (SBOM/attestations/support policies), batch-create API,
@@ -93,7 +93,7 @@ valueless-attribute recover (#2442/#2443/#2444, v1.10.13). Thereafter:
 process-wide XSLT dispatch generation (#2451, v1.10.14); recover-lane
 entity-reference diagnostics + out-of-bounds char-ref U+FFFD (#2453,
 v1.10.15). Thereafter: v1.10.16–v1.10.28 trains (XSD, RNG, HTML and
-binding fixes recorded in each release manifest); v1.10.29 SOTA wave
+binding fixes recorded in each release manifest); v1.10.29 roadmap wave
 (#2567–#2575, #2577 closed: DOM/SAX/serialize/C14N/XSLT/mutation/
 traversal/iterparse levers); v1.10.30 emcc function-registry fix
 (#2590); v1.10.31 `xml:space` under DROP_WS_TEXT (#2591), C14N epilog
@@ -133,7 +133,7 @@ x86_64 glibc corruption behind leptris-ruby#840) and the SAX
 - [x] **leptris-ruby#722** — closed 2026-12-19: moxml 0.69x row
       dispositioned (adapter layer, 2026-09-12 ledger); Ox traversal
       spot-check 1.35x/1.92x ahead.
-- [x] **2026-12-30 SOTA wave** — all filed candidates closed:
+- [x] **2026-12-30 roadmap wave** — all filed candidates closed:
       #2567–#2575 and #2577 (engine rows in `docs/MISSION-PLAN.md`'s
       Gate B table), leptris-py#469 (Document wrapper/serialize fast
       lanes; parse −27%, fromstring −36%, tostring −10%), leptris-ts#163
@@ -141,7 +141,7 @@ x86_64 glibc corruption behind leptris-ruby#840) and the SAX
       walk+read 0.24x vs fast-xml-parser row is recorded as the one
       structural JS loss (plain objects vs DOM wrapper); XPath
       `//book[price > 50]` is 1.09x parity.
-- [ ] **2027-01-01 SOTA wave (#2611–#2617)** — landed on main: structural
+- [ ] **2027-01-01 roadmap wave (#2611–#2617)** — landed on main: structural
       index mode (16.00 B/tag; pubmed_like parse 274 ms index vs 354 DOM
       / 224 pugixml; `//MeshHeading` 238 vs 399 DOM; `contains()` 272 vs
       741 DOM; PRs #2619/#2621) with ≥1.5 GB/s / 4-thread / pushdown
@@ -240,7 +240,7 @@ rows (attr-heavy 0.99x, traversal 0.88x) and the structural JS
 walk+read loss are recorded with their tried levers / cause. Gate D's
 D6 channel submission is the one owner-gated item.
 
-**SOTA-2027 wave update (2027-01-01):** the open boxes above are the
+**2027 roadmap wave update (2027-01-01):** the open boxes above are the
 active work items of #2616 — QT4 4.0 continuation (#2612), strict
 validation remainder (#2607), index-mode performance targets (#2611),
 serialbench round-2 levers (#2604), and the next-release verification of

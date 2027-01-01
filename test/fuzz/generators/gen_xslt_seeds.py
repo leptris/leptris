@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Grammar-aware seed generator for the XSLT/XPath fuzz families
-(SOTA C1 #2051). Pure mutation from flat seeds reaches expression
+(hardening C1 #2051). Pure mutation from flat seeds reaches expression
 STRUCTURE slowly; this generator composes valid-but-deep stylesheets
 — paths, unions, predicates, arithmetic, function calls, sorts,
 nested constructors — from a fixed vocabulary, giving libFuzzer

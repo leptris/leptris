@@ -192,7 +192,7 @@ static XPathASTNode* ast_node_new(XPathASTType type) {
 
 void ast_node_free(XPathASTNode* node) {
     if (!node) return;
-    /* SOTA C1 finding 6: an adopted subtree (the FN-carrier adoption
+    /* hardening C1 finding 6: an adopted subtree (the FN-carrier adoption
      * registry owns a closure body whose carrier outlives the
      * enclosing compiled expression) is skipped wholesale — the
      * registry holds it for the process lifetime. */
@@ -544,7 +544,7 @@ XPathASTNode* xpath_parse(XPathParser* parser) {
     /* Nesting fence: the parse chain recurses per '(' / '[' — a
      * pathological expression dies on the C stack before any bound.
      * The tokens are already lexed, so one O(n) scan measures the
-     * exact nesting depth and fails cleanly past the fence (SOTA C1,
+     * exact nesting depth and fails cleanly past the fence (hardening C1,
      * nightly 44278536885, crash-94a0fc23: '[[[[...' × thousands). */
     {
         int cur = 0, max = 0;

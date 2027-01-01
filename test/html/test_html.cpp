@@ -2355,7 +2355,7 @@ TEST(HtmlParse, InBodyCommentBodyFirstShape) {
     leptris_document_free(d);
 }
 
-/* SOTA C1 (#2051): the foreign-CDATA arm fired on ANY "<!" in SVG/MathML
+/* hardening C1 (#2051): the foreign-CDATA arm fired on ANY "<!" in SVG/MathML
  * content — a 3-byte "<!x" set cs = p + 9 past end and wrapped clen
  * negative (ASAN negative-size-param in leptris_text_create; found by
  * fuzz_html, crasher pinned at test/fuzz/corpus/

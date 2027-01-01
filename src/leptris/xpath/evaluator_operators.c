@@ -302,7 +302,7 @@ XPathNodeSet* xpath_map_items_over(XPathContext* ctx, XPathNodeSet* ns,
      * this loop appends raw document nodes (the nodeset branch), so
      * the text flag moves to the synth-append branch below. An
      * eager flag over mixed members made apply_predicates' dispose
-     * free document-owned text nodes (SOTA C1, nightly
+     * free document-owned text nodes (hardening C1, nightly
      * 44085294402). */
     size_t n = ns ? ns->count : 0;
     struct leptris_element* saved_node = ctx->context_node;
@@ -1709,7 +1709,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                 /* Document node: the var set owns nothing (the
                  * ownership flag asserts a fact about every member —
                  * a lie here made the unbind dispose a document
-                 * node, SOTA C1 nightly 44085294402). */
+                 * node, hardening C1 nightly 44085294402). */
                 xpath_nodeset_add(one, ns->nodes[i]);
             } else {
                 char* sv = xpath_to_string(domain);
@@ -2649,7 +2649,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                  * the synth-append branches — carrier-node members
                  * are document references and must never dispose
                  * (a whole-set flag over mixed members freed a
-                 * document text node in the nightly, SOTA C1
+                 * document text node in the nightly, hardening C1
                  * 44085294402). */
                 if (ai < (size_t)ast->child_count) {
                     struct leptris_xpath_result* ar =
@@ -2872,7 +2872,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                              * the sole owner). Document members ride
                              * with no flag — a whole-set flag over
                              * mixed members made the case-arm dispose
-                             * a document text node (SOTA C1, nightly
+                             * a document text node (hardening C1, nightly
                              * 44085294402). */
                             XPathNodeSet* bv = v->value.nodeset_value;
                             for (size_t xi = 0; xi < bv->count; xi++)
@@ -4621,7 +4621,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                      * fact about every member: raw document members
                      * ride in with NO ownership flag (an eager flag
                      * let apply_predicates dispose document-owned
-                     * text nodes — SOTA C1, nightly 44085294402). */
+                     * text nodes — hardening C1, nightly 44085294402). */
                     out = xpath_nodeset_deep_copy(is);
                     if (!out) { xpath_result_free(item); return NULL; }
                     out->is_sequence = 1;

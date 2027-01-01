@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- B3 fixed corpus (SOTA #2055): the feed-normalization shape. -->
+<!-- B3 fixed corpus (#2055): the feed-normalization shape. -->
 <feed>
   <title>the pipeline fixture feed</title>
   <id>urn:leptris:pipeline:feed</id>

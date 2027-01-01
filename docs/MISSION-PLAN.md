@@ -19,7 +19,7 @@ is **v1.10.32** (2026-12-31); the v1.10.29–1.10.32 rides, manifests
 and post-baseline binding artifacts are in the scoreboard and Gate B
 table.
 
-**SOTA-2027 wave (2027-01-01, post-v1.10.32 main).** The #2616 roadmap
+**2027 roadmap wave (2027-01-01, post-v1.10.32 main).** The #2616 roadmap
 landed its first wave on main: QT4 4.0 lane slices 1–3 (qt4tests harness
 + XPath 4.0 otherwise/string templates/GNode comparisons, literals/braced
 if/brace map/mapping arrow `=!>`/focus functions `fn{}`/pipeline `->`,
@@ -362,8 +362,8 @@ row vs fast-xml-parser stays visible as the one structural JS loss.
 | Rides v1.10.32 | rubygems / PyPI / npm / crates | 2026-12-31 | **1.10.32.0 / 1.10.32.0 / 0.1.139 / 1.10.35** (registry-verified) |
 | Build manifest | `v1.10.32/build-manifest.json` | 2026-12-31 | **attached** — PGO proof green, all 4 PGO tarballs + SHA256SUMS + all manifests attached |
 | Issues | all repos | 2026-12-31 | every leptris-family issue closed — leptris #2601 fixed in v1.10.32 (PR #2602, serializer fast-walker NUL-terminator heap-buffer-overflow); leptris-ruby#840 closed (root cause + fix), leptris-ruby#841 fixed (PR #842, source-gem iconv build on MSVC mswin); the v1.10.31 follow-up SAX xml:space #2599 shipped in v1.10.32 |
-| SOTA-2027 wave engine PRs | leptris/leptris #2618 #2621 #2623 #2624 #2625 #2626 #2627 #2628 #2631 #2632 #2635 #2636 #2637 | 2027-01-01 | all merged on main — QT4 slices 1–3 + qt4tests harness; structural index mode (16.00 B/tag); html_uri_attr overflow fix; CRA SBOM/attestation/reproducible CI; packaging drafts; XSD 1.1 disposition ledger; `LEPTRIS_PARSE_STRICT_WF`; DROP_WS_TEXT areBlanks; C14N 1.1 + XInclude 1.1; batch subtree/tree construction |
-| SOTA-2027 wave binding PRs | ruby #850 #851 #852 #853 #854 · py #477 #478 · ts #170 #171 · rs #199 #200 · site #309 · leptris/.github #41 | 2027-01-01 | all merged — parity gate enforced on all four bindings; element_children fast lane; small-document fixed-cost fast lanes; batch-construction face; CRA SECURITY/SUPPORT/SBOM in all four bindings; site policy links; mswin gem shim |
+| 2027 roadmap wave engine PRs | leptris/leptris #2618 #2621 #2623 #2624 #2625 #2626 #2627 #2628 #2631 #2632 #2635 #2636 #2637 | 2027-01-01 | all merged on main — QT4 slices 1–3 + qt4tests harness; structural index mode (16.00 B/tag); html_uri_attr overflow fix; CRA SBOM/attestation/reproducible CI; packaging drafts; XSD 1.1 disposition ledger; `LEPTRIS_PARSE_STRICT_WF`; DROP_WS_TEXT areBlanks; C14N 1.1 + XInclude 1.1; batch subtree/tree construction |
+| 2027 roadmap wave binding PRs | ruby #850 #851 #852 #853 #854 · py #477 #478 · ts #170 #171 · rs #199 #200 · site #309 · leptris/.github #41 | 2027-01-01 | all merged — parity gate enforced on all four bindings; element_children fast lane; small-document fixed-cost fast lanes; batch-construction face; CRA SECURITY/SUPPORT/SBOM in all four bindings; site policy links; mswin gem shim |
 
 ---
 

@@ -1,4 +1,4 @@
-// benchmarks/workflows/bench_pipeline_shapes.cpp — SOTA B3 (#2055):
+// benchmarks/workflows/bench_pipeline_shapes.cpp — B3 (#2055):
 // the whole-pipeline scoreboard shapes. Each shape is a fixed input
 // corpus + a fixed operation script (parse → query → mutate →
 // serialize — the real consumer shapes), run with the interleaved-

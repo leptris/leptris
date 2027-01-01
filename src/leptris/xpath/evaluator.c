@@ -721,7 +721,7 @@ XPathNodeSet* xpath_nodeset_new_with_capacity(size_t capacity) {
 /* Dispose ONE heap-owned synthetic node (attribute/namespace/text).
  * Shared by xpath_nodeset_free and the in-place predicate filter.
  *
- * SOTA C1 (nightly 44085294402): these nodes are SHARED by value
+ * hardening C1 (nightly 44085294402): these nodes are SHARED by value
  * across nodesets/sequences/bindings — no set owns them exclusively,
  * and a dispose by one holder used to free the struct under the
  * others (the filtered set dropped the node; the flag-losing alias

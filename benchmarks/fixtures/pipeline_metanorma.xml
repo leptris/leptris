@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- B3 fixed corpus (SOTA #2055): the metanorma-compile shape. -->
+<!-- B3 fixed corpus (#2055): the metanorma-compile shape. -->
 <standard version="1.0">
   <clause id="clause-1"><title>Section hepici 1</title>
     <terms>
