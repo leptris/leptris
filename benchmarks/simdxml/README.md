@@ -70,10 +70,31 @@ Phase-10 additions:
   separately, and reports median/min wall + CPU for `leptris_index_mmap`
   (single-thread), `leptris_index_mmap_par` (default 4 threads) and
   `leptris_index_stream` (scalar expressions). Used for the 4 GB
-  synthetic DBLP measurement in `docs/STRUCTURAL-INDEX.md` phase 10;
-  inputs above `0xFFFFFF00` bytes are rejected by the index
-  (`LEPTRIS_ERROR_NOT_SUPPORTED`, uint32 offsets), so a bigger file
-  prints `unsupported`.
+  synthetic DBLP measurement in `docs/STRUCTURAL-INDEX.md` phase 10
+  (inputs above `0xFFFFFF00` were rejected then; the phase-11 segmented
+  index below accepts them).
+
+Phase-11 additions:
+- The structural index now accepts inputs above `0xFFFFFF00` bytes
+  (4 GiB − 256) through the segmented layout: canonical 256 MiB
+  segments, segment-relative uint32 offsets plus small per-record
+  segment side bytes (the 16-byte `LeptrisIndexTag` core is unchanged),
+  and 64-bit absolute-offset accessors
+  (`leptris_index_is_segmented`, `leptris_index_segment_count/base`,
+  `leptris_index_tag_open_offset`/`tag_end_offset`,
+  `leptris_index_attr_name_offset`/`attr_value_offset`,
+  `leptris_index_text_offset`/`misc_offset`/`name_offset`). Single-
+  thread segmented parse scans each segment directly into the
+  destination tables; parallel parse scans one part per segment and
+  merges, producing byte-identical tables. `bigquery` therefore works
+  unchanged on a 5.1 GB input (about 1 TiB / 255 segments is the
+  supported maximum; larger inputs, or a single token longer than a
+  segment limit, report `unsupported`).
+- 5.1 GB synthetic DBLP fixture: 19 copies of the `dblp_like_256mb`
+  body wrapped in one `<dblp>` root (5,100,278,905 bytes, 15,135,666
+  `<article>`) — generated under `build/simdxml-bench-data/`, not
+  committed. Measured rows and the sparse-file boundary/wide-offset
+  tests are in `docs/STRUCTURAL-INDEX.md` phase 11.
 
 `run.sh` knobs: `ROUNDS` (default 5), `TIMEBOUND` (wall-clock seconds per
 `bench_simdxml` run, default 180 — passed as `--timebox`), `CLI_TIMEOUT`

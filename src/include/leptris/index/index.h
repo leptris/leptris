@@ -34,6 +34,19 @@
  * input buffer is one more len+1 bytes in the default (copied) mode;
  * LEPTRIS_INDEX_BORROW_INPUT borrows the caller's bytes instead.
  *
+ * Inputs above 4 GiB - 256 bytes (the uint32 offset ceiling) are parsed
+ * into a SEGMENTED index: the document is cut at canonical
+ * markup-token boundaries into segments each below the 32-bit ceiling
+ * (256 MiB targets, up to 255 segments / about 1 TiB), every table
+ * offset is kept segment-relative in the same 16-byte/24-byte/16-byte
+ * records (so the core stays 16 B/tag), and per-entry segment bytes plus
+ * a segment base table resolve absolute offsets. The
+ * leptris_index_is_segmented / leptris_index_segment_* and
+ * leptris_index_*_offset accessors work for both layouts and return
+ * absolute byte offsets into the backing buffer. Inputs within the
+ * 32-bit ceiling are never segmented and their tables are unchanged
+ * (absolute offsets, no side tables).
+ *
  * Parse modes: leptris_index_parse (single-thread, copied or borrowed
  * input), leptris_index_parse_parallel (chunked at markup-token
  * boundaries across threads with inherited-stack merge; result
@@ -209,9 +222,14 @@ typedef struct LeptrisIndexValue {
  * By default the input is copied into a parser-owned buffer; with
  * LEPTRIS_INDEX_BORROW_INPUT in flags the caller's buffer is borrowed
  * instead (see that flag). Every view in the index is a range into that
- * buffer and stays valid until leptris_index_free. Inputs larger than
- * 0xFFFFFF00 bytes (4 GiB - 256) are rejected up front
- * (LEPTRIS_ERROR_NOT_SUPPORTED): every offset is a uint32_t.
+ * buffer and stays valid until leptris_index_free. Inputs up to
+ * 0xFFFFFF00 bytes (4 GiB - 256) use absolute uint32_t offsets and are
+ * unchanged; larger inputs are parsed into a segmented index (see the
+ * file comment and leptris_index_is_segmented). Inputs above the
+ * segmented maximum (255 segments, about 1 TiB), inputs whose single
+ * markup token/text run exceeds a segment limit, and any input above the
+ * ceiling on a 32-bit build are rejected with
+ * LEPTRIS_ERROR_NOT_SUPPORTED.
  *
  * @param xml   Input bytes (need not be NUL-terminated)
  * @param len   Input length in bytes
@@ -246,7 +264,11 @@ LEPTRIS_API LeptrisStatus leptris_index_parse(const char* xml, size_t len,
  * flags semantics (including LEPTRIS_INDEX_BORROW_INPUT). Documents
  * below ~64 KiB, or with no usable token boundary, fall back to the
  * single-thread scan internally. n_threads <= 1 is the single-thread
- * path; n_threads is clamped to 16.
+ * path; n_threads is clamped to 16. Inputs above the 32-bit offset
+ * ceiling are parsed into a segmented index (canonical segments fixed
+ * by the document length alone, scanned in parallel across up to
+ * n_threads workers), so the tables are byte-identical to
+ * leptris_index_parse for every thread count.
  *
  * Memory: free with leptris_index_free.
  */
@@ -316,6 +338,68 @@ LEPTRIS_API uint32_t leptris_index_next_sibling(const LeptrisIndex* idx,
  * (the copy is counted only in the default copied mode; a borrowed-input
  * index adds 0 for the buffer). */
 LEPTRIS_API size_t leptris_index_memory_bytes(const LeptrisIndex* idx);
+
+/* ------------------------------------------------------------------ */
+/* Segmented (> 4 GiB) index layout                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Non-zero when the index was built from an input above the 32-bit
+ * offset ceiling and uses the segmented layout. In a segmented index
+ * the raw uint32_t offset fields of the table records (open_off,
+ * end_off, name_off, value_off, off) are relative to the segment that
+ * contains the bytes; the leptris_index_*_offset accessors below return
+ * the absolute byte offset for both segmented and non-segmented indexes
+ * and should be preferred for any offset arithmetic. Non-offset fields
+ * (name_id, parent, owner, lengths, kinds, flags) are unchanged, and
+ * indexes at or below the 32-bit ceiling are never segmented.
+ */
+LEPTRIS_API int leptris_index_is_segmented(const LeptrisIndex* idx);
+
+/**
+ * Number of segments: 1 for a non-segmented index (or NULL), otherwise
+ * the canonical segment count (<= 255). Segments are fixed by the input
+ * length and snapped to markup-token boundaries, so they are identical
+ * for single- and multi-thread parses of the same bytes.
+ */
+LEPTRIS_API size_t leptris_index_segment_count(const LeptrisIndex* idx);
+
+/**
+ * Absolute byte offset of the start of segment seg (0 for seg == 0, and
+ * 0 for every seg of a non-segmented index). Returns 0 for an invalid
+ * seg.
+ */
+LEPTRIS_API uint64_t leptris_index_segment_base(const LeptrisIndex* idx,
+                                                size_t seg);
+
+/** Absolute byte offset of the '<' opening a tag's start tag. */
+LEPTRIS_API uint64_t leptris_index_tag_open_offset(const LeptrisIndex* idx,
+                                                   uint32_t tag);
+
+/** Absolute byte offset just past a tag's closing '>' (or "/>"). */
+LEPTRIS_API uint64_t leptris_index_tag_end_offset(const LeptrisIndex* idx,
+                                                  uint32_t tag);
+
+/** Absolute byte offset of an attribute's qualified name (attr table
+ * index, as returned by leptris_index_attrs/element_attrs). */
+LEPTRIS_API uint64_t leptris_index_attr_name_offset(const LeptrisIndex* idx,
+                                                    size_t attr_index);
+
+/** Absolute byte offset of an attribute's raw value bytes. */
+LEPTRIS_API uint64_t leptris_index_attr_value_offset(const LeptrisIndex* idx,
+                                                     size_t attr_index);
+
+/** Absolute byte offset of a text run's content bytes. */
+LEPTRIS_API uint64_t leptris_index_text_offset(const LeptrisIndex* idx,
+                                               size_t text_index);
+
+/** Absolute byte offset of a misc node's bytes (see LeptrisIndexMisc). */
+LEPTRIS_API uint64_t leptris_index_misc_offset(const LeptrisIndex* idx,
+                                               size_t misc_index);
+
+/** Absolute byte offset of an interned name's qualified-name bytes. */
+LEPTRIS_API uint64_t leptris_index_name_offset(const LeptrisIndex* idx,
+                                               uint32_t name_id);
 
 /* ------------------------------------------------------------------ */
 /* Text                                                                */

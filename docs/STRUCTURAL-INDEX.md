@@ -86,8 +86,11 @@ Namespaces are not resolved: names are the qualified names as written.
 Malformed input — mismatched or missing end tag, unclosed element, unterminated
 quote / comment / CDATA / PI / DOCTYPE, second root element, non-whitespace
 text outside the root, malformed start tag — returns `LEPTRIS_ERROR_PARSE`.
-Inputs larger than 0xFFFFFF00 bytes (4 GiB - 256) return
-`LEPTRIS_ERROR_NOT_SUPPORTED` (offsets are `uint32_t`).
+Inputs larger than 0xFFFFFF00 bytes (4 GiB - 256) are parsed into a
+segmented index (phase 11; see that section) on 64-bit builds. Inputs
+above the segmented maximum (255 segments / about 1 TiB), inputs whose
+single token exceeds a segment limit, and any input above the ceiling on
+a 32-bit build return `LEPTRIS_ERROR_NOT_SUPPORTED`.
 
 ## Query facade (first slice)
 
@@ -1191,7 +1194,8 @@ wall ms:
 | `count(//article)` | 4-thread parallel | 678 | 30 | 708 |
 | `count(//article)` | streaming pushdown (no tables) | — | — | 1747 |
 
-- **5.1 GB target caveat — the index cannot accept a real 5.1 GB file.**
+- **5.1 GB target caveat — the index cannot accept a real 5.1 GB file
+  (phase 10; resolved in phase 11 by the segmented layout).**
   Every offset in the structural index is a `uint32_t`; all three entry
   points reject lengths above `0xFFFFFF00` (4 GiB − 256) up front with
   `LEPTRIS_ERROR_NOT_SUPPORTED` (verified on a sparse 4,294,967,041-byte
@@ -1321,3 +1325,264 @@ with the parts.
 - **AVX2 hardware execution/timing** (cross-compile clean only) and an
   idle-host 4/8-thread verification (this run shared an 18-core host at
   load ~7–18).
+
+## Phase 11 — segmented index for > 4 GiB inputs, 5.1 GB DBLP end-to-end, direct-write single-thread scan
+
+### Diagnosis
+
+Every table offset was a `uint32_t` and all three entry points rejected
+inputs above `0xFFFFFF00` (4 GiB − 256) with
+`LEPTRIS_ERROR_NOT_SUPPORTED`, so the real 5.1 GB DBLP file could not be
+indexed; the 4.03 GB synthetic DBLP was the largest supported shape.
+The narrow index already meets the parse/query targets on the 4.03 GB
+shape (phase 10), so the slice is to lift the ceiling without changing
+the 16-byte tag record or the ≤ 4 GiB path, and keep the 5.1 GB e2e row
+under the ≤ 3.1 s target on the same harness.
+
+### Design shipped — canonical segmented index
+
+1. **Canonical segments fixed by the input length alone.** Inputs above
+   `0xFFFFFF00` are cut at markup-token boundaries into segments
+   targeting 256 MiB (the target scales up only above 255 × 256 MiB =
+   64 GiB; hard per-segment limit `0xFFFFFF00`; at most 255 segments,
+   about 1 TiB total; `uint8_t` segment ids). Boundaries are found with
+   the phase-10 fast boundary heuristic (`idx_find_seg_boundary`, a
+   variant that also accepts a token ending at EOF). If a segment scan
+   fails, the plan is retried once with a verified token walk
+   (`idx_plan_segments_safe`: quote-aware tag/comment/CDATA/PI/DOCTYPE
+   token ends, text skipped via `memchr('<')`), so comment/CDATA
+   look-alike markup at a target can never reject a valid document;
+   malformed input fails the retry too and returns `LEPTRIS_ERROR_PARSE`.
+   Because the segmentation depends only on `len`, the single- and
+   multi-thread tables are byte-identical.
+2. **Segment-relative offsets in the same compact records.** Within a
+   segment the existing 16-byte `LeptrisIndexTag` and side-table records
+   keep `uint32_t` offsets relative to the segment start; the core is
+   still **16.00 B/tag** (`_Static_assert`). A small side table per
+   record maps offsets back to absolute bytes: `tag_end_seg` (tag
+   `end_off` can live in a later segment than `open_off`), `text_seg`,
+   `misc_seg`, `name_seg`, plus `seg_base[seg]` and
+   `seg_tag_base[seg]` (tag open segments are derived from the tag
+   range; an attribute's segment is its owner tag's open segment because
+   a start-tag token is never split across a boundary). On the 5.1 GB
+   DBLP shape the side bytes add **~2.0 B/tag** (one byte per tag end and
+   per text run; misc/name/segment tables negligible). Indexes at or
+   below the old ceiling never allocate these fields and their tables
+   are unchanged (absolute offsets, no side tables).
+3. **Public 64-bit offset accessors.** `leptris_index_is_segmented`,
+   `leptris_index_segment_count`, `leptris_index_segment_base`, and
+   `leptris_index_tag_open_offset` / `tag_end_offset` /
+   `attr_name_offset` / `attr_value_offset` / `text_offset` /
+   `misc_offset` / `name_offset` return absolute byte offsets for both
+   layouts (for a non-segmented index they return the existing uint32
+   fields). The raw table `.off`/`.open_off`/`.end_off` fields of a
+   segmented index are segment-relative and documented as such; all
+   other fields (name_id, parent, owner, lengths, kinds, flags) are
+   unchanged.
+4. **Parallel path parity with one part per segment.** The parallel
+   entry (`leptris_index_parse_parallel`, `n_threads > 1`) scans each
+   canonical segment in its own worker (`FRAG` for segment 0, `MID` for
+   the rest — `IDX_PART_MID` suppresses BOM/XML-declaration document
+   start rules for segments after the first), using per-segment fragment
+   parts and the inherited-stack metadata merge, extended with segment
+   bases: `idx_seg_merge_meta` interns names in document order with
+   their first-occurrence segment, replays the global open stack across
+   segments (close-tag names compared across segment buffers), records
+   the closing segment in each pop fix, and snapshots segment tag bases;
+   `idx_seg_copy_part` copies records and stamps `tag_end_seg` /
+   `text_seg` / `misc_seg`. Results are byte-identical to the
+   single-thread path (verified by tests).
+5. **Direct-write single-thread scan (no part tables, no copy).** The
+   single-thread entry (`leptris_index_parse`, and `parse_parallel` with
+   `n_threads <= 1`) scans each canonical segment straight into the
+   destination tables with the new append scanner modes
+   (`IDX_PART_APPEND_DOC` / `IDX_PART_APPEND_MID`): the scanner's local
+   tag indices are global indices, its open stack/close records feed an
+   incremental per-segment replay (inherited parent/owner resolution
+   against a segment-start snapshot, inherited close matching, document-
+   level text validation/dropping, DOCTYPE-owner check), segment-local
+   names are interned into the global name table in document order, and
+   the `*_seg` bytes are stamped in place. Append growth projects the
+   final capacity from the **absolute** document position
+   (`scan_off + pos` over `scan_total`) and uses the estimate directly
+   (`idx_grow_append`) instead of doubling on top of it. This removes
+   both the second table set and the merge copy from the single-thread
+   path, and produces exactly the same records/side tables as the
+   parallel merge.
+6. **Streaming pushdown over > 4 GiB.** `leptris_index_stream_eval`
+   drops the ceiling; `idx_find_seq` returns `int64_t` (LLP64-safe), and
+   the wide (> ceiling) scanner uses `size_t` name offsets on its open
+   stack. The narrow scanner keeps its compact 8-byte
+   (`uint32_t off, len`) stack entry as a separate twin: a shared
+   `size_t` entry regressed `count(//article)` streaming **+6.9 %** on
+   dblp 256 MB; the split restores neutrality.
+7. **Memory bookkeeping and CLI.** `leptris_index_memory_bytes` counts
+   the segment base/side arrays. The merge copy releases a part's table
+   arrays as soon as its destination slice is copied
+   (`idx_free_part_tables`; no effect on macOS `ru_maxrss` because
+   freed large malloc pages stay counted, but it returns pages on
+   allocators that release large blocks, e.g. glibc). `cli/index_output.c`
+   uses the absolute-offset accessors throughout, so `leptris xpath
+   --index` prints segmented indexes correctly.
+8. **Limits.** Inputs above 255 segments (~1 TiB), inputs whose single
+   markup token/text run exceeds a segment limit (a valid comment/text
+   run cannot exceed the uint32 `len` field anyway), and any input above
+   the ceiling on a 32-bit build return `LEPTRIS_ERROR_NOT_SUPPORTED`.
+
+### Measured — narrow path unchanged (≤ 4 GiB)
+
+Release, **LTO off**, Apple M5 Max (18 cores), same-session interleaved
+base = `origin/main` (`eb62e3e0`) vs this branch; `bench_simdxml parse`,
+CPU-time medians/min, ms (2–5 cycles, 3–5 rounds each; shared host load
+~3–5 during the final run, ~10–48 earlier). The narrow scanner's FULL /
+FRAG codegen is unchanged; differences are shared-host noise/layout:
+
+| shape | tool | base med / min | phase-11 med / min | change |
+|---|---|---|---|---|
+| tiger_69kb.svg | `leptris_index` | 0.0213 / 0.0207 | 0.0213 / 0.0210 | −0.0 / +1.4 % |
+| tiger_69kb.svg | `leptris_index_borrow` | 0.0201 / 0.0194 | 0.0199 / 0.0196 | −0.9 / +1.0 % |
+| patent_1mb.xml | `leptris_index` | 0.1381 / 0.1364 | 0.1395 / 0.1383 | +1.0 / +1.4 % |
+| patent_1mb.xml | `leptris_index_borrow` | 0.1238 / 0.1219 | 0.1249 / 0.1239 | +0.9 / +1.6 % |
+| attrheavy_1mb.xml | `leptris_index` | 0.3443 / 0.3407 | 0.3478 / 0.3408 | +1.0 / +0.0 % |
+| attrheavy_1mb.xml | `leptris_index_borrow` | 0.3342 / 0.3300 | 0.3305 / 0.3258 | −1.1 / −1.3 % |
+| textheavy_1mb.xml | `leptris_index` | 0.0383 / 0.0379 | 0.0389 / 0.0371 | +1.7 / −2.1 % |
+| attrheavy_10mb.xml | `leptris_index` | 3.330 / 3.314 | 3.333 / 3.282 | +0.1 / −1.0 % |
+| attrheavy_10mb.xml | `leptris_index_borrow` | 3.177 / 3.141 | 3.157 / 3.122 | −0.6 / −0.6 % |
+| pubmed_like_195mb.xml | `leptris_index` | 61.53 / 59.84 | 61.66 / 60.64 | +0.2 / +1.3 % |
+| pubmed_like_195mb.xml | `leptris_index_borrow` | 57.41 / 57.11 | 57.82 / 57.19 | +0.7 / +0.1 % |
+| pubmed_like_195mb.xml | `leptris_index_par_borrow` | 65.32 / 65.10 | 66.39 / 65.78 | +1.6 / +1.1 % |
+| dblp_like_256mb.xml (5-cycle focused) | `leptris_index` | 115.38 / 109.77 | 112.02 / 108.01 | −2.9 / −1.6 % |
+| dblp_like_256mb.xml (5-cycle focused) | `leptris_index_borrow` | 105.32 / 103.55 | 106.77 / 104.27 | +1.4 / +0.7 % |
+
+Streaming scalar pushdown A/B (4 cycles, 3 rounds):
+`count(//MeshHeading)` pubmed 45.88 → 45.89 ms (0.0 %);
+`count(//article)` dblp 80.02 → 79.31 ms (−0.9 %). Query rows
+(`//record`, `count(//record)`, `//MeshHeading`, `count(//MeshHeading)`,
+`//article`, `count(//article)`) were neutral within ±2 % apart from
+shared-host noise on two 2-cycle samples.
+
+### Measured — 5.1 GB synthetic DBLP end-to-end
+
+`dblp_like_5gb.xml` = 19 copies of the `dblp_like_256mb` body wrapped in
+one `<dblp>` root: **5,100,278,905 bytes**, 158,972,868 tags,
+15,135,666 `<article>` elements (generated under `build/`, not
+committed). Release, **LTO off**, M5 Max, mmap'd read-only with
+`LEPTRIS_INDEX_BORROW_INPUT`, warm page cache, shared host (load ~3–10;
+one fresh run hit an 8.1 s I/O outlier); `bench_simdxml bigquery`,
+`--threads 4`.
+
+| query | variant | parse | eval | e2e (runs) |
+|---|---|---|---|---|
+| `//article` | single-thread index (mmap borrow) | 2.68–2.83 s | 0.10–0.12 s | **2.84–2.93 s** (3-round med 2.76 / fresh; min 2.69) |
+| `//article` | 4-thread parallel (mmap borrow) | 0.92–1.02 s | 0.09 s | **1.01–1.12 s** (3-round med 1.02; min 0.95) |
+| `count(//article)` | streaming pushdown (no tables) | — | — | **1.89–2.01 s** (min 1.69) |
+| `count(//article)` | single-thread index | 2.63–2.75 s | 0.06–0.08 s | **2.72–2.81 s** (min 2.52) |
+| `count(//article)` | 4-thread parallel | 0.86–1.44 s | 0.04 s | **0.90–1.49 s** (clean 0.90; min 0.83) |
+
+Both variants of the 5.1 GB `//article` row are under the issue's
+≤ 3.1 s target; the 4-thread row has ~3× margin. `//article` returns
+`nodeset:15135666` (19 × 796,614) and `count(//article)` returns
+`1.51357e+07` — identical for single, parallel and stream.
+
+Fresh-process parse-only (`seg_bench`, same file, mmap borrow):
+
+| thread count | parse wall / CPU | index bytes | peak RSS |
+|---|---|---|---|
+| single (direct append) | **2.60 s** / 2.60 s | 6.316 GB (1.03× projection slack) | **10.6 GB** |
+| 4-thread (parts + merge) | **0.88–1.01 s** / 3.34–3.54 s | 6.132 GB (exact) | 17.1 GB |
+
+The 5.1 GB index is 38.6 B/tag total tables (≈ 36.6 B/tag narrow
+equivalent + ~2.0 B/tag segment side bytes); the 16.00 B/tag core is
+unchanged. Copy mode on a 5.1 GB sparse file (`LEPTRIS_INDEX_BORROW_INPUT`
+off) parses in 1.49 s single / 1.04 s 4T with 10.2 GB RSS (5.1 GB input
+copy + caller mapping); borrow mode is the intended large-file path.
+
+### Boundary and sparse tests (POSIX, ~1.2–1.5 s each)
+
+- `SizeCeilingBeyondMaxRejected`: `255 × 0xFFFFFF00 + 1` bytes is
+  rejected up front with `LEPTRIS_ERROR_NOT_SUPPORTED` by `parse` and
+  `parse_parallel` (copy and borrow) without reading the buffer.
+- `SegmentedSparseBoundary`: a sparse file of exactly **4,294,967,041
+  bytes** (`0xFFFFFF01`, one byte above the old ceiling) with an XML
+  declaration, DOCTYPE, two multi-GB comment holes and elements before,
+  between and after the segment boundaries. Verifies the segmented
+  flag, segment count/bases, absolute tag/attribute/text/misc/name
+  offsets, raw segment-relative `open_off` (a tag at a segment base is
+  raw 0), sibling/depth derivation, string values, `leptris_index_eval`,
+  2- and 4-thread parallel byte-identical tables + offsets, and
+  streaming count.
+- `SegmentedSparseFiveGBWideOffsets`: a **5.1 GB** sparse file
+  (5,100,000,000 bytes) with tags, attributes, a character text run, a
+  CDATA text run, a PI, comments and an interned name (`a1`) first
+  occurring above 2^32. Verifies 64-bit accessors > 4 GiB, string
+  values (including CDATA), eval `count`/wildcard/`contains`, 4-thread
+  parallel identity (tables, offsets, segments), streaming count and
+  string collection, and that a private COW patch making the root's
+  cross-segment close tag mismatched returns `LEPTRIS_ERROR_PARSE`.
+- `SegmentedSparseAmbiguousBoundaryFallsBack`: a look-alike `<x>` inside
+  the comment at the first segment target makes the fast boundary
+  heuristic accept a cut inside the comment; the segment scan fails and
+  the verified token walk retry parses the valid document identically
+  (single and 2-thread).
+- CLI over the 5.1 GB sparse file (`leptris xpath --index` and
+  `--index-threads 4`, borrow mode): `count`, `string`, XML and JSON
+  outputs match expected values (`<a1 k="v">post</a1>` etc.).
+- Full suites (Release, LTO off): `test_index` **37/37**,
+  `test_parser` 128/128, `test_abi` 18/18, `test_xpath` 121/121,
+  `test_cli` `CliXpath.*` 12/12. Cross-compile warning-clean for
+  `index.c` on arm64, x86_64 (SSE2) and x86_64 `-mavx2`, and for
+  `cli/index_output.c` on arm64/x86_64. Build `grep -c "error:"` = 0.
+
+### Measured and rejected (phase 11)
+
+- **Parts+merge for single-thread (> 4 GiB).** The first segmented
+  implementation used the parallel parts+merge path for single-thread
+  too: 5.1 GB parse 2.97–3.14 s + copy overhead, e2e 3.25–3.44 s in
+  `bigquery`, peak RSS 17.1 GB. Replaced by the direct append scan:
+  2.60 s parse, 2.84–2.93 s e2e, 10.6 GB RSS.
+- **Append growth with base-relative projection + doubling.** Projecting
+  only records added since the segment start and falling back to
+  capacity doubling when the projection guard tripped (`pos < len/16`)
+  over-allocated ~1.65× (index bytes 9.70–10.67 GB, parse 2.59–2.63 s).
+  Fixed with absolute-position projection (`scan_off + pos` over
+  `scan_total`) and direct projection growth: 6.32 GB (1.03× slack),
+  2.60 s.
+- **Releasing part tables early during the merge copy.** `ru_maxrss` on
+  macOS stayed unchanged (probe: 20 × ~280 MB parts copied into lazy
+  3-array destination, peak 11.75 GB with or without per-part frees;
+  `malloc_zone_pressure_relief` had no effect). An `mmap`-backed part
+  probe did show the potential (6.17 GB peak), but a platform-specific
+  allocator for parts was not adopted; the single-thread direct path
+  removes its 2× peak instead. The early free is kept (harmless; helps
+  allocators that unmap large blocks).
+- **Shared `size_t` stream stack.** Using `size_t off, len` in the one
+  `idx_stream_scan` regressed dblp `count(//article)` streaming by
+  **+6.9 %** (interleaved 5 cycles). Narrow keeps `uint32_t` entries;
+  the wide (> ceiling) scanner is a separate `size_t` twin → pubmed
+  0.0 %, dblp −0.9 %.
+- **Always walking token boundaries (pre-scan) for segment cuts.** Not
+  adopted: it would serialize a full extra pass before parallel
+  scanning. The fast heuristic covers normal documents; the verified
+  walk runs only as a retry after a parse failure (ambiguous look-alike
+  boundary or malformed input).
+
+### Remaining toward #2611
+
+- **Real 5.1 GB DBLP dump** was not downloaded; the 5.1 GB synthetic
+  DBLP shape is measured end-to-end and meets ≤ 3.1 s (4T ~1.0 s,
+  single ~2.8 s). M4-class hardware and x86_64 AVX2 execution/timing
+  remain unmeasured (cross-compile clean only).
+- **Parallel transient memory** is still ~2× tables + mmap input
+  (17.1 GB on the 5.1 GB shape; direct single is 10.6 GB). A
+  direct-write/streaming parallel merge (or two-pass count + direct
+  parallel write) would bring parallel near 1× tables (~11.4 GB total)
+  and is the remaining memory lever for 16 GB-class machines.
+- **attrheavy_1mb single-thread** still ~0.33 ms borrow vs the
+  ≤ 0.210 ms target (4-thread meets); **tiger_69kb** remains at the
+  19 µs boundary.
+- **Segmented ceiling:** 255 segments × 4 GiB − 256 (~1 TiB) and
+  per-token length limits; larger inputs return `NOT_SUPPORTED`.
+- **CLI 5.1 GB timing row:** CLI over the 5.1 GB sparse file is
+  verified functionally; the CLI still reads the file into a buffer
+  rather than mmap'ing it, so the `bigquery` mmap rows are the 5.1 GB
+  performance numbers.

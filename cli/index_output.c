@@ -318,39 +318,53 @@ static void ix_ctx_init(ix_ctx* c, const LeptrisIndex* idx) {
 
 /* One direct child node of an element, ordered by source offset. */
 typedef struct {
-    uint32_t off;
+    uint64_t off;
     uint8_t kind;   /* 0 = element tag, 1 = text run, 2 = misc */
     uint32_t idx;
 } ix_child;
+
+/* Absolute source offsets: the index accessors handle both the plain
+ * uint32 layout and the segmented (> 4 GiB) layout transparently. */
+static inline const char* ix_attr_name(const ix_ctx* c,
+                                       const LeptrisIndexAttr* a) {
+    size_t i = (size_t)(a - c->attrs);
+    return c->buf + leptris_index_attr_name_offset(c->idx, i);
+}
+
+static inline const char* ix_attr_value(const ix_ctx* c,
+                                        const LeptrisIndexAttr* a) {
+    size_t i = (size_t)(a - c->attrs);
+    return c->buf + leptris_index_attr_value_offset(c->idx, i);
+}
 
 static uint32_t ix_subtree_end(const ix_ctx* c, uint32_t tag) {
     /* First tag j > tag with open_off[j] >= end_off[tag] (pre-order). */
     uint32_t lo = tag + 1;
     uint32_t hi = (uint32_t)c->n_tags;
-    uint32_t end = c->tags[tag].end_off;
+    uint64_t end = leptris_index_tag_end_offset(c->idx, tag);
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
-        if (c->tags[mid].open_off >= end) hi = mid;
+        if (leptris_index_tag_open_offset(c->idx, mid) >= end) hi = mid;
         else lo = mid + 1;
     }
     return lo;
 }
 
-static size_t ix_text_lower_bound(const ix_ctx* c, uint32_t off) {
+static size_t ix_text_lower_bound(const ix_ctx* c, uint64_t off) {
     size_t lo = 0, hi = c->n_texts;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (c->texts[mid].off >= off) hi = mid;
+        if (leptris_index_text_offset(c->idx, mid) >= off) hi = mid;
         else lo = mid + 1;
     }
     return lo;
 }
 
-static size_t ix_misc_lower_bound(const ix_ctx* c, uint32_t off) {
+static size_t ix_misc_lower_bound(const ix_ctx* c, uint64_t off) {
     size_t lo = 0, hi = c->n_miscs;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (c->miscs[mid].off >= off) hi = mid;
+        if (leptris_index_misc_offset(c->idx, mid) >= off) hi = mid;
         else lo = mid + 1;
     }
     return lo;
@@ -362,9 +376,8 @@ static size_t ix_misc_lower_bound(const ix_ctx* c, uint32_t off) {
  * frees (compare *out != stack). */
 static size_t ix_children(const ix_ctx* c, uint32_t tag,
                           ix_child* stack, size_t scap, ix_child** out) {
-    const LeptrisIndexTag* t = &c->tags[tag];
-    uint32_t start = t->open_off;
-    uint32_t end = t->end_off;
+    uint64_t start = leptris_index_tag_open_offset(c->idx, tag);
+    uint64_t end = leptris_index_tag_end_offset(c->idx, tag);
     size_t cap = scap, n = 0;
     ix_child* v = stack;
 
@@ -388,10 +401,11 @@ static size_t ix_children(const ix_ctx* c, uint32_t tag,
 
     /* Direct element children. */
     uint32_t i = tag + 1;
-    while (i < c->n_tags && c->tags[i].open_off < end) {
+    while (i < c->n_tags &&
+           leptris_index_tag_open_offset(c->idx, i) < end) {
         if (c->tags[i].parent == tag) {
             ix_child ch;
-            ch.off = c->tags[i].open_off;
+            ch.off = leptris_index_tag_open_offset(c->idx, i);
             ch.kind = 0;
             ch.idx = i;
             IX_PUSH(ch);
@@ -401,10 +415,10 @@ static size_t ix_children(const ix_ctx* c, uint32_t tag,
     }
     /* Text runs owned by this element. */
     for (size_t k = ix_text_lower_bound(c, start);
-         k < c->n_texts && c->texts[k].off < end; k++) {
+         k < c->n_texts && leptris_index_text_offset(c->idx, k) < end; k++) {
         if (c->texts[k].owner == tag) {
             ix_child ch;
-            ch.off = c->texts[k].off;
+            ch.off = leptris_index_text_offset(c->idx, k);
             ch.kind = 1;
             ch.idx = (uint32_t)k;
             IX_PUSH(ch);
@@ -412,10 +426,10 @@ static size_t ix_children(const ix_ctx* c, uint32_t tag,
     }
     /* Misc nodes owned by this element (comments, PIs). */
     for (size_t k = ix_misc_lower_bound(c, start);
-         k < c->n_miscs && c->miscs[k].off < end; k++) {
+         k < c->n_miscs && leptris_index_misc_offset(c->idx, k) < end; k++) {
         if (c->miscs[k].owner == tag) {
             ix_child ch;
-            ch.off = c->miscs[k].off;
+            ch.off = leptris_index_misc_offset(c->idx, k);
             ch.kind = 2;
             ch.idx = (uint32_t)k;
             IX_PUSH(ch);
@@ -495,7 +509,7 @@ static int ix_ns_resolve(const ix_ctx* c, uint32_t tag,
         size_t na = 0;
         const LeptrisIndexAttr* a = leptris_index_element_attrs(c->idx, cur, &na);
         for (size_t i = 0; i < na; i++) {
-            const char* an = c->buf + a[i].name_off;
+            const char* an = ix_attr_name(c, &a[i]);
             size_t anl = a[i].name_len;
             int match = 0;
             if (!prefix) {
@@ -505,7 +519,7 @@ static int ix_ns_resolve(const ix_ctx* c, uint32_t tag,
                          memcmp(an + 6, prefix, plen) == 0);
             }
             if (!match) continue;
-            ix_decode_attr(scratch, c->buf + a[i].value_off, a[i].value_len);
+            ix_decode_attr(scratch, ix_attr_value(c, &a[i]), a[i].value_len);
             if (scratch->len == 0) return 0;   /* undeclared in this scope */
             *uri = scratch->data;
             *ulen = scratch->len;
@@ -523,7 +537,7 @@ static size_t ix_plain_attr_count(const ix_ctx* c, uint32_t tag) {
     const LeptrisIndexAttr* a = leptris_index_element_attrs(c->idx, tag, &na);
     size_t n = 0;
     for (size_t i = 0; i < na; i++) {
-        if (!ix_is_xmlns_attr(c->buf + a[i].name_off, a[i].name_len)) n++;
+        if (!ix_is_xmlns_attr(ix_attr_name(c, &a[i]), a[i].name_len)) n++;
     }
     return n;
 }
@@ -556,12 +570,12 @@ static void ix_xml_print_elem(const ix_ctx* c, uint32_t tag, int level,
      * the DOM formatter where the parser moves them off the attribute
      * list). */
     for (size_t i = 0; i < na; i++) {
-        const char* an = c->buf + a[i].name_off;
+        const char* an = ix_attr_name(c, &a[i]);
         size_t anl = a[i].name_len;
         if (ix_is_xmlns_attr(an, anl)) continue;
         const char* v = NULL;
         size_t vl = 0;
-        ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch, &v, &vl);
+        ix_attr_view(ix_attr_value(c, &a[i]), a[i].value_len, scratch, &v, &vl);
         fputc(' ', out);
         fwrite(an, 1, anl, out);
         fputs("=\"", out);
@@ -588,12 +602,12 @@ static void ix_xml_print_elem(const ix_ctx* c, uint32_t tag, int level,
 
     /* The element's own namespace declarations (in written order). */
     for (size_t i = 0; i < na; i++) {
-        const char* an = c->buf + a[i].name_off;
+        const char* an = ix_attr_name(c, &a[i]);
         size_t anl = a[i].name_len;
         if (!ix_is_xmlns_attr(an, anl)) continue;
         const char* v = NULL;
         size_t vl = 0;
-        ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch, &v, &vl);
+        ix_attr_view(ix_attr_value(c, &a[i]), a[i].value_len, scratch, &v, &vl);
         fputs(" xmlns", out);
         if (anl > 5) {
             fputc(':', out);
@@ -621,24 +635,28 @@ static void ix_xml_print_elem(const ix_ctx* c, uint32_t tag, int level,
             ix_xml_print_elem(c, ch->idx, level + 1, scratch, out);
         } else if (ch->kind == 1) {
             const LeptrisIndexText* tx = &c->texts[ch->idx];
+            const char* tp = c->buf + leptris_index_text_offset(c->idx,
+                                                                ch->idx);
             if (tx->kind == LEPTRIS_INDEX_TEXT_CDATA) {
                 fputs("<![CDATA[", out);
-                fwrite(c->buf + tx->off, 1, tx->len, out);
+                fwrite(tp, 1, tx->len, out);
                 fputs("]]>", out);
             } else {
                 const char* tv = NULL;
                 size_t tl = 0;
-                ix_text_view(c->buf + tx->off, tx->len, 0, scratch, &tv, &tl);
+                ix_text_view(tp, tx->len, 0, scratch, &tv, &tl);
                 ix_xml_escape_text(out, tv, tl);
             }
         } else {
             const LeptrisIndexMisc* mi = &c->miscs[ch->idx];
+            const char* mp = c->buf + leptris_index_misc_offset(c->idx,
+                                                                ch->idx);
             if (mi->kind == LEPTRIS_INDEX_MISC_COMMENT) {
                 fputs("<!--", out);
-                fwrite(c->buf + mi->off, 1, mi->len, out);
+                fwrite(mp, 1, mi->len, out);
                 fputs("-->", out);
             } else if (mi->kind == LEPTRIS_INDEX_MISC_PI) {
-                const char* m = c->buf + mi->off;
+                const char* m = mp;
                 size_t mlen = mi->len;
                 size_t sp = 0;
                 while (sp < mlen && m[sp] != ' ' && m[sp] != '\t' &&
@@ -688,7 +706,7 @@ static void ix_json_print_elem(const ix_ctx* c, uint32_t tag, ix_buf* scratch,
         fputs(",\"attributes\":{", out);
         int first_attr = 1;
         for (size_t i = 0; i < na; i++) {
-            const char* an = c->buf + a[i].name_off;
+            const char* an = ix_attr_name(c, &a[i]);
             size_t anl = a[i].name_len;
             if (ix_is_xmlns_attr(an, anl) || anl == 0) continue;
             if (!first_attr) fputc(',', out);
@@ -698,7 +716,7 @@ static void ix_json_print_elem(const ix_ctx* c, uint32_t tag, ix_buf* scratch,
             fputs("\":\"", out);
             const char* v = NULL;
             size_t vl = 0;
-            ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch,
+            ix_attr_view(ix_attr_value(c, &a[i]), a[i].value_len, scratch,
                          &v, &vl);
             ix_json_escape(out, v, vl);
             fputs("\"", out);
@@ -758,7 +776,7 @@ static void ix_text_print_elem(const ix_ctx* c, uint32_t tag, int level,
         fputs(" {", out);
         int first_attr = 1;
         for (size_t i = 0; i < na; i++) {
-            const char* an = c->buf + a[i].name_off;
+            const char* an = ix_attr_name(c, &a[i]);
             size_t anl = a[i].name_len;
             if (ix_is_xmlns_attr(an, anl) || anl == 0) continue;
             if (!first_attr) fputs(", ", out);
@@ -767,7 +785,7 @@ static void ix_text_print_elem(const ix_ctx* c, uint32_t tag, int level,
             fputc('=', out);
             const char* v = NULL;
             size_t vl = 0;
-            ix_attr_view(c->buf + a[i].value_off, a[i].value_len, scratch,
+            ix_attr_view(ix_attr_value(c, &a[i]), a[i].value_len, scratch,
                          &v, &vl);
             fputs("\"", out);
             fwrite(v, 1, vl, out);

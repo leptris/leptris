@@ -14,6 +14,12 @@ extern "C" {
 #include <cstring>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -1769,10 +1775,116 @@ TEST(StructuralIndex, ParallelFragmentMalformedRejected) {
  * the boundary search accept a split inside the CDATA; that chunk scan
  * fails and the parallel entry point must fall back to the exact
  * single-thread parse (identical tables, no error). */
-TEST(StructuralIndex, SizeCeilingRejected) {
-    /* Offsets are uint32_t: inputs larger than 0xFFFFFF00 are rejected
-     * up front without reading the buffer (all three entry points agree). */
-    const size_t over = (size_t)0xFFFFFF01u;
+/* Phase 11: > 4 GiB segmented index. Inputs above the old 32-bit offset
+ * ceiling (0xFFFFFF00) are now parsed into canonical segments; the
+ * tests build huge sparse files (holes read as zero bytes inside a
+ * comment, so a multi-GB document costs almost no disk) and verify the
+ * boundary, absolute 64-bit offsets, query/string/eval behavior,
+ * single-vs-parallel table identity and cross-segment error handling. */
+#ifndef _WIN32
+struct SparseFile {
+    int fd = -1;
+    char* data = nullptr;
+    size_t len = 0;
+    ~SparseFile() {
+        if (data) munmap(data, len);
+        if (fd >= 0) close(fd);
+    }
+    bool build(const std::vector<std::pair<size_t, std::string>>& puts,
+               size_t total) {
+        const char* tmp = getenv("TMPDIR");
+        if (!tmp || !*tmp) tmp = "/tmp";
+        std::string path = std::string(tmp) + "/leptris-index-sparse-XXXXXX";
+        std::vector<char> tmpl(path.begin(), path.end());
+        tmpl.push_back('\0');
+        fd = mkstemp(tmpl.data());
+        if (fd < 0) return false;
+        unlink(tmpl.data());
+        if (ftruncate(fd, (off_t)total) != 0) return false;
+        for (const auto& w : puts) {
+            ssize_t n = pwrite(fd, w.second.data(), w.second.size(),
+                               (off_t)w.first);
+            if (n != (ssize_t)w.second.size()) return false;
+        }
+        void* m = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                       fd, 0);
+        if (m == MAP_FAILED) return false;
+        data = (char*)m;
+        len = total;
+        return true;
+    }
+};
+
+static std::string off_view(const LeptrisIndex* ix, uint64_t off,
+                            uint64_t len) {
+    return std::string(leptris_index_buffer(ix) + off, (size_t)len);
+}
+
+/* Compare every absolute-offset accessor between two segmented indexes. */
+static void expect_same_segmented(const LeptrisIndex* a,
+                                  const LeptrisIndex* b) {
+    ASSERT_EQ(leptris_index_segment_count(a), leptris_index_segment_count(b));
+    const size_t ns = leptris_index_segment_count(a);
+    for (size_t s = 0; s < ns; s++) {
+        ASSERT_EQ(leptris_index_segment_base(a, s),
+                  leptris_index_segment_base(b, s))
+            << "segment " << s;
+    }
+    const size_t nt = leptris_index_tag_count(a);
+    for (size_t i = 0; i < nt; i++) {
+        ASSERT_EQ(leptris_index_tag_open_offset(a, (uint32_t)i),
+                  leptris_index_tag_open_offset(b, (uint32_t)i))
+            << "tag " << i;
+        ASSERT_EQ(leptris_index_tag_end_offset(a, (uint32_t)i),
+                  leptris_index_tag_end_offset(b, (uint32_t)i))
+            << "tag " << i;
+    }
+    size_t na = 0, nb = 0;
+    leptris_index_attrs(a, &na);
+    leptris_index_attrs(b, &nb);
+    ASSERT_EQ(na, nb);
+    for (size_t i = 0; i < na; i++) {
+        ASSERT_EQ(leptris_index_attr_name_offset(a, i),
+                  leptris_index_attr_name_offset(b, i))
+            << "attr " << i;
+        ASSERT_EQ(leptris_index_attr_value_offset(a, i),
+                  leptris_index_attr_value_offset(b, i))
+            << "attr " << i;
+    }
+    leptris_index_texts(a, &na);
+    leptris_index_texts(b, &nb);
+    ASSERT_EQ(na, nb);
+    for (size_t i = 0; i < na; i++) {
+        ASSERT_EQ(leptris_index_text_offset(a, i),
+                  leptris_index_text_offset(b, i))
+            << "text " << i;
+    }
+    leptris_index_miscs(a, &na);
+    leptris_index_miscs(b, &nb);
+    ASSERT_EQ(na, nb);
+    for (size_t i = 0; i < na; i++) {
+        ASSERT_EQ(leptris_index_misc_offset(a, i),
+                  leptris_index_misc_offset(b, i))
+            << "misc " << i;
+    }
+    leptris_index_names(a, &na);
+    leptris_index_names(b, &nb);
+    ASSERT_EQ(na, nb);
+    for (size_t i = 0; i < na; i++) {
+        ASSERT_EQ(leptris_index_name_offset(a, (uint32_t)i),
+                  leptris_index_name_offset(b, (uint32_t)i))
+            << "name " << i;
+    }
+}
+#endif /* !_WIN32 */
+
+TEST(StructuralIndex, SizeCeilingBeyondMaxRejected) {
+    /* Inputs above the segmented maximum (255 segments) are still
+     * rejected up front without reading the buffer; sizes at/above the
+     * old 4 GiB - 256 ceiling are now supported by the segmented layout
+     * (covered by the sparse-file tests below). */
+    if (sizeof(size_t) < 8) GTEST_SKIP() << "needs 64-bit size_t";
+    const size_t over = (size_t)0xFFFFFF00u * 255u + 1u;
     const char dummy = '\0';
     LeptrisIndex* ix = reinterpret_cast<LeptrisIndex*>(1);
     EXPECT_EQ(leptris_index_parse(&dummy, over, 0, &ix),
@@ -1787,11 +1899,405 @@ TEST(StructuralIndex, SizeCeilingRejected) {
                                            LEPTRIS_INDEX_BORROW_INPUT, 4, &ix),
               LEPTRIS_ERROR_NOT_SUPPORTED);
     EXPECT_EQ(ix, nullptr);
+}
+
+#if !defined(_WIN32)
+TEST(StructuralIndex, SegmentedSparseBoundary) {
+    if (sizeof(size_t) < 8) GTEST_SKIP() << "needs 64-bit size_t";
+    /* Exactly one byte above the historical 4 GiB - 256 ceiling:
+     * 4,294,967,041 bytes. The hole is zero bytes inside two comments
+     * (each span fits a uint32 length); elements sit before, between and
+     * after the segment boundaries. */
+    const size_t LIMIT = (size_t)0xFFFFFF01u;   /* 4,294,967,041 */
+    const std::string prolog = "<?xml version=\"1.0\"?>\n<!DOCTYPE r>\n";
+    const std::string head = prolog + "<r><a0 id=\"0\">pre</a0><!--";
+    const std::string mid = "--><b0 k=\"1\">mid</b0><!--";
+    const std::string tail = "--><a1 k=\"v\">post</a1><!--z--></r>";
+    const size_t posA = 2000000000u;
+    const size_t posB = LIMIT - tail.size();
+    ASSERT_GT(posB, posA + mid.size());
+    SparseFile sf;
+    ASSERT_TRUE(sf.build({{0, head}, {posA, mid}, {posB, tail}}, LIMIT))
+        << "cannot create sparse file";
+    const char* buf = sf.data;
+    const size_t root_open = prolog.size();
+
+    LeptrisIndex* ix = nullptr;
+    ASSERT_EQ(leptris_index_parse(buf, LIMIT, LEPTRIS_INDEX_BORROW_INPUT, &ix),
+              LEPTRIS_OK);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_TRUE(leptris_index_is_segmented(ix));
+    EXPECT_EQ(leptris_index_tag_open_offset(ix, 0), (uint64_t)root_open);
+    EXPECT_EQ(leptris_index_tag_end_offset(ix, 0), (uint64_t)LIMIT);
+    const size_t nsegs = leptris_index_segment_count(ix);
+    ASSERT_GE(nsegs, 2u);
+    ASSERT_LE(nsegs, 255u);
+    EXPECT_EQ(leptris_index_segment_base(ix, 0), 0u);
+    EXPECT_EQ(leptris_index_segment_base(ix, nsegs), 0u); /* invalid */
+    EXPECT_EQ(leptris_index_segment_base(ix, nsegs - 1),
+              (uint64_t)(posB + 3));
+
+    /* Table counts and absolute offsets. */
+    EXPECT_EQ(leptris_index_tag_count(ix), 4u);
+    size_t na = 0, nt = 0, nm = 0, nn = 0;
+    leptris_index_attrs(ix, &na);
+    leptris_index_texts(ix, &nt);
+    leptris_index_miscs(ix, &nm);
+    leptris_index_names(ix, &nn);
+    EXPECT_EQ(na, 3u);
+    EXPECT_EQ(nt, 3u);
+    EXPECT_EQ(nm, 5u);   /* XML decl, DOCTYPE, comments A, B, z */
+    EXPECT_EQ(nn, 4u);
+
+    const uint64_t b0_open = (uint64_t)posA + 3;
+    const uint64_t a1_open = (uint64_t)posB + 3;
+    const uint64_t z_off = (uint64_t)(posB + tail.find('z'));
+    EXPECT_EQ(leptris_index_tag_open_offset(ix, 1),
+              (uint64_t)(root_open + 3));
+    EXPECT_EQ(leptris_index_tag_open_offset(ix, 2), b0_open);
+    /* Every segment-relative raw open_off resolves through its segment
+     * base to the same bytes the accessor reports. */
+    const LeptrisIndexTag* tags = leptris_index_tags(ix);
+    for (uint32_t i = 0; i < 4; i++) {
+        uint64_t o = leptris_index_tag_open_offset(ix, i);
+        uint64_t e = leptris_index_tag_end_offset(ix, i);
+        EXPECT_EQ(buf[o], '<') << "tag " << i;
+        EXPECT_GT(e, o);
+    }
+    /* b0 opens exactly at segment 1's base: its raw local offset is 0,
+     * while the accessor returns the absolute offset. */
+    EXPECT_EQ(tags[2].open_off, 0u);
+    EXPECT_EQ((uint64_t)tags[3].open_off +
+                  leptris_index_segment_base(ix, nsegs - 1),
+              leptris_index_tag_open_offset(ix, 3));
+    EXPECT_EQ(off_view(ix, leptris_index_tag_open_offset(ix, 1), 3), "<a0");
+    EXPECT_EQ(off_view(ix, leptris_index_tag_open_offset(ix, 2), 3), "<b0");
+    EXPECT_EQ(off_view(ix, leptris_index_tag_open_offset(ix, 3), 3), "<a1");
+    EXPECT_EQ(off_view(ix, leptris_index_tag_end_offset(ix, 1) - 5, 5),
+              "</a0>");
+    EXPECT_EQ(off_view(ix, a1_open, 10), "<a1 k=\"v\">");
+    EXPECT_EQ(b0_open, (uint64_t)posA + 3);
+
+    const LeptrisIndexAttr* as = leptris_index_attrs(ix, nullptr);
+    for (size_t i = 0; i < na; i++) {
+        EXPECT_EQ(off_view(ix, leptris_index_attr_name_offset(ix, i),
+                           as[i].name_len),
+                  i == 0 ? "id" : "k")
+            << "attr " << i;
+        EXPECT_EQ(off_view(ix, leptris_index_attr_value_offset(ix, i),
+                           as[i].value_len),
+                  i == 0 ? "0" : (i == 1 ? "1" : "v"))
+            << "attr " << i;
+    }
+    const LeptrisIndexText* ts = leptris_index_texts(ix, nullptr);
+    for (size_t i = 0; i < nt; i++) {
+        EXPECT_EQ(off_view(ix, leptris_index_text_offset(ix, i), ts[i].len),
+                  i == 0 ? "pre" : (i == 1 ? "mid" : "post"))
+            << "text " << i;
+    }
+    {
+        const LeptrisIndexMisc* ms = leptris_index_miscs(ix, nullptr);
+        EXPECT_EQ(ms[0].kind, LEPTRIS_INDEX_MISC_XML_DECL);
+        EXPECT_EQ(ms[1].kind, LEPTRIS_INDEX_MISC_DOCTYPE);
+        EXPECT_EQ(leptris_index_misc_offset(ix, 0), 2u);
+        EXPECT_EQ(leptris_index_misc_offset(ix, 1),
+                  (uint64_t)prolog.find("<!DOCTYPE"));
+        EXPECT_EQ(ms[1].len, std::string("<!DOCTYPE r>").size());
+        EXPECT_EQ(ms[2].kind, LEPTRIS_INDEX_MISC_COMMENT);
+        EXPECT_EQ(leptris_index_misc_offset(ix, 2), (uint64_t)head.size());
+        EXPECT_EQ(ms[2].len, posA - head.size());
+        EXPECT_EQ(leptris_index_misc_offset(ix, 3),
+                  (uint64_t)(posA + mid.size()));
+        EXPECT_EQ(leptris_index_misc_offset(ix, 4), z_off);
+    }
+    for (size_t i = 0; i < nn; i++) {
+        size_t nl = 0;
+        const char* np = leptris_index_name_str(ix, (uint32_t)i, &nl);
+        EXPECT_EQ((const char*)(buf + leptris_index_name_offset(ix,
+                                                                (uint32_t)i)),
+                  np)
+            << "name " << i;
+    }
+
+    /* Derived relations and query paths over the segmented tables. */
+    EXPECT_EQ(leptris_index_root(ix), 0u);
+    EXPECT_EQ(leptris_index_depth(ix, 3), 1u);
+    EXPECT_EQ(leptris_index_next_sibling(ix, 1), 2u);
+    EXPECT_EQ(leptris_index_next_sibling(ix, 2), 3u);
+    EXPECT_EQ(leptris_index_next_sibling(ix, 3), LEPTRIS_INDEX_NONE);
+    size_t sl = 0;
+    char* sv = leptris_index_string_value(ix, 0, &sl);
+    ASSERT_NE(sv, nullptr);
+    EXPECT_EQ(strv(sv), "premidpost");
+    leptris_free_string(sv);
+    sv = leptris_index_string_value(ix, 3, &sl);
+    ASSERT_NE(sv, nullptr);
+    EXPECT_EQ(strv(sv), "post");
+    leptris_free_string(sv);
     LeptrisIndexValue v;
     std::memset(&v, 0, sizeof v);
-    EXPECT_EQ(leptris_index_stream_eval(&dummy, over, "count(//a)", &v),
-              LEPTRIS_ERROR_NOT_SUPPORTED);
+    ASSERT_EQ(leptris_index_eval(ix, "count(//a1)", nullptr, 0, &v),
+              LEPTRIS_OK);
+    EXPECT_DOUBLE_EQ(v.number, 1.0);
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_eval(ix, "string(//a1)", nullptr, 0, &v),
+              LEPTRIS_OK);
+    ASSERT_NE(v.string, nullptr);
+    EXPECT_EQ(strv(v.string), "post");
+    leptris_free_string(v.string);
+    uint32_t found[4] = {0, 0, 0, 0};
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_eval(ix, "//a1", found, 4, &v), LEPTRIS_OK);
+    EXPECT_EQ(v.count, 1u);
+    EXPECT_EQ(found[0], 3u);
+    EXPECT_EQ(leptris_index_name_id(ix, "b0"), 2u);
+
+    /* Parallel parses produce byte-identical tables and offsets. */
+    const unsigned threads[] = {2, 4};
+    for (unsigned nth : threads) {
+        LeptrisIndex* par = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(buf, LIMIT,
+                                               LEPTRIS_INDEX_BORROW_INPUT,
+                                               nth, &par),
+                  LEPTRIS_OK)
+            << "threads=" << nth;
+        ASSERT_NE(par, nullptr);
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(ix, par))
+            << "threads=" << nth;
+        EXPECT_NO_FATAL_FAILURE(expect_same_segmented(ix, par))
+            << "threads=" << nth;
+        LeptrisIndexValue pv;
+        std::memset(&pv, 0, sizeof pv);
+        ASSERT_EQ(leptris_index_eval(par, "count(//a1)", nullptr, 0, &pv),
+                  LEPTRIS_OK);
+        EXPECT_DOUBLE_EQ(pv.number, 1.0);
+        leptris_index_free(par);
+    }
+
+    /* Streaming scalar pushdown accepts the length too. */
+    LeptrisIndexValue svv;
+    std::memset(&svv, 0, sizeof svv);
+    ASSERT_EQ(leptris_index_stream_eval(buf, LIMIT, "count(//a1)", &svv),
+              LEPTRIS_OK);
+    EXPECT_EQ(svv.type, LEPTRIS_INDEX_VALUE_NUMBER);
+    EXPECT_DOUBLE_EQ(svv.number, 1.0);
+
+    leptris_index_free(ix);
 }
+
+TEST(StructuralIndex, SegmentedSparseFiveGBWideOffsets) {
+    if (sizeof(size_t) < 8) GTEST_SKIP() << "needs 64-bit size_t";
+    /* 5.1 GB sparse document: tags, attributes, texts, miscs and an
+     * interned name first occur above the 4 GiB (2^32) boundary; the
+     * root spans all segments. Verifies 64-bit absolute offsets through
+     * the *offset accessors, derived relations, query/string paths,
+     * parallel identity and stream_eval over > 4 GiB. */
+    const size_t TOTAL = 5100000000u;   /* 5.1 GB decimal */
+    const std::string head = "<r><a0 id=\"0\">pre</a0><!--";
+    const std::string mid = "--><b0 k=\"1\">mid</b0><!--";
+    const std::string tail =
+        "--><a1 k=\"v\">post<![CDATA[cd]]></a1><?pi d?><!--z--></r>";
+    const size_t posA = 2500000000u;
+    const size_t posB = TOTAL - tail.size();
+    ASSERT_GT(posB, (size_t)0x100000000ULL);
+    SparseFile sf;
+    ASSERT_TRUE(sf.build({{0, head}, {posA, mid}, {posB, tail}}, TOTAL))
+        << "cannot create sparse file";
+    const char* buf = sf.data;
+
+    LeptrisIndex* ix = nullptr;
+    ASSERT_EQ(leptris_index_parse(buf, TOTAL, LEPTRIS_INDEX_BORROW_INPUT, &ix),
+              LEPTRIS_OK);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_TRUE(leptris_index_is_segmented(ix));
+    EXPECT_GE(leptris_index_segment_count(ix), 2u);
+    const uint64_t over4g = (uint64_t)0x100000000ULL;
+
+    const uint64_t a1_open = (uint64_t)posB + 3;
+    const uint64_t a1_text_off = a1_open + 10;     /* post */
+    const uint64_t a1_cdata_off = a1_open + 10 + 4 + 9;  /* cd */
+    const uint64_t a1_end = a1_open + 10 + 4 + 14 + 5;
+    const uint64_t pi_off = posB + tail.find("<?pi") + 2;
+    ASSERT_GT(a1_open, over4g);
+    EXPECT_EQ(leptris_index_tag_open_offset(ix, 3), a1_open);
+    EXPECT_EQ(leptris_index_tag_end_offset(ix, 3), a1_end);
+    EXPECT_EQ(leptris_index_tag_open_offset(ix, 0), 0u);
+    EXPECT_EQ(leptris_index_tag_end_offset(ix, 0), (uint64_t)TOTAL);
+    EXPECT_EQ(off_view(ix, a1_open, 10), "<a1 k=\"v\">");
+    EXPECT_EQ(leptris_index_depth(ix, 3), 1u);
+    EXPECT_EQ(leptris_index_next_sibling(ix, 2), 3u);
+
+    size_t na = 0;
+    const LeptrisIndexAttr* as = leptris_index_attrs(ix, &na);
+    ASSERT_EQ(na, 3u);
+    EXPECT_GT(leptris_index_attr_name_offset(ix, 2), over4g);
+    EXPECT_GT(leptris_index_attr_value_offset(ix, 2), over4g);
+    EXPECT_EQ(off_view(ix, leptris_index_attr_name_offset(ix, 2),
+                       as[2].name_len), "k");
+    EXPECT_EQ(off_view(ix, leptris_index_attr_value_offset(ix, 2),
+                       as[2].value_len), "v");
+
+    size_t nt = 0;
+    const LeptrisIndexText* ts = leptris_index_texts(ix, &nt);
+    ASSERT_EQ(nt, 4u);
+    EXPECT_EQ(leptris_index_text_offset(ix, 2), a1_text_off);
+    EXPECT_EQ(leptris_index_text_offset(ix, 3), a1_cdata_off);
+    EXPECT_GT(leptris_index_text_offset(ix, 2), over4g);
+    EXPECT_EQ(ts[2].kind, LEPTRIS_INDEX_TEXT_CHARACTER);
+    EXPECT_EQ(ts[3].kind, LEPTRIS_INDEX_TEXT_CDATA);
+    EXPECT_EQ(off_view(ix, leptris_index_text_offset(ix, 2), ts[2].len),
+              "post");
+    EXPECT_EQ(off_view(ix, leptris_index_text_offset(ix, 3), ts[3].len),
+              "cd");
+
+    size_t nm = 0;
+    const LeptrisIndexMisc* ms = leptris_index_miscs(ix, &nm);
+    ASSERT_EQ(nm, 4u);
+    EXPECT_EQ(ms[2].kind, LEPTRIS_INDEX_MISC_PI);
+    EXPECT_GT(leptris_index_misc_offset(ix, 2), over4g);
+    EXPECT_EQ(leptris_index_misc_offset(ix, 2), pi_off);
+    EXPECT_EQ(off_view(ix, pi_off, ms[2].len), "pi d");
+    EXPECT_EQ(leptris_index_misc_offset(ix, 3),
+              (uint64_t)(posB + tail.find('z')));
+    EXPECT_EQ(ms[3].len, 1u);
+
+    /* Name a1 is first interned above 4 GiB. */
+    uint32_t a1_id = leptris_index_name_id(ix, "a1");
+    ASSERT_NE(a1_id, LEPTRIS_INDEX_NONE);
+    EXPECT_GT(leptris_index_name_offset(ix, a1_id), over4g);
+    size_t nl = 0;
+    const char* np = leptris_index_name_str(ix, a1_id, &nl);
+    ASSERT_NE(np, nullptr);
+    EXPECT_EQ(std::string(np, nl), "a1");
+    EXPECT_EQ(np, buf + leptris_index_name_offset(ix, a1_id));
+
+    size_t sl = 0;
+    char* sv = leptris_index_string_value(ix, 0, &sl);
+    ASSERT_NE(sv, nullptr);
+    EXPECT_EQ(strv(sv), "premidpostcd");
+    leptris_free_string(sv);
+    sv = leptris_index_string_value(ix, 3, &sl);
+    ASSERT_NE(sv, nullptr);
+    EXPECT_EQ(strv(sv), "postcd");
+    leptris_free_string(sv);
+    LeptrisIndexValue v;
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_eval(ix, "count(//a1)", nullptr, 0, &v),
+              LEPTRIS_OK);
+    EXPECT_DOUBLE_EQ(v.number, 1.0);
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_eval(ix, "count(//*)", nullptr, 0, &v),
+              LEPTRIS_OK);
+    EXPECT_DOUBLE_EQ(v.number, 4.0);
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_eval(ix, "contains(string(//a1), 'ost')",
+                                 nullptr, 0, &v),
+              LEPTRIS_OK);
+    EXPECT_NE(v.boolean, 0);
+
+    /* Single vs 4-thread parallel: identical tables, segments, offsets. */
+    LeptrisIndex* par = nullptr;
+    ASSERT_EQ(leptris_index_parse_parallel(buf, TOTAL,
+                                           LEPTRIS_INDEX_BORROW_INPUT, 4,
+                                           &par),
+              LEPTRIS_OK);
+    ASSERT_NE(par, nullptr);
+    EXPECT_NO_FATAL_FAILURE(expect_same_index(ix, par));
+    EXPECT_NO_FATAL_FAILURE(expect_same_segmented(ix, par));
+    leptris_index_free(par);
+    par = nullptr;
+
+    /* Streaming count and string collection over > 4 GiB. */
+    LeptrisIndexValue svv;
+    std::memset(&svv, 0, sizeof svv);
+    ASSERT_EQ(leptris_index_stream_eval(buf, TOTAL, "count(//a1)", &svv),
+              LEPTRIS_OK);
+    EXPECT_DOUBLE_EQ(svv.number, 1.0);
+    std::memset(&svv, 0, sizeof svv);
+    ASSERT_EQ(leptris_index_stream_eval(buf, TOTAL, "string(//a1)", &svv),
+              LEPTRIS_OK);
+    ASSERT_NE(svv.string, nullptr);
+    EXPECT_EQ(strv(svv.string), "postcd");
+    leptris_free_string(svv.string);
+
+    /* A private COW patch of the closing root tag name makes the
+     * cross-segment inherited close mismatch a parse error (no fallback
+     * to a 32-bit scanner is possible at this size). */
+    sf.data[TOTAL - 2] = 'q';   /* </r> -> </q> */
+    LeptrisStatus bad = leptris_index_parse(buf, TOTAL,
+                                            LEPTRIS_INDEX_BORROW_INPUT, &par);
+    EXPECT_EQ(bad, LEPTRIS_ERROR_PARSE);
+    EXPECT_EQ(par, nullptr);
+
+    leptris_index_free(ix);
+}
+TEST(StructuralIndex, SegmentedSparseAmbiguousBoundaryFallsBack) {
+    if (sizeof(size_t) < 8) GTEST_SKIP() << "needs 64-bit size_t";
+    /* A look-alike <x> placed inside the comment right at the segment
+     * target: the fast backward-heuristic boundary search accepts the
+     * end of <x> as a segment cut, which leaves the comment unterminated
+     * in segment 0. The segmented path must detect the scan failure and
+     * retry with the verified token walk (which skips the whole comment)
+     * so the valid document still parses identically, single- and
+     * multi-threaded. */
+    const size_t LIMIT = (size_t)0xFFFFFF01u;
+    const std::string head = "<r><a0 id=\"0\">pre</a0><!--";
+    const std::string mid = "--><b0 k=\"1\">mid</b0><!--";
+    const std::string tail = "--><a1 k=\"v\">post</a1><!--z--></r>";
+    const size_t target = 256u * 1024u * 1024u;   /* first segment target */
+    const size_t posA = 2000000000u;
+    const size_t posB = LIMIT - tail.size();
+    SparseFile sf;
+    ASSERT_TRUE(sf.build({{0, head},
+                          {target - 1, "<x>"},
+                          {posA, mid},
+                          {posB, tail}},
+                         LIMIT))
+        << "cannot create sparse file";
+    const char* buf = sf.data;
+
+    LeptrisIndex* ix = nullptr;
+    ASSERT_EQ(leptris_index_parse(buf, LIMIT, LEPTRIS_INDEX_BORROW_INPUT, &ix),
+              LEPTRIS_OK);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_TRUE(leptris_index_is_segmented(ix));
+    EXPECT_EQ(leptris_index_tag_count(ix), 4u);
+    EXPECT_EQ(off_view(ix, leptris_index_tag_open_offset(ix, 3), 3), "<a1");
+    size_t sl = 0;
+    char* sv = leptris_index_string_value(ix, 0, &sl);
+    ASSERT_NE(sv, nullptr);
+    EXPECT_EQ(strv(sv), "premidpost");
+    leptris_free_string(sv);
+    LeptrisIndexValue v;
+    std::memset(&v, 0, sizeof v);
+    ASSERT_EQ(leptris_index_eval(ix, "count(//b0)", nullptr, 0, &v),
+              LEPTRIS_OK);
+    EXPECT_DOUBLE_EQ(v.number, 1.0);
+
+    LeptrisIndex* par = nullptr;
+    ASSERT_EQ(leptris_index_parse_parallel(buf, LIMIT,
+                                           LEPTRIS_INDEX_BORROW_INPUT, 2,
+                                           &par),
+              LEPTRIS_OK);
+    ASSERT_NE(par, nullptr);
+    EXPECT_NO_FATAL_FAILURE(expect_same_index(ix, par));
+    EXPECT_NO_FATAL_FAILURE(expect_same_segmented(ix, par));
+    EXPECT_EQ(leptris_index_misc_offset(par, 0),
+              (uint64_t)head.size());
+    leptris_index_free(par);
+    leptris_index_free(ix);
+}
+#else
+TEST(StructuralIndex, SegmentedSparseBoundary) {
+    GTEST_SKIP() << "sparse-file mmap tests are POSIX-only";
+}
+TEST(StructuralIndex, SegmentedSparseFiveGBWideOffsets) {
+    GTEST_SKIP() << "sparse-file mmap tests are POSIX-only";
+}
+TEST(StructuralIndex, SegmentedSparseAmbiguousBoundaryFallsBack) {
+    GTEST_SKIP() << "sparse-file mmap tests are POSIX-only";
+}
+#endif
 
 TEST(StructuralIndex, ParallelFragmentAmbiguousBoundaryFallsBack) {
     /* Position the first split target (len/4) exactly inside the
