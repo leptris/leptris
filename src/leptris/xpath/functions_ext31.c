@@ -591,23 +591,94 @@ static struct leptris_xpath_result* fn_data(XPathContext* ctx,
                  "(unsupported)");
         return NULL;
     }
+    /* XSD 1.1 assertion data model: an element's assertions assess the
+     * element BEFORE its own type annotation applies, so the assertion
+     * ROOT is presented untyped — fn:data on it yields xs:untypedAtomic
+     * and never a typed value (saxonData Assert014 `not(data(.) instance
+     * of xs:date)` valid; Assert017/022 `data(.) instance of
+     * xs:untypedAtomic` valid). Descendant nodes were already validated
+     * and keep their typed reading (Assert018 `data(child::d[1]) instanceof
+     * xs:date` valid — the lexical date heuristic). Mark the root-sourced
+     * atom "\x03U" so `instance of` tells the two apart. */
+    unsigned char* root_mask = NULL;
+    size_t root_mask_n = 0;
     {
         struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
         if (!r) return NULL;
-        /* Node arguments of every kind atomize to their string value:
-         * XDM gives untyped XML nodes (element / attribute / text /
-         * comment / PI / document) the xs:untypedAtomic value equal to
-         * the node's string value (fn:data on <a><b>x</b></a>/a/b is
-         * "x"). The earlier TEXT-only guard rejected real DOM nodes
-         * ("requires PSVI typing") — collect_items(atomize=1) below
-         * already atomizes node members via get_node_text(). */
+        if (ctx->assert_data_model && ctx->context_node) {
+            /* Mirror collect_items(atomize=1)'s per-node item layout:
+             * an array carrier expands to its members, every other node
+             * is one item. */
+            if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+                XPathNodeSet* ns = r->value.nodeset_value;
+                size_t cap = ns->count ? ns->count : 1;
+                root_mask = (unsigned char*)calloc(cap, 1);
+                if (root_mask) {
+                    size_t k = 0;
+                    for (size_t i = 0; i < ns->count; i++) {
+                        void* nd = ns->nodes[i];
+                        const char* mc = NULL;
+                        if (nd && (int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT)
+                            mc = ((XPathTextNode*)nd)->content;
+                        char** am = NULL;
+                        size_t an = 0;
+                        if (mc && xpath_carrier_is_array(mc) &&
+                            xpath_array_members_of(mc, &am, &an)) {
+                            for (size_t j = 0; j < an; j++) {
+                                if (k == cap) {
+                                    size_t nc = cap * 2;
+                                    unsigned char* grown =
+                                        (unsigned char*)realloc(root_mask, nc);
+                                    if (!grown) { k = cap + 1; break; }
+                                    memset(grown + cap, 0, nc - cap);
+                                    root_mask = grown;
+                                    cap = nc;
+                                }
+                                root_mask[k++] = 0;
+                            }
+                            if (am) {
+                                for (size_t j = 0; j < an; j++) free(am[j]);
+                                free(am);
+                            }
+                            if (k > cap) break;   /* alloc miss: skip masking */
+                            continue;
+                        }
+                        if (k == cap) {
+                            size_t nc = cap * 2;
+                            unsigned char* grown =
+                                (unsigned char*)realloc(root_mask, nc);
+                            if (!grown) { k = cap + 1; break; }
+                            memset(grown + cap, 0, nc - cap);
+                            root_mask = grown;
+                            cap = nc;
+                        }
+                        root_mask[k++] = (nd && nd == ctx->context_node) ? 1 : 0;
+                    }
+                    root_mask_n = (k > cap) ? 0 : k;
+                }
+            }
+        }
         xpath_result_free(r);
     }
     size_t cnt;
     /* atomize=1: array carriers decompose (fn:avg's member
      * discipline) */
     char** items = collect_items(ctx, args, n, 0, &cnt, NULL, 1, NULL);
-    if (!items) return NULL;
+    if (!items) { free(root_mask); return NULL; }
+    if (root_mask && root_mask_n == cnt) {
+        for (size_t i = 0; i < cnt; i++) {
+            if (!root_mask[i] || !items[i]) continue;
+            size_t l = strlen(items[i]);
+            char* marked = (char*)malloc(l + 3);
+            if (!marked) continue;
+            marked[0] = '\x03';
+            marked[1] = 'U';
+            memcpy(marked + 2, items[i], l + 1);
+            free(items[i]);
+            items[i] = marked;
+        }
+    }
+    free(root_mask);
     struct leptris_xpath_result* out = seq_new();
     if (out) seq_from_items(out, items, cnt, 1, -1);
     free_items(items, cnt);
