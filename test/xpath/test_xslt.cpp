@@ -5136,3 +5136,71 @@ TEST(XsltFuzzPins, CorpusInputsParseApplyFree) {
     }
 #endif
 }
+
+/* xsl:attribute-set §7.1.4: an xsl:attribute inside the set takes
+ * its value from its CONTENT (a sequence constructor), not from a
+ * parse-time literal snapshot. Dynamic value-of / text / copy-of
+ * content and AVT attribute names must evaluate at the use site.
+ * Oracle: xsltproc /tmp/t34.xsl, /tmp/t35.xsl, /tmp/t36.xsl. */
+TEST(XsltAttrSets, DynamicValueOfInsideAttribute) {
+    std::string out = run(
+        "<xsl:variable name='b'>0.5pt solid black</xsl:variable>"
+        "<xsl:attribute-set name='st'>"
+        "<xsl:attribute name='border'><xsl:value-of select='$b'/>"
+        "</xsl:attribute>"
+        "<xsl:attribute name='padding'>1mm</xsl:attribute>"
+        "</xsl:attribute-set>"
+        "<xsl:template match='/'><r xsl:use-attribute-sets='st'/>"
+        "</xsl:template>",
+        "<x/>");
+    EXPECT_NE(out.find("border=\"0.5pt solid black\""), std::string::npos)
+        << "out=" << out;
+    EXPECT_NE(out.find("padding=\"1mm\""), std::string::npos)
+        << "out=" << out;
+}
+
+TEST(XsltAttrSets, DynamicContentKinds) {
+    std::string out = run(
+        "<xsl:variable name='b'>0.5pt solid black</xsl:variable>"
+        "<xsl:attribute-set name='st'>"
+        "<xsl:attribute name='a1'><xsl:value-of select=\"'lit'\"/>"
+        "</xsl:attribute>"
+        "<xsl:attribute name='a2'><xsl:value-of select='$b'/>"
+        "</xsl:attribute>"
+        "<xsl:attribute name='a3'><xsl:text>0.5pt solid black</xsl:text>"
+        "</xsl:attribute>"
+        "<xsl:attribute name='a4'>"
+        "<xsl:value-of select=\"concat($b,'x')\"/></xsl:attribute>"
+        "<xsl:attribute name='a5'><xsl:copy-of select='$b'/>"
+        "</xsl:attribute>"
+        "<xsl:attribute name='a6'>static</xsl:attribute>"
+        "</xsl:attribute-set>"
+        "<xsl:template match='/'><r xsl:use-attribute-sets='st'/>"
+        "</xsl:template>",
+        "<x/>");
+    EXPECT_NE(out.find("a1=\"lit\""), std::string::npos) << "out=" << out;
+    EXPECT_NE(out.find("a2=\"0.5pt solid black\""), std::string::npos)
+        << "out=" << out;
+    EXPECT_NE(out.find("a3=\"0.5pt solid black\""), std::string::npos)
+        << "out=" << out;
+    EXPECT_NE(out.find("a4=\"0.5pt solid blackx\""), std::string::npos)
+        << "out=" << out;
+    EXPECT_NE(out.find("a5=\"0.5pt solid black\""), std::string::npos)
+        << "out=" << out;
+    EXPECT_NE(out.find("a6=\"static\""), std::string::npos) << "out=" << out;
+}
+
+TEST(XsltAttrSets, DynamicNameAvtAndNumber) {
+    std::string out = run(
+        "<xsl:variable name='k'>key</xsl:variable>"
+        "<xsl:attribute-set name='s'>"
+        "<xsl:attribute name='{$k}'>dyn</xsl:attribute>"
+        "<xsl:attribute name='num'><xsl:value-of select='2+3'/>"
+        "</xsl:attribute>"
+        "</xsl:attribute-set>"
+        "<xsl:template match='/'><r xsl:use-attribute-sets='s'/>"
+        "</xsl:template>",
+        "<x/>");
+    EXPECT_NE(out.find("<r key=\"dyn\" num=\"5\"/>"), std::string::npos)
+        << "out=" << out;
+}

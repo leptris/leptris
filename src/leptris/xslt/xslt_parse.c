@@ -2690,6 +2690,10 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
                 const char* v = leptris_element_child_value(c);
                 la->value = leptris_strdup(v ? v : "");
                 la->has_avt = strpbrk(la->value, "{}") != NULL;
+                /* §7.1.4: compile the xsl:attribute content so
+                 * dynamic content (xsl:value-of, xsl:text, copy-of,
+                 * number) evaluates at the use site. */
+                la->content = parse_content(sp, c);
                 la->next = s->attrs;
                 s->attrs = la;   /* newer first, but apply later-staged
                                     sets first because head-of-list is
@@ -3205,6 +3209,7 @@ void xslt_stylesheet_free(XsltStylesheet* sheet) {
         free(s->use_uris);
         while (s->attrs) {
             XsltLAttr* a = s->attrs; s->attrs = a->next;
+            if (a->content) free_instr_list(a->content);
             free((void*)a->name); free((void*)a->value); free(a);
         }
         free(s);
