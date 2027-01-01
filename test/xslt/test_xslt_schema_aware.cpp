@@ -1046,3 +1046,229 @@ TEST(XsltSchemaAware, SchemaElementSubstitutionGroup) {
         << (leptris_last_error() ? leptris_last_error() : "");
     leptris_xslt_free(x);
 }
+
+// ---- S5: schema kind tests in instance-of + element-scoped
+// attribute validation ---------------------------------------------
+
+TEST(XsltSchemaAware, SchemaElementInstanceOf) {
+    // schema-element(QName) as an `instance of` item type: the node
+    // carries an assessed type annotation and names the declaration
+    // (or a substitution-group member).
+    std::string sheet = std::string("<xsl:stylesheet ") + KXSL3 +
+        " exclude-result-prefixes='xs' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema><xs:schema>"
+        "<xs:element name='head' type='xs:integer' abstract='true'/>"
+        "<xs:element name='sub' type='xs:integer' substitutionGroup='head'/>"
+        "<xs:element name='doc'><xs:complexType><xs:sequence>"
+        "<xs:element ref='head' maxOccurs='unbounded'/>"
+        "</xs:sequence></xs:complexType></xs:element>"
+        "</xs:schema></xsl:import-schema>"
+        "<xsl:template match='/'>"
+        "<out>"
+        "<a><xsl:value-of select=\"/doc/sub instance of schema-element(sub)\"/></a>"
+        "<b><xsl:value-of select=\"/doc/sub instance of schema-element(head)\"/></b>"
+        "<c><xsl:value-of select=\"/doc/zzz instance of schema-element(sub)\"/></c>"
+        "<d><xsl:value-of select=\"/doc/sub instance of schema-element(zzz)\"/></d>"
+        "<e><xsl:value-of select=\"/doc/sub instance of schema-element(doc)\"/></e>"
+        "<f><xsl:value-of select=\"/doc instance of schema-element(doc)\"/></f>"
+        "<g><xsl:value-of select=\"/doc/* instance of schema-element(head)+\"/></g>"
+        "<h><xsl:value-of select=\"/doc/sub instance of schema-element(sub)?\"/></h>"
+        "<i><xsl:value-of select=\"/doc/* instance of schema-element(sub)*\"/></i>"
+        "<j><xsl:value-of select=\"(/doc | /doc/sub) instance of schema-element(sub)*\"/></j>"
+        "<k><xsl:value-of select=\"/doc/zzz instance of schema-element(sub)*\"/></k>"
+        "</out></xsl:template></xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<doc><sub>7</sub></doc>"),
+              "<out><a>true</a><b>true</b><c>false</c><d>false</d>"
+              "<e>false</e><f>true</f><g>true</g><h>true</h><i>true</i>"
+              "<j>false</j><k>true</k></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(x);
+
+    // Without an imported schema nothing is annotated: every
+    // schema-element test is false.
+    std::string plain = std::string("<xsl:stylesheet ") + KXSL3 +
+        " exclude-result-prefixes='xs' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:template match='/'>"
+        "<out>"
+        "<a><xsl:value-of select=\"/doc/sub instance of schema-element(sub)\"/></a>"
+        "<b><xsl:value-of select=\"/doc instance of schema-element(doc)\"/></b>"
+        "</out></xsl:template></xsl:stylesheet>";
+    LeptrisXslt y = leptris_xslt_parse(plain.c_str(), plain.size());
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, "<doc><sub>7</sub></doc>"),
+              "<out><a>false</a><b>false</b></out>");
+    leptris_xslt_free(y);
+}
+
+TEST(XsltSchemaAware, SchemaAttributeInstanceOf) {
+    const char* body =
+        "<out>"
+        "<a><xsl:value-of select=\"/doc/@a instance of schema-attribute(a)\"/></a>"
+        "<b><xsl:value-of select=\"/doc/@a instance of schema-attribute(b)\"/></b>"
+        "<c><xsl:value-of select=\"/doc/@b instance of schema-attribute(b)\"/></c>"
+        "<d><xsl:value-of select=\"/doc/@a instance of schema-attribute(n)\"/></d>"
+        "<e><xsl:value-of select=\"/doc/@d instance of schema-attribute(d)\"/></e>"
+        "<f><xsl:value-of select=\"/doc/@* instance of schema-attribute(a)*\"/></f>"
+        "<g><xsl:value-of select=\"/doc/@a instance of schema-attribute(a)?\"/></g>"
+        "<h><xsl:value-of select=\"/doc/@zz instance of schema-attribute(a)\"/></h>"
+        "<i><xsl:value-of select=\"/doc/@b instance of schema-attribute(a)*\"/></i>"
+        "</out>";
+    std::string sheet = attr_schema_sheet(true, body);
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, kAttrDoc),
+              "<out><a>true</a><b>false</b><c>true</c><d>false</d>"
+              "<e>true</e><f>false</f><g>true</g><h>false</h><i>false</i>"
+              "</out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(x);
+
+    // Unannotated attributes (no imported schema) never match.
+    std::string plain = attr_schema_sheet(false, body);
+    LeptrisXslt y = leptris_xslt_parse(plain.c_str(), plain.size());
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    std::string out = apply_sheet(y, kAttrDoc);
+    EXPECT_NE(out.find("<a>false</a>"), std::string::npos) << out;
+    EXPECT_NE(out.find("<c>false</c>"), std::string::npos) << out;
+    EXPECT_NE(out.find("<e>false</e>"), std::string::npos) << out;
+    leptris_xslt_free(y);
+}
+
+TEST(XsltSchemaAware, SchemaKindInstanceOfNamespaced) {
+    const char* sheet =
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "
+        "xmlns:xs='http://www.w3.org/2001/XMLSchema' xmlns:t='urn:a' "
+        "exclude-result-prefixes='xs t' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema namespace='urn:a' schema-location='a.xsd'/>"
+        "<xsl:template match='/'>"
+        "<out>"
+        "<e><xsl:value-of select=\"/t:doc instance of schema-element(t:doc)\"/></e>"
+        "<u><xsl:value-of select=\"/t:doc instance of schema-element(doc)\"/></u>"
+        "<a><xsl:value-of select=\"/t:doc/@* instance of schema-attribute(t:a)\"/></a>"
+        "<b><xsl:value-of select=\"/t:doc/@* instance of schema-attribute(a)\"/></b>"
+        "<c><xsl:value-of select=\"/t:doc/@* instance of schema-attribute(t:zzz)\"/></c>"
+        "</out></xsl:template></xsl:stylesheet>";
+    ResolverState st;
+    st.schema =
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+        "targetNamespace='urn:a' xmlns:t='urn:a' "
+        "elementFormDefault='qualified'>"
+        "<xs:element name='doc'><xs:complexType>"
+        "<xs:attribute name='a' type='xs:integer' form='qualified'/>"
+        "</xs:complexType></xs:element></xs:schema>";
+    LeptrisXsltCompileOptions opts = {};
+    opts.struct_size = sizeof(opts);
+    opts.resolve_schema = test_resolver;
+    opts.schema_user_data = &st;
+    LeptrisXslt x = leptris_xslt_parse_ex(sheet, strlen(sheet), &opts);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<t:doc xmlns:t='urn:a' t:a='7'/>"),
+              "<out><e>true</e><u>false</u><a>true</a><b>false</b>"
+              "<c>false</c></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltSchemaAware, ElementScopedAttributeValidation) {
+    // xsl:attribute validation="strict" without @type: the attribute
+    // declaration is resolved among the attribute uses of the parent
+    // element's complex type, not only global declarations.
+    std::string sheet = result_attr_sheet(
+        "<xsl:variable name='v'>"
+        "<xsl:element name='doc'>"
+        "<xsl:attribute name='a' validation='strict'>7</xsl:attribute>"
+        "</xsl:element>"
+        "</xsl:variable>"
+        "<out>"
+        "<int><xsl:value-of select=\"data($v/doc/@a) instance of xs:integer\"/></int>"
+        "<plus><xsl:value-of select=\"data($v/doc/@a) + 1\"/></plus>"
+        "<sa><xsl:value-of select=\"$v/doc/@a instance of schema-attribute(a)\"/></sa>"
+        "</out>");
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<in/>"),
+              "<out><int>true</int><plus>8</plus><sa>true</sa></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(x);
+
+    // Invalid value against the element-scoped attribute type ->
+    // XTTE1510.
+    std::string bad = result_attr_sheet(
+        "<xsl:variable name='v'>"
+        "<xsl:element name='doc'>"
+        "<xsl:attribute name='a' validation='strict'>oops</xsl:attribute>"
+        "</xsl:element>"
+        "</xsl:variable>"
+        "<out/>");
+    LeptrisXslt y = leptris_xslt_parse(bad.c_str(), bad.size());
+    ASSERT_NE(y, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(y, "<in/>"), "(null)");
+    std::string err = leptris_last_error() ? leptris_last_error() : "";
+    EXPECT_NE(err.find("XTTE1510"), std::string::npos) << err;
+    leptris_xslt_free(y);
+
+    // validation="lax" on an attribute not declared by the parent's
+    // type (or globally) passes untyped.
+    std::string lax = result_attr_sheet(
+        "<xsl:variable name='v'>"
+        "<xsl:element name='doc'>"
+        "<xsl:attribute name='zz' validation='lax'>x</xsl:attribute>"
+        "</xsl:element>"
+        "</xsl:variable>"
+        "<out><z><xsl:value-of select=\"$v/doc/@zz\"/></z></out>");
+    LeptrisXslt l = leptris_xslt_parse(lax.c_str(), lax.size());
+    ASSERT_NE(l, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(l, "<in/>"), "<out><z>x</z></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(l);
+
+    // Global attribute declarations remain the fallback when the
+    // parent's type has no matching use.
+    std::string glob = result_attr_sheet(
+        "<xsl:variable name='v'>"
+        "<xsl:element name='doc'>"
+        "<xsl:attribute name='ga' validation='strict'>42</xsl:attribute>"
+        "</xsl:element>"
+        "</xsl:variable>"
+        "<out><g><xsl:value-of select=\"data($v/doc/@ga) instance of xs:integer\"/></g></out>");
+    LeptrisXslt g = leptris_xslt_parse(glob.c_str(), glob.size());
+    ASSERT_NE(g, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(g, "<in/>"), "<out><g>true</g></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(g);
+}
+
+TEST(XsltSchemaAware, ElementScopedAttributeWinsOverGlobal) {
+    // The parent type's attribute use takes precedence over a
+    // same-named global attribute declaration: local use b is
+    // xs:integer (7 valid), global b is xs:boolean (7 invalid).
+    std::string sheet = std::string("<xsl:stylesheet ") + KXSL3 +
+        " exclude-result-prefixes='xs' version='3.0'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema><xs:schema>"
+        "<xs:element name='doc'><xs:complexType>"
+        "<xs:attribute name='b' type='xs:integer'/>"
+        "</xs:complexType></xs:element>"
+        "<xs:attribute name='b' type='xs:boolean'/>"
+        "</xs:schema></xsl:import-schema>"
+        "<xsl:template match='/'>"
+        "<xsl:variable name='v'>"
+        "<xsl:element name='doc'>"
+        "<xsl:attribute name='b' validation='strict'>7</xsl:attribute>"
+        "</xsl:element>"
+        "</xsl:variable>"
+        "<out>"
+        "<t><xsl:value-of select=\"data($v/doc/@b) instance of xs:integer\"/></t>"
+        "<s><xsl:value-of select=\"count($v/doc/@schema-attribute(b))\"/></s>"
+        "</out></xsl:template></xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet.c_str(), sheet.size());
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<in/>"), "<out><t>true</t><s>1</s></out>")
+        << (leptris_last_error() ? leptris_last_error() : "");
+    leptris_xslt_free(x);
+}

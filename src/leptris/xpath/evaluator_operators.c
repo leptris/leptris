@@ -1380,15 +1380,20 @@ static int op_num40_cmp2(const char* a, const char* b) {
 
 /* Per-member SequenceType classification — shared by
  * `instance of` and XQuery typeswitch. */
-int xpath_result_matches_type(struct leptris_xpath_result* v,
+static int xp_schema_kind_instance(XPathContext* ctx, void* n,
+                                   const char* base);
+int xpath_result_matches_type(XPathContext* ctx,
+                              struct leptris_xpath_result* v,
                               const char* base) {
+    int is_schema_kind = strncmp(base, "schema-element(", 15) == 0 ||
+                          strncmp(base, "schema-attribute(", 17) == 0;
     int is_string_ty = strcmp(base, "xs:string") == 0 ||
                        strcmp(base, "xs:anyURI") == 0 ||
                        strncmp(base, "xs:date", 7) == 0 ||
                        strcmp(base, "xs:time") == 0 ||
                        strcmp(base, "xs:duration") == 0;
     int is_bool_ty = strcmp(base, "xs:boolean") == 0;
-    int is_num_ty = !is_string_ty && !is_bool_ty &&
+    int is_num_ty = !is_string_ty && !is_bool_ty && !is_schema_kind &&
                     strcmp(base, "node()") != 0 &&
                     strcmp(base, "item()") != 0 &&
                     strcmp(base, "element()") != 0 &&
@@ -1449,6 +1454,8 @@ int xpath_result_matches_type(struct leptris_xpath_result* v,
                 if (tag != 2) return 0;
             } else if (strcmp(base, "processing-instruction()") == 0) {
                 if (tag != 4) return 0;
+            } else if (is_schema_kind) {
+                if (!xp_schema_kind_instance(ctx, n, base)) return 0;
             } else if (is_string_ty) {
                 if (!(tag == (int)LEPTRIS_NODE_TEXT && !is_num_member))
                     return 0;
@@ -2659,6 +2666,43 @@ int xpath_result_matches_sequence_type(struct leptris_xpath_result* v,
                                        const char* ty) {
     if (!v || !ty || !*ty) return 0;
     return xp40_result_matches_type(v, ty);
+}
+
+/* #2685 S5: schema-element(QName) / schema-attribute(QName) as an
+ * `instance of` sequence-type item test over one member node. The
+ * canonical `base` string comes from parse_sequence_type
+ * ("schema-element(ns:local)"); split the QName and reuse the
+ * node-test matcher so instance-of, step tests and patterns agree on
+ * the assessed-type annotation + substitution-group rules. An
+ * unannotated node (no schema-aware transform) never matches. */
+static int xp_schema_kind_instance(XPathContext* ctx, void* n,
+                                   const char* base) {
+    if (!ctx || !n || !base) return 0;
+    int is_attr = strncmp(base, "schema-attribute(", 17) == 0;
+    const char* open = strchr(base, '(');
+    size_t bl = strlen(base);
+    if (!open || bl < 4 || base[bl - 1] != ')') return 0;
+    const char* qn = open + 1;
+    size_t ql = (size_t)((base + bl - 1) - qn);
+    if (ql == 0 || ql >= 255) return 0;
+    char qname[256];
+    memcpy(qname, qn, ql);
+    qname[ql] = '\0';
+    char* colon = strchr(qname, ':');
+    const char* local = colon ? colon + 1 : qname;
+    if (!local[0] || strchr(local, ',') || strchr(local, ' ') ||
+        strchr(local, '*') || (colon && colon == qname))
+        return 0;
+    XPathASTNode test;
+    memset(&test, 0, sizeof(test));
+    test.type = XPATH_AST_NODE_TEST_TYPE;
+    test.value = (char*)(is_attr ? "schema-attribute" : "schema-element");
+    test.local_name = (char*)local;
+    if (colon) {
+        *colon = '\0';
+        test.prefix = qname;
+    }
+    return matches_node_test(ctx, (LeptrisNode*)n, &test);
 }
 
 /* cast/castable target forbidden by the spec (XPST0080): map(*),
@@ -4398,7 +4442,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             if (tlen >= sizeof(base)) tlen = sizeof(base) - 1;
             memcpy(base, tstart, tlen);
             base[tlen] = 0;
-            if (xpath_result_matches_type(v, base)) {
+            if (xpath_result_matches_type(ctx, v, base)) {
                 if (vlen && vlen < 96) {
                     char vn[96];
                     memcpy(vn, p, vlen);
@@ -6029,6 +6073,13 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                         size_t bl = strlen(base);
                         m = tag == (int)LEPTRIS_NODE_ATTRIBUTE &&
                             bl >= 12 && base[bl - 1] == ')';
+                    } else if (strncmp(base, "schema-element(", 15) == 0 ||
+                               strncmp(base, "schema-attribute(", 17) == 0) {
+                        /* #2685 S5: schema-aware kind tests in
+                         * `instance of` — the member carries an
+                         * assessed type annotation and names the
+                         * declaration (or a substitution member). */
+                        m = xp_schema_kind_instance(ctx, n, base);
                     } else if (strcmp(base, "text()") == 0) {
                         /* real text/cdata; NOT synthetic carriers */
                         m = tag == 1 || tag == 3;

@@ -463,7 +463,48 @@ static int schema_typeref_valid(struct leptris_xsd_schema* s,
     return r ? 1 : 0;
 }
 
+/* #2685 S5: element-type-scoped attribute declaration — the
+ * attribute use of the owner element's declared complex type (its
+ * attribute rows, then the restriction base chain, mirroring the
+ * validator's strict attribute walk). NULL when the owner element is
+ * undeclared or its type carries no such use. */
+static const struct xsd_attr_decl* result_attr_use(
+        struct leptris_xsd_schema* s, const char* owner_local,
+        const char* owner_ns, const char* local, const char* auri) {
+    if (!s || !owner_local || !local) return NULL;
+    const XsdElementDecl* d =
+        xsd_find_element_ns(s, owner_local, owner_ns);
+    if (!d || !d->type) return NULL;
+    const char* ct_uri = owner_ns ? owner_ns : "";
+    const XsdTypeAttrs* rows =
+        xsd_find_type_attrs_ns(s, d->type, ct_uri);
+    if (!rows) rows = xsd_find_type_attrs(s, d->type);
+    const XsdCm* ct = xsd_find_complex_ns(s, d->type, ct_uri);
+    if (!ct) ct = xsd_find_complex(s, d->type);
+    for (int hop = 0; hop < 8; hop++) {
+        for (const struct xsd_attr_decl* a = rows ? rows->attrs : NULL;
+             a; a = a->next) {
+            if (a->prohibited) continue;
+            if (strcmp(a->name, local) != 0) continue;
+            if (a->ns && a->ns[0] &&
+                (!auri || strcmp(a->ns, auri) != 0))
+                continue;
+            return a;
+        }
+        if (!ct || !ct->res_base) break;
+        const char* bns = ct->res_base_ns;
+        rows = bns ? xsd_find_type_attrs_ns(s, ct->res_base, bns) : NULL;
+        if (!rows) rows = xsd_find_type_attrs(s, ct->res_base);
+        const XsdCm* base_ct = bns
+            ? xsd_find_complex_ns(s, ct->res_base, bns) : NULL;
+        if (!base_ct) base_ct = xsd_find_complex(s, ct->res_base);
+        ct = base_ct;
+    }
+    return NULL;
+}
+
 int xslt_validate_result_attr(const XsltStylesheet* sheet,
+                              LeptrisElement owner,
                               const char* local, const char* ns_uri,
                               const char* value, char* out_type,
                               size_t out_sz, char* err, size_t errsz) {
@@ -471,6 +512,34 @@ int xslt_validate_result_attr(const XsltStylesheet* sheet,
     if (err && errsz) err[0] = '\0';
     if (out_type && out_sz) out_type[0] = '\0';
     const char* au = ns_uri ? ns_uri : "";
+    /* #2685 S5: the owner element's declared type scopes the attribute
+     * declaration — its attribute use wins over a global declaration
+     * of the same name. */
+    if (owner) {
+        const char* ol = NULL;
+        const char* ou = NULL;
+        leptris_element_expanded_name(owner, &ol, NULL, &ou);
+        const char* ouu = ou ? ou : "";
+        if (ol && ol[0]) {
+            for (const XsltImportedSchema* is = sheet->schemas; is;
+                 is = is->next) {
+                const char* tns = is->target_ns ? is->target_ns : "";
+                if (strcmp(tns, ouu) != 0) continue;
+                const struct xsd_attr_decl* a = result_attr_use(
+                    is->schema, ol, ouu, local, au);
+                if (!a) continue;
+                if (out_type && out_sz)
+                    snprintf(out_type, out_sz, "%s",
+                             (a->type && a->type[0]) ? a->type
+                                                     : "xs:anySimpleType");
+                if (!a->type || !a->type[0]) return 1;
+                int r = schema_typeref_valid(is->schema, a->type,
+                                             value ? value : "", err,
+                                             errsz);
+                return r < 0 ? -1 : r;
+            }
+        }
+    }
     for (int pass = 0; pass < 2; pass++) {
         for (const XsltImportedSchema* is = sheet->schemas; is;
              is = is->next) {
