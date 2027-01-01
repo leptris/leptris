@@ -33,7 +33,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/resource.h>
+#endif
 
 #include "leptris.h"
 #include "leptris/sax/sax.h"
@@ -56,10 +63,25 @@ static double wall_ms() {
 }
 
 static double cpu_ms() {
+#ifdef _WIN32
+    /* Process CPU time (user + kernel), 100-ns units -> ms. */
+    FILETIME creation, exit_time, kernel_time, user_time;
+    if (GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel_time,
+                        &user_time)) {
+        ULARGE_INTEGER k, u;
+        k.LowPart = kernel_time.dwLowDateTime;
+        k.HighPart = kernel_time.dwHighDateTime;
+        u.LowPart = user_time.dwLowDateTime;
+        u.HighPart = user_time.dwHighDateTime;
+        return (double)(k.QuadPart + u.QuadPart) / 10000.0;
+    }
+    return 0.0;
+#else
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
     return (double)ru.ru_utime.tv_sec * 1000.0 + (double)ru.ru_utime.tv_usec / 1000.0 +
            (double)ru.ru_stime.tv_sec * 1000.0 + (double)ru.ru_stime.tv_usec / 1000.0;
+#endif
 }
 
 static volatile uint64_t g_sink = 0;
