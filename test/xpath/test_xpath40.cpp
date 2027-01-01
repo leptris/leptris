@@ -2832,4 +2832,35 @@ TEST(XPath40Csv, ArrayJoinSubarrayRemoveAndNodeTests) {
     leptris_document_free(doc);
 }
 
+/* ---------- constructed / parsed document-node lifetime ---------- */
+
+TEST(XPath40ResultLifetime, ConstructedAndParsedDocumentsOutliveEval) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* document{...}, parse-xml() and parse-xml-fragment() return nodes
+     * that belong to a freshly parsed document.  Those documents must
+     * outlive the public evaluation (anchored on the source document),
+     * not be freed with the transient evaluation context before the
+     * result is published: ASAN reported heap-use-after-free in
+     * xpath_result_publish / result accessors otherwise. */
+    auto returns_document_node = [&](const char* q) {
+        LeptrisXQuery xq = leptris_xquery_parse(q, std::strlen(q));
+        ASSERT_NE(xq, nullptr) << q;
+        LeptrisXPathResult r = leptris_xquery_eval(xq, doc, nullptr);
+        ASSERT_NE(r, nullptr) << q;
+        EXPECT_EQ(leptris_xpath_result_type(r), LEPTRIS_XPATH_NODESET) << q;
+        EXPECT_EQ(leptris_xpath_result_count(r), 1u) << q;
+        leptris_xpath_result_free(r);
+        leptris_xquery_free(xq);
+    };
+    returns_document_node("document { <r><a>x</a></r> }");
+    returns_document_node("parse-xml('<a>x</a>')");
+    returns_document_node("parse-xml-fragment('<a>x</a><b>y</b>')");
+    /* Element nodes reached from those documents stay readable too. */
+    EXPECT_EQ(eval_xq40_items(doc, "document { <r><a>x</a></r> }/r/a"),
+              "x");
+    EXPECT_EQ(eval_xq40_items(doc, "parse-xml('<a>x</a>')/a"), "x");
+    leptris_document_free(doc);
+}
+
 }  // namespace
