@@ -5260,3 +5260,44 @@ TEST(XsltFull, DisableOutputEscapingInRtfSerializesRaw) {
         << "out=" << got;
     EXPECT_EQ(got.find("&lt;b&gt;"), std::string::npos) << "out=" << got;
 }
+
+/* XPath parent axis predicates from a text-node context (arrolio t1p
+ * report: the AST evaluator's non-element/attribute/namespace
+ * parent-axis shortcuts added the parent WITHOUT running the step's
+ * predicates, so parent::*[false()] matched).  Oracle: xsltproc
+ * /tmp/t54.xsl + /tmp/t56.xsl on <r><p>hi</p></r>:
+ *   t54: c=1 d=0 e=(empty) f=p
+ *   t56: b=0 c=0 d=0 e=0 f=1 g=0 h=0 */
+TEST(XsltFull, ParentAxisPredicatesFromTextContext) {
+    std::string out = run(
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='//p/text()'>"
+        "<c><xsl:value-of select=\"count(parent::*[local-name() = 'p'])\"/></c>"
+        "<d><xsl:value-of select=\"count(parent::*[local-name() = 'x'])\"/></d>"
+        "<e><xsl:if test=\"parent::*[local-name() = 'x']\">YES</xsl:if></e>"
+        "<f><xsl:value-of select='local-name(parent::*[1])'/></f>"
+        "</xsl:for-each></out></xsl:template>",
+        "<r><p>hi</p></r>");
+    EXPECT_NE(out.find("<c>1</c>"), std::string::npos) << "out=" << out;
+    EXPECT_NE(out.find("<d>0</d>"), std::string::npos) << "out=" << out;
+    EXPECT_EQ(out.find("YES"), std::string::npos) << "out=" << out;
+    EXPECT_NE(out.find("<f>p</f>"), std::string::npos) << "out=" << out;
+
+    std::string out2 = run(
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='//p/text()'>"
+        "<b><xsl:value-of select=\"count(parent::node()[local-name() = 'x'])\"/></b>"
+        "<c><xsl:value-of select='count(parent::*[self::x])'/></c>"
+        "<d><xsl:value-of select=\"count(parent::*[1][local-name() = 'x'])\"/></d>"
+        "<g><xsl:value-of select=\"count(parent::*[local-name() = 'p' and 1 = 2])\"/></g>"
+        "<h><xsl:value-of select='count(parent::*[false()])'/></h>"
+        "<i><xsl:value-of select=\"count(parent::*[local-name() = 'p'][1])\"/></i>"
+        "</xsl:for-each></out></xsl:template>",
+        "<r><p>hi</p></r>");
+    EXPECT_NE(out2.find("<b>0</b>"), std::string::npos) << "out=" << out2;
+    EXPECT_NE(out2.find("<c>0</c>"), std::string::npos) << "out=" << out2;
+    EXPECT_NE(out2.find("<d>0</d>"), std::string::npos) << "out=" << out2;
+    EXPECT_NE(out2.find("<g>0</g>"), std::string::npos) << "out=" << out2;
+    EXPECT_NE(out2.find("<h>0</h>"), std::string::npos) << "out=" << out2;
+    EXPECT_NE(out2.find("<i>1</i>"), std::string::npos) << "out=" << out2;
+}
