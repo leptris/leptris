@@ -4963,54 +4963,66 @@ static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
             LeptrisElement doc_root =
                 (LeptrisElement)(nd ? nd->new_dom_root : NULL);
             if (!doc_root && nd) doc_root = nd->root;
-            if (!doc_root) return 0;
-            /* Document children in order: the document child chain
-             * (prolog top comments/PIs), then the root element — of
-             * THIS node's document (nd), never ex->source: a foreign
-             * doc node (document(), RTF) walking the source's chain
-             * applied templates to the SOURCE's nodes (bug-65). */
-            int rc = 0;
-            LeptrisNodeRef rootn = leptris_element_as_node(doc_root);
-            for (LeptrisNodeRef n = (LeptrisNodeRef)nd->doc_children_head;
-                 n && n != rootn && rc == 0;
-                 n = leptris_node_next_sibling(n)) {
-                const XsltTemplate* best =
-                    xslt_select_template(ex, (LeptrisElement)n,
-                                        in->name, 0);
-                if (best) {
-                    rc = xslt_invoke_template(ex, best,
-                                              (LeptrisElement)n, in->child);
+            if (!doc_root) {
+                /* Root-less fragment document (a pure-text or
+                 * comment/PI-only RTF has children on the document
+                 * child chain but no element root): the generic
+                 * child walk below processes them (§5.4). The old
+                 * early return dropped every child (arrolio t1p:
+                 * bare <xsl:apply-templates/> on an
+                 * exsl:node-set($var) root selected nothing while
+                 * select="node()" worked). */
+                if (!nd) return 0;
+            } else {
+                /* Document children in order: the document child chain
+                 * (prolog top comments/PIs), then the root element — of
+                 * THIS node's document (nd), never ex->source: a
+                 * foreign doc node (document(), RTF) walking the
+                 * source's chain applied templates to the SOURCE's
+                 * nodes (bug-65). */
+                int rc = 0;
+                LeptrisNodeRef rootn = leptris_element_as_node(doc_root);
+                for (LeptrisNodeRef n = (LeptrisNodeRef)nd->doc_children_head;
+                     n && n != rootn && rc == 0;
+                     n = leptris_node_next_sibling(n)) {
+                    const XsltTemplate* best =
+                        xslt_select_template(ex, (LeptrisElement)n,
+                                            in->name, 0);
+                    if (best) {
+                        rc = xslt_invoke_template(ex, best,
+                                                  (LeptrisElement)n, in->child);
+                    }
                 }
+                if (rc) return rc;
+                int root_rc;
+                {
+                    const XsltTemplate* best =
+                        xslt_select_template(ex, doc_root, in->name, 0);
+                    root_rc = best
+                        ? xslt_invoke_template(ex, best, doc_root, in->child)
+                        : (builtin_no_match(ex, in->name, doc_root) >= 0
+                               ? 0
+                               : op_apply_templates(
+                                     ex,
+                                     &(XsltInstr){
+                                         .kind = XSLT_INSTR_APPLY_TEMPLATES,
+                                         .name = in->name },
+                                     doc_root));
+                }
+                if (root_rc) return root_rc;
+                /* The after-root chain (top comments/PIs following the
+                 * root element) completes document order. */
+                for (LeptrisNodeRef n = leptris_node_next_sibling(rootn);
+                     n && rc == 0; n = leptris_node_next_sibling(n)) {
+                    const XsltTemplate* best =
+                        xslt_select_template(ex, (LeptrisElement)n,
+                                            in->name, 0);
+                    if (best)
+                        rc = xslt_invoke_template(ex, best,
+                                                  (LeptrisElement)n, in->child);
+                }
+                return rc;
             }
-            if (rc) return rc;
-            int root_rc;
-            {
-                const XsltTemplate* best =
-                    xslt_select_template(ex, doc_root, in->name, 0);
-                root_rc = best
-                    ? xslt_invoke_template(ex, best, doc_root, in->child)
-                    : (builtin_no_match(ex, in->name, doc_root) >= 0
-                           ? 0
-                           : op_apply_templates(
-                                 ex,
-                                 &(XsltInstr){
-                                     .kind = XSLT_INSTR_APPLY_TEMPLATES,
-                                     .name = in->name },
-                                 doc_root));
-            }
-            if (root_rc) return root_rc;
-            /* The after-root chain (top comments/PIs following the
-             * root element) completes document order. */
-            for (LeptrisNodeRef n = leptris_node_next_sibling(rootn);
-                 n && rc == 0; n = leptris_node_next_sibling(n)) {
-                const XsltTemplate* best =
-                    xslt_select_template(ex, (LeptrisElement)n,
-                                        in->name, 0);
-                if (best)
-                    rc = xslt_invoke_template(ex, best,
-                                              (LeptrisElement)n, in->child);
-            }
-            return rc;
         }
         /* Default (§5.4): child nodes in DOCUMENT ORDER — text
          * copies inline (built-in text rule, §5.8), elements select
