@@ -3916,6 +3916,38 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         }
     }
 
+    /* XQuery 3.0 `count $v` clause (#2612 slice 24): the binding
+     * header carries each count variable as a "\x06" suffix; the
+     * FOR evaluator binds it to the 1-based domain index (the same
+     * value as the positional `at` variable). */
+    char* cnt_vars[4] = {NULL, NULL, NULL, NULL};
+    size_t n_cnt = 0;
+    for (;;) {
+        XPathToken* ct = current_token(parser);
+        if (!(ct && ct->type == TOK_NCNAME && ct->value_len == 5 &&
+              memcmp(ct->value, "count", 5) == 0))
+            break;
+        XPathToken* cd = peek_token(parser, 1);
+        if (!cd || cd->type != TOK_DOLLAR) break;
+        advance_token(parser);   /* count */
+        advance_token(parser);   /* $ */
+        XPathToken* cv = current_token(parser);
+        if (!cv || (cv->type != TOK_NCNAME && cv->type != TOK_QNAME) ||
+            n_cnt >= 4) {
+            snprintf(parser->error_msg, sizeof(parser->error_msg),
+                     "Expected variable name after count");
+            for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            return NULL;
+        }
+        cnt_vars[n_cnt] = token_to_string(cv);
+        if (!cnt_vars[n_cnt]) {
+            for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            return NULL;
+        }
+        advance_token(parser);
+        n_cnt++;
+    }
+
     XPathASTNode* ret = NULL;
     XPathToken* rt = current_token(parser);
     if (rt && rt->type == TOK_NCNAME && rt->value_len == 3 &&
@@ -3936,6 +3968,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             for (size_t i = 0; i < n_ob; i++) ast_node_free(ob_keys[i]);
             free(ob_keys);
             free(ob_flags);
+            for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
             xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
@@ -3951,6 +3984,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         for (size_t i = 0; i < n_ob; i++) ast_node_free(ob_keys[i]);
         free(ob_keys);
         free(ob_flags);
+        for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
         xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
         return NULL;
     }
@@ -3968,6 +4002,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
             ast_node_free(ret);
             free(var_name);
             free(pos_name);
+            for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
             xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
             return NULL;
         }
@@ -3985,6 +4020,7 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         ast_node_free(ret);
         free(var_name);
         free(pos_name);
+        for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
         xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
         return NULL;
     }
@@ -3998,9 +4034,37 @@ static XPathASTNode* parse_for_expr(XPathParser* parser) {
         ast_node_free(node);
         ast_node_free(domain);
         ast_node_free(ret);
+        for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
         xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
         return NULL;
     }
+    /* Append the count-clause variables as "\x06" segments
+     * (#2612 slice 24): `var[\x01pos][\x06cnt]...`. */
+    if (n_cnt) {
+        size_t vl = strlen(node->value);
+        size_t extra = 0;
+        for (size_t i = 0; i < n_cnt; i++)
+            extra += 1 + strlen(cnt_vars[i]);
+        char* nv = (char*)realloc(node->value, vl + extra + 1);
+        if (!nv) {
+            for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
+            ast_node_free(node);
+            ast_node_free(domain);
+            ast_node_free(ret);
+            xq_free_extra_bindings(x_names, x_poss, x_domains, n_x);
+            return NULL;
+        }
+        node->value = nv;
+        char* w = nv + vl;
+        for (size_t i = 0; i < n_cnt; i++) {
+            size_t cl = strlen(cnt_vars[i]);
+            *w++ = '\x06';
+            memcpy(w, cnt_vars[i], cl);
+            w += cl;
+        }
+        *w = '\0';
+    }
+    for (size_t i = 0; i < n_cnt; i++) free(cnt_vars[i]);
     ast_node_add_child(node, domain);
     ast_node_add_child(node, ret);
     /* order-by keys ride after the return child: key, NUMBER-flag

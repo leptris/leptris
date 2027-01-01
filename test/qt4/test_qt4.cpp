@@ -2022,3 +2022,26 @@ TEST(Qt4Subset, ProdMethodCall) {
     run_test_set("prod/MethodCall.xml", kCtxEnvs, kParamEnvs, 28, {},
                  {"method-016"});
 }
+
+/* prod/CountClause — 13 cases: the XQuery 3.0 FLWOR `count $v`
+ * clause. Binds the 1-based tuple ordinal: numbering continues across
+ * nested for loops (count-003/004, including `allowing empty`), a
+ * filtered `where` clause renumbers the surviving stream (count-005/006),
+ * rebinding an existing variable name is allowed (count-007/008),
+ * `count` after `order by` numbers the sorted stream (count-009), a
+ * nested FLWOR restarts numbering per execution (count-010), and the
+ * grammar rejects a second variable / missing dollar / missing name
+ * (count-901..903). All 13 adopt. */
+TEST(Qt4Subset, ProdCountClause) {
+    run_test_set("prod/CountClause.xml", kCtxEnvs, kParamEnvs, 13);
+}
+
+/* prod/TraceClause — 6 cases: the XPath/XQuery 4.0 FLWOR
+ * `trace ExprSingle` clause. Evaluates its message per tuple without
+ * changing the result (after let, after for inside a declared
+ * function, repeated clauses, after where); `trace` is not allowed as
+ * the initial clause and its expression must be a single ExprSingle
+ * (TraceClause-003/005 are XPST0003). All 6 adopt. */
+TEST(Qt4Subset, ProdTraceClause) {
+    run_test_set("prod/TraceClause.xml", kCtxEnvs, kParamEnvs, 6);
+}

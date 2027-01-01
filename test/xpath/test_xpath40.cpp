@@ -2107,6 +2107,19 @@ std::string eval_xq40(LeptrisDocument doc, const char* q) {
     return out;
 }
 
+/* Same as eval_xq40, joining a multi-item result sequence with single
+ * spaces (join_result). */
+std::string eval_xq40_items(LeptrisDocument doc, const char* q) {
+    LeptrisXQuery xq = leptris_xquery_parse(q, std::strlen(q));
+    if (!xq) return "(parse-null)";
+    LeptrisXPathResult r = leptris_xquery_eval(xq, doc, nullptr);
+    leptris_xquery_free(xq);
+    if (!r) return "(error)";
+    std::string out = join_result(r);
+    leptris_xpath_result_free(r);
+    return out;
+}
+
 /* fn:serialize with method "json" (qt4tests fn/serialize.xml
  * serialize-json-*): the JSON output method must not cast a real DOM
  * node to XPathTextNode* (write/read of a garbage `content` pointer
@@ -2269,6 +2282,91 @@ TEST(XPath40MethodCall, FunctionValuesInMaps) {
         "let $m := {'f': fn:contains#2} return function-name($m?f)"),
         "fn:contains");
     EXPECT_EQ(eval_xq40(doc, "string(4 × 5)"), "20");
+    leptris_document_free(doc);
+}
+
+/* XQuery 3.0 FLWOR `count $v` clause (qt4tests prod/CountClause):
+ * binds the 1-based position of the tuple in the stream produced by
+ * the preceding clauses; nested loops number continuously, a `where`
+ * clause renumbers the surviving tuples, `count` after `order by`
+ * numbers the sorted stream, and each FLWOR execution restarts at 1. */
+TEST(XPath40FlworClauses, CountClause) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    /* basic numbering */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 1 to 4 count $j "
+        "return string($x) || ':' || string($j)"),
+        "1:1 2:2 3:3 4:4");
+    /* nested loops share one running counter per count clause */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 1 to 2 count $ix for $y in 1 to 2 count $iy "
+        "return string($ix) || '/' || string($iy)"),
+        "1/1 1/2 2/3 2/4");
+    /* allowing empty contributes one tuple to the running count */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 1 to 3 count $ix "
+        "for $y allowing empty in (2 to $x) count $iy "
+        "return string($ix) || '/' || string($iy)"),
+        "1/1 2/2 3/3 3/4");
+    /* where filters in position: later clauses see surviving tuples */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 1 to 6 count $i where $i mod 2 = 0 "
+        "return string($x)"), "2 4 6");
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 1 to 6 count $i where $i mod 2 = 0 count $j "
+        "return string($x) || ':' || string($j)"), "2:1 4:2 6:3");
+    /* rebinding an existing variable name */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 10 to 12 let $i := $x count $i "
+        "return string($i)"), "1 2 3");
+    /* count after order by numbers the sorted stream */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in (3, 1, 2) order by $x count $i "
+        "return string($x) || ':' || string($i)"), "1:1 2:2 3:3");
+    /* a nested FLWOR restarts numbering on every execution */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 1 to 2 return "
+        "for $y in 1 to 2 count $i return string($i)"), "1 2 1 2");
+    /* grammar: one variable name, dollar sign and name mandatory */
+    EXPECT_EQ(eval_xq40(doc,
+        "for $x in 1 to 2 count $i, $j return $i"), "(parse-null)");
+    EXPECT_EQ(eval_xq40(doc,
+        "for $x in 1 to 2 count i return $i"), "(parse-null)");
+    EXPECT_EQ(eval_xq40(doc,
+        "for $x in 1 to 2 count return $i"), "(parse-null)");
+    leptris_document_free(doc);
+}
+
+/* XPath/XQuery 4.0 FLWOR `trace ExprSingle` clause (qt4tests
+ * prod/TraceClause): the message is evaluated per tuple for its
+ * effect; the result is unchanged; trace may not start a FLWOR and
+ * its operand is a single ExprSingle (no top-level comma). */
+TEST(XPath40FlworClauses, TraceClause) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc,
+        "let $x := 3 trace 'x = ' || $x return $x + 1"), "4");
+    EXPECT_EQ(eval_xq40(doc,
+        "declare function local:f($n) { for $i in 1 to $n "
+        "trace `processing {$i} of {$n}` return $i * $i }; "
+        "string-join(local:f(4) ! string(.), ' ')"), "1 4 9 16");
+    EXPECT_EQ(eval_xq40(doc,
+        "let $x := 3, $y := 4 trace 'x = ' || $x trace 'y = ' || $y "
+        "return $x + $y"), "7");
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $i in 1 to 20 where $i mod 5 = 0 "
+        "trace `$i = {$i}` return $i + 1"), "6 11 16 21");
+    /* trace is not allowed as the initial clause */
+    EXPECT_EQ(eval_xq40(doc, "trace 'message' return 42"),
+        "(parse-null)");
+    /* the trace operand is one ExprSingle */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $x := 3, $y := 4 trace 'x = ', $x return $x + $y"),
+        "(parse-null)");
+    /* count(...) function calls stay expression text */
+    EXPECT_EQ(eval_xq40_items(doc,
+        "for $x in 1 to 2 return string(count(($x, $x)))"), "2 2");
     leptris_document_free(doc);
 }
 

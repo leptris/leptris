@@ -68,7 +68,10 @@ typedef struct {
 typedef struct {
     int is_for;        /* 0 = let; 1 = for; 2 = window;
                         * 3 = for member; 4 = for key; 5 = for value;
-                        * 6 = for key … value (#2612 slice 17) */
+                        * 6 = for key … value (#2612 slice 17);
+                        * 7 = count $v; 8 = trace ExprSingle;
+                        * 9 = where (in-position filter);
+                        * 10 = count $v after order by (#2612 slice 24) */
     char* var;
     char* var2;        /* key/value second binding variable (kind 6) */
     char* pos_var;     /* XQuery `for $x at $i` — NULL if none */
@@ -188,6 +191,39 @@ static int is_clause_word(const char* w, size_t len) {
            word_is(w, len, "at");
 }
 
+/* Context-sensitive FLWOR clause keywords (#2612 slice 24): the
+ * XQuery 3.0 CountClause (`count $v`) and XPath 4.0 TraceClause
+ * (`trace ExprSingle`) only bound an expression segment when they
+ * follow a complete expression term — the dollar lookahead keeps
+ * `count(...)` function calls and `count` name tests intact, and
+ * the previous-character test keeps path steps like `/trace`,
+ * `child::trace` or `@trace` expression text. */
+static int is_flwor_clause_word(const char* w, size_t len,
+                                const char* after, const char* end,
+                                int seen_token, char prev_sig) {
+    if (is_clause_word(w, len)) return 1;
+    if (!seen_token) return 0;
+    int count = word_is(w, len, "count");
+    int trace = word_is(w, len, "trace");
+    if (!count && !trace) return 0;
+    if (count) {
+        const char* p = after;
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end || *p != '$') return 0;
+    } else if (after < end && !isspace((unsigned char)*after)) {
+        return 0;
+    }
+    switch (prev_sig) {
+        case '/': case ':': case '@': case '(': case '[': case '{':
+        case ',': case '*': case '|': case '=': case '+': case '-':
+        case '?': case '!': case '<': case '>': case '&': case '$':
+        case 0:
+            return 0;
+        default:
+            return 1;
+    }
+}
+
 /* Advance over one FLWOR expression segment: stops before a clause
  * keyword at nesting depth 0 (a bare word delimited by whitespace
  * or segment end). */
@@ -202,6 +238,7 @@ static void scan_expr_segment(Scan* s, int stop_at_comma,
      * allow_bare_flwor arms the check for the first word only. */
     int flwor_nest = 0;
     int seen_token = 0;   /* any non-space token consumed yet? */
+    const char* base = s->p;
     while (s->p < s->end) {
         char c = *s->p;
         if (c == '\'' || c == '"') {
@@ -229,34 +266,43 @@ static void scan_expr_segment(Scan* s, int stop_at_comma,
         } else if (depth == 0 &&
                    (isalpha((unsigned char)c) || c == '_')) {
             const char* w;
+            const char* wstart = s->p;
             size_t wl = scan_word(s, &w);
-            if (wl && is_clause_word(w, wl)) {
-                /* A clause keyword only at a word boundary followed
-                 * by whitespace/segment end. scan_word does not
-                 * advance the cursor — look past the word. */
+            if (wl) {
                 const char* after = w + wl;
                 int at_boundary =
                     after >= s->end || isspace((unsigned char)*after);
-                if (at_boundary && !seen_token && allow_bare_flwor &&
-                    (word_is(w, wl, "for") || word_is(w, wl, "let"))) {
-                    flwor_nest = 1;
+                const char* pp = wstart;
+                while (pp > base && isspace((unsigned char)pp[-1])) pp--;
+                char prev_sig = pp > base ? pp[-1] : 0;
+                if (is_flwor_clause_word(w, wl, after, s->end,
+                                         seen_token, prev_sig)) {
+                    /* A clause keyword only at a word boundary followed
+                     * by whitespace/segment end. scan_word does not
+                     * advance the cursor — look past the word. */
+                    if (at_boundary && !seen_token && allow_bare_flwor &&
+                        (word_is(w, wl, "for") ||
+                         word_is(w, wl, "let"))) {
+                        flwor_nest = 1;
+                        seen_token = 1;
+                        s->p += wl;
+                        continue;
+                    }
+                    if (at_boundary && flwor_nest > 0) {
+                        if (word_is(w, wl, "return")) flwor_nest--;
+                        seen_token = 1;
+                        s->p += wl;
+                        continue;
+                    }
                     seen_token = 1;
-                    s->p += wl;
-                    continue;
+                    if (at_boundary) return;
                 }
-                if (at_boundary && flwor_nest > 0) {
-                    if (word_is(w, wl, "return")) flwor_nest--;
-                    seen_token = 1;
-                    s->p += wl;
-                    continue;
-                }
-                seen_token = 1;
-                if (at_boundary) return;
             }
             seen_token = 1;
             s->p += wl ? wl : 1;
             continue;
         }
+        if (!isspace((unsigned char)c)) seen_token = 1;
         s->p++;
     }
 }
@@ -818,6 +864,31 @@ static char* xq_fn_body_to_xpath(const char* a, const char* b) {
                 }
                 clauses++;
             }
+            continue;
+        }
+        if (word_is(w, wl, "trace")) {
+            /* XPath/XQuery 4.0 TraceClause (#2612 slice 24): the
+             * message is evaluated for its effect per tuple; the
+             * result is unchanged. The XPath engine has no trace
+             * clause operator, so bind the message to a scratch
+             * let-variable the return expression ignores. */
+            if (!clauses) { free(out.s); return NULL; }
+            s.p = w + wl;
+            Scan e = s;
+            scan_expr_segment(&e, 1, 1);
+            const char* ts = s.p;
+            while (ts < e.p && isspace((unsigned char)*ts)) ts++;
+            if (ts >= e.p) { free(out.s); return NULL; }
+            char trname[40];
+            snprintf(trname, sizeof(trname), "_xq_trace%zu",
+                     (size_t)clauses + 1);
+            buf_str(&out, "let $");
+            buf_str(&out, trname);
+            buf_str(&out, " := (");
+            buf_put(&out, s.p, (size_t)(e.p - s.p));
+            buf_str(&out, ") return ");
+            clauses++;
+            s = e;
             continue;
         }
         if (word_is(w, wl, "return")) {
@@ -1410,6 +1481,18 @@ static char* xq_hoist_ctor_flwor(const char* q, size_t len,
             (c + 5 == sb.s + sb.len ||
              isspace((unsigned char)c[5])))
             has_clause = 1;
+        /* A FLWOR carrying a CountClause (#2612 slice 24) is
+         * hoisted so the native FLWOR evaluator numbers the tuple
+         * stream (the XPath-engine for-expression has no count
+         * clause). */
+        if ((c == sb.s || isspace((unsigned char)c[-1])) &&
+            memcmp(c, "count", 5) == 0 &&
+            (c + 5 == sb.s + sb.len ||
+             isspace((unsigned char)c[5]))) {
+            const char* d = c + 5;
+            while (d < sb.s + sb.len && isspace((unsigned char)*d)) d++;
+            if (d < sb.s + sb.len && *d == '$') has_clause = 1;
+        }
     }
     if (!has_clause) {
         free(sb.s);
@@ -2218,26 +2301,95 @@ LEPTRIS_API LeptrisXQuery leptris_xquery_parse(const char* query,
                         }
                         break;
                     }
+                } else if (word_is(kw, kwl, "count")) {
+                    /* XQuery 3.0 CountClause `count $v` (#2612 slice
+                     * 24): binds the 1-based position of the tuple in
+                     * the stream produced by the clauses so far. A
+                     * count after `order by` numbers the SORTED stream
+                     * (kind 10, bound in the output phase). */
+                    char* cvar = parse_dollar_name(&s);
+                    if (!cvar) {
+                        xq_free(q);
+                        return NULL;
+                    }
+                    XqClause* grown = (XqClause*)realloc(
+                        q->clauses,
+                        (q->nclauses + 1) * sizeof(XqClause));
+                    if (!grown) {
+                        free(cvar);
+                        xq_free(q);
+                        return NULL;
+                    }
+                    q->clauses = grown;
+                    memset(&q->clauses[q->nclauses], 0,
+                           sizeof(XqClause));
+                    q->clauses[q->nclauses].is_for =
+                        q->nkeys ? 10 : 7;
+                    q->clauses[q->nclauses].var = cvar;
+                    q->nclauses++;
+                } else if (word_is(kw, kwl, "trace")) {
+                    /* XPath/XQuery 4.0 TraceClause `trace ExprSingle`
+                     * (#2612 slice 24): the message is ONE ExprSingle
+                     * — a top-level comma is a static error
+                     * (TraceClause-005) — evaluated per tuple for its
+                     * effect; the binding stream is unchanged. */
+                    Scan e = s;
+                    scan_expr_segment(&e, 1, 1);
+                    XPathASTNode* t_ast = parse_expr_span(s.p, e.p);
+                    if (!t_ast) {
+                        xq_free(q);
+                        return NULL;
+                    }
+                    XqClause* grown = (XqClause*)realloc(
+                        q->clauses,
+                        (q->nclauses + 1) * sizeof(XqClause));
+                    if (!grown) {
+                        ast_node_free(t_ast);
+                        xq_free(q);
+                        return NULL;
+                    }
+                    q->clauses = grown;
+                    memset(&q->clauses[q->nclauses], 0,
+                           sizeof(XqClause));
+                    q->clauses[q->nclauses].is_for = 8;
+                    q->clauses[q->nclauses].expr = t_ast;
+                    q->nclauses++;
+                    s = e;
                 } else if (word_is(kw, kwl, "where")) {
                     Scan e = s;
                     scan_expr_segment(&e, 0, 0);
-                    /* WHERE after GROUP BY filters the GROUPED
-                     * tuples (aggregates see the whole group) */
                     XPathASTNode* w_ast = parse_expr_span(s.p, e.p);
                     if (!w_ast) {
                         xq_free(q);
                         return NULL;
                     }
                     if (q->ngroup) {
+                        /* WHERE after GROUP BY filters the GROUPED
+                         * tuples (aggregates see the whole group) */
                         if (q->post_where_ast)
                             ast_node_free(w_ast);
                         else
                             q->post_where_ast = w_ast;
                     } else {
-                        if (q->where_ast)
+                        /* WHERE before GROUP BY filters IN POSITION
+                         * (#2612 slice 24): tuples rejected here never
+                         * reach later clauses (`count` numbering,
+                         * `let`/`for` domains), and repeated where
+                         * clauses AND together. */
+                        XqClause* grown = (XqClause*)realloc(
+                            q->clauses,
+                            (q->nclauses + 1) * sizeof(XqClause));
+                        if (!grown) {
                             ast_node_free(w_ast);
-                        else
-                            q->where_ast = w_ast;
+                            xq_free(q);
+                            return NULL;
+                        }
+                        q->clauses = grown;
+                        memset(&q->clauses[q->nclauses], 0,
+                               sizeof(XqClause));
+                        q->clauses[q->nclauses].is_for = 9;
+                        q->clauses[q->nclauses].expr = w_ast;
+                        q->nclauses++;
                     }
                     s = e;
                 } else if (word_is(kw, kwl, "group")) {
@@ -3223,11 +3375,16 @@ static int xq_check_bound_type(XPathContext* ctx, const char* type,
                                       v->value.v.nodeset_value);
 }
 
-/* Enumerate tuples (phase 1): recursive clause walker. */
+/* Enumerate tuples (phase 1): recursive clause walker. `counters`
+ * carries one running tuple ordinal per CountClause (#2612 slice 24,
+ * indexed by clause) — shared across the whole FLWOR execution so
+ * nested loops number continuously, and fresh per evaluation. */
 static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
                         size_t idx, XqTuple** out, size_t* out_n,
-                        size_t* out_cap) {
+                        size_t* out_cap, size_t* counters) {
     if (idx == q->nclauses) {
+        /* Legacy leaf filter: where clauses before GROUP BY are now
+         * in-position clause kind 9; q->where_ast stays NULL. */
         if (q->where_ast) {
             struct leptris_xpath_result* w =
                 evaluate_expr(ctx, q->where_ast);
@@ -3249,6 +3406,42 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
     }
 
     XqClause* c = &q->clauses[idx];
+    if (c->is_for == 7) {
+        /* count $v (#2612 slice 24): 1-based position in the tuple
+         * stream reaching this clause. */
+        size_t pos = ++counters[idx];
+        if (!xq_bind_pos_var(ctx, c->var, pos)) return 0;
+        int r = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                             counters);
+        xpath_variable_set_remove((XPathVariableSet*)ctx->variable_set,
+                                  c->var);
+        return r;
+    }
+    if (c->is_for == 8) {
+        /* trace ExprSingle (#2612 slice 24): evaluate the message per
+         * tuple for its effect; the tuple stream is unchanged. */
+        struct leptris_xpath_result* msg = evaluate_expr(ctx, c->expr);
+        if (!msg) return 0;
+        xpath_result_free(msg);
+        return xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                            counters);
+    }
+    if (c->is_for == 9) {
+        /* where — in-position filter (#2612 slice 24): rejected
+         * tuples never reach later clauses. */
+        struct leptris_xpath_result* w = evaluate_expr(ctx, c->expr);
+        int truth = w ? xpath_to_boolean(w) : 0;
+        if (w) xpath_result_free(w);
+        if (!truth) return 1;   /* filtered out, not an error */
+        return xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                            counters);
+    }
+    if (c->is_for == 10) {
+        /* count after order by: numbered in the output phase on the
+         * sorted stream — pass through during enumeration. */
+        return xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                            counters);
+    }
     if (c->is_for == 2) {
         /* Window clause (TODO 12): enumerate windows, each binding
          * $w to the member list and the boundary vars. */
@@ -3392,7 +3585,8 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
                     }
                 }
             }
-            ok = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap);
+            ok = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                              counters);
             xq_window_unbind(ctx, w);
             xpath_variable_set_remove(
                 (XPathVariableSet*)ctx->variable_set, w->win_var);
@@ -3404,7 +3598,7 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
         xpath_result_free(domain);
         return ok;
     }
-    if (c->is_for >= 3) {
+    if (c->is_for >= 3 && c->is_for <= 6) {
         /* XPath 4.0 `for member / key / value` (#2612 slice 17):
          * 3 = member (array members), 4 = key, 5 = value,
          * 6 = key … value. Every domain item must be an array
@@ -3479,7 +3673,7 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
                     if (c->pos_var)
                         xq_bind_pos_var(ctx, c->pos_var, pos);
                     ok = xq_enumerate(q, ctx, idx + 1, out, out_n,
-                                      out_cap);
+                                      out_cap, counters);
                 }
                 if (c->pos_var)
                     xpath_variable_set_remove(
@@ -3509,7 +3703,8 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
         int ok = xq_bind(ctx, c->var, v);
         xpath_result_free(v);
         if (!ok) return 0;
-        int r = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap);
+        int r = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                             counters);
         xpath_variable_set_remove((XPathVariableSet*)ctx->variable_set,
                                   c->var);
         return r;
@@ -3536,7 +3731,8 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
         }
         xpath_variable_set_nodeset(var, one);
         if (c->pos_var) xq_bind_pos_var(ctx, c->pos_var, 1);
-        ok = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap);
+        ok = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                          counters);
         if (c->pos_var)
             xpath_variable_set_remove(
                 (XPathVariableSet*)ctx->variable_set, c->pos_var);
@@ -3580,7 +3776,8 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
                     else xpath_nodeset_free(pone);
                 }
             }
-            ok = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap);
+            ok = xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                              counters);
             if (c->pos_var)
                 xpath_variable_set_remove(
                     (XPathVariableSet*)ctx->variable_set, c->pos_var);
@@ -3589,7 +3786,8 @@ static int xq_enumerate(struct LeptrisXQueryInternal* q, XPathContext* ctx,
         }
     } else {
         ok = xq_bind(ctx, c->var, domain) &&
-             xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap);
+             xq_enumerate(q, ctx, idx + 1, out, out_n, out_cap,
+                          counters);
         xpath_variable_set_remove((XPathVariableSet*)ctx->variable_set,
                                   c->var);
     }
@@ -3831,7 +4029,12 @@ static LeptrisXPathResult xq_eval_impl(
             /* Phase 1: tuples. */
             XqTuple* tuples = NULL;
             size_t n_tuples = 0, cap = 0;
-            if (!xq_enumerate(q, ctx, 0, &tuples, &n_tuples, &cap)) {
+            size_t* counters =
+                (size_t*)calloc(q->nclauses, sizeof(size_t));
+            if (!counters) {
+                err = 1;
+            } else if (!xq_enumerate(q, ctx, 0, &tuples, &n_tuples,
+                                     &cap, counters)) {
                 err = 1;
             } else if (q->ngroup) {
                 /* group by (12): partition on the key-value tuple
@@ -4211,6 +4414,12 @@ static LeptrisXPathResult xq_eval_impl(
                                 (XPathVariableSet*)ctx->variable_set,
                                 q->group_vars[gi]);
                         xq_rebind(ctx, &tuples[ti]);
+                        /* count clause after `order by` (#2612 slice
+                         * 24): number the SORTED tuple stream. */
+                        for (size_t ci = 0; ci < q->nclauses; ci++)
+                            if (q->clauses[ci].is_for == 10)
+                                xq_bind_pos_var(
+                                    ctx, q->clauses[ci].var, ti + 1);
                         struct leptris_xpath_result* r =
                             evaluate_expr(ctx, q->return_ast);
                         if (r) {
@@ -4315,6 +4524,7 @@ static LeptrisXPathResult xq_eval_impl(
             for (size_t ti = 0; ti < n_tuples; ti++)
                 xq_tuple_free(&tuples[ti]);
             free(tuples);
+            free(counters);
         }
     }
 
