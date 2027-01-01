@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+## [1.10.35] - 2027-01-01
+
+### Added
+
+- schema-aware XSLT 3.0 S0-S2 — import-schema, typed annotations/atomization, schema-element() (#2692) (#2698) (xslt)
+- streaming XSLT 3.0 S0-S2 - xsl:mode declarations, accumulator constructors, grounded-expression checker (#2684) (#2697) (xslt)
+- transform-scoped extension function registration API (#2693) (#2695) (xslt)
+
+### Fixed
+
+- restore the four red suites on main (html verdict, array display, xsd assert/fractionDigits) (#2696)
+
+
+
 ## [1.10.34] - 2027-01-01
 
 ### Fixed
