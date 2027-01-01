@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+## [1.10.34] - 2027-01-01
+
+### Added
+
+- root parent = document node, mixed sequence ownership, FLWOR as node() (#2612 slice 20) (#2680) (xpath,xquery)
+- nested aggregate carriers, lookup over sequences, numeric-range predicates, map:merge options (#2612) (#2679) (xpath)
+- fn:element-to-map and fn:element-to-map-plan + qt4tests set (#2612 slice 18) (#2677) (xpath)
+- XPath 4.0 for member / key / value bindings + array carrier marker (#2612) (#2675) (xpath)
+- P3 enum/record/choice item types, fn:generate, ctor error propagation (#2612) (#2674) (xpath)
+- XPath 4.0 numeric comparison mode, ctor array flattening, document-node returns (#2612) (#2672) (xpath,xquery)
+- leptris xpath --index over the structural index + SWAR parse prefixes (#2611) (#2669) (cli,index)
+- atomic filter focus, XQuery general comparisons, PI/comment ctors, *-or-self axes (#2612) (#2668) (xpath)
+
+### Fixed
+
+- run the parallel index parse serially on every wasm target (#2683) (index)
+- restore XSD 1.1 assertion conformance after fn:data and XQuery comparison changes (#2682) (xpath,xsd11)
+- restore the token-family whitespace collapse loop in text_valid (#2681) (xsd)
+- fold the type-map pointer hash in 64 bits (wasm32 shift warning) (#2676) (xsd)
+- make bench_simdxml portable to MSVC (GetProcessTimes on Windows) (#2671) (bench)
+
+### Performance
+
+- lazy attribute-value buckets, iterative walk, faster hash, mutation-gated build (#2678) (index)
+
+
+
 ## [1.10.33] - 2026-12-31
 
 ### Added
