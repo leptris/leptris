@@ -2380,6 +2380,7 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
             const char* mt = leptris_element_attribute(e, "match");
             if (mt && *mt && k->pat.expr)
                 xslt_pattern_compile_steps(&k->pat, mt);
+            k->ns = build_ns_context(e);
             XsltKeyDef** tail = &sp->sheet->keys;
             while (*tail) tail = &(*tail)->next;
             *tail = k;
@@ -3248,6 +3249,7 @@ void xslt_stylesheet_free(XsltStylesheet* sheet) {
         if (k->pat.expr) leptris_xpath_compiled_free(k->pat.expr);
         xslt_pattern_steps_free(&k->pat);
         if (k->use) leptris_xpath_compiled_free(k->use);
+        if (k->ns) leptris_xpath_ns_set_free(k->ns);
         free((void*)k->name);
         free(k);
     }

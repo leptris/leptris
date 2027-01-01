@@ -414,7 +414,7 @@ static int xslt_keys_build(XsltExec* ex, const char* name) {
         for (XsltKeyDef* kd = ex->sheet->keys; kd; kd = kd->next) {
             if (!kd->name || strcmp(kd->name, name) != 0) continue;
             int m = xslt_pattern_matches(&kd->pat, (LeptrisElement)e,
-                                         ex->source, NULL);
+                                         ex->source, kd->ns);
             if (!m) continue;
             /* xslt_eval routes through the exec's CACHED eval
              * environment (registry + varset mirror) — the raw
