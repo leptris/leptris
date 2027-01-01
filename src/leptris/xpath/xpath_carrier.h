@@ -43,12 +43,14 @@ static inline int xpath_carrier_is_agg(const char* c) {
 }
 
 /* Function-item carriers: "\x03FN" (closure: params + body pointer),
- * "\x03FR" (named reference "name#arity") and "\x03FP" (partial
- * application). A closure carrier embeds \x02/\x01 separators, so map
- * entries store it escaped exactly like a nested aggregate. */
+ * "\x03FR" (named reference "name#arity"), "\x03FP" (partial
+ * application) and "\x03FB" (builtin closure: arity + payload,
+ * #2612 slice 26 — fn:parse-csv()'s get()). A closure carrier embeds
+ * \x02/\x01 separators, so map entries store it escaped exactly like
+ * a nested aggregate. */
 static inline int xpath_carrier_is_fn(const char* c) {
     return c && c[0] == '\x03' && c[1] == 'F' &&
-           (c[2] == 'N' || c[2] == 'R' || c[2] == 'P');
+           (c[2] == 'N' || c[2] == 'R' || c[2] == 'P' || c[2] == 'B');
 }
 
 /* Nested aggregate carrier escaping (#2612 slice 19): an aggregate

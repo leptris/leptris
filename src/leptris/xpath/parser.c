@@ -1713,11 +1713,20 @@ static int parse_call_argument(XPathParser* parser, XPathASTNode* call,
         return 1;
     }
     if (t && t->type == TOK_QUESTION) {
-        advance_token(parser);
-        XPathASTNode* v = make_hole_variable(++(*holes));
-        if (!v) return 0;
-        ast_node_add_child(call, v);
-        return 1;
+        /* `?` alone (before `,` / `)`) is a positional partial-application
+         * hole; `?name` / `?1` / `?*` / `?(expr)` is a unary lookup
+         * expression argument (parse-csv's `empty(?columns)`, #2612
+         * slice 26). */
+        XPathToken* n1 = peek_token(parser, 1);
+        int is_hole = !n1 || n1->type == TOK_COMMA ||
+                      n1->type == TOK_RPAREN;
+        if (is_hole) {
+            advance_token(parser);
+            XPathASTNode* v = make_hole_variable(++(*holes));
+            if (!v) return 0;
+            ast_node_add_child(call, v);
+            return 1;
+        }
     }
     XPathASTNode* arg = parse_expr(parser);
     if (!arg) return 0;

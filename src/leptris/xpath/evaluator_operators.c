@@ -26,6 +26,11 @@ struct leptris_xpath_result* xpath_eval_op_item(XPathContext* ctx,
  * partial-application branch of XPATH_OP_DYN_CALL (#2612 slice 13). */
 struct leptris_xpath_result* xpath_call_function_item(
     XPathContext* ctx, const char* cc, char** argv, size_t argc);
+/* Builtin closure dispatcher ("\x03FB" carriers, #2612 slice 26):
+ * implemented beside the F&O 4.0 function registry in
+ * functions_ext31.c (fn:parse-csv()'s get() function item). */
+struct leptris_xpath_result* xpath_call_builtin_fn(
+    XPathContext* ctx, const char* cc, char** argv, size_t argc);
 /* ---- ISO 8601 dayTimeDuration value model (op:duration batch,
  * lever 6 stage-2). Durations ride the STRING lexicon; these
  * helpers give arithmetic and comparisons a typed view. Strictly
@@ -2086,6 +2091,56 @@ static int xp40_record_matches(const char* base, const char* raw) {
     for (int f = 0; f < nf; f++)
         if (!fields[f].seen && !fields[f].optional) return 0;
     return 1;
+}
+
+/* Element name-test match for kind tests `element(name)` /
+ * document-node(element(name)) (#2612 slice 26): supports `*`, a
+ * lexical `local` / `prefix:local` (local-part compare) and the
+ * XPath 4.0 EQName `Q{uri}local` (namespace URI + local name). */
+static int xp40_element_name_matches(LeptrisElement el, const char* nt,
+                                     size_t nl) {
+    if (!el) return 0;
+    if (nl == 1 && nt[0] == '*') return 1;
+    const char* nm = leptris_element_name(el);
+    if (!nm) return 0;
+    if (nl >= 2 && nt[0] == 'Q' && nt[1] == '{') {
+        size_t i = 2;
+        while (i < nl && nt[i] != '}') i++;
+        if (i >= nl) return 0;
+        size_t ulen = i - 2;
+        const char* local = nt + i + 1;
+        size_t llen = nl - (i + 1);
+        const char* uri = leptris_element_get_namespace_uri(el);
+        if (!uri) uri = "";
+        if (strlen(uri) != ulen || strncmp(uri, nt + 2, ulen) != 0)
+            return 0;
+        const char* c = strrchr(nm, ':');
+        const char* nm_local = c ? c + 1 : nm;
+        return strlen(nm_local) == llen &&
+               strncmp(nm_local, local, llen) == 0;
+    }
+    const char* colon = memchr(nt, ':', nl);
+    const char* want = colon ? colon + 1 : nt;
+    size_t wlen = colon ? nl - (size_t)(colon + 1 - nt) : nl;
+    const char* c = strrchr(nm, ':');
+    const char* nm_local = c ? c + 1 : nm;
+    return strlen(nm_local) == wlen && strncmp(nm_local, want, wlen) == 0;
+}
+
+/* Name-test slice of an `element(name, type?)` / kind-test text:
+ * returns the name portion before a top-level comma. */
+static size_t xp40_kind_name_len(const char* s, size_t n) {
+    int depth = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '(') depth++;
+        else if (c == ')') { if (depth) depth--; }
+        else if (c == '{' && i > 0 && s[i - 1] == 'Q') {
+            /* EQName URI: `}` ends it; commas inside are URI chars */
+            while (i < n && s[i] != '}') i++;
+        } else if (c == ',' && depth == 0) return i;
+    }
+    return n;
 }
 
 static int xp40_item_matches_base(const Xp40Item* it, const char* base) {
@@ -4534,6 +4589,32 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
             xpath_result_free_ctx(ctx, callee);
             return aout;
         }
+        if (strncmp(cc, "\x03" "FB", 3) == 0) {
+            /* Builtin closure (#2612 slice 26): evaluate the call's
+             * argument expressions into argv strings and dispatch to
+             * the builtin implementation (fn:parse-csv()'s get()). */
+            size_t na = ast->child_count > 1
+                            ? (size_t)(ast->child_count - 1) : 0;
+            char** av = na ? (char**)calloc(na, sizeof(char*)) : NULL;
+            int miss = 0;
+            for (size_t i = 0; i < na; i++) {
+                struct leptris_xpath_result* ar =
+                    evaluate_expr(ctx, ast->children[i + 1]);
+                if (!ar) { miss = 1; break; }
+                av[i] = xpath_item_arg_string(ar);
+                xpath_result_free_ctx(ctx, ar);
+                if (!av[i]) { miss = 1; break; }
+            }
+            struct leptris_xpath_result* bout = NULL;
+            if (!miss)
+                bout = xpath_call_function_item(ctx, cc, av, na);
+            if (av) {
+                for (size_t i = 0; i < na; i++) free(av[i]);
+                free(av);
+            }
+            xpath_result_free_ctx(ctx, callee);
+            return bout;
+        }
         if (strncmp(cc, "\x03" "FP", 3) == 0) {
             /* partial-application carrier: evaluate the call's argument
              * expressions into argv strings; xpath_call_function_item
@@ -6554,7 +6635,8 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                     if (strcmp(base, "item()") == 0) {
                         /* every member is an item */
                     } else if (strcmp(base, "node()") == 0) {
-                        m = tag >= 0 && tag <= 7;
+                        m = (tag >= 0 && tag <= 7) ||
+                            tag == (int)LEPTRIS_NODE_TYPE_DOCUMENT;
                     } else if (strcmp(base, "element()") == 0) {
                         m = tag == (int)LEPTRIS_NODE_ELEMENT;
                     } else if (strncmp(base, "element(", 8) == 0) {
@@ -6563,6 +6645,40 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                             bl >= 10 && base[bl - 1] == ')' &&
                             (base[8] == '*' || strchr(base + 8, ',') ||
                              base[bl - 1] == ')');
+                        if (m) {
+                            const char* inner = base + 8;
+                            size_t il = bl - 9;
+                            size_t nl = xp40_kind_name_len(inner, il);
+                            if (nl >= 2 && inner[0] == 'Q' &&
+                                inner[1] == '{')
+                                m = xp40_element_name_matches(
+                                    (LeptrisElement)n, inner, nl);
+                        }
+                    } else if (strcmp(base, "document-node()") == 0) {
+                        m = tag == (int)LEPTRIS_NODE_TYPE_DOCUMENT;
+                    } else if (strncmp(base, "document-node(", 14) == 0) {
+                        size_t bl = strlen(base);
+                        m = tag == (int)LEPTRIS_NODE_TYPE_DOCUMENT &&
+                            bl >= 16 && base[bl - 1] == ')';
+                        if (m) {
+                            const char* inner = base + 14;
+                            size_t il = bl - 15;
+                            if (il >= 8 &&
+                                strncmp(inner, "element(", 8) == 0 &&
+                                inner[il - 1] == ')') {
+                                const char* nt = inner + 8;
+                                size_t ntl = il - 9;
+                                size_t nl = xp40_kind_name_len(nt, ntl);
+                                LeptrisDocument dn =
+                                    ((LeptrisDocumentNode*)n)->doc;
+                                LeptrisElement root =
+                                    dn ? leptris_document_root(dn) : NULL;
+                                m = xp40_element_name_matches(root, nt,
+                                                              nl);
+                            } else {
+                                m = 0;
+                            }
+                        }
                     } else if (strcmp(base, "attribute()") == 0) {
                         m = tag == (int)LEPTRIS_NODE_ATTRIBUTE;
                     } else if (strncmp(base, "attribute(", 10) == 0) {
@@ -8248,6 +8364,9 @@ struct leptris_xpath_result* xpath_eval_op_item(XPathContext* ctx,
 struct leptris_xpath_result* xpath_call_function_item(
     XPathContext* ctx, const char* cc, char** argv, size_t argc) {
     if (!cc) return NULL;
+
+    if (strncmp(cc, "\x03" "FB", 3) == 0)
+        return xpath_call_builtin_fn(ctx, cc, argv, argc);
 
     if (strncmp(cc, "\x03" "FP", 3) == 0) {
         char* base = NULL;

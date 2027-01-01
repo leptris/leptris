@@ -2679,4 +2679,128 @@ TEST(XPath40ButWith, RecordPut) {
     leptris_document_free(doc);
 }
 
+/* F&O 4.0 CSV family (#2612 slice 26): fn:parse-csv, fn:csv-to-xml,
+ * fn:csv-doc. */
+TEST(XPath40Csv, ParseCsvAndGet) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two')?get(1,2)"), "two");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two' || char(10) || 'three,four')?get(2,1)"),
+        "three");
+    /* out-of-range row / column / negative index yields "" */
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two')?get(3,1)"), "");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two')?get(1,-1)"), "");
+    /* header:true removes the first row and builds column-index */
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('left,right' || char(10) || 'one,two', "
+        "map{'header':true()})?get(1,'right')"), "two");
+    EXPECT_EQ(eval_xq40(doc,
+        "count(fn:parse-csv('left,right' || char(10) || 'one,two', "
+        "map{'header':true()})?rows)"), "1");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two' || char(10) || 'three,four', "
+        "map{'header':true()})?get(1,'middle')"), "(error)");
+    /* explicit header sequence is not trimmed */
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two', map{'header':(' first', 'second ')})"
+        "?get(1,' first')"), "one");
+    /* select-columns ordering and out-of-range empty field */
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('1,2,3,4', map{'select-columns':(4,3,-1)})"
+        "?get(1,1)"), "4");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('1,2,3,4', map{'select-columns':(4,3,-1)})"
+        "?get(1,3)"), "");
+    /* trim-whitespace: unquoted fields trimmed, quoted fields kept */
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv(' one,two ,\" three\",\"four \"', "
+        "map{'trim-whitespace':true()})?get(1,1)"), "one");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv(' one,two ,\" three\",\"four \"', "
+        "map{'trim-whitespace':true()})?get(1,3)"), " three");
+    /* comment lines skipped */
+    EXPECT_EQ(eval_xq40(doc,
+        "count(fn:parse-csv('#c' || char(10) || 'one,two', "
+        "map{'comment-marker':'#'})?rows)"), "1");
+    /* errors: unclosed quote, multi-char separator, unknown option */
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,\"two')"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two', map{'separator':'::'})"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv('one,two', map{'row-delimiter':'|'})"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:parse-csv(())"), "");
+    EXPECT_EQ(eval_xq40(doc,
+        "count(fn:parse-csv('')?rows)"), "0");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Csv, CsvToXmlAndDoc) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc,
+        "name(fn:csv-to-xml('one,two')/*)"), "csv");
+    EXPECT_EQ(eval_xq40(doc,
+        "namespace-uri(fn:csv-to-xml('one,two')/*)"),
+        "http://www.w3.org/2005/xpath-functions");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(fn:csv-to-xml('one,two')/*/*:rows/*:row/*:field[2])"),
+        "two");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(fn:csv-to-xml('a,b' || char(10) || '1,2', "
+        "map{'header':true()})/*/*:rows/*:row/*:field[@column='b'][1])"),
+        "2");
+    /* parentless document node */
+    EXPECT_EQ(eval_xq40(doc,
+        "count(fn:csv-to-xml('one')/..)"), "0");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(fn:csv-to-xml('one') instance of "
+        "document-node(element(Q{http://www.w3.org/2005/xpath-functions}csv)))"),
+        "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(fn:csv-to-xml('one') instance of "
+        "document-node(element(Q{http://www.w3.org/2005/xpath-functions}row)))"),
+        "false");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(fn:csv-to-xml('one') instance of document-node())"), "true");
+    /* invalid options propagate */
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:csv-to-xml('one', map{'separator':'||'})"), "(error)");
+    EXPECT_EQ(eval_xq40(doc,
+        "fn:csv-doc('definitely-no-such-file-2612.csv')"), "(error)");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40Csv, ArrayJoinSubarrayRemoveAndNodeTests) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(eval_xq40(doc,
+        "string-join(array:join(([1,2],[3]))?*, ',')"), "1,2,3");
+    EXPECT_EQ(eval_xq40(doc,
+        "string-join(array:subarray([10,20,30,40], 2, 2)?*, ',')"),
+        "20,30");
+    EXPECT_EQ(eval_xq40(doc,
+        "string-join(array:remove([1,2,3,4], (1,3))?*, ',')"), "2,4");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parse-xml('<a/>') instance of document-node())"), "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parse-xml('<a/>') instance of node())"), "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "string(parse-xml('<a/>') instance of "
+        "document-node(element(a)))"), "true");
+    /* unary lookup as a function-call argument (parse-csv's
+     * `empty(?columns)`) parses and evaluates against the context */
+    EXPECT_EQ(eval_xq40(doc,
+        "let $m := map{'columns':()} return $m -> (empty(?columns))"),
+        "true");
+    EXPECT_EQ(eval_xq40(doc,
+        "let $m := map{'a':1} return $m -> (?a = 1)"), "true");
+    leptris_document_free(doc);
+}
+
 }  // namespace
