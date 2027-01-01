@@ -855,6 +855,7 @@ LEPTRIS_API LeptrisDocument leptris_parse_string(const char* xml, size_t length,
 
 #include "leptris/html.h"
 #include "leptris/dom/build.h"
+#include "leptris/dom/serialize.h"
 
 /* ---- RELAX NG (#878) ------------------------------------------------
  * Phase 1: parse a RELAX NG XML-syntax schema into the compiled
