@@ -516,6 +516,14 @@ leptris_add_test(test_xslt_streaming xslt/test_xslt_streaming.cpp)
 leptris_add_test(test_xslt_streaming_s3 xslt/test_xslt_streaming_s3.cpp)
 leptris_add_test(test_xslt_streaming_s4 xslt/test_xslt_streaming_s4.cpp)
 leptris_add_test(test_xslt_streaming_s5 xslt/test_xslt_streaming_s5.cpp)
+# #2684 S6: bounded residency over a large streamed file (peak-RSS
+# delta via getrusage) vs the one-shot DOM path.
+leptris_add_test(test_xslt_streaming_memory xslt/test_xslt_streaming_memory.cpp)
+# Self-hosted XSLT 3.0 conformance runner (streaming S6 #2684 + schema-
+# aware S4 #2685; upstream saxon-xslt30tests is not publicly available).
+leptris_add_test(test_xslt30 xslt30/test_xslt30.cpp)
+target_compile_definitions(test_xslt30 PRIVATE
+    LEPTRIS_XSLT30_DIR="${CMAKE_CURRENT_SOURCE_DIR}/xslt30")
 target_compile_definitions(test_libxslt_suite PRIVATE
     LEPTRIS_XSLT_SUITE_DIR="${PROJECT_SOURCE_DIR}/test/xslt/libxslt_suite_general"
     LEPTRIS_XSLT_OPEN_LIST="${PROJECT_SOURCE_DIR}/test/xslt/open_cases.txt")

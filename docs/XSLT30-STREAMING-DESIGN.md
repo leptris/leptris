@@ -304,10 +304,28 @@ receives `"XTSE3430: <reason> at <instruction>"` or a dynamic `XTDE*`.
 - **S5 — serializer completeness + CLI.** HTML/text output, indent,
   chunked encoding transcode, cdata/character maps where streamable;
   `leptris xslt --stream` (`--stream-strict`).
-- **S6 — conformance runner + suite.** Pin-based catalog runner (like
-  `test/qt4/test_qt4.cpp`) over vendored `~/src/external/saxon-xslt30tests`
-  subsets: `tests/strm/sf-*` (90 sets), `tests/attr/streamable`,
-  `tests/decl/accumulator` (`*s` streaming envs); adoption table.
+- **S6 — conformance runner + suite (SHIPPED).** Pin-based catalog
+  runner (`test/xslt30/test_xslt30.cpp`, modelled on
+  `test/qt4/test_qt4.cpp`) with the per-set exact gate (`red == 0`,
+  `adopted == expected_adopted`). The upstream saxon-xslt30tests
+  corpus is **not public on GitHub** (`saxon-xslt30tests` repository
+  not found) and is not available on the build machines, so the corpus
+  is **self-hosted and spec-derived**: `test/xslt30/` carries
+  **150 cases** across six sets — `stream-modes` 31,
+  `stream-walker` 29, `stream-accumulators` 19, `serializer` 19,
+  `schema-aware` 40, `tree-stream-parity` 12 — all 150 adopted,
+  0 named-excluded, 0 red. `test/xslt30/PIN` and
+  `test/xslt30/README.md` record the provenance, catalog format and
+  the full adoption table. Engine defects surfaced and fixed while
+  authoring the corpus: XSLT 3.0's default `on-no-match` was
+  `shallow-copy` instead of the spec's `text-only-copy`; the streamed
+  walker did not dispatch templates to text/comment/PI nodes and
+  `node()` steps never matched element children; `xsl:value-of`
+  content bodies were not compiled or executed on either path; stream
+  execution initialised the exec by running the root template against
+  a placeholder document (double side effects / premature
+  `xsl:message terminate`); and `typeswitch` arms matched empty
+  sequences for exact-one schema kind tests.
 
 ## 5. Test and conformance plan
 
@@ -318,6 +336,12 @@ receives `"XTSE3430: <reason> at <instruction>"` or a dynamic `XTDE*`.
   (stream vs tree-fold equality), memory bound, sink chunking, errors.
 - Suite: vendored `test/xslt30/` subset, `PIN` + README adoption table,
   catalog-driven runner (`LEPTRIS_XSLT30_DIR`, report mode).
+- Memory bound (S6): `test/xslt/test_xslt_streaming_memory.cpp` streams
+  a generated 32 MiB source file (136,261 records) with a counting
+  accumulator through `leptris_xslt_apply_stream_file` and measures
+  peak RSS via `getrusage`: delta ~4.7 MB (asserted < 16 MB and
+  < input/2) in ~0.5 s, versus ~153 MB for the one-shot DOM path on
+  the same file. The spec skips under Debug, ASAN/TSAN and Windows.
 - Regression gates each slice: `test/xslt` libxslt suite (205/205),
   XsltFull, `test_xpath`/`test_xpath_conf`/`test_qt3`/`test_xquery`/
   `test_xpath40`, `test_xsd11_conformance` **2211/2211**, ASAN/LSan,

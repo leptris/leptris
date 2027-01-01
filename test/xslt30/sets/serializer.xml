@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<test-set name="serializer">
+  <description>Streaming serializer completeness (XSLT 3.0 §16): XML method
+  prologue (declaration, standalone, encoding, doctype), indent, HTML method
+  (void/rawtext/escaping/meta/doctype/sniffing), text method,
+  cdata-section-elements, use-character-maps and chunked transcoding.</description>
+
+  <test-case name="ser-xml-default-declaration" feature="xml-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0"?>
+<out/>]]></result>
+  </test-case>
+
+  <test-case name="ser-xml-omit-declaration" feature="xml-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<out/>]]></result>
+  </test-case>
+
+  <test-case name="ser-xml-standalone-no" feature="xml-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output standalone='no'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0" standalone="no"?>
+<out/>]]></result>
+  </test-case>
+
+  <test-case name="ser-xml-standalone-yes-encoding" feature="xml-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output encoding='UTF-8' standalone='yes'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<out/>]]></result>
+  </test-case>
+
+  <test-case name="ser-xml-doctype-public-system" feature="xml-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output doctype-system='sys.dtd' doctype-public='-//PUB//EN'/><xsl:template match='/'><root><a/></root></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0"?>
+<!DOCTYPE root PUBLIC "-//PUB//EN" "sys.dtd">
+<root><a/></root>]]></result>
+  </test-case>
+
+  <test-case name="ser-xml-indent-elements" feature="xml-indent" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output indent='yes'/><xsl:template match='/'><out><a/><b><c>x</c></b><d>text<e/>tail</d></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0"?>
+<out>
+  <a/>
+  <b>
+    <c>x</c>
+  </b>
+  <d>text<e/>tail</d>
+</out>
+]]></result>
+  </test-case>
+
+  <test-case name="ser-xml-indent-comments-pi" feature="xml-indent" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output indent='yes'/><xsl:template match='/'><out><xsl:comment>c</xsl:comment><xsl:processing-instruction name='pi'>data</xsl:processing-instruction><a/><b>x</b></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0"?>
+<out>
+  <!--c-->
+  <?pi data?>
+  <a/>
+  <b>x</b>
+</out>
+]]></result>
+  </test-case>
+
+  <test-case name="ser-xml-indent-chunked" feature="xml-indent" apply="stream" chunk="3">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output indent='yes'/><xsl:template match='/'><out><a/><b><c>x</c><d/></b><e>t</e></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0"?>
+<out>
+  <a/>
+  <b>
+    <c>x</c>
+    <d/>
+  </b>
+  <e>t</e>
+</out>
+]]></result>
+  </test-case>
+
+  <test-case name="ser-html-compact-meta" feature="html-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output method='html'/><xsl:template match='/'><html><head><title>T</title></head><body><p>hi</p></body></html></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<html><head><meta charset="UTF-8"><title>T</title></head><body><p>hi</p></body></html>
+]]></result>
+  </test-case>
+
+  <test-case name="ser-html5-doctype" feature="html-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output method='html' version='5' indent='no'/><xsl:template match='/'><html><body><p>x</p></body></html></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<!DOCTYPE html>
+<html><body><p>x</p></body></html>]]></result>
+  </test-case>
+
+  <test-case name="ser-html-sniff-root" feature="html-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:template match='/'><html><body><br/><p>x</p></body></html></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<html><body><br><p>x</p></body></html>
+]]></result>
+  </test-case>
+
+  <test-case name="ser-html-void-rawtext-attr" feature="html-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output method='html' indent='no'/><xsl:template match='/'><div><br/><span></span><img src='a b.png'/><script>if (a &lt; b &amp;&amp; c) {}</script><p title='t&#9;n&#10;q&quot;ap'>x &amp; y</p><input disabled='disabled'/></div></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result file="files/ser-html-void.out"/>
+  </test-case>
+
+  <test-case name="ser-text-method" feature="text-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output method='text'/><xsl:template match='/'><out>Hello <b>x &lt; y</b><xsl:comment>hidden</xsl:comment><xsl:processing-instruction name='p'>hidden</xsl:processing-instruction><xsl:apply-templates select='doc/item'/></out></xsl:template><xsl:template match='item'><xsl:value-of select='.'/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><item>one</item></doc>]]></source>
+    <result><![CDATA[Hello x < yone]]></result>
+  </test-case>
+
+  <test-case name="ser-text-method-decl" feature="text-method" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output method='text'/><xsl:template match='/'><xsl:text>Hello </xsl:text><xsl:apply-templates select='doc/item'/><xsl:text>&#10;</xsl:text></xsl:template><xsl:template match='item'><xsl:value-of select='.'/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc><item>one</item></doc>]]></source>
+    <result><![CDATA[Hello one
+]]></result>
+  </test-case>
+
+  <test-case name="ser-encoding-latin1-chunked" feature="encoding" apply="stream" chunk="1">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output encoding='ISO-8859-1'/><xsl:template match='/'><out a='café'>café</out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result file="files/ser-latin1.out"/>
+  </test-case>
+
+  <test-case name="ser-encoding-us-ascii-chunked" feature="encoding" apply="stream" chunk="5">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output encoding='us-ascii'/><xsl:template match='/'><out>café €</out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0" encoding="us-ascii"?>
+<out>caf&#233; &#8364;</out>]]></result>
+  </test-case>
+
+  <test-case name="ser-cdata-section-elements-chunked" feature="cdata" apply="stream" chunk="4">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output cdata-section-elements='code'/><xsl:template match='/'><out><code>a &lt; b &amp; c</code><code><xsl:text>  </xsl:text></code><x><code>t1</code><code><xsl:text>a]]&gt;b</xsl:text></code></x><code>  x  </code></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result file="files/ser-cdata.out"/>
+  </test-case>
+
+  <test-case name="ser-character-map-chunked" feature="character-map" apply="stream" chunk="5">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output use-character-maps='m'/><xsl:character-map name='m'><xsl:output-character character='€' string='[EUR]'/><xsl:output-character character='a' string='A'/></xsl:character-map><xsl:template match='/'><out a='a b'>a b caf€</out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result><![CDATA[<?xml version="1.0"?>
+<out a="A b">A b cAf[EUR]</out>]]></result>
+  </test-case>
+
+  <test-case name="ser-character-map-skips-cdata" feature="character-map" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output cdata-section-elements='code' use-character-maps='m'/><xsl:character-map name='m'><xsl:output-character character='a' string='A'/></xsl:character-map><xsl:template match='/'><out><code>abc</code><x>abc</x></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<doc/>]]></source>
+    <result file="files/ser-charmap-cdata.out"/>
+  </test-case>
+</test-set>

@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<test-set name="stream-modes">
+  <description>XSLT 3.0 streaming declarations (xsl:mode streamable, named modes,
+  on-no-match), the grounded-expression static checker (XTSE3430), the
+  check-streamable entry point, and require_streamable.</description>
+
+  <test-case name="mode-streamable-check-passes" feature="mode-decl" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><row id='{@id}'><xsl:value-of select='name'/></row></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <result>OK</result>
+  </test-case>
+
+  <test-case name="mode-streamable-runs" feature="mode-decl" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><row id='{@id}'><xsl:value-of select='name'/></row></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='a'><name>x</name></item></r>]]></source>
+    <result><![CDATA[<out><row id="a">x</row></out>]]></result>
+  </test-case>
+
+  <test-case name="mode-named-streamable-check-passes" feature="mode-decl" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode name='s' streamable='yes'/><xsl:template match='item' mode='s'><v><xsl:value-of select='@id'/></v></xsl:template><xsl:template match='/'><out><xsl:value-of select='//item'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <result>OK</result>
+  </test-case>
+
+  <test-case name="mode-named-streamable-runs" feature="mode-decl" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:mode name='m' streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='items' mode='m'/></out></xsl:template><xsl:template match='items' mode='m'><list><xsl:apply-templates select='item'/></list></xsl:template><xsl:template match='item' mode='m'><li><xsl:value-of select='.'/></li></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<items><item>one</item><item>two</item></items>]]></source>
+    <result><![CDATA[<out><list><li>one</li><li>two</li></list></out>]]></result>
+  </test-case>
+
+  <test-case name="mode-streamable-no-not-checked" feature="mode-decl" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='no'/><xsl:template match='/'><out><xsl:value-of select='//item'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <result>OK</result>
+  </test-case>
+
+  <test-case name="mode-compatible-duplicate-merges" feature="mode-decl" apply="tree">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode name='m' on-no-match='deep-skip'/><xsl:mode name='m' streamable='no'/><xsl:template match='/'><out><xsl:apply-templates mode='m' select='r'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><a/></r>]]></source>
+    <result><![CDATA[<out/>]]></result>
+  </test-case>
+
+  <test-case name="mode-conflicting-duplicate-rejected" feature="mode-decl" apply="compile-error">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode on-no-match='fail'/><xsl:mode on-no-match='deep-copy'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="*"/>
+  </test-case>
+
+  <test-case name="mode-invalid-streamable-value" feature="mode-decl" apply="compile-error">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='maybe'/><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="*"/>
+  </test-case>
+  <test-case name="grounded-accept-lre-avt" feature="grounded-accept" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><row id='{@id}' title='a{{b}}'><xsl:value-of select='name'/></row></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='1'><name>Alpha</name></item>]]></source>
+    <result><![CDATA[<out><row id="1" title="a{b}">Alpha</row></out>]]></result>
+  </test-case>
+
+  <test-case name="grounded-accept-child-attribute-axes" feature="grounded-accept" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><row><xsl:value-of select='child::name'/>|<xsl:value-of select='attribute::id'/>|<xsl:value-of select='./@id'/>|<xsl:value-of select='number(price)'/></row></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='1'><name>Alpha</name><price>5</price></item></r>]]></source>
+    <result><![CDATA[<out><row>Alpha|1|1|5</row></out>]]></result>
+  </test-case>
+
+  <test-case name="grounded-accept-functions-over-children" feature="grounded-accept" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><row kind='{@kind}'><xsl:value-of select="concat(local-name(), ':', name())"/></row><xsl:if test="price * 2 &gt; 8"><hi/></xsl:if><xsl:if test="starts-with(name, 'Al')"><pre/></xsl:if></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='1' kind='k'><name>Alpha</name><price>5</price></item></r>]]></source>
+    <result><![CDATA[<out><row kind="k">item:item</row><hi/><pre/></out>]]></result>
+  </test-case>
+
+  <test-case name="grounded-accept-variable-select" feature="grounded-accept" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><xsl:variable name='id' select='@id'/><xsl:variable name='label' select="concat('item-', $id)"/><e id='{$label}'><xsl:value-of select='$label'/></e></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item id='7'/></r>]]></source>
+    <result><![CDATA[<out><e id="item-7">item-7</e></out>]]></result>
+  </test-case>
+
+  <test-case name="grounded-accept-accumulator-calls" feature="grounded-accept" apply="stream">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes' use-accumulators='n'/><xsl:accumulator name='n' initial-value='0'><xsl:accumulator-rule match='item' select='$value + 1'/></xsl:accumulator><xsl:template match='/'><out><xsl:apply-templates select='r/item'/></out></xsl:template><xsl:template match='item'><v><xsl:value-of select="accumulator-before('n')"/></v></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<r><item/><item/></r>]]></source>
+    <result><![CDATA[<out><v>1</v><v>2</v></out>]]></result>
+  </test-case>
+
+  <test-case name="grounded-reject-descendant-or-self" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:value-of select='//x'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-parent-step" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select='..'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-ancestor-axis" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select='ancestor::a'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-following-sibling-axis" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select='following-sibling::item'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+  <test-case name="grounded-reject-position" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select='position()'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-last" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select='last()'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-absolute-path" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select='/a/b'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-key-function" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:key name='k' match='item' use='@id'/><xsl:template match='item'><out><xsl:value-of select="key('k', @id)"/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-doc-function" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select="doc('other.xml')"/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-unknown-function" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><out><xsl:value-of select='frobnicate(.)'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-xsl-element-instruction" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><xsl:element name='x'><xsl:text>y</xsl:text></xsl:element></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+  <test-case name="grounded-reject-bad-lre-avt" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><row title='{//x}'/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-variable-select" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><xsl:variable name='x' select='//item'/><out><xsl:value-of select='$x'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-global-variable" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:variable name='g' select='//item'/><xsl:template match='/'><out><xsl:value-of select='$g'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="grounded-reject-for-each-missing-select" feature="grounded-reject" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:mode streamable='yes'/><xsl:template match='item'><xsl:for-each><xsl:text>x</xsl:text></xsl:for-each></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <error code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="check-streamable-no-modes-passes" feature="check-api" apply="check-streamable">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:template match='/'><out><xsl:value-of select='//item'/></out></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <result>OK</result>
+  </test-case>
+
+  <test-case name="require-streamable-rejects-non-streamable" feature="require-streamable" apply="stream-strict">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:template match='/'><out/></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<a/>]]></source>
+    <error status="xpath" code="XTSE3430"/>
+  </test-case>
+
+  <test-case name="require-streamable-accepts-streamable" feature="require-streamable" apply="stream-strict">
+    <stylesheet><![CDATA[<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='3.0'><xsl:output omit-xml-declaration='yes'/><xsl:mode streamable='yes'/><xsl:template match='/'><out><xsl:apply-templates select='item'/></out></xsl:template><xsl:template match='item'><v><xsl:value-of select='@id'/></v></xsl:template></xsl:stylesheet>]]></stylesheet>
+    <source><![CDATA[<item id='1'/>]]></source>
+    <result><![CDATA[<out><v>1</v></out>]]></result>
+  </test-case>
+</test-set>

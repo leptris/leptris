@@ -284,11 +284,25 @@ LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
   on copy/copy-of/literal result/xsl:element/xsl:attribute;
   strict/lax/preserve/strip; errors. Adopt `attr/validation`,
   `attr/strip-type-annotations`.
-- **S4 — conformance runner & suite.** Catalog-driven pin-based runner +
-  vendored `~/src/external/saxon-xslt30tests` subsets:
-  `tests/decl/import-schema`, `tests/type/*`, `tests/sandp/*`,
-  `tests/attr/validation`, `tests/attr/as`; adoption table with named
-  exclusions (e.g. cases needing `xsl:function`).
+- **S4 — conformance runner & suite (SHIPPED).** Shared catalog-driven
+  runner `test/xslt30/test_xslt30.cpp` + self-hosted corpus under
+  `test/xslt30/` (`PIN` + README with the adoption table). The
+  upstream saxon-xslt30tests corpus is **not public on GitHub** and is
+  not available on the build machines, so the cases are authored from
+  the XSLT 3.0 Recommendation semantics and the engine's verified
+  expectations. `sets/schema-aware.xml` carries **40 cases** covering
+  `xsl:import-schema` inline / filesystem location / resolver (+
+  `base-uri` propagation), typed atomization for elements and
+  attributes, `schema-element()`/`schema-attribute()` node tests,
+  patterns and substitution groups, namespaced QNames, validation
+  modes on result construction (`strict`/`lax`/`preserve`/`strip`,
+  `type=`, `xsl:attribute` validation, typed result annotations),
+  copy/copy-of preserve/strip, `instance of` and `typeswitch` schema
+  kind tests and `leptris_xslt_validate_source` strict/lax verdicts —
+  all 40 adopted, 0 named-excluded, 0 red. Engine fix surfaced by the
+  corpus: `typeswitch` arms matched empty sequences for exact-one
+  schema kind tests (the evaluator now enforces exact-one cardinality
+  for occurrence-less arms).
 - **S5 (optional)** — `xsl:function` typed signatures; `xsl:validate`;
   schema-aware streaming.
 
@@ -300,7 +314,8 @@ LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
   xs:decimal, xs:date, xs:boolean, contrast with xs:untypedAtomic;
   `schema-element`/`schema-attribute` incl. substitution groups;
   `validation=`/`type=` on copy/copy-of/literal result.
-- Suite: shared `test/xslt30/` runner + `PIN` + README adoption table.
+- Suite: shared `test/xslt30/` runner + `PIN` + README adoption table
+  (shipped: 40 schema-aware cases, all adopted).
 - Regression gates: `test_xsd11_conformance` **2211/2211**,
   `test_xsd_compile`, `test_xsd11_datatypes`, `test_xsd11_assertions`,
   `test/xslt` libxslt suite (205/205), XsltFull, `test_xpath`/

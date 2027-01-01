@@ -1,0 +1,1 @@
+<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:c' xmlns:t='urn:c' elementFormDefault='qualified'><xs:element name='doc'><xs:complexType><xs:sequence><xs:element name='n' type='xs:integer' maxOccurs='unbounded'/></xs:sequence></xs:complexType></xs:element></xs:schema>
