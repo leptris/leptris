@@ -27,6 +27,9 @@
 #define ASCII_CI_URI \
     "http://www.w3.org/2005/xpath-functions/collation/" \
     "html-ascii-case-insensitive"
+#define UNICODE_CI_URI \
+    "http://www.w3.org/2005/xpath-functions/collation/" \
+    "unicode-case-insensitive"
 
 int leptris_collation_from_uri(const char* uri, leptris_collation* out) {
     if (!uri || !out) return -1;
@@ -41,6 +44,12 @@ int leptris_collation_from_uri(const char* uri, leptris_collation* out) {
     }
     if (strcmp(uri, ASCII_CI_URI) == 0) {
         c.kind = LEPTRIS_COLL_ASCII_CI;
+        c.strength = LEPTRIS_COLL_STRENGTH_IDENTICAL;
+        *out = c;
+        return 0;
+    }
+    if (strcmp(uri, UNICODE_CI_URI) == 0) {
+        c.kind = LEPTRIS_COLL_UNICODE_CI;
         c.strength = LEPTRIS_COLL_STRENGTH_IDENTICAL;
         *out = c;
         return 0;
@@ -135,6 +144,32 @@ static int ascii_ci_compare(const char* a, size_t alen, const char* b,
     }
     if (alen == blen) return 0;
     return alen < blen ? -1 : 1;
+}
+
+/* unicode-case-insensitive (F&O 4.0): Unicode full case folding under
+ * the codepoint ordering of the folded forms; ASCII-only fallback when
+ * utf8proc is compiled out. */
+static int unicode_ci_compare(const char* a, size_t alen, const char* b,
+                              size_t blen) {
+#if LEPTRIS_HAS_UTF8PROC
+    size_t fa_len = 0, fb_len = 0;
+    char* fa = leptris_unicode_casefold(a, alen, &fa_len);
+    char* fb = leptris_unicode_casefold(b, blen, &fb_len);
+    if (!fa || !fb) {
+        free(fa);
+        free(fb);
+        return ascii_ci_compare(a, alen, b, blen);
+    }
+    size_t n = fa_len < fb_len ? fa_len : fb_len;
+    int cmp = n ? memcmp(fa, fb, n) : 0;
+    free(fa);
+    free(fb);
+    if (cmp) return cmp < 0 ? -1 : 1;
+    if (fa_len == fb_len) return 0;
+    return fa_len < fb_len ? -1 : 1;
+#else
+    return ascii_ci_compare(a, alen, b, blen);
+#endif
 }
 
 /* ---- UCA ------------------------------------------------------- */
@@ -394,6 +429,27 @@ int leptris_collation_sortkey(const char* s, size_t len,
         *out_len = len;
         return 0;
     }
+    if (c->kind == LEPTRIS_COLL_UNICODE_CI) {
+#if LEPTRIS_HAS_UTF8PROC
+        size_t flen = 0;
+        char* f = leptris_unicode_casefold(s, len, &flen);
+        if (!f) return -1;
+        *out = (unsigned char*)f;
+        *out_len = flen;
+        return 0;
+#else
+        unsigned char* key = (unsigned char*)malloc(len ? len : 1);
+        if (!key) return -1;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char b = (unsigned char)s[i];
+            if (b >= 'A' && b <= 'Z') b += 32;
+            key[i] = b;
+        }
+        *out = key;
+        *out_len = len;
+        return 0;
+#endif
+    }
     if (c->kind != LEPTRIS_COLL_UCA) return -1;
 
     struct ce_buf buf = {NULL, 0, 0};
@@ -469,6 +525,8 @@ int leptris_collation_compare(const char* a, size_t alen, const char* b,
     if (!a || !b || !c) return 0;
     if (c->kind == LEPTRIS_COLL_ASCII_CI)
         return ascii_ci_compare(a, alen, b, blen);
+    if (c->kind == LEPTRIS_COLL_UNICODE_CI)
+        return unicode_ci_compare(a, alen, b, blen);
     if (c->kind == LEPTRIS_COLL_CODEPOINT) {
         size_t n = alen < blen ? alen : blen;
         int cmp = memcmp(a, b, n);

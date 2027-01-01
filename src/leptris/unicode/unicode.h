@@ -78,6 +78,16 @@ char* leptris_unicode_to_upper(const char* str, size_t len, size_t* out_len);
 char* leptris_unicode_to_lower(const char* str, size_t len, size_t* out_len);
 
 /**
+ * Case-fold a UTF-8 string (full Unicode case folding, composed form)
+ *
+ * @param str String to case-fold
+ * @param len Length of string in bytes
+ * @param out_len Output parameter for result length
+ * @return Case-folded string (must be freed by caller) or NULL on error
+ */
+char* leptris_unicode_casefold(const char* str, size_t len, size_t* out_len);
+
+/**
  * Case-insensitive comparison of two UTF-8 strings
  *
  * @param str1 First string

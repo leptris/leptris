@@ -1936,3 +1936,63 @@ TEST(Qt4Subset, FnElementToMap) {
          "element-to-map-741", "element-to-map-742",
          "element-to-map-743"});
 }
+
+/* fn:substring-before-last — 29 cases: F&O 4.0 string-search function
+ * (last occurrence under collation: explicit 3rd-arg URI, the static
+ * default collation, html-ascii-case-insensitive, unicode-case-
+ * insensitive, UCA with fn:collation($options)); all 29 adopt. */
+TEST(Qt4Subset, FnSubstringBeforeLast) {
+    run_test_set("fn/substring-before-last.xml", kCtxEnvs, kParamEnvs, 29);
+}
+
+/* fn:substring-after-last — 29 cases: the mirror function; all 29
+ * adopt. */
+TEST(Qt4Subset, FnSubstringAfterLast) {
+    run_test_set("fn/substring-after-last.xml", kCtxEnvs, kParamEnvs, 29);
+}
+
+/* fn:drop-while — 18 cases: F&O 4.0 higher-order prefix drop (predicate
+ * arity 0/1/2 with position, empty/non-boolean predicate results);
+ * all 18 adopt. */
+TEST(Qt4Subset, FnDropWhile) {
+    run_test_set("fn/drop-while.xml", kCtxEnvs, kParamEnvs, 18);
+}
+
+/* fn:while-do — 30 cases: F&O 4.0 iterate-while higher-order loop.
+ * 25 adopt (error cases with unenforced annotations excluded). Named
+ * exclusions:
+ *   while-do-013 — toggles xs:short/xs:byte through the loop; the
+ *     typed atomic subtype marks do not survive the callback argument
+ *     channel (the argument arrives as a plain integer literal), so
+ *     `$x instance of xs:byte` never holds and the loop does not
+ *     terminate (value-model limitation, P3).
+ *   while-do-error-001..-004 — expect XPTY0004 from inline-function
+ *     parameter type annotations (`$x as xs:integer` vs `xs:integer+`
+ *     / `$p as xs:string`); parameter annotations are advisory on the
+ *     callback channel (P3 value-model lane). */
+TEST(Qt4Subset, FnWhileDo) {
+    run_test_set("fn/while-do.xml", kCtxEnvs, kParamEnvs, 25, {},
+                 {"while-do-013", "while-do-error-001",
+                  "while-do-error-002", "while-do-error-003",
+                  "while-do-error-004"});
+}
+
+/* fn:do-until — 25 cases: F&O 4.0 iterate-until higher-order loop.
+ * 22 adopt. Named exclusions:
+ *   do-until-011 / do-until-012 — type-toggle loops (xs:float/xs:double,
+ *     xs:short/xs:byte) that rely on typed atomic subtype marks
+ *     surviving the callback argument channel (P3 value-model
+ *     limitation; same class as while-do-013).
+ *   do-until-023 — expects XPTY0004 from `$s as xs:integer` on a
+ *     multi-item sequence; inline-function parameter annotations are
+ *     advisory (same class as while-do-error-001..-004). */
+TEST(Qt4Subset, FnDoUntil) {
+    run_test_set("fn/do-until.xml", kCtxEnvs, kParamEnvs, 22, {},
+                 {"do-until-011", "do-until-012", "do-until-023"});
+}
+
+/* fn:void — 5 cases: F&O 4.0 discard-argument function (0 or 1
+ * argument, always the empty sequence); all 5 adopt. */
+TEST(Qt4Subset, FnVoid) {
+    run_test_set("fn/void.xml", kCtxEnvs, kParamEnvs, 5);
+}

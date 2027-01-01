@@ -20,6 +20,7 @@ typedef enum {
     LEPTRIS_COLL_CODEPOINT = 0,
     LEPTRIS_COLL_ASCII_CI = 1,
     LEPTRIS_COLL_UCA = 2,
+    LEPTRIS_COLL_UNICODE_CI = 3,
 } leptris_coll_kind;
 
 enum {

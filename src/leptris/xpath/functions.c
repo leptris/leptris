@@ -698,7 +698,8 @@ static int collation_mode_c(XPathContext* context, XPathASTNode* arg,
 #if LEPTRIS_HAS_DUCET
         leptris_collation c;
         if (leptris_collation_from_uri(uri, &c) == 0 &&
-            c.kind == LEPTRIS_COLL_UCA) {
+            (c.kind == LEPTRIS_COLL_UCA ||
+             c.kind == LEPTRIS_COLL_UNICODE_CI)) {
             mode = 2;
             if (out) *out = c;
         } else {
@@ -1790,7 +1791,8 @@ static struct leptris_xpath_result* xpath_func_substring_before(XPathContext* co
 #if LEPTRIS_HAS_DUCET
         if (!ok && uri &&
             leptris_collation_from_uri(uri, &uca_coll) == 0 &&
-            uca_coll.kind == LEPTRIS_COLL_UCA) {
+            (uca_coll.kind == LEPTRIS_COLL_UCA ||
+             uca_coll.kind == LEPTRIS_COLL_UNICODE_CI)) {
             ok = 1;
             uca = 1;
         }
@@ -1905,7 +1907,8 @@ static struct leptris_xpath_result* xpath_func_substring_after(XPathContext* con
 #if LEPTRIS_HAS_DUCET
         if (!ok && uri &&
             leptris_collation_from_uri(uri, &uca_coll) == 0 &&
-            uca_coll.kind == LEPTRIS_COLL_UCA) {
+            (uca_coll.kind == LEPTRIS_COLL_UCA ||
+             uca_coll.kind == LEPTRIS_COLL_UNICODE_CI)) {
             ok = 1;
             uca = 1;
         }
@@ -1994,6 +1997,278 @@ static struct leptris_xpath_result* xpath_func_substring_after(XPathContext* con
     }
     result->value.string_value = result_str;
     return result;
+}
+
+/* ---- fn:substring-before-last / fn:substring-after-last (F&O 4.0) ----
+ *
+ * The last occurrence of $pattern in $value under the effective
+ * collation: explicit 3rd-argument URI, else the static default
+ * collation (declare default collation), else the Unicode codepoint
+ * collation. The empty pattern sits at the end of the value
+ * (before-last returns the whole value, after-last ""). */
+
+static int sblast_err(XPathContext* context, const char* code,
+                      const char* msg) {
+    snprintf(context->error_code, sizeof(context->error_code), "%s", code);
+    snprintf(context->error_msg, sizeof(context->error_msg), "%s", msg);
+    return 0;
+}
+
+/* Evaluate a strict xs:string? argument: numeric/boolean atomics and
+ * aggregates are XPTY0004; () sets *is_empty; untypedAtomic and nodes
+ * atomize to their string value. Returns 1 on success. */
+static int sblast_string_arg(XPathContext* context, XPathASTNode* arg,
+                             char** out, int* is_empty) {
+    *out = NULL;
+    *is_empty = 0;
+    struct leptris_xpath_result* r = xpath_evaluate(context, arg);
+    if (!r) return 0;
+    char* str = NULL;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count == 0) {
+            *is_empty = 1;
+        } else if (ns->count > 1) {
+            xpath_result_free(r);
+            return sblast_err(context, "XPTY0004", "expected a single item");
+        } else {
+            void* nd = ns->nodes[0];
+            if ((int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT) {
+                const char* c = ((XPathTextNode*)nd)->content;
+                if (!c) c = "";
+                if (c[0] == '\x03') {
+                    char mk = c[1];
+                    if (mk == 'U') {
+                        str = leptris_strdup(c + 2);
+                    } else if (mk == 'P') {
+                        void* cn = xpath_carrier_node_of(c);
+                        str = cn ? get_node_text(cn) : leptris_strdup("");
+                    } else if (mk == 'E' && c[2] == 0) {
+                        *is_empty = 1;
+                    } else if (mk == 'A') {
+                        const char* sep = strchr(c, '\x01');
+                        str = leptris_strdup(sep ? sep + 1 : "");
+                    } else {
+                        xpath_result_free(r);
+                        return sblast_err(context, "XPTY0004",
+                                          "non-string atomic argument");
+                    }
+                } else {
+                    str = leptris_strdup(c);
+                }
+            } else {
+                str = get_node_text(nd);
+            }
+        }
+    } else if (r->type == XPATH_RESULT_STRING) {
+        str = leptris_strdup(r->value.string_value
+                                 ? r->value.string_value : "");
+    } else if (r->type == XPATH_RESULT_NUMBER ||
+               r->type == XPATH_RESULT_BOOLEAN) {
+        xpath_result_free(r);
+        return sblast_err(context, "XPTY0004", "non-string atomic argument");
+    } else {
+        xpath_result_free(r);
+        return sblast_err(context, "XPTY0004", "bad argument");
+    }
+    xpath_result_free(r);
+    if (*is_empty) {
+        free(str);
+        return 1;
+    }
+    *out = str ? str : leptris_strdup("");
+    return 1;
+}
+
+/* Resolve the effective collation. Returns 0 = codepoint (plain byte
+ * search), 1 = collation-module window search with *coll filled in,
+ * -1 = error (already reported). */
+static int sblast_collation(XPathContext* context, XPathASTNode** args,
+                            size_t arg_count, leptris_collation* coll) {
+    static const char* kCP =
+        "http://www.w3.org/2005/xpath-functions/collation/codepoint";
+    static const char* kAsciiCi =
+        "http://www.w3.org/2005/xpath-functions/collation/"
+        "html-ascii-case-insensitive";
+    const char* uri = NULL;
+    char* owned = NULL;
+    if (arg_count == 3) {
+        struct leptris_xpath_result* r = xpath_evaluate(context, args[2]);
+        if (!r) return -1;
+        if (r->type == XPATH_RESULT_STRING) {
+            owned = leptris_strdup(r->value.string_value
+                                       ? r->value.string_value : "");
+        } else if (r->type == XPATH_RESULT_NODESET &&
+                   r->value.nodeset_value &&
+                   r->value.nodeset_value->count == 1) {
+            owned = get_node_text(r->value.nodeset_value->nodes[0]);
+        } else if (r->type == XPATH_RESULT_NODESET &&
+                   (!r->value.nodeset_value ||
+                    r->value.nodeset_value->count == 0)) {
+            owned = leptris_strdup("");
+        } else {
+            xpath_result_free(r);
+            sblast_err(context, "XPTY0004", "collation must be a string");
+            return -1;
+        }
+        xpath_result_free(r);
+        uri = owned;
+    } else if (context->xquery_default_collation &&
+               context->xquery_default_collation[0]) {
+        uri = context->xquery_default_collation;
+    }
+    int rc = -1;
+    memset(coll, 0, sizeof(*coll));
+    if (!uri || !uri[0] || strcmp(uri, kCP) == 0) {
+        rc = 0;
+    } else if (strcmp(uri, kAsciiCi) == 0) {
+        coll->kind = LEPTRIS_COLL_ASCII_CI;
+        coll->strength = LEPTRIS_COLL_STRENGTH_IDENTICAL;
+        rc = 1;
+    } else if (leptris_collation_from_uri(uri, coll) == 0 &&
+               (coll->kind == LEPTRIS_COLL_UCA ||
+                coll->kind == LEPTRIS_COLL_UNICODE_CI)) {
+        rc = 1;
+    } else {
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "FOCH0002");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "unknown collation %s", uri);
+    }
+    free(owned);
+    return rc;
+}
+
+/* Codepoint-boundary step for UTF-8 window scanning (1 on malformed). */
+static size_t sblast_cp_step(const char* s, size_t len, size_t i) {
+    unsigned char b = (unsigned char)s[i];
+    size_t step = 1;
+    if ((b & 0xE0) == 0xC0) step = 2;
+    else if ((b & 0xF0) == 0xE0) step = 3;
+    else if ((b & 0xF8) == 0xF0) step = 4;
+    if (i + step > len) step = 1;
+    return step;
+}
+
+/* Last occurrence under a collation descriptor: the match starts at
+ * the greatest codepoint boundary i where some window [i,k) collates
+ * equal to the pattern (leftmost-shortest k at that i — the same
+ * window rule as uca_find, applied to every start). */
+static int sblast_coll_find_last(const char* s, size_t slen,
+                                 const char* pat, size_t plen,
+                                 const leptris_collation* coll,
+                                 size_t* off, size_t* end) {
+    int found = 0;
+    for (size_t i = 0; i <= slen; ) {
+        for (size_t k = i; k <= slen; ) {
+            if (leptris_collation_compare(s + i, k - i, pat, plen,
+                                          coll) == 0) {
+                *off = i;
+                *end = k;
+                found = 1;
+                break;
+            }
+            if (k == slen) break;
+            k += sblast_cp_step(s, slen, k);
+        }
+        if (i == slen) break;
+        i += sblast_cp_step(s, slen, i);
+    }
+    return found;
+}
+
+/* Last plain-byte occurrence of a non-empty pattern. */
+static int sblast_byte_find_last(const char* s, size_t slen,
+                                 const char* pat, size_t plen,
+                                 size_t* off, size_t* end) {
+    int found = 0;
+    const char* p = s;
+    while ((size_t)(p - s) + plen <= slen) {
+        const char* q = strstr(p, pat);
+        if (!q) break;
+        size_t pos = (size_t)(q - s);
+        if (pos + plen > slen) break;
+        *off = pos;
+        *end = pos + plen;
+        found = 1;
+        p = q + 1;
+    }
+    return found;
+}
+
+static struct leptris_xpath_result* substring_last_common(
+        XPathContext* context, XPathASTNode** args, size_t arg_count,
+        int before) {
+    if (arg_count != 2 && arg_count != 3) {
+        sblast_err(context, "XPST0017",
+                   before ? "substring-before-last() requires 2 or 3 arguments"
+                          : "substring-after-last() requires 2 or 3 arguments");
+        return NULL;
+    }
+    leptris_collation coll;
+    int cmode = sblast_collation(context, args, arg_count, &coll);
+    if (cmode < 0) return NULL;
+    char* str = NULL;
+    int s_empty = 0;
+    if (!sblast_string_arg(context, args[0], &str, &s_empty)) return NULL;
+    char* pat = NULL;
+    int p_empty = 0;
+    if (!sblast_string_arg(context, args[1], &pat, &p_empty)) {
+        free(str);
+        return NULL;
+    }
+    const char* sv = s_empty ? "" : str;
+    const char* pv = p_empty ? "" : pat;
+    size_t slen = strlen(sv), plen = strlen(pv);
+    size_t off = 0, end = 0;
+    int found = 0;
+    if (plen == 0) {
+        /* the empty pattern matches at the end of the value */
+        off = slen;
+        end = slen;
+        found = 1;
+    } else if (cmode == 0) {
+        found = sblast_byte_find_last(sv, slen, pv, plen, &off, &end);
+    } else {
+        found = sblast_coll_find_last(sv, slen, pv, plen, &coll, &off, &end);
+    }
+    char* out = NULL;
+    if (!found) {
+        out = leptris_strdup("");
+    } else if (before) {
+        out = (char*)malloc(off + 1);
+        if (out) {
+            memcpy(out, sv, off);
+            out[off] = '\0';
+        }
+    } else {
+        size_t rl = slen - end;
+        out = (char*)malloc(rl + 1);
+        if (out) {
+            memcpy(out, sv + end, rl);
+            out[rl] = '\0';
+        }
+    }
+    free(str);
+    free(pat);
+    if (!out) return NULL;
+    struct leptris_xpath_result* res = xpath_result_new(XPATH_RESULT_STRING);
+    if (!res) {
+        free(out);
+        return NULL;
+    }
+    res->value.string_value = out;
+    return res;
+}
+
+static struct leptris_xpath_result* xpath_func_substring_before_last(
+        XPathContext* context, XPathASTNode** args, size_t arg_count) {
+    return substring_last_common(context, args, arg_count, 1);
+}
+
+static struct leptris_xpath_result* xpath_func_substring_after_last(
+        XPathContext* context, XPathASTNode** args, size_t arg_count) {
+    return substring_last_common(context, args, arg_count, 0);
 }
 
 /**
@@ -3937,6 +4212,8 @@ void xpath_function_registry_init_standard(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "substring", xpath_func_substring, 2, 3);
     xpath_function_registry_register(registry, "substring-before", xpath_func_substring_before, 2, 3);
     xpath_function_registry_register(registry, "substring-after", xpath_func_substring_after, 2, 3);
+    xpath_function_registry_register(registry, "substring-before-last", xpath_func_substring_before_last, 2, 3);
+    xpath_function_registry_register(registry, "substring-after-last", xpath_func_substring_after_last, 2, 3);
     xpath_function_registry_register(registry, "string-length", xpath_func_string_length, 0, 1);
     xpath_function_registry_register(registry, "normalize-space", xpath_func_normalize_space, 0, 1);
     xpath_function_registry_register(registry, "translate", xpath_func_translate, 3, 3);
