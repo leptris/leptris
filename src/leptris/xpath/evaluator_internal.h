@@ -222,6 +222,13 @@ struct leptris_xpath_result* leptris_xpath_vm_run_bc(struct LeptrisXPathBytecode
 struct leptris_xpath_result* leptris_xpath_compiled_eval_in(
     LeptrisXPathCompiled compiled, XPathContext* ctx);
 
+/* AST-interpreter-only evaluation on a PREPARED context (#2703: the
+ * XSLT 2.0 xsl:function absent-focus sentinel — context_node NULL,
+ * context_size 0 — is honoured by the interpreter paths, not the VM
+ * fast path). Same error bookkeeping as eval_in. */
+struct leptris_xpath_result* leptris_xpath_compiled_eval_ast_in(
+    LeptrisXPathCompiled compiled, XPathContext* ctx);
+
 /* Combined ns + vars eval is PUBLIC now (issue 608):
  * leptris_xpath_compiled_eval_ns_vars in leptris.h. */
 

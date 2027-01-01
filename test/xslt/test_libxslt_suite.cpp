@@ -64,6 +64,12 @@ const Skip kSkip[] = {
      * (attr "Fahrvergnügen" via iconv). Linux is authoritative. */
     {"bug-169", "macOS: encoding-sensitive output divergence"},
 #endif
+    /* libxslt is an XSLT 1.0 processor: its golden for bug-175 expects
+     * xsl:function to be ignored and function-available('test:test')
+     * to be false. We implement XSLT 2.0 xsl:function (leptris#2703)
+     * — a deliberate superset divergence from the libxslt golden. */
+    {"bug-175", "libxslt 1.0 golden: xsl:function ignored; we implement "
+                "XSLT 2.0 xsl:function (#2703)"},
     /* libxslt registers exsl:document / exsl:node-set style output
      * side-effects and non-spec extension attributes; re-evaluate
      * as our EXSLT surface grows. */

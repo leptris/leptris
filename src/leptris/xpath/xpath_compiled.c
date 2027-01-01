@@ -159,6 +159,26 @@ static struct leptris_xpath_result* compiled_eval_bc_pinned(
     return result;
 }
 
+/* Run a compiled expression on a PREPARED context with the AST
+ * INTERPRETER ONLY (no VM fast path) — for evaluation contexts the VM
+ * does not know how to honour: the #2703 XSLT 2.0 xsl:function
+ * absent-focus sentinel (context_node NULL / context_size 0) is
+ * implemented by the interpreter paths (position()/last(), relative
+ * paths), while the VM would silently answer from its defaults. */
+struct leptris_xpath_result* leptris_xpath_compiled_eval_ast_in(
+        LeptrisXPathCompiled compiled, XPathContext* xpath_ctx) {
+    if (!compiled || !xpath_ctx || !xpath_ctx->document) return NULL;
+    struct leptris_xpath_result* result =
+        xpath_evaluate(xpath_ctx, compiled->ast);
+    if (!result && xpath_ctx->error_msg[0]) {
+        struct leptris_document* d = xpath_ctx->document;
+        strncpy(d->last_error_message, xpath_ctx->error_msg,
+                sizeof(d->last_error_message) - 1);
+        d->last_error_message[sizeof(d->last_error_message) - 1] = '\0';
+    }
+    return result;
+}
+
 /* Run a compiled expression against a PREPARED context (the XSLT
  * bridge installs its own function registry + variable set before
  * calling this). VM fast path first; AST interpreter fallback. The

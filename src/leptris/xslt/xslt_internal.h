@@ -448,6 +448,29 @@ typedef struct xslt_userfunc {
     struct xslt_userfunc* next;
 } XsltUserFunc;
 
+/* XSLT 2.0 §10.3 xsl:function: a stylesheet-defined function callable
+ * from any expression by expanded QName + arity (#2703). The body is
+ * a sequence constructor evaluated with the focus ABSENT (context
+ * item, position() and last() are undefined inside the body);
+ * argument values bind the leading xsl:param VARIABLE instructions in
+ * order and unbound parameters take their @select default. */
+typedef struct xslt_xsl_func {
+    char* local;                    /* owned local name */
+    char* ns_uri;                   /* owned expanded-name namespace URI */
+    char* qname;                    /* owned lexical name (diagnostics) */
+    char* as_type;                  /* owned canonical return type, NULL = any */
+    XsltInstr* body;                /* leading is_param VARIABLEs + content */
+    size_t param_count;             /* declared arity (max arguments) */
+    size_t min_arity;               /* required arguments (trailing
+                                       params with a default may be
+                                       omitted: XSLT 3.0 / 4.0) */
+    int import_rank;                /* 0 = principal sheet */
+    int override_;                  /* @override="yes" */
+    int visibility;                 /* 0 public .. 4 hidden */
+    size_t order;                   /* declaration order (tie-break) */
+    struct xslt_xsl_func* next;
+} XsltXslFunc;
+
 /* Key definition (xsl:key). */
 typedef struct xslt_keydef {
     const char* name;
@@ -602,6 +625,10 @@ struct xslt_styles {
 
     /* EXSLT func:function definitions (see XsltUserFunc). */
     XsltUserFunc* funcs;
+
+    /* XSLT 2.0 §10.3 xsl:function declarations (#2703). */
+    XsltXslFunc* xsl_funcs;
+    size_t xsl_func_order;
 
     /* §3.4 whitespace handling on the SOURCE tree: preserve list
      * from xsl:preserve-space, strip list from xsl:strip-space
@@ -813,6 +840,10 @@ typedef struct xslt_exec {
      * value here and flags the walker to unwind. */
     struct leptris_xpath_result* fn_result;
     int fn_yield;
+
+    /* #2703: xsl:function calls in flight (recursion fence: XPDY0130
+     * past 500 nested calls). */
+    int fn_depth;
 
     /* xsl:iterate (3.0 §12.5): the signal unwinds nested instruction
      * sequences up to the innermost enclosing op_iterate — 1 = next
@@ -1079,6 +1110,14 @@ struct leptris_xpath_result* xslt_eval(XsltExec* ex,
  * document (same value model as the content form of xsl:variable). */
 struct leptris_xpath_result* xslt_eval_constructor(
     XsltExec* ex, const XsltInstr* body, LeptrisElement node);
+/* xslt_exec.c — invoke a stylesheet-defined xsl:function (XSLT 2.0
+ * §10.3): argv holds the evaluated argument values (borrowed; owned by
+ * the caller); the body runs with the focus ABSENT and returns the
+ * result sequence (a synthetic-text sequence nodeset, or an RTF for
+ * node-constructing bodies), or NULL with ex->eval_error set. */
+struct leptris_xpath_result* xslt_call_xsl_function(
+    XsltExec* ex, const XsltXslFunc* fn,
+    struct leptris_xpath_result* const* argv, size_t argc);
 void xslt_push_var(XsltExec* ex, const char* name,
                    struct leptris_xpath_result* v);
 void xslt_pop_var(XsltExec* ex, const char* name);

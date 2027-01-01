@@ -40,6 +40,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <ctype.h>
 
 /* The next-document-order walker lives in xslt_exec.c. Lift it
  * here as a non-static helper so key() construction can iterate
@@ -1696,16 +1697,78 @@ struct leptris_xslt_fn_call {
 
 static struct leptris_xpath_result* xslt_host_fn_thunk(
         XPathContext* ctx, XPathASTNode** args, size_t arg_count);
+static struct leptris_xpath_result* xslt_xslfn_thunk(
+        XPathContext* ctx, XPathASTNode** args, size_t arg_count);
 
+/* Resolve a function call during a transform (#2686 host-registered
+ * extension functions; #2703 stylesheet-defined xsl:function):
+ *  1. XSLT 2.0 §10.3 xsl:function declarations win: exact (namespace,
+ *     local name, arity) match resolved by import precedence (lowest
+ *     import_rank; same rank → the later declaration). A name match
+ *     with a different arity still fills `out` with the declared
+ *     signature so the evaluator's arity check reports XPTY0004.
+ *  2. The transform-scoped host registry (leptris_xslt_register_function).
+ * `arity` is (size_t)-1 when the caller has no arity (function-available).
+ * Returns 1 when a definition was filled, 0 otherwise. */
 int xslt_host_function_lookup(void* xslt_state, const char* ns_uri,
-                              const char* local_name,
+                              const char* local_name, size_t arity,
                               XPathFunctionDef* out) {
     if (!xslt_state || !local_name || !out) return 0;
     XsltExec* ex = (XsltExec*)xslt_state;
     const XsltStylesheet* sheet = ex->sheet;
-    if (!sheet || !sheet->host_fns) return 0;
-    const XsltHostFns* reg = (const XsltHostFns*)sheet->host_fns;
+    if (!sheet) return 0;
     const char* uri = ns_uri ? ns_uri : "";
+    /* 1. xsl:function declarations (#2703). A signature fits when the
+     * call's arity is within [min_arity, param_count] (trailing
+     * parameters with a default may be omitted). */
+    const XsltXslFunc* best = NULL;   /* eligible match */
+    const XsltXslFunc* alt = NULL;    /* name match, any arity */
+    for (const XsltXslFunc* f = sheet->xsl_funcs; f; f = f->next) {
+        if (!f->local || strcmp(f->local, local_name) != 0) continue;
+        if (strcmp(f->ns_uri ? f->ns_uri : "", uri) != 0) continue;
+        if (!alt || f->import_rank < alt->import_rank ||
+            (f->import_rank == alt->import_rank && f->order > alt->order))
+            alt = f;
+        int fits = (arity == (size_t)-1) ||
+                   (arity >= f->min_arity && arity <= f->param_count);
+        if (!fits) continue;
+        if (!best) { best = f; continue; }
+        /* An exact declared arity beats a default-filled partial match;
+         * then import precedence (lower rank wins); same rank → the
+         * later declaration. */
+        int f_exact = (arity != (size_t)-1 && f->param_count == arity);
+        int b_exact = (arity != (size_t)-1 && best->param_count == arity);
+        if (f_exact != b_exact) {
+            if (f_exact) best = f;
+            continue;
+        }
+        if (f->import_rank < best->import_rank ||
+            (f->import_rank == best->import_rank &&
+             f->order > best->order))
+            best = f;
+    }
+    if (best) {
+        out->name = local_name;
+        out->handler = xslt_xslfn_thunk;
+        out->min_args = (int)best->min_arity;
+        out->max_args = (int)best->param_count;
+        out->user_data = (void*)best;
+        return 1;
+    }
+    if (alt) {
+        /* Name matches, the argument count fits no declared signature:
+         * fill a range no arity outside it can satisfy so the
+         * evaluator's arity check reports the mismatch (XPTY0004). */
+        out->name = local_name;
+        out->handler = xslt_xslfn_thunk;
+        out->min_args = (int)alt->param_count;
+        out->max_args = (int)alt->param_count;
+        out->user_data = (void*)alt;
+        return 1;
+    }
+    /* 2. host-registered extension functions (#2686). */
+    if (!sheet->host_fns) return 0;
+    const XsltHostFns* reg = (const XsltHostFns*)sheet->host_fns;
     for (const XsltHostFn* e = reg->head; e; e = e->next) {
         if (e->name && e->ns_uri &&
             strcmp(e->name, local_name) == 0 &&
@@ -2142,6 +2205,75 @@ static struct leptris_xpath_result* xslt_host_fn_thunk(
     return out;
 }
 
+/* XSLT 2.0 §10.3 xsl:function dispatch (#2703): evaluates the call's
+ * arguments in the CALLER's context (the focus stays intact there),
+ * then runs the stylesheet function (xslt_call_xsl_function,
+ * xslt_exec.c) and returns its result sequence. Diagnostics from the
+ * body (XPDY0002 / XPTY0004 / XTTE0780 / user errors) ride the XPath
+ * error channel so xsl:try and leptris_document_last_error see them. */
+static void xslfn_error_code_from_msg(XPathContext* ctx, const char* msg) {
+    if (!ctx || !msg) return;
+    if (msg[0] && msg[1] && msg[2] && msg[3] && msg[4] && msg[5] &&
+        msg[6] && msg[7] && msg[8] == ':' &&
+        isalpha((unsigned char)msg[0]) && isalpha((unsigned char)msg[1]) &&
+        isalpha((unsigned char)msg[2]) && isalpha((unsigned char)msg[3]) &&
+        isdigit((unsigned char)msg[4]) && isdigit((unsigned char)msg[5]) &&
+        isdigit((unsigned char)msg[6]) && isdigit((unsigned char)msg[7])) {
+        memcpy(ctx->error_code, msg, 8);
+        ctx->error_code[8] = '\0';
+    }
+}
+
+static struct leptris_xpath_result* xslt_xslfn_thunk(
+        XPathContext* ctx, XPathASTNode** args, size_t arg_count) {
+    if (!ctx) return NULL;
+    const XsltXslFunc* fn = (const XsltXslFunc*)ctx->current_fn_user_data;
+    if (!fn) return NULL;
+    XsltExec* ex = ctx->document
+        ? (XsltExec*)((struct leptris_document*)ctx->document)->xslt_state
+        : NULL;
+    if (!ex) {
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "xsl:function %s called outside a transform",
+                 fn->qname ? fn->qname : "(unnamed)");
+        return NULL;
+    }
+    struct leptris_xpath_result* stack_argv[8];
+    struct leptris_xpath_result** argv = stack_argv;
+    if (arg_count > 8) {
+        argv = (struct leptris_xpath_result**)
+            calloc(arg_count, sizeof(*argv));
+        if (!argv) return NULL;
+    }
+    for (size_t i = 0; i < arg_count; i++) {
+        argv[i] = evaluate_expr(ctx, args[i]);
+        if (!argv[i]) {
+            for (size_t k = 0; k < i; k++)
+                leptris_xpath_result_free(argv[k]);
+            if (argv != stack_argv) free(argv);
+            return NULL;
+        }
+    }
+    struct leptris_xpath_result* r =
+        xslt_call_xsl_function(ex, fn, argv, arg_count);
+    for (size_t i = 0; i < arg_count; i++)
+        leptris_xpath_result_free(argv[i]);
+    if (argv != stack_argv) free(argv);
+    if (!r) {
+        if (ex->error[0]) {
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
+                     ex->error);
+            xslfn_error_code_from_msg(ctx, ex->error);
+        } else if (!ctx->error_msg[0]) {
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "xsl:function %s failed",
+                     fn->qname ? fn->qname : "(unnamed)");
+        }
+        return NULL;
+    }
+    return r;
+}
+
 /* Resolve a lexical QName to the host registry — used by
  * function-available() so it reports per-stylesheet registrations. */
 static int host_fn_available(XPathContext* ctx, const char* name,
@@ -2161,9 +2293,9 @@ static int host_fn_available(XPathContext* ctx, const char* name,
         if (!uri) uri = xpath_function_ns_for_prefix(pfx);
         if (!uri || !uri[0]) return 0;
         return xslt_host_function_lookup(ctx->document->xslt_state, uri,
-                                         colon + 1, out);
+                                         colon + 1, (size_t)-1, out);
     }
     if (colon) return 0;
     return xslt_host_function_lookup(ctx->document->xslt_state, "", name,
-                                     out);
+                                     (size_t)-1, out);
 }
