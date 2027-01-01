@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+## [1.10.34] - 2027-01-01
+
+### Fixed
+
+- **XSD token-family whitespace collapse infinite loop (#2681).** Commit 4b3919b8, shipped in v1.10.33, rewrote the #2604 `text_valid()` collapse fast path but lost the collapse body — the non-whitespace branch set `*out = 0; value = collapsed;` without advancing `p`, so every token-family datatype check with a non-whitespace lexical value span forever (`leptris validate --xsd`, `CliValidateXsd.*`, the XSD test binaries). The loop is restored: no-whitespace fast path, leading/trailing trim, single-space join, NUL terminator. Verified: `CliValidateXsd` 3/3, `CliValidate` 9/9, `test_xsd_compile` 192/192.
+- **XSD 1.1 assertion conformance restored (#2682).** `test_xsd11_conformance` back to 2211/2211: `fn:data` on untyped nodes now yields `xs:untypedAtomic`-typed atoms (`\x03U` mark) so `data(.) instance of xs:untypedAtomic` holds and `xs:date` no longer matches plain text; `instance of` handles `xs:untypedAtomic`; XSD assertion evaluation (`assert_data_model`) keeps numeric relational coercion for untyped untyped comparisons (ns2 positiveInteger ordering) while XQuery/XPath general comparisons keep the string rule (fixes assert013/016/022 and ns2).
+- **`bench_simdxml.cpp` MSVC portability (#2671).** Guard `<sys/resource.h>` and use `GetProcessTimes` on `_WIN32` — the windows-amd64 PGO USE leg failed compiling the benchmark harness (C1083).
+- **wasm32 fixes (#2676, #2683).** Fold `xsd_type_rec_bucket`'s pointer hash in 64 bits (wasm32 `-Wshift-count-overflow` failed the emcc zero-warning gate / ts publish); run `leptris_index_parse_parallel` serially on every wasm target (`__wasm__`/`__wasm32__`, wasm32-unknown-unknown has no pthread_create) — unblocks the leptris-rs wasm-pack legs.
+
+### Added
+
+- **XPath 4.0 / F&O 4.0 lane continued (#2612, PRs #2672 #2674 #2675 #2677 #2679 #2680).** XPath 4.0 numeric comparison mode (`LEPTRIS_XQUERY_XPATH40`), element-constructor array flattening, document-node returns; P3 `enum()`/`record()`/choice item types (call-time enforcement), `fn:generate` (bounded eager, 256 cap), direct-constructor error propagation; `for member` / `for key` / `for value` clauses, distinct `\x03LST` array carrier, map-colon lexer fix; `fn:element-to-map` + `fn:element-to-map-plan` (167/184 cases); byte-stuffed nested aggregate carriers, lookup over sequences, numeric-range predicates, `map:merge` options; `..` = parent document node, mixed owned/borrowed sequence members, array/map arithmetic XPTY0004, FLWOR `as` node-kind enforcement. `test_qt4` 48 sets / 1904 vendored / 1697 adopted / 0 red; `test_xpath40` 81/81.
+- **`leptris xpath --index` CLI (#2669).** Index-backed XPath over the structural index (`--index`, `--index-threads N`) — reads the file once, borrows the input, prints DOM-identical XML/JSON/text; SWAR short-name/short-text parse prefixes (pubmed_like borrow −7.1%, bench minima ~1.7 GB/s).
+- **Element-index build performance (#2678).** Lazy attribute-value buckets, iterative walk, word-wise hash, mutation-gated build (fixes a PDF/A validation profile hotspot): 50k-element build 12.68 → 2.92 ms; append+query loop 122 → 10.3 ms; 200k attr-heavy RSS delta 97 → ~17 MB.
+- **`attest-release.yml` (#2673)** — standalone workflow_dispatch to run build-provenance + SBOM attestation for already-published tags.
+
+### Changed
+
+- SOTA wording removed from docs, comments and test names (#2670).
+
+
+
 ## [1.10.33] - 2026-12-31
 
 ### Added
