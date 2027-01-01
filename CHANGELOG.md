@@ -4,9 +4,9 @@
 
 ### Added
 
-- F&O 4.0 substring-*-last, drop-while, while-do, do-until, void and fn:collation (#2612 slice 21) (#2702) (xpath)
-- schema-aware XSLT 3.0 S3 — validation modes on result construction (#2692) (#2701) (xslt)
-- streaming XSLT 3.0 S3 — pull-event walker and chunked output sink (#2684) (#2700) (xslt)
+- **Streaming XSLT 3.0, slice S3 (#2691, #2700).** Pull-event walker over `leptris_pull_next` (`src/leptris/xslt/xslt_stream.c`): shallow per-element DOM windows, template dispatch through the mode buckets/pattern matcher, child-axis `xsl:apply-templates`/`xsl:for-each` over events, bounded subtree capture for grounded expressions, per-mode on-no-match built-ins, and the streamable instruction set (XTSE3430 on non-streamable constructs). Chunked `SerializeBuffer` output sink with deferred empty-tag rewrite and XML declaration handling. New public API: `LeptrisXsltOutputStream`, `LeptrisXsltStreamOptions`, `leptris_xslt_apply_stream`, `leptris_xslt_apply_stream_file`, capability `LEPTRIS_CAP_XSLT_STREAMING` (1<<26). Tests: `test_xslt_streaming_s3` 22/22.
+- **Schema-aware XSLT 3.0, slice S3 (#2692, #2701).** Validation modes on result construction: `xsl:mode/@typed` (`typed="no"` skips annotation; `typed="strict"` raises XTTE0590 on invalid/unmatched source), `leptris_xslt_validate_source` strict/lax modes, `@validation` / `@type` on `xsl:element` / `xsl:attribute` / `xsl:copy` / `xsl:copy-of` and `xsl:validation` / `xsl:type` on literal result elements (static XTSE0020 / XTSE1660; runtime XTTE1510 / XTTE1540), annotation preservation on copy, attribute annotation table scaffolding. Tests: `test_xslt_schema_aware` 22/22.
+- **XPath / F&O 4.0 lane, slice 21 (#2612, #2702).** `fn:substring-before-last`, `fn:substring-after-last` (strict xs:string? args, collation URI, default collation), `fn:drop-while`, `fn:while-do`, `fn:do-until` (predicate position arg, value/position callbacks, XPDY0130 iteration guard), `fn:void`, `fn:collation($options)`; new `LEPTRIS_COLL_UNICODE_CI` collation (full Unicode case folding via utf8proc, `leptris_unicode_casefold`). QT4 lane: 6 new vendored sets (136 cases) — 54 sets / 2040 vendored / 1825 adopted / 0 red; `test_qt4` 54/54, `test_xpath40` 83/83.
 
 
 
