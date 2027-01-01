@@ -1570,6 +1570,8 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"duplicate-values", 2, {"values", "collation", NULL, NULL}, 0},
     {"op", 1, {"operator", NULL, NULL, NULL}, 0},
     {"pad-string", 3, {"value", "length", "options", NULL}, 0},
+    {"element-to-map", 2, {"element", "options", NULL, NULL}, 0},
+    {"element-to-map-plan", 1, {"input", NULL, NULL, NULL}, 0},
 };
 
 /* `()` as an AST: an empty XPATH_OP_SEQUENCE operator node. */

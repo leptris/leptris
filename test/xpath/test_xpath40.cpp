@@ -1742,4 +1742,113 @@ TEST(XPath40ForClauses, MemberKeyValueBindings) {
     leptris_document_free(doc);
 }
 
+/* XPath 4.0 fn:element-to-map / fn:element-to-map-plan (#2612 slice 18). */
+TEST(XPath40ElementToMap, LayoutsAndTypeInference) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a/>')/a), {'a':''})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map("
+        "parse-xml('<a xmlns=\"http://a.com/\"/>')/*), "
+        "{'Q{http://a.com/}a':''})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a id=\"x\">babel</a>')/a), "
+        "{'a':{'@id':'x','#content':'babel'}})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a x=\"1\">t<b/></a>')/a), "
+        "{'a':[{'@x':1},'t',{'b':''}]})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a><b/><b/><c/></a>')/a), "
+        "{'a':[{'b':''},{'b':''},{'c':''}]})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a><b>1</b><c>02</c></a>')/a), "
+        "{'a':{'b':1,'c':'02'}})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<r><b/><b>x</b></r>')/r), "
+        "{'r':['','x']})"), "true");
+    /* document node input; empty sequence → empty sequence */
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a/>')), {'a':''})"), "true");
+    EXPECT_EQ(xq40_string(doc, "empty(element-to-map(()))"), "true");
+    /* whitespace-only content is never cast */
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a> </a>')/a, "
+        "{'plan':{'a':{'layout':'simple','type':'integer'}}}), {'a':' '})"),
+        "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a/>')/a, "
+        "{'plan':{'a':{'layout':'simple','type':'integer'}}}), {'a':''})"),
+        "true");
+    leptris_document_free(doc);
+}
+
+TEST(XPath40ElementToMap, PlansAndOptions) {
+    LeptrisDocument doc = parse(kXml);
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<p>lorem</p>')/*, "
+        "{'plan':{'p':{'layout':'xml'}}}), {'p':'<p>lorem</p>'})"), "true");
+    /* explicit layout failure → '*' fallback; unlisted elements take '*' */
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a id=\"3\"><b/></a>')/a, "
+        "{'plan':{'a':{'layout':'empty'},'*':{'layout':'record'},"
+        "'@id':{'type':'integer'}}}), {'a':{'@id':3,'b':{}}})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a><b/><b/></a>')/a, "
+        "{'plan':{'a':{'layout':'list','child':'b'}}}), {'a':['','']})"),
+        "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a><b>x</b></a>')/a, "
+        "{'plan':{'a':{'layout':'record'},'b':{'layout':'deep-skip'}}}), "
+        "{'a':{}})"), "true");    /* deep-skip b leaves {'a': {}} */
+    /* cast failure: FOJS0010 unless liberal */
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a>x</a>')/a, "
+        "{'plan':{'a':{'layout':'simple','type':'integer'}},"
+        "'liberal':true()}), {'a':'x'})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a b=\"10\"/>')/a, "
+        "{'plan':{'@b':{'type':'integer'}}}), {'a':{'@b':10}})"), "true");
+    /* options: escape-names, attribute-marker, content-key, name-format */
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map("
+        "parse-xml('<first_x0020_name>Jane</first_x0020_name>')/*, "
+        "{'escape-names':true()}), {'first name':'Jane'})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map("
+        "parse-xml('<a xmlns=\"http://a.com/\" b=\"BBB\"/>')/*, "
+        "{'attribute-marker':'%%'}), "
+        "{'Q{http://a.com/}a':{'%%b':'BBB'}})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a id=\"zz\">babel</a>')/a, "
+        "{'content-key':'%content'}), {'a':{'@id':'zz','%content':'babel'}})"),
+        "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<a id=\"zz\">babel</a>')/a, "
+        "{'content-key':'@id'}), {'a':{'@id':'zz','#@id':'babel'}})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<p:a xmlns:p=\"http://u\"/>')/*, "
+        "{'name-format':'local'}), {'a':''})"), "true");
+    EXPECT_EQ(xq40_string(doc,
+        "deep-equal(element-to-map(parse-xml('<p:a xmlns:p=\"http://u\"/>')/*, "
+        "{'name-format':'lexical'}), {'p:a':''})"), "true");
+    /* plan generated from the corpus */
+    EXPECT_EQ(xq40_string(doc,
+        "let $in := parse-xml('<a><b>3</b><b>4</b></a>') "
+        "return deep-equal(element-to-map($in/a, "
+        "{'plan':element-to-map-plan($in)}), {'a':[3,4]})"), "true");
+    /* plan defects are XPTY0004 → no result (FOJS0010 for the cast) */
+    EXPECT_EQ(xq40_string(doc,
+        "string(element-to-map(parse-xml('<a>x</a>')/a, "
+        "{'plan':{'a':{'layout':'dramatic'}}}))"), "(null)");
+    EXPECT_EQ(xq40_string(doc,
+        "string(element-to-map(parse-xml('<a>x</a>')/a, "
+        "{'plan':{'a':{'layout':'record','type':'string'}}}))"), "(null)");
+    EXPECT_EQ(xq40_string(doc,
+        "string(element-to-map(parse-xml('<a>x</a>')/a, "
+        "{'plan':{'a':{'layout':'simple','type':'integer'}}}))"), "(null)");
+    leptris_document_free(doc);
+}
+
 }  // namespace
