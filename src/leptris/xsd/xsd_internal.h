@@ -6,6 +6,7 @@
 #include <stddef.h>
 
 #include "../../include/leptris/xquery/xquery.h"
+#include "../../include/leptris.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -14,6 +15,23 @@ extern "C" {
 /* Opaque here: compile.c owns the definition; prototypes below
  * take it by pointer only. */
 struct leptris_xsd_schema;
+
+/* #2692: compile a schema document with schemaLocation resolution
+ * through a caller-supplied resolver (the XSLT xsl:import-schema
+ * path, #2685). When `resolve` is non-NULL, `base` is the schema
+ * document's own URI — passed as the callback's base_uri for nested
+ * xs:include/xs:import documents — and sub-documents come from the
+ * callback; when NULL, `base` is a filesystem directory relative
+ * schemaLocations resolve against (NULL = the plain
+ * leptris_xsd_compile contract: includes/imports skipped).
+ * `self_path` is the document's location for override-cycle checks
+ * (NULL when none). */
+LeptrisXsdSchema xsd_compile_with_resolver(const char* xsd_text, size_t len,
+                                           const char* base,
+                                           const char* self_path,
+                                           LeptrisSchemaResolver resolve,
+                                           void* resolve_ud,
+                                           LeptrisStatus* status);
 
 /* One xs:enumeration / facet value, schema-owned. */
 typedef struct xsd_facet_value {

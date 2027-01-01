@@ -190,6 +190,13 @@ struct leptris_xsd_schema {
      * sets carry no version attribute). */
     int saw_relaxed_all;
     char* base_dir;    /* schemaLocation resolution (file compile) */
+    /* #2692: schemaLocation resolution through the XSLT compile
+     * options resolver (when set) + the current document's base URI
+     * (the resolver callback's base_uri; swapped while a resolved
+     * sub-document is captured). */
+    LeptrisSchemaResolver resolver;
+    void* resolver_ud;
+    char resolver_base[4096];
     int include_depth;
     /* xs:override body capture replaces same-named components: the
      * attributeGroup pre-pass must re-register defs the base
@@ -275,6 +282,10 @@ static int xsd_oc_finalize(struct leptris_xsd_schema* s);
 static void xsd_capture_root(struct leptris_xsd_schema* s,
                              LeptrisElement root);
 static char* xsd_read_file(const char* path, size_t* out_len);
+static void xsd_dirname_into(const char* path, char* out, size_t outsz);
+static char* xsd_fetch_schema(struct leptris_xsd_schema* s, const char* base,
+                              const char* loc, char* eff, size_t eff_sz,
+                              size_t* out_len);
 static XsdAttrDecl* xsd_copy_attr_rows(const XsdAttrDecl* src,
                                        int from_base);
 static void xsd_resolve_pending_attr_refs(struct leptris_xsd_schema* s);
@@ -2095,16 +2106,102 @@ static char* xsd_read_file(const char* path, size_t* out_len) {
     return buf;
 }
 
+/* #2692: join a schemaLocation onto the current document base.
+ * URI-style (`file:///a/b/main.xsl` or `s/core.xsd`): the last path
+ * segment is replaced by `loc`; a location carrying its own scheme
+ * or a leading '/' stands alone. Used for the resolver's effective
+ * URI (visited key, child base, self_path). */
+static void xsd_join_location(const char* base, const char* loc,
+                              char* out, size_t outsz) {
+    if (!loc) loc = "";
+    if (!base || !*base || loc[0] == '/' || strstr(loc, "://")) {
+        snprintf(out, outsz, "%s", loc);
+        return;
+    }
+    const char* slash = strrchr(base, '/');
+    const char* bslash = strrchr(base, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+    if (!slash) {
+        snprintf(out, outsz, "%s", loc);
+        return;
+    }
+    size_t dl = (size_t)(slash - base) + 1;
+    snprintf(out, outsz, "%.*s%s", (int)dl, base, loc);
+}
+
+/* #2692: fetch one schemaLocation sub-document. `base` is the
+ * current document's base — a filesystem directory in file mode, the
+ * current document URI in resolver mode. Fills `eff` with the
+ * effective location (visited-set key, and the recursion anchor: a
+ * document URI for resolver mode, a normalized path otherwise) and
+ * returns malloc'd document text (NUL-terminated), or NULL. */
+static char* xsd_fetch_schema(struct leptris_xsd_schema* s, const char* base,
+                              const char* loc, char* eff, size_t eff_sz,
+                              size_t* out_len) {
+    if (out_len) *out_len = 0;
+    if (eff && eff_sz) eff[0] = '\0';
+    if (!s || !loc || !loc[0]) return NULL;
+    if (s->resolver) {
+        char joined[4096];
+        xsd_join_location(base, loc, joined, sizeof(joined));
+        if (eff && eff_sz) snprintf(eff, eff_sz, "%s", joined);
+        char* buf = NULL;
+        size_t n = 0;
+        if (!s->resolver(s->resolver_ud, loc, base, &buf, &n) || !buf)
+            return NULL;
+        /* The callback contract is bytes + length; copy into a
+         * NUL-terminated buffer of our own (the parse path is
+         * length-based, but diagnostic paths treat text as a C
+         * string). */
+        char* text = (char*)malloc(n + 1);
+        if (!text) {
+            free(buf);
+            return NULL;
+        }
+        if (n) memcpy(text, buf, n);
+        text[n] = '\0';
+        free(buf);
+        if (out_len) *out_len = n;
+        return text;
+    }
+    if (!base) return NULL;
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s", base, loc);
+    char canon[4096];
+    xsd_path_normalize(path, canon, sizeof(canon));
+    if (eff && eff_sz) snprintf(eff, eff_sz, "%s", canon);
+    return xsd_read_file(path, out_len);
+}
+
 static LeptrisXsdSchema xsd_compile_impl(const char* xsd_text,
                                          size_t len,
                                          const char* base_dir,
                                          const char* self_path,
+                                         LeptrisSchemaResolver resolver,
+                                         void* resolver_ud,
+                                         const char* resolver_base,
                                          LeptrisStatus* status);
 
 LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile(const char* xsd_text,
                                                  size_t len,
                                                  LeptrisStatus* status) {
-    return xsd_compile_impl(xsd_text, len, NULL, NULL, status);
+    return xsd_compile_impl(xsd_text, len, NULL, NULL, NULL, NULL, NULL,
+                            status);
+}
+
+/* #2692: internal entry for the XSLT xsl:import-schema path — see
+ * the xsd_internal.h contract. */
+LeptrisXsdSchema xsd_compile_with_resolver(const char* xsd_text, size_t len,
+                                           const char* base,
+                                           const char* self_path,
+                                           LeptrisSchemaResolver resolve,
+                                           void* resolve_ud,
+                                           LeptrisStatus* status) {
+    if (resolve)
+        return xsd_compile_impl(xsd_text, len, NULL, self_path, resolve,
+                                resolve_ud, base, status);
+    return xsd_compile_impl(xsd_text, len, base, self_path, NULL, NULL, NULL,
+                            status);
 }
 
 LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_file(
@@ -2138,7 +2235,7 @@ LEPTRIS_API LeptrisXsdSchema leptris_xsd_compile_file(
         base_dir = xsd_strdup(".");
     }
     LeptrisXsdSchema s = xsd_compile_impl(text, len, base_dir,
-                                          path, status);
+                                          path, NULL, NULL, NULL, status);
     free(base_dir);
     free(text);
     return s;
@@ -2193,10 +2290,10 @@ static int xsd_check_include_tns_pass(struct leptris_xsd_schema* s,
             leptris_element_attribute(c, "schemaLocation");
         if (!loc || !base_dir)
             continue;
-        char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", base_dir, loc);
+        char eff[4096];
         size_t flen = 0;
-        char* text = xsd_read_file(path, &flen);
+        char* text = xsd_fetch_schema(s, base_dir, loc, eff, sizeof(eff),
+                                      &flen);
         if (!text) continue;
         LeptrisDocument sub = leptris_parse_string(text, flen, NULL);
         free(text);
@@ -2228,20 +2325,19 @@ static int xsd_check_include_tns_pass(struct leptris_xsd_schema* s,
         }
         if (!err && subroot) {
             /* Recurse with the sub-document's own tns and the
-             * sub-file's directory as the include base. */
+             * sub-document's base as the include base: a document
+             * URI in resolver mode, the sub-file's directory
+             * otherwise. */
             char sub_base[4096];
-            const char* slash = strrchr(path, '/');
-            const char* bslash = strrchr(path, '\\');
-            if (bslash && (!slash || bslash > slash)) slash = bslash;
-            if (slash) {
-                size_t bl = (size_t)(slash - path);
-                if (bl >= sizeof(sub_base)) bl = sizeof(sub_base) - 1;
-                memcpy(sub_base, path, bl);
-                sub_base[bl] = 0;
-                if (xsd_check_include_tns_pass(s, subroot, sub_tns,
-                                               sub_base, depth + 1)) {
-                    err = 2;
-                }
+            if (s->resolver) {
+                snprintf(sub_base, sizeof(sub_base), "%s", eff);
+            } else {
+                xsd_dirname_into(eff, sub_base, sizeof(sub_base));
+            }
+            if (sub_base[0] &&
+                xsd_check_include_tns_pass(s, subroot, sub_tns,
+                                           sub_base, depth + 1)) {
+                err = 2;
             }
         }
         leptris_document_free(sub);
@@ -2256,8 +2352,8 @@ static int xsd_check_include_tns_pass(struct leptris_xsd_schema* s,
 
 static int xsd_check_include_tns(struct leptris_xsd_schema* s,
                                  LeptrisElement root) {
-    return xsd_check_include_tns_pass(s, root, s->target_ns, s->base_dir,
-                                      0);
+    const char* base = s->resolver ? s->resolver_base : s->base_dir;
+    return xsd_check_include_tns_pass(s, root, s->target_ns, base, 0);
 }
 
 /* Schema-structure constraints (the conformance lane's schema-error
@@ -3482,7 +3578,8 @@ static void xsd_dirname_into(const char* path, char* out, size_t outsz) {
  * namespace and skips the rest ("already imported with the schema
  * located at ..."), so later docs' declarations must not
  * resolve. */
-static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
+static void xsd_collect_decls_doc(struct leptris_xsd_schema* s,
+                                  LeptrisElement root, const char* eff_tns,
                                   const char* base_dir,
                                   struct xsd_decl_set* set,
                                   char (*claimed)[256], int* nclaimed,
@@ -3541,10 +3638,10 @@ static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
                 if (strcmp(claimed[ci], imp_ns) == 0) seen = 1;
             if (seen) continue; /* skipped import: provides nothing */
         }
-        char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", base_dir, loc);
+        char eff[4096];
         size_t flen = 0;
-        char* text = xsd_read_file(path, &flen);
+        char* text = xsd_fetch_schema(s, base_dir, loc, eff, sizeof(eff),
+                                      &flen);
         if (!text) continue; /* missing file: provides nothing */
         LeptrisDocument sub = leptris_parse_string(text, flen, NULL);
         free(text);
@@ -3560,11 +3657,14 @@ static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
         if (subroot) {
             const char* sub_tns = leptris_element_attribute(
                 subroot, "targetNamespace");
-            const char* eff = is_inc ? (sub_tns ? sub_tns : eff_tns)
-                                     : sub_tns;
+            const char* eff_t = is_inc ? (sub_tns ? sub_tns : eff_tns)
+                                       : sub_tns;
             char sub_base[4096];
-            xsd_dirname_into(path, sub_base, sizeof(sub_base));
-            xsd_collect_decls_doc(subroot, eff, sub_base, set,
+            if (s && s->resolver)
+                snprintf(sub_base, sizeof(sub_base), "%s", eff);
+            else
+                xsd_dirname_into(eff, sub_base, sizeof(sub_base));
+            xsd_collect_decls_doc(s, subroot, eff_t, sub_base, set,
                                   claimed, nclaimed, cmax, depth + 1);
         }
         /* leptris#1913/#1926: override and redefine bodies'
@@ -3572,7 +3672,7 @@ static void xsd_collect_decls_doc(LeptrisElement root, const char* eff_tns,
          * derivation element as a pseudo-root (it has no
          * include/import children of its own). */
         if (strcmp(l, "override") == 0 || strcmp(l, "redefine") == 0)
-            xsd_collect_decls_doc(c, eff_tns, base_dir, set,
+            xsd_collect_decls_doc(s, c, eff_tns, base_dir, set,
                                   claimed, nclaimed, cmax, depth + 1);
         leptris_document_free(sub);
     }
@@ -3655,7 +3755,8 @@ static int xsd_check_refs(struct leptris_xsd_schema* s,
     struct xsd_decl_set set = {NULL, 0, 0};
     char claimed[32][256];
     int nclaimed = 0;
-    xsd_collect_decls_doc(root, s->target_ns, s->base_dir, &set,
+    const char* base = s->resolver ? s->resolver_base : s->base_dir;
+    xsd_collect_decls_doc(s, root, s->target_ns, base, &set,
                           claimed, &nclaimed, 32, 0);
     int rc = xsd_check_refs_walk(root, s, &set);
     free(set.d);
@@ -3755,7 +3856,10 @@ static int xsd_check_override_mutual(struct leptris_xsd_schema* s,
                                                     "schemaLocation");
         if (!loc || !sub_base_dir) continue;
         char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", sub_base_dir, loc);
+        if (s->resolver)
+            xsd_join_location(sub_base_dir, loc, path, sizeof(path));
+        else
+            snprintf(path, sizeof(path), "%s/%s", sub_base_dir, loc);
         char canon[4096];
         xsd_path_normalize(path, canon, sizeof(canon));
         if (strcmp(canon, s->self_path) != 0) continue;
@@ -3845,13 +3949,12 @@ static int xsd_check_override_docs(struct leptris_xsd_schema* s,
         }
         const char* loc = leptris_element_attribute((LeptrisElement)n,
                                                     "schemaLocation");
-        if (!loc || !s->base_dir) continue;
-        char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", s->base_dir, loc);
+        const char* cur_base = s->resolver ? s->resolver_base : s->base_dir;
+        if (!loc || !cur_base) continue;
         char canon[4096];
-        xsd_path_normalize(path, canon, sizeof(canon));
         size_t flen = 0;
-        char* text = xsd_read_file(path, &flen);
+        char* text = xsd_fetch_schema(s, cur_base, loc, canon, sizeof(canon),
+                                      &flen);
         if (!text) continue;
         LeptrisDocument sub = leptris_parse_string(text, flen, NULL);
         free(text);
@@ -3885,7 +3988,10 @@ static int xsd_check_override_docs(struct leptris_xsd_schema* s,
         }
         /* src-override.3: the mutual-override conflict */
         char sub_base[4096];
-        xsd_dirname_into(canon, sub_base, sizeof(sub_base));
+        if (s->resolver)
+            snprintf(sub_base, sizeof(sub_base), "%s", canon);
+        else
+            xsd_dirname_into(canon, sub_base, sizeof(sub_base));
         int rc = xsd_check_override_mutual(s, subroot, sub_base, top,
                                            ntop);
         leptris_document_free(sub);
@@ -7012,6 +7118,9 @@ static LeptrisXsdSchema xsd_compile_impl(const char* xsd_text,
                                          size_t len,
                                          const char* base_dir,
                                          const char* self_path,
+                                         LeptrisSchemaResolver resolver,
+                                         void* resolver_ud,
+                                         const char* resolver_base,
                                          LeptrisStatus* status) {
     if (status) *status = LEPTRIS_OK;
     if (!xsd_text || len == 0) {
@@ -7026,12 +7135,24 @@ static LeptrisXsdSchema xsd_compile_impl(const char* xsd_text,
         return NULL;
     }
     s->base_dir = xsd_strdup(base_dir);
+    /* #2692: resolver-backed schemaLocation resolution (XSLT
+     * xsl:import-schema): the callback serves sub-documents and the
+     * entry URI anchors relative locations. */
+    s->resolver = resolver;
+    s->resolver_ud = resolver_ud;
+    if (resolver_base && resolver_base[0])
+        snprintf(s->resolver_base, sizeof(s->resolver_base), "%s",
+                 resolver_base);
     /* #2150 §4.3.2: the compiled file's own normalized path — the
      * mutual-override conflict check matches inner override targets
      * against it (lexical normalization only; no filesystem id). */
     if (self_path) {
         char canon[4096];
-        xsd_path_normalize(self_path, canon, sizeof(canon));
+        /* Resolver mode: the self path is already the document URI
+         * (lexical normalization would collapse the "file://"
+         * scheme); file mode normalizes the filesystem path. */
+        if (resolver) snprintf(canon, sizeof(canon), "%s", self_path);
+        else xsd_path_normalize(self_path, canon, sizeof(canon));
         s->self_path = xsd_strdup(canon);
         /* #2184: the entry document is IN the visited set — the
          * redefine/override chase must not re-enter and re-capture
@@ -8350,26 +8471,30 @@ static void xsd_override_set_collect(struct leptris_xsd_schema* s,
         const char* loc = leptris_element_attribute(
             (LeptrisElement)n, "schemaLocation");
         if (!loc || !base_dir) continue;
-        char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", base_dir, loc);
         char canon[4096];
-        xsd_path_normalize(path, canon, sizeof(canon));
+        size_t flen = 0;
+        char* text = xsd_fetch_schema(s, base_dir, loc, canon, sizeof(canon),
+                                      &flen);
+        if (!text) continue;
         int seen = 0;
         for (int i = 0; i < *nvisited; i++)
             if (strcmp(visited[i], canon) == 0) seen = 1;
-        if (seen) continue;
+        if (seen) {
+            free(text);
+            continue;
+        }
         if (*nvisited < 8)
             snprintf(visited[(*nvisited)++], 4096, "%s", canon);
-        size_t flen = 0;
-        char* text = xsd_read_file(path, &flen);
-        if (!text) continue;
         LeptrisDocument sub = leptris_parse_string(text, flen, NULL);
         free(text);
         if (!sub) continue;
         LeptrisElement subroot = leptris_document_root(sub);
         if (subroot) {
             char sub_base[4096];
-            xsd_dirname_into(canon, sub_base, sizeof(sub_base));
+            if (s->resolver)
+                snprintf(sub_base, sizeof(sub_base), "%s", canon);
+            else
+                xsd_dirname_into(canon, sub_base, sizeof(sub_base));
             xsd_override_set_collect(s, subroot, sub_base, depth + 1,
                                      visited, nvisited);
         }
@@ -9032,15 +9157,20 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
             strcmp(local, "override") == 0) {
             const char* loc = leptris_element_attribute(
                 (LeptrisElement)n, "schemaLocation");
-            if (loc && s->base_dir && s->include_depth < 16) {
-                char path[4096];
-                snprintf(path, sizeof(path), "%s/%s", s->base_dir,
-                         loc);
+            const char* cur_base =
+                s->resolver ? s->resolver_base : s->base_dir;
+            if (loc && cur_base && s->include_depth < 16) {
                 /* leptris#1644: capture each schema unit once per
                  * compile — mark before recursing so cycles close
                  * (w.xsd includes a1.xsd includes w.xsd). */
                 char canon[4096];
-                xsd_path_normalize(path, canon, sizeof(canon));
+                if (s->resolver) {
+                    xsd_join_location(cur_base, loc, canon, sizeof(canon));
+                } else {
+                    char path[4096];
+                    snprintf(path, sizeof(path), "%s/%s", cur_base, loc);
+                    xsd_path_normalize(path, canon, sizeof(canon));
+                }
                 /* #2184 §4.2.2/§4.3: a redefine/override location
                  * graph must not close back on itself (the IBM
                  * cyclic-redefine family — si02c redefines si02
@@ -9085,22 +9215,37 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                 if (strcmp(local, "redefine") == 0 ||
                     strcmp(local, "override") == 0)
                     xsd_ro_stack_push(s, canon);
+                /* Fetch the sub-document while the parent base is
+                 * still installed (resolver callbacks see the
+                 * including document's URI). */
+                size_t flen = 0;
+                char eff[4096];
+                char* text = xsd_fetch_schema(s, cur_base, loc, eff,
+                                              sizeof(eff), &flen);
                 /* The SUBFILE's own schemaLocations resolve
                  * against ITS directory, not the compiled
                  * file's (#440 shape A): wml-2010 -> word12 ->
                  * ../iso/wml.xsd, and wml.xsd's same-dir
                  * shared-*.xsd siblings would resolve against
                  * microsoft/ and silently vanish — truncating
-                 * every content model referencing them. */
+                 * every content model referencing them. In resolver
+                 * mode the sub-document's joined URI is the base. */
                 char* saved_dir = s->base_dir;
                 char* sub_dir = NULL;
-                const char* lslash = strrchr(canon, '/');
-                if (lslash) {
-                    sub_dir = leptris_strndup(canon, lslash - canon);
-                    if (sub_dir) s->base_dir = sub_dir;
+                char saved_rbase[4096];
+                saved_rbase[0] = '\0';
+                if (s->resolver) {
+                    snprintf(saved_rbase, sizeof(saved_rbase), "%s",
+                             s->resolver_base);
+                    snprintf(s->resolver_base, sizeof(s->resolver_base),
+                             "%s", canon);
+                } else {
+                    const char* lslash = strrchr(canon, '/');
+                    if (lslash) {
+                        sub_dir = leptris_strndup(canon, lslash - canon);
+                        if (sub_dir) s->base_dir = sub_dir;
+                    }
                 }
-                size_t flen = 0;
-                char* text = xsd_read_file(path, &flen);
                 if (text) {
                     LeptrisDocument sub =
                         leptris_parse_string(text, flen, NULL);
@@ -9296,7 +9441,9 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                                 char ovisited[8][4096];
                                 int nvisited = 0;
                                 xsd_override_set_collect(
-                                    s, subroot, s->base_dir, 0,
+                                    s, subroot,
+                                    s->resolver ? s->resolver_base
+                                                : s->base_dir, 0,
                                     ovisited, &nvisited);
                             }
                             s->include_depth++;
@@ -9447,7 +9594,10 @@ static void xsd_capture_root(struct leptris_xsd_schema* s,
                  * base_dir lost (and its strdup leaked) while the
                  * later imports resolve against the subfile's
                  * directory. */
-                if (sub_dir) {
+                if (s->resolver) {
+                    memcpy(s->resolver_base, saved_rbase,
+                           sizeof(s->resolver_base));
+                } else if (sub_dir) {
                     s->base_dir = saved_dir;
                     free(sub_dir);
                 }

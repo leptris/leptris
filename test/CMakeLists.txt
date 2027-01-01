@@ -476,6 +476,7 @@ leptris_add_test(test_xslt_functions_user xslt/test_xslt_functions_user.cpp)
 leptris_add_test(test_xslt_varsemantics xslt/test_xslt_varsemantics.cpp)
 # #2685: schema-aware XSLT 3.0 (xsl:import-schema, compile options).
 leptris_add_test(test_xslt_schema_aware xslt/test_xslt_schema_aware.cpp)
+leptris_add_test(test_xslt_schema_validate xslt/test_xslt_schema_validate.cpp)
 if(LEPTRIS_ENABLE_DUCET)
     target_compile_definitions(test_xslt PRIVATE LEPTRIS_HAS_DUCET=1)
     if(TARGET test_qt3)

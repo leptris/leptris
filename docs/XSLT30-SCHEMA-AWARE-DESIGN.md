@@ -36,8 +36,8 @@ construction.
 **Out of scope (now)**
 - CSA multi-output; streaming XSLT (#2684 — shares only `xsl:mode typed`
   and the type map).
-- Full PSVI (identity-constraint exposure; `xsl:validate` if deferred),
-  XSLT packages, XQuery modules.
+- Full PSVI (identity-constraint exposure; the `xsl:validate`
+  instruction landed in S6 — see §7), XSLT packages, XQuery modules.
 - `xsl:function` (XSLT 2.0/3.0 user-defined functions): `xslt_parse.c:1323,
   1385` recognises only EXSLT `func:function`; separate gap, typed
   signatures may land later.
@@ -305,6 +305,15 @@ LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
   for occurrence-less arms).
 - **S5 (optional)** — `xsl:function` typed signatures; `xsl:validate`;
   schema-aware streaming.
+- **S6 — `xsl:validate` + chameleon schema resolution (#2692, shipped).**
+  `xsl:validate` instruction (validation model of §25.4: `validation`
+  `strict|lax|preserve|strip` / `type`, `select` or sequence-constructor
+  operand, validated annotated copies; `XTTE1510`/`XTTE1540` errors),
+  XTSE1505 mutual-exclusion check, and nested `xs:include`/`xs:import`
+  resolution through the XSLT schema resolver (chameleon includes adopt
+  the includer's target namespace; import namespace rules per XSD 1.0
+  §4.2.3). See §7; tests `test/xslt/test_xslt_schema_validate.cpp`
+  (20 specs).
 
 ## 5. Test and conformance plan
 
@@ -347,3 +356,74 @@ LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
   immutable and shared across concurrent transforms — verify the schema's
   `type_cache` (`xsd_internal.h:313`) is thread-safe or move the cache
   per validate call.
+
+## 7. S6 shipped: `xsl:validate` and chameleon schema resolution (#2692)
+
+### 7.1 `xsl:validate` — semantics and spec status
+
+**Spec status (verified against W3C XSLT 3.0 Recommendation and drafts).**
+The XSLT 3.0 Recommendation (`https://www.w3.org/TR/xslt-30/`) defines
+**no `xsl:validate` instruction**: its validation model is §25.4 —
+`[xsl:]validation` (`strip|preserve|strict|lax`) and `[xsl:]type` on
+construction instructions (§25.4.1.1/§25.4.1.2, "The Validation Process"
+§25.4.1.3), with static error `XTSE1505` (both attributes),
+`XTSE1660` (schema-aware feature unsupported) and dynamic errors
+`XTTE1510`/`XTTE1512`/`XTTE1515`/`XTTE1540`. The XSLT 2.0/2.1/3.0
+working drafts and the XSLT 4.0 editor's draft likewise contain no such
+element. The nearest W3C-defined per-node primitive is XQuery 3.1 §3.21
+"Validate Expressions" (`validate strict|lax|type Name { Expr }`), which
+returns a new annotated copy, defaults to `strict`, and raises
+`XQDY0027`/`XQDY0084`/`XQDY0061`/`XQTY0030`/`XQST0104`.
+
+`xsl:validate` is therefore shipped as an instruction **following the
+§25.4 validation model** (attributes, error codes and annotation rules
+match the construction-instruction validation already shipped in S3/S5):
+
+| part | behaviour |
+|---|---|
+| attributes | `validation` = `strict` \| `lax` \| `preserve` \| `strip`; `type` = type QName (mutually exclusive → `XTSE1505`); unknown mode → `XTSE0020`; unbound `type` prefix → `XTSE0020`; neither given → default `strict` (XQuery §3.21 analogy); strict/lax/`type` without an `xsl:import-schema` → `XTSE1660` |
+| operand | `@select` expression, else the sequence-constructor content (captured as an RTF and re-emitted); typically `<xsl:copy-of select="."/>` |
+| result | validated, annotated copies emitted with the same item rules as `xsl:copy-of` (elements deep-copied, attributes bound on the pending parent, text/comment/PI copied); works in sequence constructors, `xsl:variable` content, and named templates |
+| validation | reuses `xslt_validate_result_element` / `xslt_validate_result_type` / `xslt_validate_result_attr` (same helpers as `xsl:copy-of` `validation=`/`type=`): strict requires a top-level element/attribute declaration; lax accepts undeclared nodes untyped; `preserve` carries source annotations; `strip` drops them |
+| errors | `XTTE1510` (declaration validation failure) / `XTTE1540` (`@type` failure) through the shared result-validation helper |
+
+Implementation: `XSLT_INSTR_VALIDATE` (`xslt_internal.h`), parse handler
+in `xslt_parse.c`, `op_validate` plus the factored
+`xslt_copy_validated_result` helper shared with `op_copy_of`
+(`xslt_exec.c`). The XTSE1505 check lives in `parse_validation_attrs`
+so it also covers the existing construction instructions.
+
+### 7.2 Chameleon `xs:include`/`xs:import` through the XSLT schema resolver
+
+The compile options resolver (`LeptrisSchemaResolver`) previously served
+only the top-level `xsl:import-schema/@schema-location`; schemas
+compiled with `leptris_xsd_compile` had no base directory, so nested
+`xs:include`/`xs:import`/`redefine`/`override` documents were silently
+skipped. `xsd_compile_with_resolver` (internal, `xsd_internal.h`)
+threads the resolver + document URI into the XSD compiler
+(`compile.c`: `resolver`, `resolver_ud`, `resolver_base`), and every
+schemaLocation chase (include-tns check, ref collection, override
+checks, capture chase) fetches sub-documents through it. The resolver
+callback receives the `schemaLocation` as written and the including
+document's resolved URI as `base_uri`; without a resolver the same
+paths resolve against the schema document's filesystem directory (so
+`leptris_xslt_parse_file_ex`/disk fixtures work for nested includes).
+Chameleon includes (sub-schema without `targetNamespace`) adopt the
+includer's namespace via the existing `unit_tns_override` capture path;
+`xs:import` applies the XSD 1.0 §4.2.3 rules (`src-import.1`/`.2`) and
+a foreign-namespace `xs:include` is rejected (`src-include.1`).
+Foreign-namespace components reached through an `xs:import` inside an
+imported schema are now found by the XSLT schema lookups
+(`xslt_schema_for_doc` / `xslt_validate_result_element` match by
+declaration when the entry namespace does not match).
+
+Tests: `test/xslt/test_xslt_schema_validate.cpp` — 20 specs (the
+initial 18 all failed against `a557c33f`; default-mode and
+attribute-operand specs were added alongside): xsl:validate strict/lax
+success and failure codes, `@type`, default mode, attribute operands,
+variable / sequence-constructor / named-template placement,
+preserve/strip, static errors (`XTSE0020`, `XTSE1505`, `XTSE1660`);
+chameleon include via resolver (typed source atomization,
+`schema-element()` pattern, constructed validation, inline
+`xsl:import-schema` + resolver, disk base-URI fixture); import
+namespace rules and include-tns rejection.
