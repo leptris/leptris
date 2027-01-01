@@ -11,6 +11,7 @@ extern "C" {
 #include "leptris.h"
 #include "leptris/index/index.h"
 }
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1402,6 +1403,164 @@ TEST(StructuralIndex, FastAttributeScannerRejectsInvalidNames) {
     expect_parse_error("<r abc=\"1\"=\"2\"/>");
 }
 
+/* Phase 12: the exact 16-byte row path (` a0="<10 bytes>"`) is taken by
+ * 2-char-name attributes whose closing quote sits at byte 14. It must
+ * record the exact name/value/flags for every 10-byte value shape
+ * (suspects, leading '#', single quotes inside a double-quoted value,
+ * empty/short values fall back to the template/scan paths) and reject
+ * malformed rows where a quote hides inside the 10-byte window. */
+TEST(StructuralIndex, ExactSixteenByteRowAttributes) {
+    struct Row {
+        const char* name;
+        const char* value;
+    };
+    const Row rows[] = {
+        {"a0", "1234567890"},
+        {"a1", "1234&67890"},   /* entity flag, 10 bytes */
+        {"a2", "1234\t67890"},  /* literal tab flag, 10 bytes */
+        {"a3", "1234\r67890"},  /* literal CR flag, 10 bytes */
+        {"a4", "1234\n67890"},  /* literal LF flag, 10 bytes */
+        {"a5", "#123456789"},   /* leading '#' (SWAR borrow case) */
+        {"a6", "1234'67890"},   /* single quote inside double quotes */
+        {"a7", "a&amp;bxyz"},   /* entity flag near the middle */
+        {"b0", "x y z w uv"},   /* spaces are not suspect flags */
+        {"b1", ""},             /* empty value (not the 16-byte row) */
+        {"id", "7"},            /* short value (template SWAR path) */
+        {"c3", "0123456789"},
+    };
+    std::string xml = "<r";
+    for (const Row& r : rows) {
+        xml += ' ';
+        xml += r.name;
+        xml += "=\"";
+        xml += r.value;
+        xml += '"';
+    }
+    xml += "/>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    size_t na = 0;
+    const LeptrisIndexAttr* a = leptris_index_attrs(ix, &na);
+    ASSERT_EQ(na, sizeof(rows) / sizeof(rows[0]));
+    ASSERT_NE(a, nullptr);
+    for (size_t i = 0; i < na; i++) {
+        EXPECT_EQ(view(ix, a[i].name_off, a[i].name_len), rows[i].name)
+            << i;
+        EXPECT_EQ(view(ix, a[i].value_off, a[i].value_len), rows[i].value)
+            << i;
+        EXPECT_EQ(a[i].flags, expected_attr_flags(rows[i].value)) << i;
+        EXPECT_EQ(a[i].owner, 0u) << i;
+    }
+    leptris_index_free(ix);
+
+    /* Long run of exact 16-byte rows (with the varying short `id` first
+     * in each record) must agree with the generic classification. */
+    std::string run = "<data>\n";
+    for (int i = 1; i <= 500; i++) {
+        char line[256];
+        std::snprintf(line, sizeof line,
+                      "  <record id=\"%d\" a0=\"v%09d\" a1=\"%s\" "
+                      "a2=\"v%09d\" a3=\"v%09d\" a4=\"v%09d\" a5=\"v%09d\" "
+                      "a6=\"v%09d\" a7=\"v%09d\"/>\n",
+                      i, i, (i % 7 == 0) ? "1234&67890" : "w000000000",
+                      i, i, i, i, i, i);
+        run += line;
+    }
+    run += "</data>\n";
+    LeptrisIndex* rix = parse_ok(run);
+    ASSERT_NE(rix, nullptr);
+    size_t rna = 0;
+    const LeptrisIndexAttr* ra = leptris_index_attrs(rix, &rna);
+    ASSERT_EQ(rna, 500u * 9u);
+    for (int i = 1; i <= 500; i++) {
+        const size_t base = (size_t)(i - 1) * 9u;
+        EXPECT_EQ(view(rix, ra[base].name_off, ra[base].name_len), "id")
+            << i;
+        EXPECT_EQ(view(rix, ra[base].value_off, ra[base].value_len),
+                  std::to_string(i))
+            << i;
+        EXPECT_EQ(view(rix, ra[base + 1].name_off, ra[base + 1].name_len),
+                  "a0")
+            << i;
+        char want[32];
+        std::snprintf(want, sizeof want, "v%09d", i);
+        EXPECT_EQ(view(rix, ra[base + 1].value_off, ra[base + 1].value_len),
+                  want)
+            << i;
+        EXPECT_EQ(ra[base + 1].value_len, 10u) << i;
+        EXPECT_EQ(ra[base + 2].flags,
+                  (i % 7 == 0) ? LEPTRIS_INDEX_ATTR_HAS_ENTITY : 0u)
+            << i;
+    }
+    for (unsigned threads : {2u, 4u, 8u}) {
+        LeptrisIndex* rpar = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(run.data(), run.size(), 0,
+                                               threads, &rpar),
+                  LEPTRIS_OK)
+            << threads;
+        ASSERT_NE(rpar, nullptr) << threads;
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(rix, rpar)) << threads;
+        leptris_index_free(rpar);
+    }
+    leptris_index_free(rix);
+
+    /* Malformed: an embedded quote at byte 14 with an earlier closing
+     * quote must not be accepted as a 10-byte row. */
+    expect_parse_error("<r a0=\"12\"4567890\"/>");
+    expect_parse_error("<r a0=\"1234\"567890\"/>");
+    expect_parse_error("<r a0=\"\"\"/>");
+    expect_parse_error("<r a0=\"1234567890\"\"/>");
+}
+
+/* Phase 12: table arrays above the big-allocation threshold are
+ * mmap/VirtualAlloc-backed on some builds; single-thread and parallel
+ * parses must fill, merge, chunk-release and free them identically. */
+TEST(StructuralIndex, LargeTableAllocationRoundTrip) {
+    std::string xml;
+    xml.reserve(13u * 1024u * 1024u);
+    xml += "<?xml version=\"1.0\"?>\n<data>\n";
+    const int nrecords = 80000;
+    char line[320];
+    for (int i = 1; i <= nrecords; i++) {
+        std::snprintf(line, sizeof line,
+                      "  <record id=\"%d\" a0=\"v%09d\" a1=\"v%09d\" "
+                      "a2=\"v%09d\" a3=\"v%09d\" a4=\"v%09d\" a5=\"v%09d\" "
+                      "a6=\"v%09d\" a7=\"v%09d\"/>\n",
+                      i, i, i, i, i, i, i, i, i);
+        xml += line;
+    }
+    xml += "</data>\n";
+    LeptrisIndex* single = parse_ok(xml);
+    ASSERT_NE(single, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(single), (size_t)nrecords + 1u);
+    size_t na = 0;
+    const LeptrisIndexAttr* a = leptris_index_attrs(single, &na);
+    ASSERT_EQ(na, (size_t)nrecords * 9u);
+    ASSERT_NE(a, nullptr);
+    EXPECT_EQ(a[0].owner, 1u);
+    EXPECT_EQ(view(single, a[0].name_off, a[0].name_len), "id");
+    EXPECT_EQ(a[na - 1].owner, (uint32_t)nrecords);
+    EXPECT_EQ(view(single, a[na - 1].name_off, a[na - 1].name_len), "a7");
+    EXPECT_EQ(a[na - 1].value_len, 10u);
+    for (unsigned threads : {2u, 4u, 8u}) {
+        LeptrisIndex* par = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(xml.data(), xml.size(), 0,
+                                               threads, &par),
+                  LEPTRIS_OK)
+            << threads;
+        ASSERT_NE(par, nullptr) << threads;
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(single, par))
+            << threads;
+        leptris_index_free(par);
+    }
+    LeptrisIndex* copy = nullptr;
+    ASSERT_EQ(leptris_index_parse(xml.data(), xml.size(), 0, &copy),
+              LEPTRIS_OK);
+    EXPECT_NO_FATAL_FAILURE(expect_same_index(single, copy));
+    leptris_index_free(copy);
+    leptris_index_free(single);
+}
+
 /* Phase 9: a '#' directly after an opening quote was taken as the
  * closing quote by the SWAR quote mask (the borrow out of the opening
  * quote's zero lane raises the next lane when that byte xors to 1:
@@ -2287,6 +2446,62 @@ TEST(StructuralIndex, SegmentedSparseAmbiguousBoundaryFallsBack) {
     leptris_index_free(par);
     leptris_index_free(ix);
 }
+
+/* Phase 12: a > 1 GiB input whose part tables exceed the big-allocation
+ * threshold and the 4 MiB source-release batch (mmap-backed part
+ * tables, chunked prefix release during the parallel merge, per-table
+ * frees). The sparse file holds 300k tags/attrs/text runs in segment 0
+ * (tables 4.8-7.2 MB, above 4 MB) followed by a multi-GB comment hole;
+ * single-thread and parallel tables must be byte-identical. */
+TEST(StructuralIndex, SegmentedSparseBigPartTablesParallel) {
+    if (sizeof(size_t) < 8) GTEST_SKIP() << "needs 64-bit size_t";
+    const size_t LIMIT = (size_t)0xFFFFFF01u;
+    const int nrec = 300000;
+    std::string head;
+    head.reserve(4u * 1024u * 1024u);
+    head += "<?xml version=\"1.0\"?>\n<r>";
+    for (int i = 0; i < nrec; i++) head += "<a k=\"v\"/>\n";
+    head += "<!--";
+    const std::string tail = "--></r>";
+    const size_t posB = LIMIT - tail.size();
+    ASSERT_GT(posB, head.size() + 16);
+    SparseFile sf;
+    ASSERT_TRUE(sf.build({{0, head}, {posB, tail}}, LIMIT))
+        << "cannot create sparse file";
+    const char* buf = sf.data;
+
+    LeptrisIndex* ix = nullptr;
+    ASSERT_EQ(leptris_index_parse(buf, LIMIT, LEPTRIS_INDEX_BORROW_INPUT, &ix),
+              LEPTRIS_OK);
+    ASSERT_NE(ix, nullptr);
+    EXPECT_TRUE(leptris_index_is_segmented(ix));
+    EXPECT_EQ(leptris_index_tag_count(ix), (size_t)nrec + 1u);
+    size_t na = 0, nt = 0;
+    leptris_index_attrs(ix, &na);
+    leptris_index_texts(ix, &nt);
+    EXPECT_EQ(na, (size_t)nrec);
+    EXPECT_EQ(nt, (size_t)nrec);
+    EXPECT_EQ(off_view(ix, leptris_index_tag_open_offset(ix, 0), 2), "<r");
+    EXPECT_EQ(off_view(ix, leptris_index_tag_open_offset(ix,
+                                                         (uint32_t)nrec), 2),
+              "<a");
+
+    for (unsigned threads : {2u, 4u}) {
+        LeptrisIndex* par = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(buf, LIMIT,
+                                               LEPTRIS_INDEX_BORROW_INPUT,
+                                               threads, &par),
+                  LEPTRIS_OK)
+            << "threads=" << threads;
+        ASSERT_NE(par, nullptr);
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(ix, par))
+            << "threads=" << threads;
+        EXPECT_NO_FATAL_FAILURE(expect_same_segmented(ix, par))
+            << "threads=" << threads;
+        leptris_index_free(par);
+    }
+    leptris_index_free(ix);
+}
 #else
 TEST(StructuralIndex, SegmentedSparseBoundary) {
     GTEST_SKIP() << "sparse-file mmap tests are POSIX-only";
@@ -2295,6 +2510,9 @@ TEST(StructuralIndex, SegmentedSparseFiveGBWideOffsets) {
     GTEST_SKIP() << "sparse-file mmap tests are POSIX-only";
 }
 TEST(StructuralIndex, SegmentedSparseAmbiguousBoundaryFallsBack) {
+    GTEST_SKIP() << "sparse-file mmap tests are POSIX-only";
+}
+TEST(StructuralIndex, SegmentedSparseBigPartTablesParallel) {
     GTEST_SKIP() << "sparse-file mmap tests are POSIX-only";
 }
 #endif

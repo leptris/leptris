@@ -1586,3 +1586,241 @@ copy + caller mapping); borrow mode is the intended large-file path.
   verified functionally; the CLI still reads the file into a buffer
   rather than mmap'ing it, so the `bigquery` mmap rows are the 5.1 GB
   performance numbers.
+
+---
+
+## Phase 12 — uniform 16-byte attribute-row fast path, long-value fast continuation, parallel peak-RSS fix
+
+### Diagnosis
+
+- **attrheavy_1mb single-thread** (0.305 ms borrow, 3.2 GB/s) is
+  attribute-bound. A synthetic decomposition (`<record/>` lines vs the
+  full record shape) put 6,999 self-closed tags + 6,999 text runs at
+  ~42 µs and the 62,982 attributes at ~237 µs (~4.2 ns / ~18–22 cycles
+  per attribute). The ARM64 `-O3` disassembly of `idx_scan_range` (FULL)
+  showed the short-attribute short loop at ~84–98 instructions per
+  attribute: the long-step `bl` shared the loop latch, so its
+  caller-saved clobbers forced the short path to rematerialize
+  loop-invariant constants (`~w0 & HIGHS`, `NEG_ONES`, name-class table
+  adrp/add) and spill `aend`/`len`/`a` every iteration; the serial
+  chain was load w0 → `=` ctz → variable shift to opening quote → quote
+  mask clear → ctz → buffer-load quote confirmation → pnext (~18–20
+  cycles).
+- **tiger_69kb** (19.2 µs borrow) spends 44,978 of its 50,913
+  attribute-value bytes in values ≥ 32 bytes (`d` ~123 B × 365,
+  `transform` ~40 B × 64). Every such attribute failed the 16-byte
+  short probe and the 32-byte long probe, then fell back to the generic
+  loop, which re-scanned the name and called `idx_scan_quoted`
+  (including another SWAR pass over bytes already loaded).
+- **Parallel transient peak on 5.1 GB**: parts are built as separate
+  table sets and copied into the destination; on macOS `free()` of
+  large malloc blocks does not return pages to the process RSS, so
+  parts + destination stack (~2× tables = 17.0 GB decimal with the
+  5.1 GB input). `madvise(MADV_DONTNEED / MADV_FREE /
+  MADV_FREE_REUSABLE)` left `ps` RSS unchanged; only `munmap` drops
+  the pages.
+
+### Levers shipped
+
+1. **Short-attribute step rewrite (`idx_fast_attr_short`).** The
+   attribute run is split into a tight short-only loop (no call on its
+   back edge, so constants stay in registers) plus an outer loop that
+   hands long attributes to the out-of-line long step. The ending quote
+   is derived from the two loaded words in parallel (the opening quote
+   is matched by comparing the first `"` position with `eq+1`, no
+   variable shift), and the closing-quote candidate is confirmed from
+   the register words. A borrow out of the opening-quote zero lane can
+   only raise the byte directly after it (`'#'` at the value start), so
+   only a candidate exactly at the value start is confirmed against a
+   small `'#'`-chain loop; every later lowest flag is a genuine quote.
+2. **Uniform 16-byte row path.** Inside the short step a 2-character
+   name template (`ab="`, bytes 2..3 of the first word == `0x223D`)
+   bypasses the `=`/opening-quote position derivation; for the exact
+   16-byte row shape (` aN="<10 bytes>"`, closing quote at byte 14) one
+   NEON 16-byte load checks "exactly two double quotes" (`vaddlv` sum
+   == 510, so none inside the value) and the suspect mask, then fills
+   the 24-byte record with constant `value_len=10`. Non-matching
+   attributes fall through to the template SWAR close or the generic
+   short derivation unchanged; all paths record identical fields and
+   flags (differential hash-verified against `origin/main`).
+3. **Long-value fast continuation (`idx_fast_attr_long`).** When the
+   closing quote is past the 32-byte window, the long step now calls
+   `idx_scan_quoted` from the value start and fills the record directly
+   instead of returning 0 and re-parsing the name in the generic loop
+   (covers SVG `d`/`transform` and other long attribute values).
+4. **Parallel peak-RSS fix.**
+   - For parallel inputs at or above 1 GiB
+     (`IDX_BIG_ALLOC_INPUT_MIN`), a part's table arrays at or above
+     1 MiB are mmap/VirtualAlloc-backed (`big_alloc`), with a matching
+     size-keyed free; smaller inputs keep malloc so repeated in-process
+     parses retain malloc's page reuse. Stands down under ASAN and on
+     targets without mmap (wasm).
+   - During the merge copy, consumed source pages are `munmap`ped in
+     page-aligned 4 MiB batches (`idx_release_prefix`; copy loops are
+     batched every 4096 records), and each part table is freed as soon
+     as its copy finishes. `munmap` over an already-unmapped prefix is
+     harmless on macOS and Linux.
+   - `idx_free_parts` frees part tables through the matching allocator
+     before the generic teardown, so error/fallback paths are safe.
+5. **Tests added** (`test/index/test_index.cpp`, 37 → 40):
+   `ExactSixteenByteRowAttributes` (10-byte values with `&`, tab, CR,
+   LF, leading `#`, embedded single quote, short/empty fallbacks, a
+   500-record mixed run single vs parallel 2/4/8, embedded-quote
+   malformed rejection), `LargeTableAllocationRoundTrip` (12 MB, 80k
+   records / 720k attrs single + parallel 2/4/8 byte-identical),
+   `SegmentedSparseBigPartTablesParallel` (4,294,967,041-byte sparse
+   file with 300k tags/attrs/text runs in segment 0 — tables 4.8–7.2
+   MB, above the 4 MiB release batch — plus a multi-GB comment hole;
+   single vs parallel 2/4 identical tables/offsets; exercises the big
+   allocator, prefix release and per-table frees).
+
+### Measured — parse-only (CPU-time medians/min, ms)
+
+Apple M5 Max (18 cores), macOS, Release, **LTO off**, base =
+`origin/main` `014f3c75`; same-session interleaved base/new process
+pairs, 5 cycles (small shapes, 5 rounds; large shapes, 3 rounds);
+shared host, ratios are the signal and absolutes drift with load.
+
+| shape | tool | base med / min | phase-12 med / min | change |
+|---|---|---|---|---|
+| tiger_69kb.svg | `leptris_index` | 0.0198 / 0.0190 | **0.0179 / 0.0176** | **−9.5 %** |
+| tiger_69kb.svg | `leptris_index_borrow` | 0.0184 / 0.0179 | **0.0166 / 0.0163** | **−9.7 %** |
+| patent_1mb.xml | `leptris_index` | 0.1259 / 0.1249 | **0.1253 / 0.1241** | −0.5 % |
+| patent_1mb.xml | `leptris_index_borrow` | 0.1130 / 0.1114 | **0.1126 / 0.1114** | −0.3 % |
+| attrheavy_1mb.xml | `leptris_index` | 0.3149 / 0.3126 | **0.1490 / 0.1407** | **−52.7 %** |
+| attrheavy_1mb.xml | `leptris_index_borrow` | 0.3008 / 0.2998 | **0.1328 / 0.1278** | **−55.9 %** |
+| attrheavy_10mb.xml | `leptris_index` | 3.1566 / 3.1290 | **1.5160 / 1.4331** | **−52.0 %** |
+| attrheavy_10mb.xml | `leptris_index_borrow` | 3.0183 / 2.9959 | **1.3863 / 1.2938** | **−54.1 %** |
+| textheavy_1mb.xml | `leptris_index` | 0.0370 / 0.0363 | 0.0371 / 0.0359 | +0.4 % |
+| textheavy_1mb.xml | `leptris_index_borrow` | 0.0241 / 0.0238 | **0.0239 / 0.0234** | −0.9 % |
+| pubmed_like_195mb.xml | `leptris_index` | 60.041 / 59.295 | 60.759 / 60.026 | +1.2 % |
+| pubmed_like_195mb.xml | `leptris_index_borrow` | 57.619 / 56.063 | 58.530 / 57.022 | +1.6 % |
+| pubmed_like_195mb.xml | `leptris_index_par_borrow` | 66.071 / 65.224 (wall 16.864) | 66.151 / 65.039 (wall 16.797) | +0.1 % CPU / −0.4 % wall |
+| dblp_like_256mb.xml | `leptris_index` | 108.738 / 107.328 | **106.842 / 105.740** | −1.7 % |
+| dblp_like_256mb.xml | `leptris_index_borrow` | 103.770 / 102.648 | **101.810 / 101.328** | −1.9 % |
+| dblp_like_256mb.xml | `leptris_index_par_borrow` | 128.204 / 125.645 (wall 34.023) | 126.796 / 125.605 (wall 33.661) | −1.1 % CPU / −1.1 % wall |
+
+- **attrheavy_1mb** now **0.133 ms borrow (7.5 GB/s)** / **0.149 ms
+  copy (6.7 GB/s)** — well under the ≤ 0.210 ms (≥ 4.7 GB/s) target;
+  `attrheavy_10mb` 1.39 ms borrow (7.2 GB/s).
+- **tiger_69kb** 16.6 µs borrow / 17.9 µs copy — under the ≤ 19 µs
+  target.
+- **patent_1mb** 0.113 ms borrow (unchanged / slight improvement);
+  **pubmed / dblp** single-thread and 4-thread rows are within the ±2 %
+  shared-host noise band (the earlier phase-12 NEON suspect and
+  ungated mmap experiments that regressed these rows were reverted —
+  see below).
+
+### Measured — 5.1 GB synthetic DBLP end-to-end and peak RSS
+
+`dblp_like_5gb.xml` = 19 copies of the `dblp_like_256mb` body under one
+`<dblp>` root: **5,100,278,905 bytes**, 158,972,868 tags, 15,135,666
+`<article>` (same fixture as phase 11, generated under `build/`, not
+committed). Release, **LTO off**, M5 Max, mmap'd read-only with
+`LEPTRIS_INDEX_BORROW_INPUT`, shared host.
+
+`bench_simdxml bigquery ... '//article' --rounds 1 --threads 4`
+(alternating fresh processes, 2 cycles; results identical
+`nodeset:15135666`):
+
+| query | variant | parse | eval | e2e (runs) |
+|---|---|---|---|---|
+| `//article` | single-thread index, new | **2.508–2.526 s** | 0.093–0.100 s | **2.602–2.626 s** |
+| `//article` | single-thread index, base | 2.608–2.647 s | 0.094–0.104 s | 2.702–2.752 s |
+| `//article` | 4-thread parallel, new | **0.939–1.005 s** | 0.090–0.106 s | **1.029–1.112 s** |
+| `//article` | 4-thread parallel, base | 0.918–0.931 s | 0.094–0.111 s | 1.012–1.042 s |
+
+All rows remain under the ≤ 3.1 s target.
+
+Fresh-process mmap-borrow parse-only (probe reports `ru_maxrss` in GiB
+and GB):
+
+| variant | new wall / peak RSS | base wall / peak RSS |
+|---|---|---|
+| single-thread direct append | 2.48–2.65 s / **9.89 GiB (10.62 GB)** | 2.65 s / 9.89 GiB (10.62 GB) |
+| 4-thread parts + merge | 0.89–1.00 s / **10.48 GiB (11.25 GB)** | 1.07–1.14 s / **15.87 GiB (17.04 GB)** |
+
+The 4-thread peak drops **−34 %** (17.04 → 11.25 GB decimal = the 5.10
+GB input + one 6.13 GB table set + small slack); single-thread is
+unchanged (parts do not exist on the direct append path). The big
+allocator is gated to inputs ≥ 1 GiB; medium shapes (pubmed 195 MB /
+dblp 256 MB) keep malloc and their previous peak (0.49 / 0.85 GiB) and
+timing (probe measurements with the allocator temporarily ungated
+showed 0.36 / 0.56 GiB, but repeated in-process parses paid fresh
+zero-page faults and the parallel benchmark rows regressed +7–10 % CPU,
+so the gate was kept).
+
+### Correctness verification
+
+- Byte-identical tables (tags, attrs, texts, miscs, names, string
+  values, all 64-bit offset accessors; single and parallel 2/4/8;
+  copy and borrow) verified with a standalone differential probe
+  against `origin/main`'s `index.c` on all generated shapes (tiger,
+  patent, attrheavy 1/10 MB, textheavy, pubmed 195 MB, dblp 256 MB),
+  a 1,200-element mixed-attribute fuzz document (1..14-char names,
+  0..30-char values with `&`, quotes, tabs, control bytes, UTF-8) and
+  the exact-row edge cases.
+- Release (LTO off): `test_index` **40/40**, `test_parser` 128/128,
+  `test_abi` 18/18, `test_xpath` 121/121, `test_cli` `CliXpath.*`
+  12/12 (from the build dir). Build `grep -c "error:"` = 0, no
+  warnings in the changed code.
+- Cross-compile warning-clean for `index.c` on arm64, x86_64 (SSE2)
+  and x86_64 `-mavx2`; ASAN fallback branch compiles warning-clean
+  (mmap backend stands down under ASAN; no hardware x86 execution —
+  no Rosetta on this host).
+
+### Measured and rejected (phase 12)
+
+- **32-byte NEON long-value loop** (two 16-byte blocks per iteration
+  sharing one quote-presence and one suspect reduction): tiger
+  regressed **~3 %** (0.0184 → 0.0190 ms borrow, interleaved 10
+  cycles) — the per-block `vminvq`/`vmaxvq` reductions and extra
+  vector state cost more than the saved reductions. Reverted to the
+  16-byte loop.
+- **NEON suspect check in the short step** (replace the GPR SWAR
+  `'&'`/`<0x20` mask with `vld1 + vceq + vclt + vmaxvq + fmov`):
+  regressed pubmed/dblp (vector→GPR reduction latency on every
+  attribute) and even attrheavy's exact path via register pressure
+  (0.152 → 0.141 ms when reverted to SWAR). Kept GPR SWAR.
+- **Branchless closing quote** (compute both word masks + both ctz +
+  `csel`; avoid the `dm0 == 0` branch): attrheavy 0.281 → 0.305 ms
+  (**+8.5 %**) — the branches were well predicted; the extra ctz
+  chain and instruction count dominated. Reverted to the branchy
+  confirm.
+- **`NOINLINE` short-attribute run**: hoisted constants (57 vs 67
+  instructions/attribute in the isolated function) but per-tag
+  call + 14-register prologue/epilogue cost ~40 µs on 6,999 tags;
+  attrheavy 0.281 → 0.286 ms. Kept inline.
+- **Global big allocator for all parallel inputs**: medium shapes
+  lost malloc's page reuse across repeated in-process parses
+  (pubmed 4T CPU 66.8 → 73.3 ms, dblp 128.9 → 137.9 ms, +7–10 %).
+  Gated to inputs ≥ 1 GiB (the 5.1 GB peak fix); medium rows returned
+  to parity.
+- **`madvise` instead of `munmap` for source release**: MADV_DONTNEED,
+  MADV_FREE and MADV_FREE_REUSABLE all left `ps` RSS unchanged on
+  macOS (probe: 1 GiB mapping, half advised, RSS stayed 1,050 MB;
+  `munmap` of the same half dropped it to 526 MB). Chunked prefix
+  `munmap` adopted.
+- **Always-on 4 MiB prefix `munmap` check per record**: the
+  `idx_release_prefix` call per element added ~6–7 ms CPU to pubmed
+  4T; copy loops now release once per 4096-record batch.
+
+### Remaining toward #2611
+
+- **Real 5.1 GB DBLP dump** still not downloaded; the 5.1 GB synthetic
+  DBLP is measured end-to-end (single 2.60–2.63 s, 4T 1.03–1.11 s,
+  under ≤ 3.1 s). **M4-class hardware and x86_64 AVX2 execution/timing
+  remain unmeasured** (cross-compile clean only; no Rosetta here).
+- **Medium-input parallel transient memory** (`< 1 GiB`): still
+  parts + destination malloc (e.g., 0.85 GiB peak on dblp 256 MB),
+  intentionally kept for malloc page reuse; a direct-write parallel
+  merge would remove the 2× without page-fault cost for every size.
+- **AVX2-only attribute/long-value fast paths**: the NEON exact-row
+  path is gated `#if defined(IDX_SIMD_NEON)`; x86 keeps the SWAR
+  short/long steps (correct, warning-clean, hardware timing untested).
+- **Segmented ceiling:** 255 segments × 4 GiB − 256 (~1 TiB) and
+  per-token length limits; larger inputs return `NOT_SUPPORTED`.
+- **CLI 5.1 GB timing row:** CLI still reads the file into a buffer
+  rather than mmap'ing it; the `bigquery` mmap rows are the 5.1 GB
+  performance numbers. The CLI over the 5.1 GB sparse file remains
+  functionally verified.
