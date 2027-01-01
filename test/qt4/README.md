@@ -89,14 +89,17 @@ typed `xs:float`/`xs:double`/`xs:decimal`/`xs:integer`/`xs:boolean`/
 `xs:string` constructors, `[ … ]` array literals compared against the
 engine's dense-array carrier, `{}`/`[]` empty carriers, and one
 surrounding `( … )` sequence level), `assert-type` (`xs:string`,
-`xs:integer`/`double`/`float`/`decimal` with optional `*`, `item()`,
-`function(*)` / `function(…) as …` for the focus-function signature),
-`assert` (XPath expression over `$result`, evaluated by wrapping the
-test query as `let $result := (q) return (assert)`, hoisting a leading
-`declare …;` prolog in front of the `let`), `all-of`
-(flattened), `any-of`, `not`, and `<error>` (a failed evaluation
-satisfies an error alternative — code-exact matching is the later
-channel, as in `test_qt3.cpp`).
+`xs:integer`/`double`/`float`/`decimal` with optional `*`, the
+canonical calendar lexicals `xs:date`, `xs:dateTime`,
+`xs:dateTimeStamp`, `xs:time`, `xs:gYear`, `xs:gYearMonth`,
+`xs:gMonth`, `xs:gMonthDay`, `xs:gDay`, `fn:dateTime-record` /
+`record(*)` via an `instance of` probe, `item()`, `function(*)` /
+`function(…) as …` for the focus-function signature), `assert` (XPath
+expression over `$result`, evaluated by wrapping the test query as
+`let $result := (q) return (assert)`, hoisting a leading `declare …;`
+prolog in front of the `let`), `all-of` (flattened), `any-of`, `not`,
+and `<error>` (a failed evaluation satisfies an error alternative —
+code-exact matching is the later channel, as in `test_qt3.cpp`).
 
 Environments: `staff` / `works` / `works-mod` ride their source document
 as context; `works-and-staff` binds `$works` / `$staff` as
@@ -165,7 +168,7 @@ widening the adopted set.
 | `partial-apply` | 20 | 19 | 1 | — |
 | `EnumerationType` | 35 | 32 | 3 | — |
 | `RecordType` | 23 | 19 | 4 | — |
-| `ChoiceItemType` | 50 | 22 | 10 | 18 |
+| `ChoiceItemType` | 50 | 23 | 10 | 17 |
 | `FnGenerate` (`fn/generate`) | 16 | 14 | 2 | — |
 | `ForClause.member` | 48 | 43 | 5 | — |
 | `ForClause.map` | 65 | 63 | 0 | 2 |
@@ -180,18 +183,22 @@ widening the adopted set.
 | `MethodCall` | 29 | 28 | 1 | — |
 | `CountClause` | 13 | 13 | 0 | — |
 | `TraceClause` | 6 | 6 | 0 | — |
-| **total** | **2158** | **1942** | **144** | **72** |
+| `parts-of-dateTime` | 20 | 20 | 0 | — |
+| `build-dateTime` | 91 | 90 | 0 | 1 (`map:build`) |
+| `ButWithExpr` | 28 | 25 | 3 | — |
+| **total** | **2297** | **2078** | **147** | **72** |
 
-The 2158 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2297 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
-`string-template-028` (`assert-type element(a)`), 18 ChoiceItemType
-schema-environment cases, the two ForClause.map schema/dependency
-cases, 37 element-to-map cases carrying the `specimen` schema
-environment, and 12 element-to-map `<assert>` cases whose wrapped query
-needs `jvalue($x)` / `$result//'@nr'` deep lookup (unknown to the
-parser).
+`string-template-028` (`assert-type element(a)`), 17 ChoiceItemType
+assertion probes (12 assert-wrap + 5 assert-type over user-defined-type
+names), the two ForClause.map schema/dependency cases, 37 element-to-map
+cases carrying the `specimen` schema environment, 12 element-to-map
+`<assert>` cases whose wrapped query needs `jvalue($x)` / `$result//'@nr'`
+deep lookup (unknown to the parser), and `build-dateTime`'s
+`map:build()` case.
 
 XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
 `fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
@@ -586,6 +593,52 @@ constructor hoist) a `count` clause is accepted only directly before
 interleaving, no continuous numbering across chained `for` clauses),
 and a `count` after `group by` in the native FLWOR evaluator numbers
 the pre-group stream.
+
+Slice 25 additions (totals 2297 vendored / 2078 adopted / 147
+named-excluded / 72 other-skipped / 0 red; `test_qt4` 61/61,
+`test_xpath40` 94/94): the F&O 4.0 **fn:dateTime-record** family plus
+the XPath 4.0 **`but with`** record-put operator.
+(1) **fn:parts-of-dateTime** (§9.6.17) — 20/20 adopt. Decomposes the
+eight Gregorian datatypes into the 7-field `fn:dateTime-record` map
+(absent components ride the `\x05` empty-sequence carrier; values
+carry 2-byte atomic marks `\x03N` integer / `\x03D` decimal / `\x03d`
+dayTimeDuration so lookups keep their atomic type), folds `24:00`
+midnight (time to `00:00:00`; dateTime rolls the civil date), and
+raises XPTY0004 for a non-Gregorian argument, XPST0017 for arity
+mismatches.
+(2) **fn:build-dateTime** (§9.4.2) — 90/91 adopt (`map:build` named
+excluded). Validates the record's field set (FODT0005), timezone range
+(FODT0003), component ranges including proleptic-Gregorian leap years
+(FORG0001), and applies the coercion rules: xs:decimal relabels to
+xs:integer when integral, xs:double/float is NOT coercible to an
+integer, xs:double→xs:decimal is implicit for `seconds` (so `-0.0e0`
+becomes 0), xs:duration relabels to xs:dayTimeDuration when it has no
+months. Selects xs:dateTimeStamp vs xs:dateTime vs xs:date/xs:time/
+xs:gYear/xs:gYearMonth/xs:gMonth/xs:gMonthDay/xs:gDay from the
+non-empty field set; formats negative/zero/5+-digit years, canonical
+seconds fractions, and `Z` for a zero offset. The `xs:dateTimeStamp`
+constructor and `fn:dateTime-record` as an `instance of` / `assert-type`
+named type are implemented, and a new **fn:atomic-equal** (§2.2.1)
+backs the parts→build round-trip cases.
+(3) **prod/ButWithExpr** — 25/28 adopt (named exclusions: `butWith-008`
+JNode `[map]/1` path navigation; `butWith-016`/`-912` `declare record`
+declarations and record constructor calls). `ButWithExpr ::=
+InstanceofExpr ("but" "with" InstanceofExpr)*` parses left-associatively
+tighter than `otherwise`/`=>` and looser than `treat as`/`instance of`
+(so `A but with B instance of map(*)` is `A but with (B instance of
+map(*))`); the LHS must be a 7-field fn:dateTime-record and the RHS a
+single map with declared field keys; RHS values coerce to the field
+types (node/untyped casting, duration relabel), replace duplicates
+(RHS wins), and `()` clears a field. Also new: XPath 4.0 string-literal
+lookup keys (`$r?"year"`). The map value carrier now preserves the
+exact decimal lexical and the double/decimal distinction as 2-byte
+atomic marks (decoded on `?`, `map:get`, `array:get`, element-to-map
+options, and JSON serialization), which also adopts
+`ChoiceItemType.union-type-003` (23/50) via the calendar `assert-type`
+lexical checks. Remaining gaps: `fn:jtree`/`fn:jvalue` (method-016),
+`fn:serialize.xml` options, `fn/matching-segments`,
+`fn/function-annotations`, `prod/TernaryConditionalExpr`, and
+`map:build`.
 
 ### P4 (XQuery 4.0) scoping note
 

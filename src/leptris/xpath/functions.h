@@ -62,6 +62,20 @@ struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw);
 /* FLWOR for member / key / value helpers (#2612 slice 17). */
 int xpath_agg_entries_raw(const char* carrier, char*** keys_out,
                           char*** vals_out, size_t* n_out);
+/* F&O 4.0 fn:dateTime-record field helpers (#2612 slice 25): shared
+ * by fn:build-dateTime and the `but with` operator. */
+int xp40_dt_field_is_name(const char* name);
+int xp40_dt_field_coerce(const char* field, const char* raw,
+                         char** out_encoded);
+/* Decode a stored map-entry value's 2-byte atomic mark ("\x03D4.2")
+ * into the clean lexical + atomic type name; plain values return a
+ * copy and NULL type. */
+char* xpath_map_value_decode_atom(const char* raw,
+                                  const char** atype_out);
+/* Typed map lookup: the entry value with any atomic mark decoded
+ * into *atype_out (NULL for plain / carrier values). */
+char* xpath_map_lookup_typed(struct leptris_xpath_result* r,
+                             const char* key, const char** atype_out);
 struct leptris_xpath_result* xpath_text_item_result(const char* raw);
 struct leptris_xpath_result* xpath_agg_value_result(const char* raw);
 /* Sequence-type check used by XQuery FLWOR `as` declarations. */

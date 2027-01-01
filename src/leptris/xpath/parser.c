@@ -41,9 +41,17 @@ static XPathASTNode* xpath_type_op_tail_fold(XPathParser* parser,
                                              XPathASTNode* left);
 static XPathASTNode* xpath_type_op_seed(XPathParser* parser,
                                         XPathASTNode* e);
+/* XPath 4.0 ButWithExpr tail (A but with B, §4.15.4). */
+static XPathASTNode* parse_but_with_tail(XPathParser* parser,
+                                         XPathASTNode* left);
+/* Arrow continuation over an already-parsed left operand
+ * (`E => f(args)` / `E =!> f(args)`). */
+static XPathASTNode* parse_arrow_tail(XPathParser* parser,
+                                      XPathASTNode* left);
 
 /* Path parsers */
 static XPathASTNode* parse_path_expr(XPathParser* parser);
+static XPathASTNode* parse_simple_map_expr(XPathParser* parser);
 static XPathASTNode* parse_path_continuation(XPathParser* parser,
                                              XPathASTNode* expr);
 static XPathASTNode* parse_filter_expr(XPathParser* parser);
@@ -657,8 +665,11 @@ static XPathASTNode* parse_expr(XPathParser* parser) {
     {
         XPathASTNode* node = xpath_type_op_seed(parser, e);
         if (!node) return NULL;
-        if (node != e)
+        if (node != e) {
+            node = parse_but_with_tail(parser, node);
+            if (!node) return NULL;
             return xpath_type_op_tail_fold(parser, node);
+        }
     }
     return e;
 }
@@ -908,13 +919,56 @@ static int kw_operand_boundary(XPathParser* parser, XPathToken* nx) {
     }
 }
 
+/* XPath 4.0 ButWithExpr (A but with B, §4.15.4):
+ *   ButWithExpr ::= InstanceofExpr ("but" "with" InstanceofExpr)*
+ * Left-associative record put. `but`/`with` stay plain NCNames in
+ * name-test position; they are the operator only in operand-ended
+ * position. The right operand is an InstanceofExpr, so a trailing
+ * `treat as` / `instance of` binds to it (`{'a':1} instance of map(*)`
+ * is a boolean, not a map). */
+static int but_with_follows(XPathParser* parser) {
+    XPathToken* t = current_token(parser);
+    if (!t || t->type != TOK_NCNAME || t->value_len != 3 ||
+        memcmp(t->value, "but", 3) != 0)
+        return 0;
+    XPathToken* t2 = (parser->token_pos + 1 < parser->token_count)
+                         ? &parser->tokens[parser->token_pos + 1] : NULL;
+    return t2 && t2->type == TOK_NCNAME && t2->value_len == 4 &&
+           memcmp(t2->value, "with", 4) == 0;
+}
+
+static XPathASTNode* parse_but_with_tail(XPathParser* parser,
+                                         XPathASTNode* left) {
+    if (!left) return NULL;
+    /* The LHS type-op prefix (`X treat as T but with …`) is consumed
+     * by parse_expr's type-op seed before this tail runs; this tail
+     * only handles a directly-following `but with`. */
+    while (but_with_follows(parser)) {
+        advance_token(parser);   /* but */
+        advance_token(parser);   /* with */
+        XPathASTNode* right = parse_simple_map_expr(parser);
+        if (!right) { ast_node_free(left); return NULL; }
+        right = xpath_type_op_seed(parser, right);
+        if (!right) { ast_node_free(left); return NULL; }
+        /* ArrowExpr binds tighter than ButWithExpr: a trailing
+         * `=>`/`=!>` attaches to the right operand
+         * (`A but with B => f()` is `A but with (B => f())`). */
+        right = parse_arrow_tail(parser, right);
+        if (!right) { ast_node_free(left); return NULL; }
+        left = create_operator_node(XPATH_OP_BUT_WITH, left, right);
+        if (!left) return NULL;
+    }
+    return left;
+}
+
 /* XPath 4.0 OtherwiseExpr:
  *   OtherwiseExpr ::= StringConcatExpr ("otherwise" StringConcatExpr)*
  * Contextual keyword: `otherwise` stays a plain NCName in name-test
  * position (//otherwise keeps selecting an element); it is the
  * operator only where an operand just ended AND the next token can
  * start an operand (the eq/is boundary rule). Left-associative; binds
- * tighter than every comparison, looser than `||`. */
+ * tighter than every comparison, looser than `||`. `but with` binds
+ * tighter than `otherwise`, so each operand carries its but-with tail. */
 static int otherwise_operand_follows(XPathParser* parser) {
     XPathToken* nx = (parser->token_pos + 1 < parser->token_count)
                          ? &parser->tokens[parser->token_pos + 1] : NULL;
@@ -929,10 +983,17 @@ static int otherwise_operand_follows(XPathParser* parser) {
 static XPathASTNode* parse_otherwise_expr(XPathParser* parser) {
     XPathASTNode* left = parse_string_concat_expr(parser);
     if (!left) return NULL;
+    left = parse_but_with_tail(parser, left);
+    if (!left) return NULL;
     while (ncname_is(current_token(parser), "otherwise", 9) &&
            otherwise_operand_follows(parser)) {
         advance_token(parser);
         XPathASTNode* right = parse_string_concat_expr(parser);
+        if (!right) {
+            ast_node_free(left);
+            return NULL;
+        }
+        right = parse_but_with_tail(parser, right);
         if (!right) {
             ast_node_free(left);
             return NULL;
@@ -1952,7 +2013,11 @@ static XPathASTNode* parse_arrow_dynamic_callee(XPathParser* parser) {
 static XPathASTNode* parse_arrow_operand(XPathParser* parser) {
     XPathASTNode* left = parse_unary_operand(parser);
     if (!left) return NULL;
+    return parse_arrow_tail(parser, left);
+}
 
+static XPathASTNode* parse_arrow_tail(XPathParser* parser,
+                                      XPathASTNode* left) {
     while (current_token_is(parser, TOK_ARROW) ||
            current_token_is(parser, TOK_MAPPING_ARROW)) {
         int mapping = current_token_is(parser, TOK_MAPPING_ARROW);
@@ -3065,14 +3130,26 @@ static XPathASTNode* parse_postfix_ops(XPathParser* parser,
             advance_token(parser);
             XPathToken* kt = current_token(parser);
             if (!kt || (kt->type != TOK_NCNAME && kt->type != TOK_QNAME &&
-                        kt->type != TOK_NUMBER && kt->type != TOK_STAR)) {
+                        kt->type != TOK_NUMBER && kt->type != TOK_STAR &&
+                        kt->type != TOK_STRING)) {
                 ast_node_free(expr);
                 return NULL;
             }
             char key[96];
-            size_t klen = kt->value_len < sizeof(key) - 1
-                              ? kt->value_len : sizeof(key) - 1;
-            memcpy(key, kt->value, klen);
+            size_t klen = 0;
+            if (kt->type == TOK_STRING) {
+                /* XPath 4.0 KeySpecifier: a string literal key
+                 * (`$r?"timezone"`), quotes stripped. */
+                if (kt->value_len >= 2) {
+                    klen = kt->value_len - 2;
+                    if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+                    memcpy(key, kt->value + 1, klen);
+                }
+            } else {
+                klen = kt->value_len < sizeof(key) - 1
+                           ? kt->value_len : sizeof(key) - 1;
+                memcpy(key, kt->value, klen);
+            }
             key[klen] = '\0';
             advance_token(parser);
             XPathASTNode* lk = ast_node_new(XPATH_AST_OPERATOR);
