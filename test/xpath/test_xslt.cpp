@@ -5470,3 +5470,42 @@ TEST(XsltFull, BooleanComparisonsConvertOtherOperand) {
             << "missing " << want << " in " << got;
     }
 }
+
+/* Bare <xsl:apply-templates/> on a temporary-document root (the
+ * document node exsl:node-set() returns for an xsl:variable RTF)
+ * must process the document's children (§5.4) just like
+ * select="node()". A pure-text fragment has no element root — the
+ * children live on the document child chain — and the document-node
+ * branch returned early without processing them (arrolio t1p: the
+ * Metanorma mode="contents_item" root template emits an empty
+ * Contents bookmark). Oracle: /tmp/tocitem.xsl vs /tmp/tocitem2.xsl
+ * on /tmp/arrolio-corpus/evs/document.presentation.xml. */
+TEST(XsltFull, BareApplyTemplatesOnTemporaryDocumentRoot) {
+    std::string sheet =
+        std::string("<xsl:template match='/' "
+                    "xmlns:exsl='http://exslt.org/common'>"
+        "<out>"
+        "<xsl:variable name='title'><xsl:copy-of select='//t/node()'/></xsl:variable>"
+        "<item><title><xsl:apply-templates "
+        "select='exsl:node-set($title)' mode='ci'/></title></item>"
+        "<xsl:variable name='tree'><w><z>deep</z></w></xsl:variable>"
+        "<elem><x><xsl:apply-templates "
+        "select='exsl:node-set($tree)' mode='ci'/></x></elem>"
+        "<xsl:variable name='c'><xsl:comment>hi</xsl:comment></xsl:variable>"
+        "<c><xsl:apply-templates select='exsl:node-set($c)' mode='ci'/></c>"
+        "</out></xsl:template>"
+        "<xsl:template match='/' mode='ci'>"
+        "<R><xsl:apply-templates mode='ci'/></R></xsl:template>"
+        "<xsl:template match='text()' mode='ci'>"
+        "<TXT><xsl:value-of select='.'/></TXT></xsl:template>"
+        "<xsl:template match='comment()' mode='ci'><CM/></xsl:template>"
+        "<xsl:template match='*' mode='ci'>"
+        "<E><xsl:apply-templates select='node()' mode='ci'/></E></xsl:template>");
+    std::string got = run(sheet.c_str(), "<r><t>Contents</t></r>");
+    EXPECT_NE(got.find("<title><R><TXT>Contents</TXT></R></title>"),
+              std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<x><R><E><E><TXT>deep</TXT></E></E></R></x>"),
+              std::string::npos) << "out=" << got;
+    EXPECT_NE(got.find("<c><R><CM/></R></c>"), std::string::npos)
+        << "out=" << got;
+}
