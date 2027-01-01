@@ -640,6 +640,43 @@ static char* parse_sequence_type(XPathParser* parser) {
     return sequence_type_tail(parser, buf, len, sizeof(buf));
 }
 
+/* XPath 4.0 / XQuery 4.0 TernaryConditionalExpr (#2612):
+ *   TernaryConditionalExpr ::= OrExpr "??" ExprSingle "!!" ExprSingle
+ * The condition is an OrExpr; both branches are ExprSingle, so a
+ * nested ternary (parenthesized or as a branch) recurses through
+ * parse_expr. Lazy evaluation. A `??` without a matching `!!` is a
+ * syntax error (Ternary-CondExpr019). */
+static XPathASTNode* parse_ternary_tail(XPathParser* parser,
+                                        XPathASTNode* e) {
+    if (!e) return NULL;
+    if (!current_token_is(parser, TOK_TERNARY_Q)) return e;
+    advance_token(parser);   /* ?? */
+    XPathASTNode* t = parse_expr(parser);
+    if (!t) { ast_node_free(e); return NULL; }
+    if (!current_token_is(parser, TOK_DOUBLE_BANG)) {
+        snprintf(parser->error_msg, sizeof(parser->error_msg),
+                 "Expected '!!' after '\?\?' true branch");
+        ast_node_free(e);
+        ast_node_free(t);
+        return NULL;
+    }
+    advance_token(parser);   /* !! */
+    XPathASTNode* f = parse_expr(parser);
+    if (!f) { ast_node_free(e); ast_node_free(t); return NULL; }
+    XPathASTNode* node = ast_node_new(XPATH_AST_OPERATOR);
+    if (!node) {
+        ast_node_free(e);
+        ast_node_free(t);
+        ast_node_free(f);
+        return NULL;
+    }
+    node->number_value = (double)XPATH_OP_TERNARY;
+    ast_node_add_child(node, e);
+    ast_node_add_child(node, t);
+    ast_node_add_child(node, f);
+    return node;
+}
+
 static XPathASTNode* parse_expr(XPathParser* parser) {
     XPathASTNode* e = parse_or_expr(parser);
     if (!e) return NULL;
@@ -654,7 +691,7 @@ static XPathASTNode* parse_expr(XPathParser* parser) {
         node->number_value = (double)XPATH_OP_RANGE;
         ast_node_add_child(node, e);
         ast_node_add_child(node, hi);
-        return node;
+        return parse_ternary_tail(parser, node);
     }
     /* 2.0 type operators (TODO.xslt-full/06): value-matched
      * two-word keywords + a SequenceType. #2184: the keywords also
@@ -668,10 +705,11 @@ static XPathASTNode* parse_expr(XPathParser* parser) {
         if (node != e) {
             node = parse_but_with_tail(parser, node);
             if (!node) return NULL;
-            return xpath_type_op_tail_fold(parser, node);
+            node = xpath_type_op_tail_fold(parser, node);
+            return parse_ternary_tail(parser, node);
         }
     }
-    return e;
+    return parse_ternary_tail(parser, e);
 }
 
 /* #2184: if a type-op keyword pair (`instance of` / `castable as` /
@@ -1643,7 +1681,26 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"pad-string", 3, {"value", "length", "options", NULL}, 0},
     {"element-to-map", 2, {"element", "options", NULL, NULL}, 0},
     {"element-to-map-plan", 1, {"input", NULL, NULL, NULL}, 0},
+    /* F&O 4.0 map:build: the second parameter is spelled `key` in
+     * the map/build tests and `keys` in the 4.0 draft; both names
+     * resolve to the same position (see keyword_param_matches). */
+    {"build", 4, {"input", "key|keys", "value", "options"}, 0},
 };
+
+/* A keyword-signature parameter entry may list aliases separated by
+ * '|' ("key|keys"). */
+static int keyword_param_matches(const char* spec, const char* name) {
+    if (!spec || !name) return 0;
+    while (*spec) {
+        const char* bar = strchr(spec, '|');
+        size_t n = bar ? (size_t)(bar - spec) : strlen(spec);
+        if (strlen(name) == n && memcmp(spec, name, n) == 0)
+            return 1;
+        if (!bar) break;
+        spec = bar + 1;
+    }
+    return 0;
+}
 
 /* `()` as an AST: an empty XPATH_OP_SEQUENCE operator node. */
 static XPathASTNode* make_empty_sequence_ast(void) {
@@ -1737,6 +1794,7 @@ static int parse_call_argument(XPathParser* parser, XPathASTNode* call,
 static const XPathKeywordSig* xpath_keyword_sig(const char* fname) {
     if (!fname) return NULL;
     if (strncmp(fname, "fn:", 3) == 0) fname += 3;
+    else if (strncmp(fname, "map:", 4) == 0) fname += 4;
     for (size_t i = 0;
          i < sizeof(k_xpath_keyword_sigs) / sizeof(k_xpath_keyword_sigs[0]);
          i++)
@@ -1795,7 +1853,7 @@ static XPathASTNode* canonicalize_keyword_args(XPathParser* parser,
         int idx = -1;
         if (ch->value)
             for (int p = 0; p < sig->nparams; p++)
-                if (sig->params[p] && strcmp(sig->params[p], ch->value) == 0)
+                if (keyword_param_matches(sig->params[p], ch->value))
                     idx = p;
         if (idx < 0) {
             snprintf(parser->error_msg, sizeof(parser->error_msg),
@@ -2832,14 +2890,19 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
             ast_node_add_child(tc, body);
             return parse_postfix_ops(parser, tc);
         }
-        /* Computed element constructor with a dynamic name:
-         * element { NAME-EXPR } { content } — the name expression is
+        /* Computed element or attribute constructor with a dynamic
+         * name: element { NAME-EXPR } { content } /
+         * attribute { NAME-EXPR } { content } — the name expression is
          * children[0] and value carries the "\x01DYN" sentinel. */
         else if (current_token(parser)->type == TOK_NCNAME &&
-                 current_token(parser)->value_len == 7 &&
-                 memcmp(current_token(parser)->value, "element", 7) == 0 &&
+                 ((current_token(parser)->value_len == 7 &&
+                   memcmp(current_token(parser)->value, "element", 7) == 0) ||
+                  (current_token(parser)->value_len == 9 &&
+                   memcmp(current_token(parser)->value, "attribute", 9) == 0)) &&
                  next && next->type == TOK_LBRACE) {
-            advance_token(parser);          /* element */
+            int is_dyn_attr =
+                current_token(parser)->value_len == 9;
+            advance_token(parser);          /* element / attribute */
             advance_token(parser);          /* { */
             XPathASTNode* name_expr = parse_expr(parser);
             if (!name_expr) return NULL;
@@ -2855,7 +2918,9 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
             advance_token(parser);
             XPathASTNode* ctor = ast_node_new(XPATH_AST_OPERATOR);
             if (!ctor) { ast_node_free(name_expr); return NULL; }
-            ctor->number_value = (double)XPATH_OP_ELEMENT_CTOR;
+            ctor->number_value = (double)(is_dyn_attr
+                                              ? XPATH_OP_ATTRIBUTE_CTOR
+                                              : XPATH_OP_ELEMENT_CTOR);
             ctor->value = leptris_strdup("\x01" "DYN");
             ast_node_add_child(ctor, name_expr);
             if (!current_token_is(parser, TOK_RBRACE)) {

@@ -776,9 +776,12 @@ bool is_supported(const Assertion& a) {
                t == "xs:double" || t == "xs:double*" ||
                t == "xs:float" || t == "xs:float*" ||
                t == "xs:decimal" || t == "xs:decimal*" ||
+               t == "xs:string+" || t == "xs:NCName+" ||
                t == "item()" || is_function_type_name(t) ||
                is_calendar_type_name(t) || t == "fn:dateTime-record" ||
-               t == "record(*)" || t.compare(0, 14, "document-node(") == 0;
+               t == "record(*)" || t == "map(*)" ||
+               t.compare(0, 4, "map(") == 0 ||
+               t.compare(0, 14, "document-node(") == 0;
     }
     if (a.kind == "assert-deep-eq" || a.kind == "assert-permutation") {
         std::vector<DeepItem> items;
@@ -1052,8 +1055,20 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
         std::string t = trim_copy(a.text);
         /* xs:string: the result is an xs:string (templates, concat,
          * string literals all land on the STRING result type). */
-        if (t == "xs:string")
-            return leptris_xpath_result_type(r) == LEPTRIS_XPATH_STRING;
+        if (t == "xs:string") {
+            if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_STRING)
+                return true;
+            /* Sequence-valued results (map:keys, map:for-each, ...)
+             * ride a nodeset of synthetic text items: evaluate the
+             * instance-of probe so a single xs:string item adopts
+             * (map-entries-003/004/008/009). */
+            if (raw_query)
+                return eval_wrapped_expr(
+                    decl_prefix ? *decl_prefix : std::string(),
+                    *raw_query, params, "$result instance of xs:string",
+                    doc);
+            return false;
+        }
         if (t == "xs:integer" || t == "xs:integer*" ||
             t == "xs:double" || t == "xs:double*" ||
             t == "xs:float" || t == "xs:float*" ||
@@ -1087,6 +1102,14 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
                                      *raw_query, params,
                                      "$result instance of " + t, doc);
         }
+        /* Typed map/array/occurrence types (map(K, V), map(*),
+         * array(*), xs:string+, xs:NCName+): evaluate the engine's
+         * own `instance of` probe over the result. */
+        if (raw_query)
+            return eval_wrapped_expr(decl_prefix ? *decl_prefix
+                                                 : std::string(),
+                                     *raw_query, params,
+                                     "$result instance of " + t, doc);
         return false;
     }
     if (a.kind == "assert-empty") {
@@ -2287,8 +2310,7 @@ TEST(Qt4Subset, FnPartsOfDateTime) {
  *   fn-build-dateTime-date-without-timezone-from-nodes — query uses
  *     map:build(), not implemented. */
 TEST(Qt4Subset, FnBuildDateTime) {
-    run_test_set("fn/build-dateTime.xml", kCtxEnvs, kParamEnvs, 90,
-                 {"map:build"});
+    run_test_set("fn/build-dateTime.xml", kCtxEnvs, kParamEnvs, 91);
 }
 
 /* prod/ButWithExpr — 28 cases: the XPath 4.0 `but with` record-put
@@ -2339,4 +2361,96 @@ TEST(Qt4Subset, FnCsvToXml) {
  * and returns the parse-csv() map. All 20 cases adopt. */
 TEST(Qt4Subset, FnCsvDoc) {
     run_test_set("fn/csv-doc.xml", kCtxEnvs, kParamEnvs, 20);
+}
+
+
+/* prod/TernaryConditionalExpr — XPath 4.0 / XQuery 4.0 ternary
+ * conditional `A ?? B !! C`: condition OrExpr, true/false branches
+ * ExprSingle (recursive ternary), lazy evaluation, effective boolean
+ * value with FORG0006 for non-EBV atomics (xs:time), parse errors on a
+ * missing `!!` or a non-expression condition, and the FLWOR return /
+ * direct-constructor / predicate / function-argument contexts.
+ * 38 live cases. */
+TEST(Qt4Subset, ProdTernaryConditionalExpr) {
+    run_test_set("prod/TernaryConditionalExpr.xml", kCtxEnvs, kParamEnvs, 38);
+}
+
+/* ---- F&O 4.0 map function family (#2612 slice 27) ---- */
+
+/* map/empty — F&O 4.0 §17.4.8 fn:map:empty: 6 cases; XPTY0004 for a
+ * non-map argument, true for an empty map (including map:build(())),
+ * false for entries. All 6 adopt. */
+TEST(Qt4Subset, FnMapEmpty) {
+    run_test_set("map/empty.xml", kCtxEnvs, kParamEnvs, 6);
+}
+
+/* map/items — F&O 4.0 §17.4.13 fn:map:items: the map's values in map
+ * order; a sequence-valued entry expands, a nested aggregate stays
+ * one item. Deferred: map-items-014 builds a 500,000-entry map (the
+ * linear entry-list carrier is quadratic to build). */
+TEST(Qt4Subset, FnMapItems) {
+    run_test_set("map/items.xml", kCtxEnvs, kParamEnvs, 14, {},
+                 {"map-items-014"});
+}
+
+/* map/entries — F&O 4.0 §17.4.9 fn:map:entries: entries as a sequence
+ * of singleton maps. Deferred: map-entries-014 (500,000-entry map). */
+TEST(Qt4Subset, FnMapEntries) {
+    run_test_set("map/entries.xml", kCtxEnvs, kParamEnvs, 16, {},
+                 {"map-entries-014"});
+}
+
+/* map/find — F&O 4.0 §17.4.11 fn:map:find: recursive key search over
+ * maps and arrays returning an array of the matching values. The two
+ * json-doc cases carry the json-files environment (not supported). */
+TEST(Qt4Subset, FnMapFind) {
+    run_test_set("map/find.xml", kCtxEnvs, kParamEnvs, 10);
+}
+
+/* map/filter — F&O 4.0 §17.4.10 fn:map:filter: keep entries whose
+ * predicate(key, value, position) returns true (0..3-arity callback
+ * coercion, xs:boolean return required). */
+TEST(Qt4Subset, FnMapFilter) {
+    run_test_set("map/filter.xml", kCtxEnvs, kParamEnvs, 18);
+}
+
+/* map/build — F&O 4.0 §17.4.7 fn:map:build: keyword arguments
+ * (input/key/keys/value/options), default identity key/value, 1- and
+ * 2-arity callbacks (position), multi-key results, duplicates options
+ * use-first/use-last/use-any/combine/reject or a combine function
+ * item, default combine. */
+TEST(Qt4Subset, FnMapBuild) {
+    run_test_set("map/build.xml", kCtxEnvs, kParamEnvs, 60);
+}
+
+
+/* map/size — F&O 4.0 map:size: 18 cases (empty/singleton/large maps,
+ * duplicate-key XQDY0137 from the map constructor, numeric key
+ * precision, NaN entries). All 18 adopt. */
+TEST(Qt4Subset, MapSize) {
+    run_test_set("map/size.xml", kCtxEnvs, kParamEnvs, 18);
+}
+
+/* map/keys — F&O 4.0 map:keys: entry order retained (keys-401),
+ * duplicate-key error (keys-007), named entries, NaN entries, 1000-
+ * entry map. Deferred (named exclusions):
+ *   map-keys-014 — 500,000-entry map (linear entry-list carrier is
+ *     quadratic to build);
+ *   map-keys-402 — function coercion to a record type reorders keys
+ *     in field-declaration order (record type model, P3). */
+TEST(Qt4Subset, MapKeys) {
+    run_test_set("map/keys.xml", kCtxEnvs, kParamEnvs, 14, {},
+                 {"map-keys-014", "map-keys-402"});
+}
+
+/* map/remove — F&O 4.0 map:remove: single and multiple keys
+ * (bug 29660; $keys as xs:anyAtomicType*), removing an absent key,
+ * sequence-valued entries, deep-equal round-trips. Deferred:
+ *   map-remove-012 — 500,000-entry map (quadratic carrier build);
+ *   map-remove-021 — the final assertion compares map:get() of a
+ *     stored boolean against a typed true() with `eq`; boolean map
+ *     values ride plain lexicals (value model P3). */
+TEST(Qt4Subset, MapRemove) {
+    run_test_set("map/remove.xml", kCtxEnvs, kParamEnvs, 18, {},
+                 {"map-remove-012", "map-remove-021"});
 }

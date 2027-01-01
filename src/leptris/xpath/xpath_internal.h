@@ -80,7 +80,9 @@ typedef enum {
     TOK_VARIABLE_REFERENCE, /* Variable name after $ */
     TOK_STRING_TEMPLATE, /* XPath 4.0 `...` string template (raw, with
                             the delimiting back-ticks) */
-    TOK_METHOD_ARROW   /* =?> — XPath 4.0 method-call arrow */
+    TOK_METHOD_ARROW,  /* =?> — XPath 4.0 method-call arrow */
+    TOK_TERNARY_Q,     /* ?? — XPath 4.0 ternary conditional */
+    TOK_DOUBLE_BANG    /* !! — XPath 4.0 ternary conditional */
 } XPathTokenType;
 
 /* Token type names for debugging */

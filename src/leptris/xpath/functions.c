@@ -48,7 +48,6 @@ extern int xpath_array_members_of(const char* content, char*** out,
  * get_node_text is implemented in evaluator_types.c; the extern
  * decl appears in the type-conversion block below. */
 static char* result_to_string(struct leptris_xpath_result* result);
-static int result_to_boolean(struct leptris_xpath_result* result);
 static double result_to_number(struct leptris_xpath_result* result);
 
 /* XPath round() per spec section 4.4: nearest integer, ties toward
@@ -405,29 +404,6 @@ static char* result_to_string(struct leptris_xpath_result* result) {
 
         default:
             return leptris_strdup("");
-    }
-}
-
-/* Convert XPath result to boolean according to XPath 1.0 spec */
-static int result_to_boolean(struct leptris_xpath_result* result) {
-    if (!result) return 0;
-
-    switch (result->type) {
-        case XPATH_RESULT_BOOLEAN:
-            return result->value.boolean_value;
-        case XPATH_RESULT_NUMBER:
-            /* Number is false if 0 or NaN */
-            return result->value.number_value != 0.0 &&
-                   !isnan(result->value.number_value);
-        case XPATH_RESULT_STRING:
-            /* String is false if empty */
-            return result->value.string_value &&
-                   result->value.string_value[0] != '\0';
-        case XPATH_RESULT_NODESET:
-            /* Nodeset is false if empty */
-            return xpath_nodeset_count(result->value.nodeset_value) > 0;
-        default:
-            return 0;
     }
 }
 
@@ -1236,30 +1212,79 @@ static int de_entry_value_eq(const char* va, size_t la,
  * (\x02/\x01) cannot occur in XML content, so end-scan is safe. */
 static int de_map_equal(const char* a, const char* b,
                         const leptris_collation* coll) {
+    int is_map = strncmp(a, "\x03MAP", 4) == 0;
     a += 4;
     b += 4;
-    while (*a && *b) {
-        if (*a != '\x02' || *b != '\x02') return 0;
-        a++;
-        b++;
-        const char* ka = a;
-        while (*a && *a != '\x01') a++;
-        const char* kb = b;
-        while (*b && *b != '\x01') b++;
-        if (*a != '\x01' || *b != '\x01') return 0;
-        if (a - ka != b - kb || memcmp(ka, kb, (size_t)(a - ka)) != 0)
-            return 0;
-        a++;
-        b++;
-        const char* va = a;
-        while (*a && *a != '\x02') a++;
-        const char* vb = b;
-        while (*b && *b != '\x02') b++;
-        if (!de_entry_value_eq(va, (size_t)(a - va), vb, (size_t)(b - vb),
-                               coll))
-            return 0;
+    if (!is_map) {
+        /* Arrays ("\x03LST"): positional comparison. */
+        while (*a && *b) {
+            if (*a != '\x02' || *b != '\x02') return 0;
+            a++;
+            b++;
+            const char* ka = a;
+            while (*a && *a != '\x01') a++;
+            const char* kb = b;
+            while (*b && *b != '\x01') b++;
+            if (*a != '\x01' || *b != '\x01') return 0;
+            if (!xpath_map_key_equal(ka, (size_t)(a - ka),
+                                     kb, (size_t)(b - kb)))
+                return 0;
+            a++;
+            b++;
+            const char* va = a;
+            while (*a && *a != '\x02') a++;
+            const char* vb = b;
+            while (*b && *b != '\x02') b++;
+            if (!de_entry_value_eq(va, (size_t)(a - va),
+                                   vb, (size_t)(b - vb), coll))
+                return 0;
+        }
+        return *a == 0 && *b == 0;
     }
-    return *a == 0 && *b == 0;
+    /* Maps: entry order is insignificant in fn:deep-equal; match each
+     * entry of a with the same-key entry of b and compare values.
+     * Counts must agree (entry keys are unique in a map). */
+    size_t ka_cnt = 0, kb_cnt = 0;
+    for (const char* p = a; *p; p++)
+        if (*p == '\x02') ka_cnt++;
+    for (const char* p = b; *p; p++)
+        if (*p == '\x02') kb_cnt++;
+    if (ka_cnt != kb_cnt) return 0;
+    const char* pa = a;
+    while (*pa) {
+        if (*pa != '\x02') return 0;
+        pa++;
+        const char* kae = strchr(pa, '\x01');
+        if (!kae) return 0;
+        const char* va = kae + 1;
+        const char* ae = va;
+        while (*ae && *ae != '\x02') ae++;
+        int found = 0;
+        const char* pb = b;
+        while (*pb) {
+            if (*pb != '\x02') return 0;
+            pb++;
+            const char* kbe = strchr(pb, '\x01');
+            if (!kbe) return 0;
+            if (xpath_map_key_equal(pa, (size_t)(kae - pa),
+                                    pb, (size_t)(kbe - pb))) {
+                const char* vb = kbe + 1;
+                const char* be = vb;
+                while (*be && *be != '\x02') be++;
+                if (!de_entry_value_eq(va, (size_t)(ae - va),
+                                       vb, (size_t)(be - vb), coll))
+                    return 0;
+                found = 1;
+                break;
+            }
+            const char* nb = kbe + 1;
+            while (*nb && *nb != '\x02') nb++;
+            pb = nb;
+        }
+        if (!found) return 0;
+        pa = ae;
+    }
+    return 1;
 }
 
 /* One comparable item: kind 0 = node, 1 = number, 2 = string,
@@ -2646,8 +2671,13 @@ static struct leptris_xpath_result* xpath_func_boolean(XPathContext* context,
     struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
     if (!arg_result) return NULL;
 
-    /* Convert to boolean */
-    int bool_value = result_to_boolean(arg_result);
+    /* Effective boolean value: xpath_to_boolean handles the typed
+     * synthetic atom carriers (numeric 0 / false boolean items from
+     * higher-order callback parameters) that XPath 1.0 node-existence
+     * reading misses (#2612 slice 27: boolean($i) over a closure
+     * parameter bound to numeric 0). Real nodes keep the existence
+     * rule. */
+    int bool_value = xpath_to_boolean(arg_result);
     xpath_result_free(arg_result);
 
     struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_BOOLEAN);
@@ -2779,6 +2809,14 @@ static struct leptris_xpath_result* xpath_func_number(XPathContext* context,
  * exact integer lexicals feed the int64 total in parallel. */
 static void sum_add_item(const char* s, double* sum, int* has_nan,
                          long long* isum, int* all_int, int* iovf) {
+    /* A dense-array member / sequence item may carry a 2-byte atomic
+     * type mark ("\x03N11"); the numeric lexical follows it. */
+    if (s && s[0] == '\x03' && s[1]) {
+        if (s[1] == 'N' || s[1] == 'O' || s[1] == 'D' ||
+            (s[1] == 'F' && !(s[2] == 'R' ||
+                              (s[2] == 'N' && s[3] == '\x02'))))
+            s += 2;
+    }
     while (isspace((unsigned char)*s)) s++;
     if (*s == '\0') return;
     char* endptr;

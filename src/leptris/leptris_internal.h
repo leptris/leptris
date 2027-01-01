@@ -1324,7 +1324,12 @@ typedef enum {
      * the method name (an NCName). Each map item of the receiver is
      * looked up under `name`; the value must be a function item of
      * arity 1+nargs, invoked as f($map, args...). */
-    XPATH_OP_METHOD_CALL
+    XPATH_OP_METHOD_CALL,
+    /* 4.0 ternary conditional `A ?? B !! C` (XPath 4.0 / XQuery 4.0):
+     * children[0] = condition (evaluated for its effective boolean
+     * value), children[1] = true-branch, children[2] = false-branch.
+     * Lazy: only the selected branch is evaluated. */
+    XPATH_OP_TERNARY
 } XPathOperatorType;
 
 /* XPathAxisType defined above (near XPathASTType) so it's in scope

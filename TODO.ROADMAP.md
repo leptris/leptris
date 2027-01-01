@@ -69,11 +69,15 @@ Everything below is the task board for those four proofs.
       P3 enum/record/choice types, `fn:element-to-map`, method-call
       `=?>`; FLWOR `count`/`trace`; dateTime-record family + `but with`;
       F&O 4.0 CSV family `fn:parse-csv`/`fn:csv-to-xml`/`fn:csv-doc` +
-      `array:join`/`array:subarray`; `test_qt4` 64 sets / 2511 vendored /
-      2291 adopted / 0 red; `test_xpath40` 97/97). Pending: P4 XQuery
-      4.0 (e.g. `prod/TernaryConditionalExpr`), P5 XSLT 4.0; remaining
-      gaps `fn:jtree`/`fn:jvalue`, `fn:matching-segments`,
-      `fn:function-annotations`, `map:build`.
+      `array:join`/`array:subarray`; slice 27: XPath 4.0 ternary
+      conditional `?? !!` + F&O 4.0 map family
+      `map:build`/`empty`/`entries`/`filter`/`find`/`items` +
+      `keys`/`size`/`remove` hardening; `test_qt4` 74 sets / 2731
+      vendored / 2504 adopted / 0 red; `test_xpath40` 97/97). Pending:
+      P4 XQuery 4.0 further cases, P5 XSLT 4.0; remaining gaps
+      `fn:jtree`/`fn:jvalue`, `fn:matching-segments`,
+      `fn:function-annotations`, unvendored `map/` sets
+      (`get`/`put`/`merge`/`contains`/`entry`/`for-each`).
 - [ ] **Strict XML 1.0 + Namespaces validation (#2607)** — slices 1–5:
       `LEPTRIS_PARSE_STRICT_WF` (PR #2627), XML 1.1 char rules + AVN
       normalization (PR #2644), XML 1.1 prefix undeclaration + NEL/LS

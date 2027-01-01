@@ -65,6 +65,16 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `fn/parse-csv.xml` | 124 | `fn:parse-csv` (F&O 4.0 §17.5; result map, `get()` function item) |
 | `fn/csv-to-xml.xml` | 70 | `fn:csv-to-xml` (F&O 4.0 §17.5.2; document node) |
 | `fn/csv-doc.xml` | 20 | `fn:csv-doc` (F&O 4.0 §17.5.3; BOM/encoding-aware resource load) |
+| `prod/TernaryConditionalExpr.xml` | 38 | XPath 4.0 / XQuery 4.0 ternary conditional `A ?? B !! C` |
+| `map/build.xml` | 60 | `map:build` (F&O 4.0 §17.4.7; keyword args, duplicates options, callbacks) |
+| `map/empty.xml` | 6 | `map:empty` (F&O 4.0 §17.4.8) |
+| `map/entries.xml` | 17 | `map:entries` (F&O 4.0 §17.4.9; sequence of singleton maps) |
+| `map/filter.xml` | 18 | `map:filter` (F&O 4.0 §17.4.10; predicate(key, value, position)) |
+| `map/find.xml` | 12 | `map:find` (F&O 4.0 §17.4.11; recursive key search) |
+| `map/items.xml` | 15 | `map:items` (F&O 4.0 §17.4.13; sequence-valued entries expand) |
+| `map/keys.xml` | 16 | `map:keys` (F&O 4.0 entry order, duplicate-key error) |
+| `map/remove.xml` | 20 | `map:remove` (F&O 4.0 multi-key `$keys as xs:anyAtomicType*`) |
+| `map/size.xml` | 18 | `map:size` (duplicate-key error, numeric key precision) |
 | `fn/parse-csv/*.csv` | — | `csv-doc()` fixtures (`bom-*.csv`, `csv-doc-*.csv`) |
 | `fn/csv-to-xml/schema-for-csv.xsd` | — | specimen-schema environment fixture (schema cases env-skipped) |
 | `fn/highest/highest-{001,002,003,005}.xml` | — | `doc('highest/…')` resources for highest/lowest (base URI = `fn/`) |
@@ -102,8 +112,11 @@ with optional `*`, the canonical calendar lexicals `xs:date`,
 `xs:gYearMonth`, `xs:gMonth`, `xs:gMonthDay`, `xs:gDay`,
 `fn:dateTime-record` / `record(*)` via an `instance of` probe,
 `document-node(element(Q{uri}local))` via an `instance of` probe,
-`item()`, `function(*)` /
-`function(…) as …` for the focus-function signature), `assert` (XPath
+`map(*)` / `map(K, V)` via an `instance of` probe, `xs:string+` /
+`xs:NCName+`, `item()`, `function(*)` /
+`function(…) as …` for the focus-function signature; an `xs:string`
+assertion on a sequence-valued result falls back to an `instance of`
+probe), `assert` (XPath
 expression over `$result`, evaluated by wrapping the test query as
 `let $result := (q) return ($result -> (assert))` — the pipeline binds
 the query result as the assertion's context value so bare unary
@@ -196,14 +209,24 @@ widening the adopted set.
 | `CountClause` | 13 | 13 | 0 | — |
 | `TraceClause` | 6 | 6 | 0 | — |
 | `parts-of-dateTime` | 20 | 20 | 0 | — |
-| `build-dateTime` | 91 | 90 | 0 | 1 (`map:build`) |
+| `build-dateTime` | 91 | 91 | 0 | — |
 | `ButWithExpr` | 28 | 25 | 3 | — |
 | `parse-csv` | 124 | 124 | 0 | — |
 | `csv-to-xml` | 70 | 68 | 0 | 2 (specimen-schema env `csv-to-xml-schema`) |
 | `csv-doc` | 20 | 20 | 0 | — |
-| **total** | **2511** | **2291** | **146** | **74** |
+| `TernaryConditionalExpr` | 38 | 38 | 0 | — |
+| `map/empty` | 6 | 6 | 0 | — |
+| `map/size` | 18 | 18 | 0 | — |
+| `map/filter` | 18 | 18 | 0 | — |
+| `map/build` | 60 | 60 | 0 | — |
+| `map/items` | 15 | 14 | 1 | — |
+| `map/entries` | 17 | 16 | 1 | — |
+| `map/keys` | 16 | 14 | 2 | — |
+| `map/remove` | 20 | 18 | 2 | — |
+| `map/find` | 12 | 10 | 0 | 2 (env `json-files`) |
+| **total** | **2731** | **2504** | **152** | **75** |
 
-The 2511 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 2731 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -212,9 +235,13 @@ assertion probes (12 assert-wrap + 5 assert-type over user-defined-type
 names), the two ForClause.map schema/dependency cases, 37 element-to-map
 cases carrying the `specimen` schema environment, 12 element-to-map
 `<assert>` cases whose wrapped query needs `jvalue($x)` / `$result//'@nr'`
-deep lookup (unknown to the parser), `build-dateTime`'s `map:build()`
-case, and the two `csv-to-xml` specimen-schema cases
-(`csv-to-xml-202`/`-203`).
+deep lookup (unknown to the parser), the two `map/find` `json-files`
+environment cases (`map-find-101`/`-102`, an HTTP-URI `json-doc`
+resource), and the two `csv-to-xml` specimen-schema cases
+(`csv-to-xml-202`/`-203`). The four 500,000-entry map cases
+(`map-items-014`, `map-entries-014`, `map-keys-014`, `map-remove-012`)
+are named-excluded along with the record-function-coercion case
+`map-keys-402` and the typed-boolean comparison `map-remove-021`.
 
 XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
 `fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
@@ -705,6 +732,61 @@ which adopts the previously excluded `element-to-map-101`
 `assert-xml` compares canonicalized fragments (both sides re-parsed
 and re-serialized, falling back to the whitespace-folded string
 compare).
+
+Slice 27 additions (totals 2731 vendored / 2504 adopted / 152
+named-excluded / 75 other-skipped / 0 red; `test_qt4` 74/74,
+`test_xpath40` 97/97): the XPath 4.0 **ternary conditional** and the
+F&O 4.0 **map function family**.
+(1) `prod/TernaryConditionalExpr` — 38/38 adopt. `A ?? B !! C` parses at
+the ExprSingle level (`TernaryConditionalExpr ::= OrExpr "??" ExprSingle
+"!!" ExprSingle`, lexer tokens `??` / `!!`, left-to-right branches that
+recursively accept nested ternaries), evaluates lazily (the untaken
+branch is never evaluated, so failing casts / `doc()` calls there are
+harmless) with the XPath 2.0+ effective boolean value (FORG0006 for
+non-EBV atomics such as `xs:time`), and works in FLWOR returns, direct
+constructor enclosed expressions, predicates and function arguments; a
+missing `!!` is XPST0003.
+(2) F&O 4.0 map constructors/functions: **`map:build`** (§17.4.7, 60/60;
+keyword arguments `input`/`key`/`keys`/`value`/`options` with alias
+resolution, default identity key/value, 1- and 2-arity callbacks
+including focus functions and named references, multi-key results,
+default `duplicates: combine`, `use-first`/`use-last`/`use-any`/`reject`
+(FOJS0003), unknown option FOJS0005, or a combine function item such as
+`op('*')`/`op('+')`/`concat#2`/`fn{. + 1}`; `fn:index-of`
+variable-bound needles now atomize); **`map:empty`** (§17.4.8, 6/6);
+**`map:entries`** (§17.4.9, 16/17: entries as singleton maps);
+**`map:filter`** (§17.4.10, 18/18: 0..3-arity predicate coercion,
+xs:boolean return required — XPTY0004 otherwise); **`map:find`**
+(§17.4.11, 10/10 + 2 `json-files` env skips: recursive search over maps
+and arrays, preserving nested array/sequence result members);
+**`map:items`** (§17.4.13, 14/15). Also **`map:keys`** 14/16,
+**`map:size`** 18/18 and **`map:remove`** 18/20: duplicate keys in a map
+constructor now raise XQDY0137, `map:remove` takes a key sequence,
+`map:merge` accepts a combine function item for `duplicates`, map-entry
+keys compare with same-key mark-aware equality, and typed integer map
+values/keys keep their atomic marks (`map:items`/`map:keys` report
+`xs:integer`/`xs:numeric`); map function items are callable (`$m("a")`,
+arrays decode their member atom marks), `fn:boolean` uses typed EBV, and
+`map:build`/`map` values can carry node pointer carriers (lookups return
+the node; `map:build($nodes, local-name#1)` feeds `fn:build-dateTime`,
+now 91/91). Dynamic-name computed attribute constructors
+(`attribute{name}{value}`) and runtime attribute hoisting in element
+constructors (including `expr ! attribute{...}{...}`) are supported.
+The harness gained an `instance of` probe for `map(...)` assert-types,
+an `instance of xs:string` fallback for sequence results, and the
+verbose `map(...)` matcher (`empty-sequence()` value types) in the
+engine.
+(3) Deferred (named exclusions): `map-items-014`/`map-entries-014`/
+`map-keys-014`/`map-remove-012` (500,000-entry maps — the linear
+entry-list carrier is quadratic to build), `map-keys-402` (function
+coercion to a record type reorders keys) and `map-remove-021` (the
+final `map:get(...) eq true()` compares a stored boolean lexical with a
+typed `true()` — value-model P3). Remaining map/ sets
+(`contains`/`entry`/`for-each`/`get`/`merge`/`put`) are unvendored for a
+later slice; their gaps are key-type normalization (untypedAtomic vs
+numeric, duration/QName, exact decimal), `map:get`'s 3-argument default,
+`map:for-each`'s 3-argument position callback and arity validation, and
+map-as-function type assertions.
 
 ### P4 (XQuery 4.0) scoping note
 
