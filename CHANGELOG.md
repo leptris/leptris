@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+## [1.10.39] - 2027-01-01
+
+### Added
+
+- Xalan/EXSLT aliases and extension-instruction/output-sink registries (#2693) (#2743) (xslt)
+- segmented >4 GiB layout, direct-write single scan, 5.1 GB DBLP (#2611) (#2742) (index)
+- declare decimal-format declarations + F&O 4.0 format-number properties (#2612) (#2741) (xquery)
+- ternary conditional + F&O 4.0 map function family (#2612) (#2739) (qt4)
+- strict-WF entity replacement text + DTD literal checks (#2607) (#2735) (parse)
+- F&O 4.0 CSV family — fn:parse-csv, fn:csv-to-xml, fn:csv-doc (#2612 slice 26) (#2734) (xpath)
+- F&O 4.0 dateTime-record family (parts-of-dateTime, build-dateTime, atomic-equal) + but with operator (slice 25) (#2730) (xpath)
+- strict-WF DTD/entity well-formedness constraints (#2607) (#2728) (parse)
+
+### Fixed
+
+- resolve variables in match-pattern predicates (#2718) (#2737) (xslt)
+- bare xsl:apply-templates on a root-less temporary document walks its document child chain (#2718) (#2733) (xslt)
+- convert the other scalar operand with boolean() when one side is boolean (§3.4) (#2718) (#2732) (xpath)
+- key() indexes the document containing the context node (§12.2) (#2718) (#2731) (xslt)
+- resolve xsl:key @match prefixed QName tests through the declaration's in-scope namespaces (#2718) (#2729) (xslt)
+
+### Performance
+
+- widen small-document serialbench-c margins (#2604) (#2740) (parse,serialize,sax,xpath)
+- phase 10 — pre-scan-free parallel parse (fragment chunks + inherited-stack merge) (#2611) (#2738) (index)
+- phase 9 — scalar Name class scan, SWAR quote-candidate validation, long-name equality (#2611) (#2736) (index)
+
+
+
 ## [1.10.38] - 2027-01-01
 
 ### Added
