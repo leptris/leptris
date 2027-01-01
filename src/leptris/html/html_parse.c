@@ -7249,12 +7249,30 @@ static LeptrisDocument html_parse_shared(
                             continue;
                         }
                     }
-                    if (b.whatwg_adopt && h_is_formatting(lname) &&
-                        h_afe_end(&b, lname,
-                                  (size_t)(p - b.input_base))) {
-                        p = q;
-                        text = p;
-                        continue;
+                    if (b.whatwg_adopt && h_is_formatting(lname)) {
+                        /* InTable endTagOther for a formatting end tag
+                         * runs the InBody adoption agency under table
+                         * voodoo: both codes report (tests1:56
+                         * </font> inside font>table). Capture the
+                         * context before the agency pops/moves nodes. */
+                        int tbl_voodoo =
+                            b.whatwg && b.depth > 0 &&
+                            h_id_table_ctx(b.open_id[b.depth - 1]);
+                        if (h_afe_end(&b, lname,
+                                      (size_t)(p - b.input_base))) {
+                            if (tbl_voodoo) {
+                                h_diag(&b,
+                                       "unexpected-end-tag-implies-table-voodoo",
+                                       (size_t)(p - b.input_base),
+                                       "formatting end tag inside a table");
+                                h_diag(&b, "unexpected-end-tag",
+                                       (size_t)(p - b.input_base),
+                                       "formatting end tag inside a table");
+                            }
+                            p = q;
+                            text = p;
+                            continue;
+                        }
                     }
                     /* Customizable select (WPT webkit02): end tags
                      * inside <select> process normally (div/button/

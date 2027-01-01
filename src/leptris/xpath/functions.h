@@ -42,6 +42,9 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr);
 char* xpath_item_arg_string(struct leptris_xpath_result* vr);
 int xpath_array_members_of(const char* content, char*** out,
                            size_t* out_n);
+/* Space-separated string value of an array carrier (value-of display);
+ * NULL when content is not an array carrier. */
+char* xpath_array_string_value(const char* content);
 int xpath_seq_members_of(const char* content, char*** out, size_t* out_n);
 void* xpath_map_builder_new(void);
 void xpath_map_builder_add(void* b, const char* k, const char* v);

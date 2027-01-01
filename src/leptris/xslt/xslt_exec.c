@@ -17,6 +17,8 @@
 #include "../xpath/xpath_internal.h"  /* xpath_ast_cache_owner_* (#682 Phase 2) */
 #include "../dom/cdata.h"
 #include "../dom/element_index.h"  /* index_invalidate: append parity */
+#include "../xpath/xpath_carrier.h"  /* array-carrier string display (#2612) */
+char* xpath_array_string_value(const char* content);
 
 /* Result-tree appends: the exec already holds the owning document
  * (ex->result — swapped in sync during RTF capture), so append via
@@ -1281,6 +1283,19 @@ static int op_text(XsltExec* ex, const XsltInstr* in, LeptrisElement node) {
     return 0;
 }
 
+/* Text of one sequence item for value-of display: an array-carrier
+ * text node (array:for-each / array:filter results, #2612) displays
+ * its members flattened and space-joined ("11 21"), not the raw
+ * \x03LST encoding. */
+static char* value_of_item_text(void* node) {
+    char* t = get_node_text(node);
+    if (t && t[0] == '\x03' && xpath_carrier_is_array(t)) {
+        char* fl = xpath_array_string_value(t);
+        if (fl) { free(t); return fl; }
+    }
+    return t;
+}
+
 /* value-of display semantics: an item sequence (for/range/sequence)
  * joins members with the default separator " "; a 2.0+ stylesheet
  * selects a sequence from ANY expression — every item prints. A 1.0
@@ -1293,7 +1308,7 @@ static char* value_of_string(XsltExec* ex,
         XPathNodeSet* ns = r->value.nodeset_value;
         size_t total = 1;   /* NUL; + separators below */
         for (size_t i = 0; i < ns->count; i++) {
-            char* t = get_node_text(ns->nodes[i]);
+            char* t = value_of_item_text(ns->nodes[i]);
             if (t) { total += strlen(t); free(t); }
             if (i + 1 < ns->count) total += 1;   /* " " */
         }
@@ -1301,7 +1316,7 @@ static char* value_of_string(XsltExec* ex,
         if (sv) {
             char* w = sv;
             for (size_t i = 0; i < ns->count; i++) {
-                char* t = get_node_text(ns->nodes[i]);
+                char* t = value_of_item_text(ns->nodes[i]);
                 if (t) { size_t l = strlen(t); memcpy(w, t, l); w += l; free(t); }
                 if (i + 1 < ns->count) *w++ = ' ';
             }

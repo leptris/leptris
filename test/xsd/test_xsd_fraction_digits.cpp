@@ -46,5 +46,10 @@ TEST(XsdFractionDigits2633, EnforcedWithoutTotalDigits) {
     EXPECT_EQ(validate_xml(kSchema, "<v xmlns=\"urn:fd\">12.34</v>"), 1);
     EXPECT_EQ(validate_xml(kSchema, "<v xmlns=\"urn:fd\">12.345</v>"), 0);
     EXPECT_EQ(validate_xml(kSchema, "<v xmlns=\"urn:fd\">.123</v>"), 0);
-    EXPECT_EQ(validate_xml(kSchema, "<v xmlns=\"urn:fd\">12345678912345678.9</v>"), 0);
+    /* A long integer part does not consume fractionDigits (the facet
+     * counts only the fractional digits: 12345678912345678.9 has 1 <= 2
+     * and is valid); 3 fractional digits on the same magnitude is
+     * invalid. */
+    EXPECT_EQ(validate_xml(kSchema, "<v xmlns=\"urn:fd\">12345678912345678.9</v>"), 1);
+    EXPECT_EQ(validate_xml(kSchema, "<v xmlns=\"urn:fd\">12345678912345678.901</v>"), 0);
 }
