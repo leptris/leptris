@@ -77,19 +77,20 @@ static LeptrisElement resolve_embedded_root(LeptrisDocument doc) {
     return NULL;
 }
 
-LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
-                                            size_t length) {
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_ex(
+    const char* stylesheet_xml, size_t length,
+    const LeptrisXsltCompileOptions* opts) {
     if (!stylesheet_xml || length == 0) return NULL;
     LeptrisDocument doc = leptris_parse_string(stylesheet_xml, length, NULL);
     if (!doc) return NULL;
     LeptrisElement root = leptris_document_root(doc);
-    XsltStylesheet* sheet = xslt_stylesheet_parse_root(doc, root);
+    XsltStylesheet* sheet = xslt_stylesheet_parse_root_ex(doc, root, opts);
     if (!sheet) {
         /* §2.7: try the xml-stylesheet PI embedding route. */
         LeptrisElement embed = resolve_embedded_root(doc);
         if (embed) {
             root = embed;
-            sheet = xslt_stylesheet_parse_root(doc, embed);
+            sheet = xslt_stylesheet_parse_root_ex(doc, embed, opts);
         }
     }
     if (!sheet) { leptris_document_free(doc); return NULL; }
@@ -143,15 +144,96 @@ LEPTRIS_API LeptrisStatus leptris_xslt_check_streamable(
     return LEPTRIS_OK;
 }
 
+LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
+                                            size_t length) {
+    return leptris_xslt_parse_ex(stylesheet_xml, length, NULL);
+}
 
-LEPTRIS_API LeptrisXslt leptris_xslt_parse_file(const char* path) {
+
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_file_ex(
+    const char* path, const LeptrisXsltCompileOptions* opts) {
     if (!path || !*path) return NULL;
     size_t size = 0;
     char* data = leptris_load_file(path, &size);
     if (!data) return NULL;
-    LeptrisXslt x = leptris_xslt_parse(data, size);
+    /* The stylesheet path is the default base URI for relative
+     * schema-location resolution (#2685). */
+    LeptrisXsltCompileOptions local;
+    const LeptrisXsltCompileOptions* use = opts;
+    if (!opts || !opts->base_uri) {
+        memset(&local, 0, sizeof(local));
+        if (opts) local = *opts;
+        local.struct_size = sizeof(local);
+        local.base_uri = path;
+        use = &local;
+    }
+    LeptrisXslt x = leptris_xslt_parse_ex(data, size, use);
     leptris_free_string(data);
     return x;
+}
+
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_file(const char* path) {
+    return leptris_xslt_parse_file_ex(path, NULL);
+}
+
+LEPTRIS_API int leptris_xslt_is_schema_aware(LeptrisXslt xslt) {
+    if (!xslt || !xslt->compiled) return 0;
+    return (xslt->compiled->schema_count > 0 ||
+            xslt->compiled->mode_typed) ? 1 : 0;
+}
+
+/* #2685: validate `doc` against the imported schema whose target
+ * namespace matches the document element's namespace. Returns 1
+ * valid, 0 invalid (first validation message copied to errbuf), -1
+ * bad arguments / no matching schema. */
+static int xslt_validate_doc_against_schemas(LeptrisXslt xslt,
+                                             LeptrisDocument doc,
+                                             char* errbuf, size_t errcap) {
+    if (!xslt || !xslt->compiled || !doc) return -1;
+    const XsltStylesheet* sheet = xslt->compiled;
+    if (!sheet->schemas) return -1;
+    LeptrisElement root = leptris_document_root(doc);
+    if (!root) return -1;
+    const char* ruri = NULL;
+    leptris_element_expanded_name(root, NULL, NULL, &ruri);
+    const XsltImportedSchema* match = NULL;
+    for (const XsltImportedSchema* is = sheet->schemas; is; is = is->next) {
+        const char* tns = is->target_ns ? is->target_ns : "";
+        const char* ru = ruri ? ruri : "";
+        if (strcmp(tns, ru) == 0) { match = is; break; }
+    }
+    if (!match) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap,
+                     "no imported schema matches the document element's "
+                     "namespace");
+        return -1;
+    }
+    int ok = leptris_xsd_validate(match->schema, doc);
+    if (ok == 1) return 1;
+    if (errbuf && errcap) {
+        const char* e = leptris_xsd_error(match->schema);
+        snprintf(errbuf, errcap, "%s",
+                 (e && e[0]) ? e : "document is not valid against the "
+                                   "imported schema");
+    }
+    return 0;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
+    LeptrisXslt xslt, LeptrisDocument doc, unsigned validation_mode,
+    char* errbuf, size_t errcap) {
+    (void)validation_mode;
+    if (!xslt || !xslt->compiled || !doc) return LEPTRIS_ERROR_NULL_ARG;
+    if (!xslt->compiled->schemas) {
+        if (errbuf && errcap)
+            snprintf(errbuf, errcap, "no imported schema");
+        return LEPTRIS_ERROR_NOT_SUPPORTED;
+    }
+    int r = xslt_validate_doc_against_schemas(xslt, doc, errbuf, errcap);
+    if (r == 1) return LEPTRIS_OK;
+    if (r == 0) return LEPTRIS_ERROR_PARSE;
+    return LEPTRIS_ERROR_NOT_FOUND;
 }
 
 LEPTRIS_API void leptris_xslt_free(LeptrisXslt xslt) {

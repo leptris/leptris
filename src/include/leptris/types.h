@@ -614,7 +614,12 @@ enum {
     /* Batch subtree/tree construction (leptris#2609):
      * leptris_build_subtree / _packed and leptris_document_build /
      * _packed — flat preorder row table in one call. */
-    LEPTRIS_CAP_BATCH_BUILD = 1ULL << 25
+    LEPTRIS_CAP_BATCH_BUILD = 1ULL << 25,
+    /* Schema-aware XSLT (leptris#2685): xsl:import-schema compiled
+     * with the XSD engine, leptris_xslt_parse_ex compile options
+     * (base URI + schema resolver), leptris_xslt_is_schema_aware and
+     * leptris_xslt_validate_source. */
+    LEPTRIS_CAP_XSLT_SCHEMA_AWARE = 1ULL << 27
 };
 
 /* Descriptor shape version: 1. Bump when the STRUCT changes or a

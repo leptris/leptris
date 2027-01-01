@@ -3655,6 +3655,88 @@ LEPTRIS_API LeptrisXslt leptris_xslt_parse(const char* stylesheet_xml,
 LEPTRIS_API LeptrisXslt leptris_xslt_parse_file(const char* path);
 
 /**
+ * Schema resolver callback for xsl:import-schema (leptris#2685).
+ *
+ * Called to fetch a schema document named by
+ * <xsl:import-schema schema-location="...">: `location` is the
+ * attribute value as written, `base_uri` the stylesheet base URI
+ * (NULL when unknown). Return 1 and store a newly-allocated buffer
+ * (freed by the engine with free()) in *out_bytes / *out_len; return
+ * 0 on failure (the stylesheet compile then fails with XTSE0215).
+ */
+typedef int (*LeptrisSchemaResolver)(void* user_data,
+                                     const char* location,
+                                     const char* base_uri,
+                                     char** out_bytes, size_t* out_len);
+
+/**
+ * Compile options for leptris_xslt_parse_ex / _parse_file_ex
+ * (leptris#2685). Append-only ABI: pass struct_size = sizeof(struct).
+ */
+typedef struct LeptrisXsltCompileOptions {
+    size_t struct_size;             /* sizeof(LeptrisXsltCompileOptions) */
+    const char* base_uri;           /* stylesheet base URI for relative
+                                       schema-location resolution */
+    LeptrisSchemaResolver resolve_schema; /* optional schema fetcher */
+    void* schema_user_data;         /* passed to resolve_schema */
+    unsigned flags;                 /* bit0 (0x1): XSD 1.1 dialect for
+                                       imported schemas */
+} LeptrisXsltCompileOptions;
+
+/**
+ * Compile a stylesheet with compile options (schema-aware XSLT).
+ *
+ * Identical to leptris_xslt_parse, plus `xsl:import-schema` support:
+ * imported schemas are compiled with the XSD engine and attached to
+ * the stylesheet. Relative schema-locations resolve against
+ * opts->base_uri, through opts->resolve_schema when supplied, else
+ * read from the filesystem. A schema that cannot be retrieved or
+ * compiled fails the compile with XTSE0215 (leptris_last_error).
+ *
+ * @param opts compile options, or NULL for the default behaviour
+ * @return compiled stylesheet, or NULL on error
+ *
+ * Memory: free with leptris_xslt_free.
+ */
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_ex(
+    const char* stylesheet_xml, size_t len,
+    const LeptrisXsltCompileOptions* opts);
+
+/**
+ * Compile a stylesheet from a file with compile options.
+ *
+ * The stylesheet's path is the default base_uri for relative
+ * schema-location resolution when opts->base_uri is NULL.
+ */
+LEPTRIS_API LeptrisXslt leptris_xslt_parse_file_ex(
+    const char* path, const LeptrisXsltCompileOptions* opts);
+
+/**
+ * True when a compiled stylesheet is schema-aware: it imported at
+ * least one schema with xsl:import-schema or declared
+ * xsl:mode typed="yes".
+ */
+LEPTRIS_API int leptris_xslt_is_schema_aware(LeptrisXslt xslt);
+
+/**
+ * Validate a source document against a schema-aware stylesheet's
+ * imported schema(s) and annotate its nodes with the assessed types
+ * for the duration of the call (PSVI-lite). Returns 1 when valid,
+ * 0 when invalid (message via errbuf), -1 on bad arguments; a
+ * stylesheet without imported schemas returns -1 with
+ * "no imported schema".
+ *
+ * @param xslt Compiled stylesheet (from leptris_xslt_parse_ex)
+ * @param doc Source document
+ * @param validation_mode 0 = strict, 1 = lax (untyped nodes allowed)
+ * @param errbuf optional error message buffer (may be NULL)
+ * @param errcap size of errbuf
+ */
+LEPTRIS_API LeptrisStatus leptris_xslt_validate_source(
+    LeptrisXslt xslt, LeptrisDocument doc, unsigned validation_mode,
+    char* errbuf, size_t errcap);
+
+/**
  * Free a compiled stylesheet handle
  *
  * Must not race with in-flight leptris_xslt_apply calls on the same

@@ -38,6 +38,7 @@ void* const kNameCompare = (void*)&leptris_node_name_compare;
 void* const kVersion = (void*)&leptris_version;
 void* const kEntityRefs = (void*)&leptris_entity_ref_node_name;
 void* const kBatchBuild = (void*)&leptris_build_subtree;
+void* const kXsltSchemaAware = (void*)&leptris_xslt_parse_ex;
 }  // namespace caps_anchors
 
 TEST(LeptrisCapabilities, DescriptorVersionIsCurrent) {
@@ -69,6 +70,7 @@ TEST(LeptrisCapabilities, UnconditionalFacesAreSet) {
     EXPECT_NE(c.caps & LEPTRIS_CAP_VERSION, 0ULL);
     EXPECT_NE(c.caps & LEPTRIS_CAP_ENTITY_REF_NODES, 0ULL);
     EXPECT_NE(c.caps & LEPTRIS_CAP_BATCH_BUILD, 0ULL);
+    EXPECT_NE(c.caps & LEPTRIS_CAP_XSLT_SCHEMA_AWARE, 0ULL);
 }
 
 TEST(LeptrisCapabilities, BuildConditionalBitsMatchTheBuild) {
@@ -108,7 +110,7 @@ TEST(LeptrisCapabilities, NoUnknownBits) {
         LEPTRIS_CAP_VERSION | LEPTRIS_CAP_COLLATION_DUCET |
         LEPTRIS_CAP_UNICODE_UTF8PROC | LEPTRIS_CAP_ENCODING_ICONV |
         LEPTRIS_CAP_SIMD_AVX2 | LEPTRIS_CAP_ENTITY_REF_NODES |
-        LEPTRIS_CAP_BATCH_BUILD;
+        LEPTRIS_CAP_BATCH_BUILD | LEPTRIS_CAP_XSLT_SCHEMA_AWARE;
     EXPECT_EQ(c.caps & ~kKnown, 0ULL)
         << "an unknown bit is set — the descriptor grew without "
            "bumping LEPTRIS_CAPS_DESCRIPTOR_VERSION";
