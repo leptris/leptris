@@ -109,12 +109,17 @@ typedef struct {
     void* user_data;
 } XPathFunctionDef;
 
-/* XSLT-scoped extension functions (leptris#2686): resolve (ns_uri,
- * local_name) in the registry of the stylesheet of the transform
- * installed on the document (xslt_state). Fills `out` (handler,
- * arity, user_data) and returns 1 when found, 0 otherwise. */
+/* XSLT-scoped extension functions (leptris#2686) and XSLT 2.0
+ * xsl:function declarations (leptris#2703): resolve (ns_uri,
+ * local_name [, arity]) in the stylesheet of the transform installed on
+ * the document (xslt_state). `arity` is (size_t)-1 when the caller has
+ * no arity (function-available); stylesheet functions win over the
+ * host registry, and a name match with a different arity still fills
+ * `out` with the declared signature so the caller reports XPTY0004.
+ * Fills `out` (handler, arity, user_data) and returns 1 when found, 0
+ * otherwise. */
 int xslt_host_function_lookup(void* xslt_state, const char* ns_uri,
-                              const char* local_name,
+                              const char* local_name, size_t arity,
                               XPathFunctionDef* out);
 
 /* ============================================================================

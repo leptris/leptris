@@ -1492,13 +1492,14 @@ static struct leptris_xpath_result* evaluate_function_call_impl(XPathContext* ct
 
     XPathFunctionRegistry* registry = (XPathFunctionRegistry*)ctx->function_registry;
 
-    /* XSLT-scoped extension functions (#2686): while a transform is in
-     * flight (doc->xslt_state), a function registered on the compiled
-     * stylesheet resolves by namespace URI + local name — consulted
-     * BEFORE the built-in / document-scoped registry. A prefixed call
-     * resolves its prefix through the in-scope stylesheet bindings
-     * (ctx->ns_set) and the pre-bound fn/xs/math/map/array/err table;
-     * an unprefixed call matches a no-namespace registration. */
+    /* XSLT 2.0 §10.3 xsl:function and XSLT-scoped extension functions
+     * (#2703 / #2686): while a transform is in flight (doc->xslt_state)
+     * a stylesheet-defined function or a host-registered function
+     * resolves by namespace URI + local name (+ arity for xsl:function)
+     * — consulted BEFORE the built-in / document-scoped registry. A
+     * prefixed call resolves its prefix through the in-scope stylesheet
+     * bindings (ctx->ns_set) and the pre-bound fn/xs/math/map/array/err
+     * table; an unprefixed call matches a no-namespace registration. */
     XPathFunctionDef host_def;
     int have_host = 0;
     if (ctx->document && ctx->document->xslt_state) {
@@ -1516,11 +1517,12 @@ static struct leptris_xpath_result* evaluate_function_call_impl(XPathContext* ct
                 if (uri && uri[0])
                     have_host = xslt_host_function_lookup(
                         ctx->document->xslt_state, uri, colon + 1,
-                        &host_def);
+                        ast->child_count, &host_def);
             }
         } else if (!colon) {
             have_host = xslt_host_function_lookup(
-                ctx->document->xslt_state, "", func_name, &host_def);
+                ctx->document->xslt_state, "", func_name,
+                ast->child_count, &host_def);
         }
     }
 
@@ -1573,9 +1575,21 @@ static struct leptris_xpath_result* evaluate_function_call_impl(XPathContext* ct
     size_t arg_count = ast->child_count;
     if ((int)arg_count < func_def->min_args ||
         (func_def->max_args >= 0 && (int)arg_count > func_def->max_args)) {
-        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                "Function %s expects %d-%d arguments, got %zu",
-                func_name, func_def->min_args, func_def->max_args, arg_count);
+        /* A stylesheet function (or host extension function) called
+         * with the wrong arity is a type error XPTY0004 (XSLT 2.0
+         * §10.3). */
+        if (have_host) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                    "XPTY0004: function %s expects %d to %d arguments, got %zu",
+                    func_name, func_def->min_args, func_def->max_args,
+                    arg_count);
+        } else {
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                    "Function %s expects %d-%d arguments, got %zu",
+                    func_name, func_def->min_args, func_def->max_args,
+                    arg_count);
+        }
         return NULL;
     }
 
@@ -1729,6 +1743,18 @@ struct leptris_xpath_result* evaluate_expr(XPathContext* ctx, XPathASTNode* ast)
             {
                 XPathNodeSet* current = xpath_nodeset_new();
                 if (!current) return NULL;
+
+                /* XSD 1.1 §3.16.4 / XSLT 2.0 §10.3 absent focus: a
+                 * bare step (., @x, a, ..) dereferences the context
+                 * item — XPDY0002 when there is none. */
+                if (!ctx->context_value && ctx->context_size == 0) {
+                    xpath_nodeset_free(current);
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "XPDY0002");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "step: no context item (absent focus)");
+                    return NULL;
+                }
 
                 if (ctx->context_value) {
                     XPathNodeSet* cv = (XPathNodeSet*)ctx->context_value;

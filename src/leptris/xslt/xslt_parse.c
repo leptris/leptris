@@ -17,6 +17,7 @@
 #include "../dom/text.h"
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 
 #define XSLT_INCLUDE_DEPTH_MAX 64
 
@@ -487,6 +488,7 @@ static XsltInstr* parse_content_ws(SheetParser* sp, LeptrisElement list,
                                    int preserve_ws);
 #define parse_content(sp, list) parse_content_ws(sp, list, 0)
 static void free_template(XsltTemplate* t);
+static void free_instr_list(XsltInstr* list);
 
 
 /* §4/§5.3: collect the in-scope namespace bindings for a stylesheet
@@ -609,6 +611,88 @@ static int parse_validation_attrs(SheetParser* sp, LeptrisElement e,
         in->validation == XSLT_VALID_LAX || in->type_name)
         sp->uses_schema_validation = 1;
     return 1;
+}
+
+/* #2703: canonicalize an XSLT @as SequenceType / type QName value
+ * against the element's in-scope namespace bindings: a prefixed type
+ * name whose prefix binds the XML Schema namespace becomes "xs:local"
+ * (any other bound prefix becomes "Q{uri}local"); unprefixed values
+ * (builtin kind tests item()/node()/element(), or bare names) pass
+ * through unchanged. An unbound prefix is a static error XTSE0020.
+ * The occurrence indicator and the rest of a sequence type ride along
+ * verbatim ("xs:integer?", "item()*"). */
+static char* canon_type_attr(SheetParser* sp, LeptrisElement e,
+                             const char* tv) {
+    if (!tv || !*tv) return NULL;
+    if (tv[0] == 'Q' && tv[1] == '{') return leptris_strdup(tv);
+    const char* colon = strchr(tv, ':');
+    if (!colon || colon == tv) return leptris_strdup(tv);
+    /* Only an NCName directly before the colon is a type QName
+     * ("xs:integer"); other shapes (choice types, kind tests) pass
+     * through unchanged. */
+    for (const char* p = tv; p < colon; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '.' || c == '-'))
+            return leptris_strdup(tv);
+    }
+    size_t plen = (size_t)(colon - tv);
+    char pfx[128];
+    if (plen >= sizeof(pfx)) {
+        sp_error(sp, "XTSE0020: @as: type prefix too long");
+        return NULL;
+    }
+    memcpy(pfx, tv, plen);
+    pfx[plen] = '\0';
+    LeptrisXPathNsSet ns = build_ns_context(e);
+    const char* uri = ns ? leptris_xpath_ns_lookup(
+        (const struct leptris_xpath_ns_map*)ns, pfx, plen) : NULL;
+    char uri_buf[256];
+    uri_buf[0] = '\0';
+    if (uri) snprintf(uri_buf, sizeof(uri_buf), "%s", uri);
+    if (ns) leptris_xpath_ns_set_free(ns);
+    if (!uri_buf[0] && strcmp(pfx, "xs") == 0)
+        snprintf(uri_buf, sizeof(uri_buf), "%s", XSD_NS);
+    if (!uri_buf[0]) {
+        char msg[220];
+        snprintf(msg, sizeof(msg),
+                 "XTSE0020: @as type prefix '%s' is not bound", pfx);
+        sp_error(sp, msg);
+        return NULL;
+    }
+    const char* rest = colon + 1;
+    size_t rl = strlen(rest);
+    if (strcmp(uri_buf, XSD_NS) == 0) {
+        char* out = (char*)malloc(rl + 4);
+        if (!out) return NULL;
+        memcpy(out, "xs:", 3);
+        memcpy(out + 3, rest, rl + 1);
+        return out;
+    }
+    char* out = (char*)malloc(strlen(uri_buf) + rl + 8);
+    if (!out) return NULL;
+    sprintf(out, "Q{%s}%s", uri_buf, rest);
+    return out;
+}
+
+/* #2703: XSLT 2.0 §10.3 reserved function-name namespaces — an
+ * xsl:function name in one of these is static error XTSE0770. */
+static int ns_is_reserved_function_ns(const char* uri) {
+    static const char* const k[] = {
+        "http://www.w3.org/1999/XSL/Transform",
+        "http://www.w3.org/2001/XMLSchema",
+        "http://www.w3.org/2001/XMLSchema-instance",
+        "http://www.w3.org/2005/xpath-functions",
+        "http://www.w3.org/2005/xpath-functions/math",
+        "http://www.w3.org/2005/xpath-functions/map",
+        "http://www.w3.org/2005/xpath-functions/array",
+        "http://www.w3.org/2005/xqt-errors",
+        "http://www.w3.org/XML/1998/namespace",
+        NULL
+    };
+    if (!uri) return 0;
+    for (int i = 0; k[i]; i++)
+        if (strcmp(uri, k[i]) == 0) return 1;
+    return 0;
 }
 
 /* #2685 S3: an attribute is in the XSLT namespace (whatever prefix
@@ -1165,6 +1249,13 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
             /* 4.0 @default: evaluated when no with-param binds
              * (takes precedence over the sequence constructor). */
             in->num_count = compile_attr_sp(sp, e, "default");
+            /* #2703: @as — the parameter's declared type (checked at
+             * xsl:function call time; template params ignore it). */
+            const char* pas = leptris_element_attribute(e, "as");
+            if (pas && *pas) {
+                char* canon = canon_type_attr(sp, e, pas);
+                if (canon) in->type_name = canon;
+            }
         }
         /* §11.1: the select resolves with the DECLARING element's
          * in-scope bindings — top-level variables of included
@@ -1882,6 +1973,201 @@ static void xslt_sync_mode_mirrors(XsltStylesheet* sheet) {
     }
 }
 
+/* #2703: XSLT 2.0 §10.3 xsl:function — a stylesheet-defined function.
+ * @name is a QName resolved through the element's in-scope namespaces;
+ * it must be in a non-reserved namespace (XTSE0770). The leading
+ * xsl:param children are the parameters (compiled by parse_content
+ * into is_param VARIABLEs); the rest is the sequence-constructor body.
+ * A same-precedence duplicate (name, arity) is XTSE0760 unless the
+ * later declaration carries override="yes" (XSLT 3.0 — replaces a
+ * non-final declaration). Duplicate parameter names are XTSE0769. */
+static void free_xsl_func(XsltXslFunc* f) {
+    if (!f) return;
+    free(f->local);
+    free(f->ns_uri);
+    free(f->qname);
+    free(f->as_type);
+    free_instr_list(f->body);
+    free(f);
+}
+
+static void parse_user_function(SheetParser* sp, LeptrisElement e) {
+    const char* nm = leptris_element_attribute(e, "name");
+    if (!nm || !*nm) {
+        sp_error(sp, "XTSE0010: xsl:function requires a @name attribute");
+        return;
+    }
+    const char* colon = strchr(nm, ':');
+    const char* local = colon ? colon + 1 : nm;
+    char uri_buf[256];
+    const char* uri = "";
+    if (colon && colon != nm) {
+        size_t plen = (size_t)(colon - nm);
+        char pfx[128];
+        if (plen >= sizeof(pfx)) {
+            sp_error(sp, "XTSE0020: xsl:function @name prefix too long");
+            return;
+        }
+        memcpy(pfx, nm, plen);
+        pfx[plen] = '\0';
+        LeptrisXPathNsSet ns = build_ns_context(e);
+        const char* u = ns ? leptris_xpath_ns_lookup(
+            (const struct leptris_xpath_ns_map*)ns, pfx, plen) : NULL;
+        if (u && *u) snprintf(uri_buf, sizeof(uri_buf), "%s", u);
+        else uri_buf[0] = '\0';
+        if (ns) leptris_xpath_ns_set_free(ns);
+        if (!uri_buf[0]) {
+            char msg[220];
+            snprintf(msg, sizeof(msg),
+                     "XTSE0281: xsl:function @name prefix '%s' is not bound",
+                     pfx);
+            sp_error(sp, msg);
+            return;
+        }
+        uri = uri_buf;
+    }
+    if (!local || !*local || strchr(local, ':')) {
+        sp_error(sp, "XTSE0020: xsl:function @name is not a valid QName");
+        return;
+    }
+    /* §10.3: the function name must be in a namespace, and not one of
+     * the reserved namespaces (xsl, xs, xsi, fn, math, map, array,
+     * err, xml). */
+    if (!colon || colon == nm || !*uri) {
+        sp_error(sp, "XTSE0770: xsl:function @name must be in a "
+                     "namespace (unprefixed function names are not allowed)");
+        return;
+    }
+    if (ns_is_reserved_function_ns(uri)) {
+        sp_error(sp, "XTSE0770: xsl:function @name is in a reserved "
+                     "namespace");
+        return;
+    }
+    char* as_type = NULL;
+    const char* as = leptris_element_attribute(e, "as");
+    if (as && *as) {
+        as_type = canon_type_attr(sp, e, as);
+        if (!as_type) return;
+    }
+    int override_ = 0;
+    const char* ov = leptris_element_attribute(e, "override");
+    if (ov && *ov) {
+        if (strcmp(ov, "yes") == 0) override_ = 1;
+        else if (strcmp(ov, "no") != 0) {
+            sp_error(sp, "XTSE0020: xsl:function @override must be yes|no");
+            free(as_type);
+            return;
+        }
+    }
+    int visibility = 0;   /* public */
+    const char* vis = leptris_element_attribute(e, "visibility");
+    if (vis && *vis) {
+        if (strcmp(vis, "public") == 0) visibility = 0;
+        else if (strcmp(vis, "private") == 0) visibility = 1;
+        else if (strcmp(vis, "final") == 0) visibility = 2;
+        else if (strcmp(vis, "abstract") == 0) visibility = 3;
+        else if (strcmp(vis, "hidden") == 0) visibility = 4;
+        else {
+            sp_error(sp, "XTSE0020: invalid xsl:function @visibility value");
+            free(as_type);
+            return;
+        }
+    }
+    XsltInstr* body = parse_content(sp, e);
+    /* Parameters: the leading xsl:param children. A trailing parameter
+     * with a default (@select or content) may be omitted at call time,
+     * so min_arity = index after the last default-less parameter. */
+    size_t nparams = 0, min_arity = 0;
+    int in_body = 0, bad = 0;
+    for (const XsltInstr* p = body; p && !bad; p = p->next) {
+        if (p->kind == XSLT_INSTR_VARIABLE && p->is_param) {
+            if (in_body) {
+                sp_error(sp, "XTSE0010: xsl:param must precede other "
+                             "instructions in xsl:function");
+                bad = 1;
+                break;
+            }
+            if (!p->select && !p->child) min_arity = nparams + 1;
+            nparams++;
+            if (!p->name || !*p->name || strchr(p->name, ':')) {
+                sp_error(sp, "XTSE0020: xsl:function xsl:param @name must "
+                             "be an NCName");
+                bad = 1;
+                break;
+            }
+            for (const XsltInstr* q = body; q != p; q = q->next) {
+                if (q->kind == XSLT_INSTR_VARIABLE && q->is_param &&
+                    q->name && strcmp(q->name, p->name) == 0) {
+                    char msg[220];
+                    snprintf(msg, sizeof(msg),
+                             "XTSE0769: duplicate xsl:param name '%s' in "
+                             "xsl:function %s", p->name, nm);
+                    sp_error(sp, msg);
+                    bad = 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        in_body = 1;
+    }
+    if (!bad) {
+        /* Same import precedence duplicate (name, arity): XTSE0760
+         * unless the new declaration overrides (XSLT 3.0
+         * override="yes", which replaces a non-final declaration). */
+        XsltXslFunc** link = &sp->sheet->xsl_funcs;
+        XsltXslFunc* replaced = NULL;
+        while (*link) {
+            XsltXslFunc* f = *link;
+            if (f->import_rank == sp->import_rank &&
+                f->param_count == nparams &&
+                strcmp(f->local, local) == 0 &&
+                strcmp(f->ns_uri, uri) == 0) {
+                if (override_ && f->visibility != 2) {
+                    *link = f->next;
+                    f->next = NULL;
+                    replaced = f;
+                    continue;
+                }
+                char msg[260];
+                snprintf(msg, sizeof(msg),
+                         "XTSE0760: function %s#%zu is already declared at "
+                         "the same import precedence", nm, nparams);
+                sp_error(sp, msg);
+                bad = 1;
+                break;
+            }
+            link = &f->next;
+        }
+        if (replaced) free_xsl_func(replaced);
+    }
+    if (bad) {
+        free_instr_list(body);
+        free(as_type);
+        return;
+    }
+    XsltXslFunc* fn = (XsltXslFunc*)calloc(1, sizeof(*fn));
+    if (!fn) {
+        free_instr_list(body);
+        free(as_type);
+        return;
+    }
+    fn->local = leptris_strdup(local);
+    fn->ns_uri = leptris_strdup(uri);
+    fn->qname = leptris_strdup(nm);
+    fn->as_type = as_type;
+    fn->body = body;
+    fn->param_count = nparams;
+    fn->min_arity = min_arity;
+    fn->import_rank = sp->import_rank;
+    fn->override_ = override_;
+    fn->visibility = visibility;
+    fn->order = sp->sheet->xsl_func_order++;
+    XsltXslFunc** tail = &sp->sheet->xsl_funcs;
+    while (*tail) tail = &(*tail)->next;
+    *tail = fn;
+}
+
 static void parse_top_level(SheetParser* sp, LeptrisElement root) {
     /* EXSLT func pre-scan: the function namespaces are excluded from
      * LRE ns-copy (EXSLT: they never reach the result), and the
@@ -1970,6 +2256,11 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
                     *tail = f;
                 }
             }
+            continue;
+        }
+        /* XSLT 2.0 §10.3 xsl:function: a stylesheet-defined function. */
+        if (node_is_xsl(e, "function")) {
+            parse_user_function(sp, e);
             continue;
         }
         if (node_is_xsl(e, "variable") || node_is_xsl(e, "param")) {
@@ -2888,6 +3179,11 @@ void xslt_stylesheet_free(XsltStylesheet* sheet) {
         free((void*)f->name);
         free_instr_list(f->body);
         free(f);
+    }
+    while (sheet->xsl_funcs) {
+        XsltXslFunc* f = sheet->xsl_funcs;
+        sheet->xsl_funcs = f->next;
+        free_xsl_func(f);
     }
     free_instr_list(sheet->globals);
     free((void*)sheet->out_encoding);
