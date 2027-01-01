@@ -4,12 +4,12 @@
 
 ### Added
 
-- XSLT 2.0 xsl:function stylesheet-defined functions (#2703) (#2708) (xslt)
+- **XSLT 2.0 `xsl:function` — stylesheet-defined functions (#2703, #2708).** Top-level `xsl:function` declarations (`@name` QName, `@as`, `@override`, `@visibility`, `xsl:param` children with defaults) are parsed and resolved by expanded QName + arity ahead of the host-extension registry and builtins. Bodies evaluate with focus absent (§10.3), return typed sequences from value-only constructors, check `@as` returns (XTTE0780), parameter types (XPTY0004), missing defaults (XTTE0790), recursion depth (XPDY0130), and static errors XTSE0770/XTSE0760/XTSE0769/XTSE0281. `function-available()` reports stylesheet functions. Tests: `test_xslt_functions_user` 21/21.
 
 ### Fixed
 
-- fn:serialize JSON segfault on real nodes + JSON method serialization (#2707) (xpath)
-- compile xpath/collation.c unconditionally (UTF8PROC=OFF link error) (#2706) (build)
+- **`fn:serialize` JSON segfault on real nodes + JSON method serialization (#2707).** `fn:serialize` and 7 sibling aggregate helpers cast `nodeset->nodes[0]` to `XPathTextNode*` unconditionally; `comment { ' hi ' }` returns a real DOM comment node, so reading `->content` segfaulted (`serialize(comment {" hi "}, map {"method":"json"})`). Added `xpath_synth_content()` (content only for synthetic text nodes) at all 8 sites, and implemented the JSON output method per F&O 3.1 §14.3.3 (maps/arrays, `null` for empty, SERE0023/SERE0020 errors, node → JSON string of its XML serialization, `\/` and `\uXXXX` escaping). Test: `XPath40Functions.SerializeJsonNodesAndAggregates`.
+- **Build with `LEPTRIS_ENABLE_UTF8PROC=OFF` (#2705, #2706).** The collation TU is now compiled unconditionally: the XPath evaluator / F&O 4.0 path references `leptris_collation_compare` and `leptris_collation_from_uri` in every configuration, while the UCA weights stay gated on `LEPTRIS_HAS_DUCET`/`LEPTRIS_HAS_UTF8PROC` with codepoint/case-insensitive fallbacks always available. Fixes the undefined symbols in `libleptris.so` (and the Windows-amd64 PGO leg) when utf8proc is disabled.
 
 
 
