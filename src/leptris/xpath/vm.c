@@ -789,8 +789,11 @@ struct leptris_xpath_result* vm_apply_axis_child(XPathContext* ctx, XPathVM* vm,
             }
             for (LeptrisNode* c = start; c;
                  c = leptris_node_get_next_sibling(c)) {
-                if (wild ||
-                    (c->type == LEPTRIS_NODE_TYPE_ELEMENT &&
+                /* child::* matches ELEMENT children only — the doc
+                 * chain may hold top-level text/comment/PI nodes
+                 * (RTF fragments), which wild used to add too. */
+                if (c->type == LEPTRIS_NODE_TYPE_ELEMENT &&
+                    (wild ||
                      vm_unprefixed_name_matches(ctx, (LeptrisElement)c,
                                                 name)))
                     xpath_nodeset_add_fast(out, c);

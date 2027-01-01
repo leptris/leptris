@@ -789,6 +789,12 @@ typedef struct xslt_exec {
                                     * fragment buffers. */
     size_t rtf_text_len, rtf_text_cap;
     int rtf_capturing;
+    /* xslt_capture_content: 1 while building an RTF fragment — the
+     * top-level text runs materialize as children of the fragment
+     * DOCUMENT node (flushed before non-text top-level nodes and at
+     * capture end); 0 for xslt_capture_children_text (string capture)
+     * and outside captures. */
+    int rtf_fragment;
 
     /* #682 parity: streaming result mode. sheet->can_stream admits
      * only result shapes the stream emitters cover byte-exactly

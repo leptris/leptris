@@ -848,15 +848,51 @@ int xpath_doc_order_offset_key(void* node, uint64_t* out) {
     return 1;
 }
 
+/* The document a node belongs to (any kind): real DOM nodes resolve
+ * through their owning document; synthetic attribute/namespace/text
+ * nodes through their owner. NULL when detached/unknown. */
+static struct leptris_document* node_owner_document(void* node) {
+    if (!node) return NULL;
+    int tag = (int)XPATH_NODE_TYPE(node);
+    if (tag == (int)LEPTRIS_NODE_TYPE_DOCUMENT)
+        return ((LeptrisDocumentNode*)node)->doc;
+    if (tag == LEPTRIS_NODE_ATTRIBUTE) {
+        LeptrisElement o = (LeptrisElement)
+            ((LeptrisAttributeNode*)node)->owner;
+        return o ? leptris_element_get_document(o) : NULL;
+    }
+    if (tag == LEPTRIS_NODE_NAMESPACE) {
+        LeptrisElement o = (LeptrisElement)
+            ((LeptrisNamespaceNode*)node)->owner;
+        return o ? leptris_element_get_document(o) : NULL;
+    }
+    if (tag == LEPTRIS_NODE_TEXT) {
+        void* o = ((XPathTextNode*)node)->owner;
+        return o ? node_owner_document(o) : NULL;
+    }
+    return leptris_element_get_document((LeptrisElement)node);
+}
+
 int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
                                  int reverse) {
     if (!ns || ns->count < 2) return 0;
-    if (!ctx || !ctx->document || !ctx->document->new_dom_root) return 0;
+    if (!ctx || !ctx->document) return 0;
+    /* Sort within the tree the NODES belong to: a nodeset drawn from
+     * an RTF fragment / document() tree sorts by ITS document order,
+     * not the principal source document's (fragment nodes are absent
+     * from that rank table and fell back to pointer order, scrambling
+     * mixed-content results such as exsl:node-set($m)//node()). */
+    struct leptris_document* sort_doc = ctx->document;
+    if (ns->nodes[0]) {
+        struct leptris_document* nd = node_owner_document(ns->nodes[0]);
+        if (nd) sort_doc = nd;
+    }
+    if (!sort_doc->new_dom_root && !sort_doc->doc_children_head) return 0;
     /* #2475: the sort permutes the item array in place — detach from
      * a shared copy-on-write array first. */
     if (ns->share && !xpath_nodeset_unshare(ns)) return -1;
 
-    if (ctx->document->mutation_version == 0 &&
+    if (sort_doc == ctx->document && sort_doc->mutation_version == 0 &&
         !getenv("LEPTRIS_SORT_SLOW")) {
         size_t n = ns->count;
         uint64_t* keys = (uint64_t*)malloc(n * sizeof(uint64_t));
@@ -938,11 +974,11 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
         /* fall through to the walked-table path */
     }
 
-    DocOrderRankTable* t = (DocOrderRankTable*)ctx->document->doc_order_index;
-    if (t && t->built_version != ctx->document->mutation_version) {
+    DocOrderRankTable* t = (DocOrderRankTable*)sort_doc->doc_order_index;
+    if (t && t->built_version != sort_doc->mutation_version) {
         leptris_doc_order_index_free(t);
         t = NULL;
-        ctx->document->doc_order_index = NULL;
+        sort_doc->doc_order_index = NULL;
     }
     if (!t) {
         t = (DocOrderRankTable*)malloc(sizeof(DocOrderRankTable));
@@ -952,25 +988,29 @@ int xpath_nodeset_sort_doc_order(XPathContext* ctx, XPathNodeSet* ns,
             return -1;
         }
         int64_t seq = 0;
-        /* #580: rank the document child chain in order — prolog
-         * nodes rank before the root subtree, epilog nodes after —
-         * so mixed nodesets (//comment() unions) sort in true
+        /* Rank the document child chain in order: element subtrees
+         * recursively and text/comment/PI nodes inline, so a mixed
+         * RTF fragment chain [text, element, text, element, ...]
+         * (and parsed prolog/root/epilog chains) sorts in true
          * document order. */
-        for (LeptrisNode* c =
-                 (LeptrisNode*)ctx->document->doc_children_head;
-             c; c = leptris_node_get_next_sibling(c)) {
-            if (c->type == LEPTRIS_NODE_TYPE_ELEMENT) break;
-            doc_rank_table_put(t, c, seq++);
+        LeptrisNode* chain = (LeptrisNode*)sort_doc->doc_children_head;
+        if (chain) {
+            for (LeptrisNode* c = chain; c;
+                 c = leptris_node_get_next_sibling(c)) {
+                if (c->type == LEPTRIS_NODE_TYPE_ELEMENT)
+                    doc_rank_walk(t, (LeptrisElement)c, &seq);
+                else
+                    doc_rank_table_put(t, c, seq++ * 4);
+            }
+        } else if (sort_doc->new_dom_root) {
+            doc_rank_walk(t, (LeptrisElement)sort_doc->new_dom_root, &seq);
+            for (LeptrisNode* c = leptris_node_get_next_sibling(
+                     (LeptrisNode*)sort_doc->new_dom_root);
+                 c; c = leptris_node_get_next_sibling(c))
+                doc_rank_table_put(t, c, seq++ * 4);
         }
-        doc_rank_walk(t, (LeptrisElement)ctx->document->new_dom_root, &seq);
-        for (LeptrisNode* c =
-                 leptris_node_get_next_sibling(
-                     (LeptrisNode*)ctx->document->new_dom_root);
-             c; c = leptris_node_get_next_sibling(c)) {
-            doc_rank_table_put(t, c, seq++);
-        }
-        t->built_version = ctx->document->mutation_version;
-        ctx->document->doc_order_index = t;
+        t->built_version = sort_doc->mutation_version;
+        sort_doc->doc_order_index = t;
     }
     const DocOrderRankTable ct = *t;
 

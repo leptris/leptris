@@ -931,3 +931,150 @@ TEST(XsltVarSemantics, NestedRtfVariableTemplateTwoSiblings) {
         "<x/>");
     EXPECT_EQ(got, "<out><A/><B/><p>x</p><q/><C/></out>");
 }
+
+/* =====================================================================
+ * 6. RTF fragment document children: top-level text nodes live as
+ *    children of the fragment DOCUMENT node in order; copy-of / node()
+ *    / string-value / exsl:node-set($v)/* see them. Oracle-verified
+ *    against xsltproc on /tmp/t28.xsl, /tmp/t30.xsl, /tmp/t31.xsl
+ *    with /tmp/t26.xml.
+ * ===================================================================== */
+TEST(XsltVarSemantics, RtfTextVariableCopyOfOracle) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet version='1.0'"
+        " xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " xmlns:mn='https://www.metanorma.org/ns/standoc'"
+        " xmlns:exsl='http://exslt.org/common'>"
+        "<xsl:output method='xml'/>"
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='/mn:root'>"
+        "<xsl:variable name='t'>"
+        "<xsl:apply-templates select='mn:p/node()'/>"
+        "</xsl:variable>"
+        "<xsl:variable name='e'><b>bold <i>it</i></b></xsl:variable>"
+        "<text_copy><xsl:copy-of select='$t'/></text_copy>"
+        "<text_nodeset_copy>"
+        "<xsl:copy-of select='exsl:node-set($t)'/>"
+        "</text_nodeset_copy>"
+        "<text_nodeset_apply>"
+        "<xsl:apply-templates select='exsl:node-set($t)'/>"
+        "</text_nodeset_apply>"
+        "<text_val><xsl:value-of select='$t'/></text_val>"
+        "<elem_copy><xsl:copy-of select='$e'/></elem_copy>"
+        "<elem_nodeset_copy>"
+        "<xsl:copy-of select='exsl:node-set($e)'/>"
+        "</elem_nodeset_copy>"
+        "<elem_nodeset_apply>"
+        "<xsl:apply-templates select='exsl:node-set($e)'/>"
+        "</elem_nodeset_apply>"
+        "<elem_val><xsl:value-of select='$e'/></elem_val>"
+        "</xsl:for-each></out></xsl:template>"
+        "</xsl:stylesheet>",
+        "<mn:root xmlns:mn='https://www.metanorma.org/ns/standoc'>"
+        "<mn:p>Hello</mn:p></mn:root>");
+    EXPECT_EQ(got,
+        "<out xmlns:mn=\"https://www.metanorma.org/ns/standoc\""
+        " xmlns:exsl=\"http://exslt.org/common\">"
+        "<text_copy>Hello</text_copy>"
+        "<text_nodeset_copy>Hello</text_nodeset_copy>"
+        "<text_nodeset_apply><out/></text_nodeset_apply>"
+        "<text_val>Hello</text_val>"
+        "<elem_copy><b>bold <i>it</i></b></elem_copy>"
+        "<elem_nodeset_copy><b>bold <i>it</i></b></elem_nodeset_copy>"
+        "<elem_nodeset_apply><out/></elem_nodeset_apply>"
+        "<elem_val>bold it</elem_val></out>");
+}
+
+TEST(XsltVarSemantics, RtfMixedContentCopyOfAndStringValueOracle) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet version='1.0'"
+        " xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " xmlns:mn='https://www.metanorma.org/ns/standoc'"
+        " xmlns:exsl='http://exslt.org/common'>"
+        "<xsl:output method='xml'/>"
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='/mn:root'>"
+        "<xsl:variable name='t'>"
+        "<xsl:apply-templates select='mn:p/node()'/>"
+        "</xsl:variable>"
+        "<xsl:variable name='e'><b>bold <i>it</i></b></xsl:variable>"
+        "<xsl:variable name='m'>Hello <b>bold</b> tail</xsl:variable>"
+        "<ct elem=\"{count(exsl:node-set($t)/*)}\""
+        " node=\"{count(exsl:node-set($t))}\"/>"
+        "<ce elem=\"{count(exsl:node-set($e)/*)}\""
+        " node=\"{count(exsl:node-set($e))}\"/>"
+        "<cm elem=\"{count(exsl:node-set($m)/*)}\""
+        " node=\"{count(exsl:node-set($m))}\"/>"
+        "<mc><xsl:copy-of select='$m'/></mc>"
+        "<mval><xsl:value-of select='$m'/></mval>"
+        "</xsl:for-each></out></xsl:template>"
+        "</xsl:stylesheet>",
+        "<mn:root xmlns:mn='https://www.metanorma.org/ns/standoc'>"
+        "<mn:p>Hello</mn:p></mn:root>");
+    EXPECT_EQ(got,
+        "<out xmlns:mn=\"https://www.metanorma.org/ns/standoc\""
+        " xmlns:exsl=\"http://exslt.org/common\">"
+        "<ct elem=\"0\" node=\"1\"/><ce elem=\"1\" node=\"1\"/>"
+        "<cm elem=\"1\" node=\"1\"/>"
+        "<mc>Hello <b>bold</b> tail</mc>"
+        "<mval>Hello bold tail</mval></out>");
+}
+
+TEST(XsltVarSemantics, RtfMixedContentNodeStepOracle) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet version='1.0'"
+        " xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " xmlns:mn='https://www.metanorma.org/ns/standoc'"
+        " xmlns:exsl='http://exslt.org/common'>"
+        "<xsl:output method='xml'/>"
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='/mn:root'>"
+        "<xsl:variable name='t'>"
+        "<xsl:apply-templates select='mn:p/node()'/>"
+        "</xsl:variable>"
+        "<xsl:variable name='e'><b>bold <i>it</i></b></xsl:variable>"
+        "<xsl:variable name='m'>Hello <b>bold</b> tail</xsl:variable>"
+        "<a1><xsl:copy-of select='exsl:node-set($t)/node()'/></a1>"
+        "<a2><xsl:copy-of select='exsl:node-set($e)/node()'/></a2>"
+        "<a3><xsl:copy-of select='exsl:node-set($m)/node()'/></a3>"
+        "<a4><xsl:copy-of select='exsl:node-set($m)//node()'/></a4>"
+        "<a5><xsl:value-of select='exsl:node-set($m)'/></a5>"
+        "</xsl:for-each></out></xsl:template>"
+        "</xsl:stylesheet>",
+        "<mn:root xmlns:mn='https://www.metanorma.org/ns/standoc'>"
+        "<mn:p>Hello</mn:p></mn:root>");
+    EXPECT_EQ(got,
+        "<out xmlns:mn=\"https://www.metanorma.org/ns/standoc\""
+        " xmlns:exsl=\"http://exslt.org/common\">"
+        "<a1>Hello</a1>"
+        "<a2><b>bold <i>it</i></b></a2>"
+        "<a3>Hello <b>bold</b> tail</a3>"
+        "<a4>Hello <b>bold</b>bold tail</a4>"
+        "<a5>Hello bold tail</a5></out>");
+}
+
+TEST(XsltVarSemantics, RtfDocumentChildrenOrderAndStringValue) {
+    /* Invariants of the mixed-content RTF fragment document node:
+     * children are [text, element, text] in order; string-value is the
+     * concatenated descendant text; adjacent text merges into one text
+     * node (XPath data model). */
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " xmlns:exsl='http://exslt.org/common'"
+        " exclude-result-prefixes='exsl' version='1.0'>"
+        "<xsl:template match='/'>"
+        "<xsl:variable name='m'>Hello <b>bold</b> tail</xsl:variable>"
+        "<out>"
+        "<s><xsl:value-of select='string(exsl:node-set($m))'/></s>"
+        "<c><xsl:value-of select='count(exsl:node-set($m)/node())'/></c>"
+        "<t><xsl:value-of select='count(exsl:node-set($m)/text())'/></t>"
+        "<e><xsl:value-of select='count(exsl:node-set($m)/*)'/></e>"
+        "<f><xsl:value-of select='exsl:node-set($m)/node()[1]'/></f>"
+        "<l><xsl:value-of select='exsl:node-set($m)/node()[3]'/></l>"
+        "<x><xsl:value-of select='count(exsl:node-set($m)/b/i)'/></x>"
+        "</out></xsl:template></xsl:stylesheet>",
+        "<src/>");
+    EXPECT_EQ(got,
+        "<out><s>Hello bold tail</s><c>3</c><t>2</t><e>1</e>"
+        "<f>Hello </f><l> tail</l><x>0</x></out>");
+}
