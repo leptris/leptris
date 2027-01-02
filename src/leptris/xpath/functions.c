@@ -3798,6 +3798,7 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
         return NULL;
     }
     result->value.string_value = uri ? leptris_strdup(uri) : leptris_strdup("");
+    result->atomic_type = "xs:anyURI";
     LEPTRIS_FREE(synth_uri);
     return result;
 }
