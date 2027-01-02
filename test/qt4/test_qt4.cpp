@@ -2741,3 +2741,9 @@ TEST(Qt4Subset, FnEvery) {
 TEST(Qt4Subset, FnSome) {
     run_test_set("fn/some.xml", kCtxEnvs, kParamEnvs, 33);
 }
+
+/* array/slice — F&O 4.0 §15.2.24 positional member selection
+ * (91 cases). */
+TEST(Qt4Subset, ArraySlice) {
+    run_test_set("array/slice.xml", kCtxEnvs, kParamEnvs, 91);
+}

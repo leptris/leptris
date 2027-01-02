@@ -20213,31 +20213,64 @@ static struct leptris_xpath_result* fn_generate(XPathContext* ctx,
 
 /* ---- fn:slice (F&O 4.0) ---- */
 
-static struct leptris_xpath_result* fn_slice(XPathContext* ctx,
-        XPathASTNode** args, size_t n) {
-    size_t cnt = 0;
-    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
-    if (!items) return NULL;
-    int has_start = 0, has_end = 0, has_step = 0;
-    long long start = 1, end = (long long)cnt, step = 1;
+/* Evaluate one fn:slice / array:slice optional integer argument.
+ * present=0 for the empty sequence (default); a single integer atom or
+ * a single-member array wrapping one (XPath 4.0 argument coercion,
+ * array-slice-168..170) is accepted; anything else is XPTY0004. */
+static int fn40_slice_arg_value(XPathContext* ctx, XPathASTNode** args,
+                                size_t n, size_t a, long long* v,
+                                int* present) {
+    *present = 0;
+    *v = 0;
+    size_t ic = 0;
+    char** iv = collect_items_raw(ctx, args, n, a, &ic);
+    if (!iv) return 0;
     int ok = 1;
-    for (size_t a = 1; ok && a < n && a <= 3; a++) {
-        size_t ic = 0;
-        char** iv = collect_items_raw(ctx, args, n, a, &ic);
-        if (!iv) { ok = 0; break; }
-        long long v = 0;
-        int present = 0;
-        if (ic == 1) {
-            if (!fn40_item_ll(iv[0], &v)) ok = 0;
-            else present = 1;
-        } else if (ic > 1) {
+    if (ic == 1) {
+        const char* raw = iv[0] ? iv[0] : "";
+        if (raw[0] == '\x03' && strncmp(raw, "\x03LST", 4) == 0) {
+            char** mem = NULL;
+            size_t mn = 0;
+            if (xpath_array_members_of(raw, &mem, &mn) && mn == 1) {
+                ok = fn40_item_ll(mem[0], v);
+                if (ok) *present = 1;
+            } else {
+                ok = 0;
+            }
+            if (mem) {
+                for (size_t j = 0; j < mn; j++) free(mem[j]);
+                free(mem);
+            }
+        } else if (fn40_item_ll(raw, v)) {
+            *present = 1;
+        } else {
             ok = 0;
         }
-        free_items(iv, ic);
-        if (!ok) break;
+    } else if (ic > 1) {
+        ok = 0;
+    }
+    free_items(iv, ic);
+    return ok;
+}
+
+/* Resolve the fn:slice bounds against a sequence/array length.
+ * Returns 1 with resolved inclusive positions and step, 0 on error. */
+static int fn40_slice_resolve(XPathContext* ctx, XPathASTNode** args,
+                              size_t n, long long cnt,
+                              long long* out_s, long long* out_e,
+                              long long* out_st) {
+    int has_start = 0, has_end = 0, has_step = 0;
+    long long start = 0, end = 0, step = 0;
+    int ok = 1;
+    for (size_t a = 1; ok && a < n && a <= 3; a++) {
+        long long v = 0;
+        int present = 0;
+        if (!fn40_slice_arg_value(ctx, args, n, a, &v, &present)) {
+            ok = 0;
+            break;
+        }
         if (a == 1) {
             if (present && v != 0) { start = v; has_start = 1; }
-            else start = 1;
         } else if (a == 2) {
             if (present && v != 0) { end = v; has_end = 1; }
         } else {
@@ -20245,41 +20278,59 @@ static struct leptris_xpath_result* fn_slice(XPathContext* ctx,
         }
     }
     if (!ok) {
+        fn40_err(ctx, "XPTY0004", "slice() parameters must be integers");
+        return 0;
+    }
+    if (cnt <= 0) {
+        *out_s = 1;
+        *out_e = 0;
+        *out_st = 1;
+        return 1;
+    }
+    long long N = cnt;
+    long long s, e, st;
+    if (!has_start) s = 0;
+    else if (start < 0) s = N + start + 1;
+    else {
+        s = start;
+        /* a positive start beyond the sequence clamps to the last
+         * item (qt4tests slice-167/188/200) */
+        if (s > N) s = N;
+    }
+    if (!has_end) e = 0;
+    else if (end < 0) e = N + end + 1;
+    else e = end;
+    if (has_step) {
+        st = step;
+    } else {
+        /* default direction: descending only when both resolved
+         * bounds are explicit and end < start */
+        long long s_cmp = !has_start ? 1 : s;
+        long long e_cmp = !has_end ? N : e;
+        st = (has_end && e_cmp < s_cmp) ? -1 : 1;
+    }
+    if (!has_start) s = st < 0 ? N : 1;
+    if (!has_end) e = st < 0 ? 1 : N;
+    *out_s = s;
+    *out_e = e;
+    *out_st = st;
+    return 1;
+}
+
+static struct leptris_xpath_result* fn_slice(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    size_t cnt = 0;
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
+    if (!items) return NULL;
+    long long s = 1, e = 0, st = 1;
+    if (!fn40_slice_resolve(ctx, args, n, (long long)cnt, &s, &e, &st)) {
         free_items(items, cnt);
-        return fn40_err(ctx, "XPTY0004",
-                        "slice() parameters must be integers");
+        return NULL;
     }
     struct leptris_xpath_result* out = seq_new();
     if (!out) { free_items(items, cnt); return NULL; }
     if (cnt > 0) {
         long long N = (long long)cnt;
-        long long s, e, st;
-        /* resolve bounds against the sequence length (negative values
-         * count from the end; 0/absent mean the default for the step's
-         * direction) */
-        if (!has_start || start == 0) s = 0;
-        else if (start < 0) s = N + start + 1;
-        else {
-            s = start;
-            /* a positive start beyond the sequence clamps to the last
-             * item (qt4tests slice-167/188/200) */
-            if (s > N) s = N;
-        }
-        if (!has_end || end == 0) e = 0;
-        else if (end < 0) e = N + end + 1;
-        else e = end;
-        if (has_step && step != 0) {
-            st = step;
-        } else {
-            /* default direction: descending only when both resolved
-             * bounds are explicit and end < start */
-            long long s_cmp = (!has_start || start == 0) ? 1 : s;
-            long long e_cmp = (!has_end || end == 0) ? N : e;
-            int e_explicit = has_end && end != 0;
-            st = (e_explicit && e_cmp < s_cmp) ? -1 : 1;
-        }
-        if (!has_start || start == 0) s = st < 0 ? N : 1;
-        if (!has_end || end == 0) e = st < 0 ? 1 : N;
         if (st > 0) {
             long long lo = s > 1 ? s : 1;
             long long hi = e < N ? e : N;
@@ -20320,6 +20371,66 @@ static struct leptris_xpath_result* fn_slice(XPathContext* ctx,
     }
     free_items(items, cnt);
     return out;
+}
+
+/* ---- array:slice (F&O 4.0 §15.2.24) ----
+ * Same bounds/step semantics as fn:slice, over array members; returns
+ * a new array. No out-of-bounds errors. */
+static struct leptris_xpath_result* fn_array_slice(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    if (n < 1)
+        return fn40_err(ctx, "XPTY0004", "array:slice requires an array");
+    MapEntries e = {0};
+    if (!array_single_array_arg(ctx, args[0], &e)) return NULL;
+    long long s = 1, epos = 0, st = 1;
+    if (!fn40_slice_resolve(ctx, args, n, (long long)e.n, &s, &epos,
+                            &st)) {
+        map_entries_free(&e);
+        return NULL;
+    }
+    MapEntries out = {0};
+    if (e.n > 0) {
+        long long N = (long long)e.n;
+        if (st > 0) {
+            long long lo = s > 1 ? s : 1;
+            long long hi = epos < N ? epos : N;
+            if (lo <= hi) {
+                long long first = s;
+                if (first < lo) {
+                    long long d = lo - first;
+                    first += ((d + st - 1) / st) * st;
+                }
+                for (long long idx = first; idx <= hi; ) {
+                    if (idx >= 1 && idx <= N)
+                        array_entries_push_raw(&out, e.v[idx - 1]);
+                    if (hi - idx < st) break;
+                    idx += st;
+                }
+            }
+        } else {
+            long long span = -st;
+            long long lo = epos > 1 ? epos : 1;
+            long long hi = s < N ? s : N;
+            if (hi >= lo) {
+                long long first = s;
+                if (first > hi) {
+                    long long d = first - hi;
+                    long long k = (d + span - 1) / span;
+                    first -= k * span;
+                }
+                for (long long idx = first; idx >= lo; ) {
+                    if (idx >= 1 && idx <= N)
+                        array_entries_push_raw(&out, e.v[idx - 1]);
+                    if (idx - lo < span) break;
+                    idx -= span;
+                }
+            }
+        }
+    }
+    struct leptris_xpath_result* r = xpath_array_value(&out);
+    map_entries_free(&out);
+    map_entries_free(&e);
+    return r;
 }
 
 /* ---- fn:trim-space (F&O 4.0) ---- */
@@ -23626,6 +23737,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "array:trunk", fn_array_trunk, 1, 1);
     xpath_function_registry_register(registry, "array:items", fn_array_items, 1, 1);
     xpath_function_registry_register(registry, "array:split", fn_array_split, 1, 1);
+    xpath_function_registry_register(registry, "array:slice", fn_array_slice, 1, 4);
     xpath_function_registry_register(registry, "array:flatten", fn_array_flatten, 1, 1);
     xpath_function_registry_register(registry, "array:reverse", fn_array_reverse, 1, 1);
     xpath_function_registry_register(registry, "array:insert-before",
