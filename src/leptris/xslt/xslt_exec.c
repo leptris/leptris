@@ -2092,6 +2092,42 @@ static void mkpath_for_file(const char* file) {
     free(dup);
 }
 
+/* Resolve an output target path for xsl:result-document and
+ * redirect:write: `file://` is stripped; absolute paths pass
+ * through; a relative path joins the directory of the source
+ * document URI (Xalan Redirect's first base) or the stylesheet base
+ * URI. Plain relative paths with no base stay relative (CWD). */
+static char* resolve_output_path(const XsltExec* ex, const char* href) {
+    if (!href) return NULL;
+    const char* p = href;
+    if (strncmp(p, "file://", 7) == 0) p += 7;
+    int absolute = (p[0] == '/');
+#if defined(_WIN32)
+    if (!absolute && p[0] && p[1] == ':') absolute = 1;
+#endif
+    if (absolute) return leptris_strdup(p);
+    const char* base = NULL;
+    if (ex && ex->source) {
+        const char* src = leptris_document_uri(ex->source);
+        if (src && src[0]) base = src;
+    }
+    if (!base && ex && ex->sheet && ex->sheet->base_uri &&
+        ex->sheet->base_uri[0])
+        base = ex->sheet->base_uri;
+    if (!base) return leptris_strdup(p);
+    const char* b = base;
+    if (strncmp(b, "file://", 7) == 0) b += 7;
+    const char* slash = strrchr(b, '/');
+    if (!slash) return leptris_strdup(p);
+    size_t dl = (size_t)(slash - b) + 1;
+    size_t hl = strlen(p);
+    char* out = (char*)malloc(dl + hl + 1);
+    if (!out) return NULL;
+    memcpy(out, b, dl);
+    memcpy(out + dl, p, hl + 1);
+    return out;
+}
+
 /* 2.0/3.0 §11.8 xsl:result-document: build the content in a fresh
  * scratch document, serialize it (with the sheet's character maps),
  * and write it to the href file. The principal result is unchanged. */
@@ -2115,11 +2151,15 @@ static int op_result_document(XsltExec* ex, const XsltInstr* in,
     if (!out) return 0;
     char* mapped = xslt_apply_output_charmaps(ex->sheet, out);
     if (mapped) { free(out); out = mapped; }
-    mkpath_for_file(in->name);
-    FILE* f = fopen(in->name, "wb");
-    if (f) {
-        fwrite(out, 1, strlen(out), f);
-        fclose(f);
+    char* target = resolve_output_path(ex, in->name);
+    if (target) {
+        mkpath_for_file(target);
+        FILE* f = fopen(target, "wb");
+        if (f) {
+            fwrite(out, 1, strlen(out), f);
+            fclose(f);
+        }
+        free(target);
     }
     free(out);
     return 0;
@@ -4972,11 +5012,374 @@ static char* ext_instr_capture_content(XsltExec* ex, const XsltInstr* child,
     return out;
 }
 
+/* ---- Built-in Xalan Redirect write ----
+ *
+ * Xalan's Redirect extension (http://xml.apache.org/xalan/redirect;
+ * also accepted under the legacy org.apache.xalan.xslt.extensions.
+ * Redirect URI and the main Xalan namespace). The ISO/SRL sheets use
+ * <redirect:write file="{AVT}"> purely for debug output, so the
+ * built-in implements the common shape without requiring any C API
+ * registration: the body executes in the current context into an RTF
+ * fragment and is serialized with the stylesheet's xsl:output method
+ * (xml or text), omit-xml-declaration, indent and character maps.
+ * @select (XPath filename, Xalan's first choice) and @file (AVT),
+ * append="yes|true", and mkdirs="no|false" are honored. Relative
+ * paths resolve against the source-document base URI, then the
+ * stylesheet base URI (Xalan's base-directory rule). redirect:open /
+ * redirect:close (persistent multi-write streams) are not implemented
+ * here — they keep the §15 no-op fallback. */
+
+#define XALAN_REDIRECT_NS "http://xml.apache.org/xalan/redirect"
+#define XALAN_LEGACY_REDIRECT_NS \
+    "org.apache.xalan.xslt.extensions.Redirect"
+#define XALAN_NS "http://xml.apache.org/xalan"
+
+static int ext_is_redirect_write(const XsltInstr* in) {
+    if (!in || !in->name || strcmp(in->name, "write") != 0) return 0;
+    const char* uri = in->ns_uri ? in->ns_uri : "";
+    return strcmp(uri, XALAN_REDIRECT_NS) == 0 ||
+           strcmp(uri, XALAN_LEGACY_REDIRECT_NS) == 0 ||
+           strcmp(uri, XALAN_NS) == 0;
+}
+
+/* Attribute lookup by local name (unprefixed first, then any
+ * prefix:local spelling — extension attributes are matched by local
+ * name as Xalan's ElemExtensionCall.getAttribute does). */
+static const XsltLAttr* ext_attr_local(const XsltInstr* in,
+                                       const char* local) {
+    if (!in || !local) return NULL;
+    for (const XsltLAttr* a = in->attrs; a; a = a->next)
+        if (a->name && strcmp(a->name, local) == 0) return a;
+    for (const XsltLAttr* a = in->attrs; a; a = a->next) {
+        if (!a->name) continue;
+        const char* c = strchr(a->name, ':');
+        if (c && strcmp(c + 1, local) == 0) return a;
+    }
+    return NULL;
+}
+
+/* Execute an extension instruction's body into a detached RTF
+ * fragment document: top-level text runs and elements land on the
+ * document child chain in emission order (so text-only, rootless and
+ * multi-root bodies serialize correctly). On failure the error is
+ * left on ex->eval_error/ex->error and NULL is returned. */
+static LeptrisDocument redirect_capture_doc(XsltExec* ex,
+                                            const XsltInstr* child,
+                                            LeptrisElement node) {
+    LeptrisDocument main_result = ex->result;
+    LeptrisElement saved_pp = ex->pending_parent;
+    int o_stream = ex->streaming;
+    LeptrisNodeRef o_sib_tail = ex->root_sib_tail;
+    LeptrisElement o_la_parent = ex->last_append_parent;
+    LeptrisNodeRef o_la_child = ex->last_append_child;
+    void* o_frag_nodes = ex->frag_nodes;
+    void* o_frag_tail = ex->frag_tail;
+    size_t o_len = ex->rtf_text_len;
+    char* o_buf = ex->rtf_text;
+    size_t o_cap = ex->rtf_text_cap;
+    int o_capt = ex->rtf_capturing;
+    int o_frag = ex->rtf_fragment;
+
+    ex->streaming = 0;
+    ex->root_sib_tail = NULL;
+    ex->last_append_parent = NULL;
+    ex->last_append_child = NULL;
+    ex->frag_nodes = NULL;
+    ex->frag_tail = NULL;
+    ex->result = leptris_document_create();
+    ex->pending_parent = NULL;
+    ex->rtf_capturing = 1;
+    ex->rtf_fragment = 1;
+    ex->rtf_text = (char*)calloc(1, 1);
+    ex->rtf_text_len = 0;
+    ex->rtf_text_cap = 1;
+    int rc = 0;
+    if (!ex->result || !ex->rtf_text) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "redirect:write: out of memory capturing body");
+        rc = 1;
+    } else if (child) {
+        rc = xslt_exec_instrs(ex, child, node);
+        rtf_flush_text(ex);
+    }
+    LeptrisDocument rd = ex->result;
+    free(ex->rtf_text);
+    ex->rtf_text = o_buf;
+    ex->rtf_text_len = o_len;
+    ex->rtf_text_cap = o_cap;
+    ex->rtf_fragment = o_frag;
+    ex->rtf_capturing = o_capt;
+    ex->pending_parent = saved_pp;
+    ex->streaming = o_stream;
+    ex->root_sib_tail = o_sib_tail;
+    ex->last_append_parent = o_la_parent;
+    ex->last_append_child = o_la_child;
+    ex->frag_nodes = o_frag_nodes;
+    ex->frag_tail = o_frag_tail;
+    ex->result = main_result;
+    if (!rd) return NULL;
+    if (rc != 0 || ex->eval_error || ex->terminated) {
+        leptris_document_free(rd);
+        return NULL;
+    }
+    return rd;
+}
+
+/* Append all text/CDATA content of a result-tree fragment document
+ * in document order (the §16.3 text output method). */
+static void redirect_append_text(LeptrisDocument doc, char** out,
+                                 size_t* len, size_t* cap) {
+    struct leptris_document* fd = (struct leptris_document*)doc;
+    if (!fd) return;
+    size_t stack_cap = 64;
+    LeptrisNodeRef* stack =
+        (LeptrisNodeRef*)malloc(stack_cap * sizeof(*stack));
+    if (!stack) return;
+    size_t ntop = 0;
+    for (LeptrisNodeRef c = fd->doc_children_head; c;
+         c = leptris_node_next_sibling(c))
+        ntop++;
+    if (ntop > stack_cap) {
+        while (stack_cap < ntop) stack_cap *= 2;
+        LeptrisNodeRef* grown = (LeptrisNodeRef*)realloc(
+            stack, stack_cap * sizeof(*stack));
+        if (!grown) { free(stack); return; }
+        stack = grown;
+    }
+    size_t idx = ntop;
+    for (LeptrisNodeRef c = fd->doc_children_head; c;
+         c = leptris_node_next_sibling(c))
+        stack[--idx] = c;
+    size_t sp = ntop;
+    while (sp > 0) {
+        LeptrisNodeRef n = stack[--sp];
+        int ty = leptris_node_get_type(n);
+        if (ty == LEPTRIS_NODE_TYPE_TEXT ||
+            ty == LEPTRIS_NODE_TYPE_CDATA) {
+            const char* t = (ty == LEPTRIS_NODE_TYPE_CDATA)
+                ? leptris_cdata_get_content((LeptrisCDATANode*)n)
+                : leptris_text_get_content((LeptrisTextNode*)n);
+            if (!t || !*t) continue;
+            size_t tl = strlen(t);
+            while (*len + tl + 1 > *cap) {
+                size_t ncap = *cap ? *cap * 2 : 64;
+                char* grown = (char*)realloc(*out, ncap);
+                if (!grown) break;
+                *out = grown;
+                *cap = ncap;
+            }
+            if (*len + tl + 1 <= *cap) {
+                memcpy(*out + *len, t, tl);
+                *len += tl;
+                (*out)[*len] = '\0';
+            }
+        } else if (ty == LEPTRIS_NODE_TYPE_ELEMENT) {
+            size_t nch = 0;
+            for (LeptrisNodeRef c = leptris_node_first_child(n); c;
+                 c = leptris_node_next_sibling(c))
+                nch++;
+            if (!nch) continue;
+            if (sp + nch > stack_cap) {
+                size_t ncap = stack_cap;
+                while (ncap < sp + nch) ncap *= 2;
+                LeptrisNodeRef* grown = (LeptrisNodeRef*)realloc(
+                    stack, ncap * sizeof(*stack));
+                if (!grown) continue;
+                stack = grown;
+                stack_cap = ncap;
+            }
+            size_t base = sp;
+            for (LeptrisNodeRef c = leptris_node_first_child(n); c;
+                 c = leptris_node_next_sibling(c))
+                stack[sp++] = c;
+            for (size_t i = 0; i < nch / 2; i++) {
+                LeptrisNodeRef tmp = stack[base + i];
+                stack[base + i] = stack[base + nch - 1 - i];
+                stack[base + nch - 1 - i] = tmp;
+            }
+        }
+    }
+    free(stack);
+}
+
+static char* redirect_serialize_body(XsltExec* ex, LeptrisDocument rd) {
+    if (ex->sheet && ex->sheet->out_method_text) {
+        size_t cap = 64, len = 0;
+        char* out = (char*)calloc(1, cap);
+        if (!out) return NULL;
+        redirect_append_text(rd, &out, &len, &cap);
+        return out;
+    }
+    /* XML output method (the default): honor xsl:output's
+     * omit-xml-declaration and indent settings with a UTF-8 body. */
+    LeptrisSerializeOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.xml_declaration =
+        (ex->sheet && !ex->sheet->out_omit_decl) ? 1 : 0;
+    opts.indent = (ex->sheet && ex->sheet->out_indent == 1) ? 2 : 0;
+    opts.encoding = "UTF-8";
+    char* out = leptris_document_serialize(rd, &opts);
+    if (!out) out = leptris_strdup("");
+    return out;
+}
+
+static int op_redirect_write_builtin(XsltExec* ex, const XsltInstr* in,
+                                     LeptrisElement node) {
+    /* Filename: Xalan evaluates @select first and falls back to the
+     * @file AVT when it is absent or empty. */
+    char* file = NULL;
+    const XsltLAttr* sel = ext_attr_local(in, "select");
+    if (sel && sel->value) {
+        LeptrisXPathCompiled c = xslt_exec_compile(ex, sel->value);
+        if (!c) {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "redirect:write: invalid @select expression '%s'",
+                     sel->value);
+            return 1;
+        }
+        struct leptris_xpath_result* fr = xslt_eval(ex, c, node);
+        if (!fr) {
+            if (!ex->eval_error) {
+                ex->eval_error = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "redirect:write: @select evaluation failed");
+            }
+            return 1;
+        }
+        file = leptris_xpath_result_string(fr);
+        leptris_xpath_result_free(fr);
+    }
+    if (!file || !file[0]) {
+        free(file);
+        const XsltLAttr* fa = ext_attr_local(in, "file");
+        file = (fa && fa->value) ? eval_avt(ex, fa->value, node) : NULL;
+    }
+    if (!file || !file[0]) {
+        free(file);
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "redirect:write: missing @file or @select attribute");
+        return 1;
+    }
+    int append = 0;
+    const XsltLAttr* aa = ext_attr_local(in, "append");
+    if (aa && aa->value) {
+        char* av = eval_avt(ex, aa->value, node);
+        if (av && (strcmp(av, "yes") == 0 || strcmp(av, "true") == 0))
+            append = 1;
+        free(av);
+    }
+    int mkdirs = 1;
+    const XsltLAttr* ma = ext_attr_local(in, "mkdirs");
+    if (ma && ma->value) {
+        char* mv = eval_avt(ex, ma->value, node);
+        if (mv && (strcmp(mv, "no") == 0 || strcmp(mv, "false") == 0))
+            mkdirs = 0;
+        free(mv);
+    }
+    char* path = resolve_output_path(ex, file);
+    free(file);
+    if (!path || !path[0]) {
+        free(path);
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "redirect:write: cannot resolve output path");
+        return 1;
+    }
+    if (ex->eval_error) {   /* AVT/select evaluation failed */
+        free(path);
+        return 1;
+    }
+    LeptrisDocument rd = redirect_capture_doc(ex, in->child, node);
+    if (!rd) {
+        if (!ex->eval_error) {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "redirect:write: body evaluation failed for '%s'",
+                     path);
+        }
+        free(path);
+        return 1;
+    }
+    char* out = redirect_serialize_body(ex, rd);
+    leptris_document_free(rd);
+    if (!out) {
+        free(path);
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "redirect:write: serialization failed for '%s'", path);
+        return 1;
+    }
+    {
+        char* mapped = xslt_apply_output_charmaps(ex->sheet, out);
+        if (mapped) {
+            free(out);
+            out = mapped;
+        }
+    }
+    /* A registered output sink (#2693) for the destination scheme
+     * receives the serialized bytes; without one, write the file. */
+    {
+        const XsltHostOutputSink* sink =
+            output_sink_lookup(ex->sheet, path);
+        if (sink && sink->write) {
+            const char* bytes = out ? out : "";
+            size_t olen = strlen(bytes);
+            size_t consumed =
+                sink->write(sink->user_data, path, bytes, olen);
+            if (consumed != olen) {
+                ex->eval_error = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "redirect:write: output sink for '%s' wrote %zu "
+                         "of %zu bytes", path, consumed, olen);
+                free(out);
+                free(path);
+                return 1;
+            }
+            if (sink->close_destination)
+                sink->close_destination(sink->user_data, path);
+            free(out);
+            free(path);
+            return 0;
+        }
+    }
+    if (mkdirs && strchr(path, '/')) mkpath_for_file(path);
+    FILE* f = fopen(path, append ? "ab" : "wb");
+    if (!f) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "redirect:write: cannot open '%s' for writing", path);
+        free(out);
+        free(path);
+        return 1;
+    }
+    size_t olen = strlen(out);
+    size_t wrote = olen ? fwrite(out, 1, olen, f) : 0;
+    int cerr = fclose(f);
+    free(out);
+    if (wrote != olen || cerr != 0) {
+        ex->eval_error = 1;
+        snprintf(ex->error, sizeof(ex->error),
+                 "redirect:write: write to '%s' failed", path);
+        free(path);
+        return 1;
+    }
+    free(path);
+    return 0;
+}
+
 static int op_extension(XsltExec* ex, const XsltInstr* in,
                         LeptrisElement node) {
     const XsltHostExtInstr* h =
         ext_instr_lookup(ex->sheet, in->ns_uri, in->name);
     if (!h) {
+        /* Built-in Xalan Redirect write: recognized for its namespace
+         * family without any registration; an explicitly registered
+         * host handler above still takes precedence. */
+        if (ext_is_redirect_write(in))
+            return op_redirect_write_builtin(ex, in, node);
         /* §15: no handler registered — run the xsl:fallback body. */
         if (in->fallback) return xslt_exec_instrs(ex, in->fallback, node);
         return 0;

@@ -1,6 +1,6 @@
 /* test/xslt/test_xslt_ext_compat.cpp — Xalan/EXSLT compatibility
- * aliases and the extension-instruction / output-sink registries
- * (leptris#2693). */
+ * aliases, xalan:evaluate, built-in redirect:write, and the
+ * extension-instruction / output-sink registries (leptris#2693). */
 #include <gtest/gtest.h>
 extern "C" {
 #include "leptris.h"
@@ -8,6 +8,7 @@ extern "C" {
 }
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,32 @@ std::string apply_str(LeptrisXslt x, const char* xml) {
 
 LeptrisXslt compile_sheet(const std::string& sheet) {
     return leptris_xslt_parse(sheet.c_str(), sheet.size());
+}
+
+std::string read_file_text(const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return "(missing)";
+    std::string out;
+    char buf[512];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+        out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+
+bool file_exists(const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
+
+void write_file_text(const char* path, const char* text) {
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return;
+    std::fwrite(text, 1, std::strlen(text), f);
+    std::fclose(f);
 }
 
 /* ---- Xalan / EXSLT aliases ---- */
@@ -114,6 +141,124 @@ TEST(XsltExtCompat, ExsltConcatUnderAlternatePrefixBeatsCoreConcat) {
     ASSERT_NE(x, nullptr) << leptris_last_error();
     EXPECT_EQ(apply_str(x, "<r/>"), "<out>abcd</out>");
     leptris_xslt_free(x);
+}
+
+/* ---- xalan:evaluate ---- */
+
+TEST(XsltExtCompat, XalanEvaluateLiteralsAndTypes) {
+    std::string sheet = sheet_of(
+        "xmlns:xalan='" + XALAN +
+            "' exclude-result-prefixes='xalan' version='1.0'",
+        R"XSL(<xsl:template match='/'><out><s><xsl:value-of select="xalan:evaluate('&quot;hello&quot;')"/></s><n><xsl:value-of select="xalan:evaluate('1 + 2')"/></n><b><xsl:value-of select="xalan:evaluate('1 = 1')"/></b><f><xsl:value-of select="xalan:evaluate('1 = 2')"/></f><c><xsl:value-of select="xalan:evaluate('count(//item)')"/></c><nested><xsl:value-of select="xalan:evaluate('xalan:evaluate(&quot;1 + 1&quot;)')"/></nested><xsl:if test="xalan:evaluate('false()')"><bad/></xsl:if><xsl:if test="xalan:evaluate('true()')"><good/></xsl:if></out></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r><item/><item/><item/></r>"),
+              "<out><s>hello</s><n>3</n><b>true</b><f>false</f>"
+              "<c>3</c><nested>2</nested><good/></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, XalanEvaluateNodesetPathAndPredicates) {
+    std::string sheet = sheet_of(
+        "xmlns:xalan='" + XALAN +
+            "' exclude-result-prefixes='xalan' version='1.0'",
+        R"XSL(<xsl:template match='/'><out><xsl:variable name='expr' select="'//item'"/><xsl:for-each select='xalan:evaluate($expr)'><v id='{@id}'><xsl:value-of select='.'/></v></xsl:for-each><first><xsl:value-of select='xalan:evaluate("//item")[1]/@id'/></first><last><xsl:value-of select='xalan:evaluate("//item")[2]/@id'/></last><two><xsl:value-of select='count(xalan:evaluate("//item[@id=2]"))'/></two><pred><xsl:value-of select="count(//item[xalan:evaluate('@id') = '2'])"/></pred><xsl:variable name='sel' select='xalan:evaluate("//item[@id=2]")'/><vc><xsl:value-of select='count($sel)'/>:<xsl:value-of select='$sel/@id'/></vc></out></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x,
+                        "<root><item id='1'>a</item>"
+                        "<item id='2'>b</item></root>"),
+              "<out><v id=\"1\">a</v><v id=\"2\">b</v><first>1</first>"
+              "<last>2</last><two>1</two><pred>1</pred>"
+              "<vc>1:2</vc></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, XalanEvaluateVariableExpressions) {
+    std::string sheet = sheet_of(
+        "xmlns:xalan='" + XALAN +
+            "' exclude-result-prefixes='xalan' version='1.0'",
+        R"XSL(<xsl:template match='/'><xsl:variable name='k' select='2'/><xsl:variable name='expr' select="'count(//item)'"/><xsl:variable name='path'>/root/item</xsl:variable><xsl:variable name='nested'>/root/item/detail</xsl:variable><out><fromvar><xsl:value-of select='xalan:evaluate($expr)'/></fromvar><inner><xsl:value-of select="xalan:evaluate('$k + 1')"/></inner><ctxid><xsl:value-of select='xalan:evaluate($path)/@id'/></ctxid><avt n="{xalan:evaluate(concat('/', $nested))/@value}"/></out></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x,
+                        "<root><item id='42'><detail value='7'/></item>"
+                        "<item id='43'/></root>"),
+              "<out><fromvar>2</fromvar><inner>3</inner>"
+              "<ctxid>42</ctxid><avt n=\"7\"/></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, XalanEvaluateContextNodeAndFocus) {
+    std::string sheet = sheet_of(
+        "xmlns:xalan='" + XALAN +
+            "' exclude-result-prefixes='xalan' version='1.0'",
+        R"XSL(<xsl:template match='/'><out><xsl:apply-templates select='//item'/></out></xsl:template><xsl:template match='item'><it id='{@id}' got="{xalan:evaluate('@id')}" nm="{xalan:evaluate('name(.)')}"><xsl:value-of select="xalan:evaluate('concat(@id, &quot;#&quot;, position())')"/></it></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<root><item id='a'/><item id='b'/></root>"),
+              "<out><it id=\"a\" got=\"a\" nm=\"item\">a#1</it>"
+              "<it id=\"b\" got=\"b\" nm=\"item\">b#2</it></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, XalanEvaluateAlternatePrefixAndNamespaces) {
+    std::string sheet = sheet_of(
+        "xmlns:x='http://xml.apache.org/xalan' xmlns:p='urn:test' "
+        "exclude-result-prefixes='x p' version='1.0'",
+        R"XSL(<xsl:template match='/'><out><c><xsl:value-of select="x:evaluate('count(//p:item)')"/></c><f><xsl:value-of select="function-available('xalan:evaluate')"/></f><g><xsl:value-of select="function-available('x:evaluate')"/></g><n><xsl:value-of select="x:evaluate('name(/*)')"/></n></out></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x,
+                        "<r xmlns:p='urn:test'><p:item/><p:item/><item/></r>"),
+              "<out><c>2</c><f>true</f><g>true</g><n>r</n></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, XalanEvaluateInvalidExpressionFails) {
+    {
+        std::string sheet = sheet_of(
+            "xmlns:xalan='" + XALAN + "' version='1.0'",
+            R"XSL(<xsl:template match='/'><out><xsl:value-of select="xalan:evaluate('1 +')"/></out></xsl:template>)XSL");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        EXPECT_EQ(apply_str(x, "<r/>"), "(null)");
+        const char* err = leptris_last_error();
+        ASSERT_NE(err, nullptr);
+        EXPECT_NE(std::string(err).find("xalan:evaluate"),
+                  std::string::npos) << err;
+        EXPECT_NE(std::string(err).find("invalid XPath expression"),
+                  std::string::npos) << err;
+        leptris_xslt_free(x);
+    }
+    {
+        std::string sheet = sheet_of(
+            "xmlns:xalan='" + XALAN + "' version='1.0'",
+            R"XSL(<xsl:template match='/'><out><xsl:value-of select="xalan:evaluate('no-such-fn()')"/></out></xsl:template>)XSL");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        EXPECT_EQ(apply_str(x, "<r/>"), "(null)");
+        const char* err = leptris_last_error();
+        ASSERT_NE(err, nullptr);
+        EXPECT_NE(std::string(err).find("Unknown function"),
+                  std::string::npos) << err;
+        EXPECT_NE(std::string(err).find("no-such-fn"),
+                  std::string::npos) << err;
+        leptris_xslt_free(x);
+    }
+    {
+        std::string sheet = sheet_of(
+            "xmlns:z='urn:not-xalan' version='1.0'",
+            R"XSL(<xsl:template match='/'><out><xsl:value-of select="z:evaluate('1')"/></out></xsl:template>)XSL");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        EXPECT_EQ(apply_str(x, "<r/>"), "(null)");
+        const char* err = leptris_last_error();
+        ASSERT_NE(err, nullptr);
+        EXPECT_NE(std::string(err).find("Unknown function"),
+                  std::string::npos) << err;
+        leptris_xslt_free(x);
+    }
 }
 
 /* ---- Extension instructions ---- */
@@ -401,6 +546,264 @@ TEST(XsltExtCompat, ExtensionInstructionIsolationBetweenStylesheets) {
     EXPECT_EQ(st.calls, 1);
     leptris_xslt_free(x1);
     leptris_xslt_free(x2);
+}
+
+/* ---- Built-in redirect:write ---- */
+
+const std::string ORG_REDIRECT =
+    "org.apache.xalan.xslt.extensions.Redirect";
+
+TEST(XsltExtCompat, RedirectWriteBuiltinLiteralBodyAndAvt) {
+    const char* path = "/tmp/leptris-xalan-rw-literal.xml";
+    std::remove(path);
+    std::string sheet = sheet_of(
+        "xmlns:redirect='" + REDIRECT +
+            "' extension-element-prefixes='redirect' version='1.0'",
+        R"XSL(<xsl:template match='/'><xsl:variable name='out' select="'/tmp/leptris-xalan-rw-literal.xml'"/><out>ok</out><redirect:write file='{$out}'><content n='{//item/@n}'>hi <xsl:value-of select='//item'/></content></redirect:write></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r><item n='7'>world</item></r>"),
+              "<out>ok</out>");
+    EXPECT_EQ(read_file_text(path),
+              "<content n=\"7\">hi world</content>");
+    std::remove(path);
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinNestedDefaultOutput) {
+    const char* path = "/tmp/leptris-xalan-rw-nested.xml";
+    std::remove(path);
+    std::string sheet = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:redirect='" + REDIRECT +
+        "' extension-element-prefixes='redirect' version='1.0'>"
+        "<xsl:template match='/'><main>top</main>"
+        "<redirect:write file='" + path + "'>"
+        "<a><b>hi</b><c><xsl:value-of select='//item'/></c></a>"
+        "</redirect:write></xsl:template></xsl:stylesheet>";
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r><item>x</item></r>"), "<main>top</main>");
+    EXPECT_EQ(read_file_text(path),
+              "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+              "<a><b>hi</b><c>x</c></a>");
+    std::remove(path);
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinTextMethod) {
+    const char* path = "/tmp/leptris-xalan-rw-text.txt";
+    std::remove(path);
+    std::string sheet = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:redirect='" + REDIRECT +
+        "' extension-element-prefixes='redirect' version='1.0'>"
+        "<xsl:output method='text'/>"
+        "<xsl:template match='/'><out>ok</out>"
+        "<redirect:write file='" + path + "'>"
+        "<a><b>one</b><xsl:value-of select='//item'/></a><c>two</c>"
+        "</redirect:write></xsl:template></xsl:stylesheet>";
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r><item>X</item></r>"), "ok");
+    EXPECT_EQ(read_file_text(path), "oneXtwo");
+    std::remove(path);
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinAppendAndTruncate) {
+    const char* path = "/tmp/leptris-xalan-rw-append.txt";
+    std::remove(path);
+    write_file_text(path, "A");
+    std::string append_sheet = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:redirect='" + REDIRECT +
+        "' extension-element-prefixes='redirect' version='1.0'>"
+        "<xsl:output method='text'/>"
+        "<xsl:template match='/'><redirect:write file='" + path +
+        "' append='yes'>B</redirect:write></xsl:template></xsl:stylesheet>";
+    LeptrisXslt xa = compile_sheet(append_sheet);
+    ASSERT_NE(xa, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(xa, "<r/>"), "");
+    EXPECT_EQ(read_file_text(path), "AB");
+    leptris_xslt_free(xa);
+    std::string truncate_sheet = std::string("<xsl:stylesheet ") + KXSL +
+        " xmlns:redirect='" + REDIRECT +
+        "' extension-element-prefixes='redirect' version='1.0'>"
+        "<xsl:output method='text'/>"
+        "<xsl:template match='/'><redirect:write file='" + path +
+        "'>C</redirect:write></xsl:template></xsl:stylesheet>";
+    LeptrisXslt xt = compile_sheet(truncate_sheet);
+    ASSERT_NE(xt, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(xt, "<r/>"), "");
+    EXPECT_EQ(read_file_text(path), "C");
+    std::remove(path);
+    leptris_xslt_free(xt);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinSelectAttribute) {
+    const char* path = "/tmp/leptris-xalan-rw-select.xml";
+    std::remove(path);
+    std::string sheet = sheet_of(
+        "xmlns:redirect='" + REDIRECT +
+            "' extension-element-prefixes='redirect' version='1.0'",
+        R"XSL(<xsl:template match='/'><out>ok</out><redirect:write select="concat('/tmp/leptris-xalan-rw-select', '.xml')"><sel/></redirect:write></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r/>"), "<out>ok</out>");
+    EXPECT_EQ(read_file_text(path), "<sel/>");
+    std::remove(path);
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinNamespaceAndExtensionGate) {
+    const char* path = "/tmp/leptris-xalan-rw-gate.xml";
+    std::remove(path);
+    {
+        /* Wrong namespace URI in extension-element-prefixes: no built-in. */
+        std::string sheet = sheet_of(
+            "xmlns:redirect='urn:not-xalan' "
+            "extension-element-prefixes='redirect' version='1.0'",
+            std::string("<xsl:template match='/'><out>"
+                        "<redirect:write file='") + path +
+                "'><bad/></redirect:write></out></xsl:template>");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        EXPECT_EQ(apply_str(x, "<r/>"), "<out/>");
+        EXPECT_FALSE(file_exists(path));
+        leptris_xslt_free(x);
+    }
+    {
+        /* Without extension-element-prefixes it is a literal result
+         * element, not an instruction. */
+        std::string sheet = sheet_of(
+            "xmlns:redirect='" + REDIRECT + "' version='1.0'",
+            std::string("<xsl:template match='/'><out>"
+                        "<redirect:write file='") + path +
+                "'><body/></redirect:write></out></xsl:template>");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        std::string out = apply_str(x, "<r/>");
+        EXPECT_NE(out.find("redirect:write"), std::string::npos) << out;
+        EXPECT_FALSE(file_exists(path));
+        leptris_xslt_free(x);
+    }
+    {
+        /* Any prefix bound to the Redirect namespace works. */
+        std::string sheet = sheet_of(
+            "xmlns:red='" + REDIRECT +
+                "' extension-element-prefixes='red' version='1.0'",
+            std::string("<xsl:template match='/'><out/>"
+                        "<red:write file='") + path +
+                "'><ok/></red:write></xsl:template>");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        EXPECT_EQ(apply_str(x, "<r/>"), "<out/>");
+        EXPECT_EQ(read_file_text(path), "<ok/>");
+        std::remove(path);
+        leptris_xslt_free(x);
+    }
+    {
+        /* Xalan's main namespace and the legacy org.apache URI. */
+        std::string sheet = sheet_of(
+            "xmlns:xalan='" + XALAN +
+                "' extension-element-prefixes='xalan' version='1.0'",
+            std::string("<xsl:template match='/'><main/>"
+                        "<xalan:write file='") + path +
+                "'><m/></xalan:write></xsl:template>");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        EXPECT_EQ(apply_str(x, "<r/>"), "<main/>");
+        EXPECT_EQ(read_file_text(path), "<m/>");
+        std::remove(path);
+        leptris_xslt_free(x);
+    }
+    {
+        std::string sheet = sheet_of(
+            "xmlns:redirect='" + ORG_REDIRECT +
+                "' extension-element-prefixes='redirect' version='1.0'",
+            std::string("<xsl:template match='/'><org/>"
+                        "<redirect:write file='") + path +
+                "'><o/></redirect:write></xsl:template>");
+        LeptrisXslt x = compile_sheet(sheet);
+        ASSERT_NE(x, nullptr) << leptris_last_error();
+        EXPECT_EQ(apply_str(x, "<r/>"), "<org/>");
+        EXPECT_EQ(read_file_text(path), "<o/>");
+        std::remove(path);
+        leptris_xslt_free(x);
+    }
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinResolvesRelativeToBaseUri) {
+    const char* path = "/tmp/leptris-xalan-rw-base.xml";
+    std::remove(path);
+    std::string sheet = sheet_of(
+        "xmlns:redirect='" + REDIRECT +
+            "' extension-element-prefixes='redirect' version='1.0'",
+        R"XSL(<xsl:template match='/'><out>ok</out><redirect:write file='leptris-xalan-rw-base.xml'><ok/></redirect:write></xsl:template>)XSL");
+    LeptrisXsltCompileOptions opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(opts);
+    opts.base_uri = "/tmp/sheet.xsl";
+    LeptrisXslt x = leptris_xslt_parse_ex(sheet.c_str(), sheet.size(), &opts);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r/>"), "<out>ok</out>");
+    EXPECT_EQ(read_file_text(path), "<ok/>");
+    std::remove(path);
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinCopyOfVariableBody) {
+    const char* path = "/tmp/leptris-xalan-rw-copy.xml";
+    std::remove(path);
+    std::string sheet = sheet_of(
+        "xmlns:redirect='" + REDIRECT +
+            "' extension-element-prefixes='redirect' version='1.0'",
+        R"XSL(<xsl:template match='/'><xsl:variable name='body'><x><quote id='q1'>hello</quote></x></xsl:variable><out>ok</out><redirect:write file='/tmp/leptris-xalan-rw-copy.xml'><xsl:copy-of select='$body'/></redirect:write></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r/>"), "<out>ok</out>");
+    EXPECT_EQ(read_file_text(path),
+              "<x><quote id=\"q1\">hello</quote></x>");
+    std::remove(path);
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinRoutesRegisteredOutputSink) {
+    std::string sheet = sheet_of(
+        "xmlns:redirect='" + REDIRECT +
+            "' extension-element-prefixes='redirect' version='1.0'",
+        R"XSL(<xsl:template match='/'><out>ok</out><redirect:write file='mem:auto'><v><xsl:value-of select='//item'/></v></redirect:write></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    SinkState s;
+    LeptrisXsltOutputSinkHooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.struct_size = sizeof(hooks);
+    hooks.free_user_data = sink_free;
+    hooks.close_destination = sink_close;
+    ASSERT_EQ(leptris_xslt_register_output_sink_ex(
+                  x, "mem:", sink_write, &s, &hooks),
+              LEPTRIS_OK);
+    EXPECT_EQ(apply_str(x, "<r><item>x</item></r>"), "<out>ok</out>");
+    EXPECT_EQ(s.writes, 1);
+    ASSERT_EQ(s.destinations.size(), 1u);
+    EXPECT_EQ(s.destinations[0], "mem:auto");
+    EXPECT_EQ(s.data, "<v>x</v>");
+    EXPECT_EQ(s.closes, 1);
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtCompat, RedirectWriteBuiltinMissingFileFails) {
+    std::string sheet = sheet_of(
+        "xmlns:redirect='" + REDIRECT +
+            "' extension-element-prefixes='redirect' version='1.0'",
+        R"XSL(<xsl:template match='/'><redirect:write><x/></redirect:write></xsl:template>)XSL");
+    LeptrisXslt x = compile_sheet(sheet);
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_str(x, "<r/>"), "(null)");
+    const char* err = leptris_last_error();
+    ASSERT_NE(err, nullptr);
+    EXPECT_NE(std::string(err).find("redirect:write"),
+              std::string::npos) << err;
+    leptris_xslt_free(x);
 }
 
 }  // namespace

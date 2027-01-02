@@ -3399,6 +3399,7 @@ void xslt_stylesheet_free(XsltStylesheet* sheet) {
     for (size_t i = 0; i < sheet->ext_count; i++)
         free(sheet->ext_pfx[i]);
     free(sheet->ext_pfx);
+    free(sheet->base_uri);
     while (sheet->decformats) {
         XsltDecimalFormat* d = sheet->decformats;
         sheet->decformats = d->next;
@@ -3501,6 +3502,8 @@ XsltStylesheet* xslt_stylesheet_parse_root_ex(
     if (!sheet) return NULL;
     sheet->out_standalone = -1;
     sheet->out_indent = -1;
+    if (opts && opts->base_uri && opts->base_uri[0])
+        sheet->base_uri = leptris_strdup(opts->base_uri);
     SheetParser sp;
     memset(&sp, 0, sizeof(sp));
     sp.doc = doc; sp.sheet = sheet; sp.import_rank = 0; sp.errors = 0;

@@ -701,6 +701,11 @@ struct xslt_styles {
     int out_standalone;
     const char* out_media_type;
 
+    /* Stylesheet base URI from leptris_xslt_parse_ex/_parse_file_ex
+     * (NULL when none). Relative redirect:write / result-document
+     * targets resolve against its directory. */
+    char* base_uri;
+
     /* XSLT-scoped extension function registry (#2686): a BORROWED
      * pointer to the LeptrisXslt wrapper's XsltHostFns (owned by the
      * wrapper, freed by leptris_xslt_free). NULL for stylesheets

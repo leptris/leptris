@@ -27,6 +27,7 @@
 #include "../dom/element.h"
 #include "../dom/document_node.h"
 #include "../dtd/model.h"
+#include "../../include/leptris/error.h"
 #include <stdio.h>
 #include <time.h>
 /* POSIX ERE for the EXSLT regexp handlers. MSVC has no <regex.h>;
@@ -1152,6 +1153,80 @@ static struct leptris_xpath_result* xslt_fn_node_set(
     return res_empty_ns();
 }
 
+/* Record a failure on the XPath error channel (context + document
+ * snapshot) so xslt_eval reports it on the transform error path. */
+static void xslt_fn_ctx_error(XPathContext* ctx, const char* code,
+                              const char* msg) {
+    if (!ctx) return;
+    if (code && code[0])
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "%s", code);
+    if (msg && msg[0])
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s", msg);
+    if (ctx->document && msg && msg[0]) {
+        struct leptris_document* d = ctx->document;
+        size_t n = strlen(msg);
+        if (n >= sizeof(d->last_error_message))
+            n = sizeof(d->last_error_message) - 1;
+        memcpy(d->last_error_message, msg, n);
+        d->last_error_message[n] = '\0';
+    }
+}
+
+/* xalan:evaluate(expression) — Xalan's dynamic XPath extension
+ * (http://xml.apache.org/xalan). The string argument is compiled and
+ * evaluated against the CURRENT focus: context node, position()/
+ * last(), the in-scope stylesheet namespaces (ctx->ns_set), the XSLT
+ * variable frame (ctx->variable_set) and the full extension-function
+ * registry. The typed result (node-set / string / number / boolean)
+ * is returned unchanged, so variables, predicates and path
+ * continuations (`xalan:evaluate($p)/@id`) compose naturally.
+ * Compile/evaluation errors ride the XPath error channel. */
+static struct leptris_xpath_result* xslt_fn_evaluate(
+        XPathContext* ctx, XPathASTNode** args, size_t n) {
+    if (!ctx || n < 1) {
+        xslt_fn_ctx_error(ctx, "XPST0017",
+                          "xalan:evaluate(): missing expression argument");
+        return NULL;
+    }
+    struct leptris_xpath_result* ar = evaluate_expr(ctx, args[0]);
+    if (!ar) return NULL;   /* argument error already reported */
+    char* expr = leptris_xpath_result_string(ar);
+    leptris_xpath_result_free(ar);
+    if (!expr) {
+        xslt_fn_ctx_error(ctx, "XPTY0004",
+                          "xalan:evaluate(): argument is not a string");
+        return NULL;
+    }
+    if (!expr[0]) {
+        free(expr);
+        xslt_fn_ctx_error(ctx, "XPST0003",
+                          "xalan:evaluate(): empty XPath expression");
+        return NULL;
+    }
+    LeptrisXPathCompiled c = leptris_xpath_compile(expr);
+    if (!c) {
+        const char* detail = leptris_last_error();
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "xalan:evaluate: invalid XPath expression '%s': %s",
+                 expr, (detail && detail[0]) ? detail : "syntax error");
+        xslt_fn_ctx_error(ctx, "XPST0003", msg);
+        free(expr);
+        return NULL;
+    }
+    struct leptris_xpath_result* r =
+        leptris_xpath_compiled_eval_in(c, ctx);
+    leptris_xpath_compiled_free(c);
+    if (!r && !ctx->error_msg[0]) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "xalan:evaluate: evaluation of '%s' failed", expr);
+        xslt_fn_ctx_error(ctx, "FOER0000", msg);
+    }
+    free(expr);
+    return r;
+}
+
 static struct leptris_xpath_result* xslt_fn_regexp_test(
         XPathContext* ctx, XPathASTNode** args, size_t n) {
     char* src = arg_string(ctx, args, n, 0);
@@ -1440,6 +1515,40 @@ static struct leptris_xpath_result* xslt_fn_element_available(
     return r;
 }
 
+/* Resolve a prefixed extension function under the instruction's
+ * in-scope namespace bindings to its canonical registry key (the
+ * same law the evaluator's call path applies): xs:evaluate with xs
+ * bound to the Xalan namespace resolves xalan:evaluate. */
+static int xslt_extension_registered(XPathContext* ctx, const char* name) {
+    if (!ctx || !ctx->function_registry || !name) return 0;
+    XPathFunctionRegistry* reg =
+        (XPathFunctionRegistry*)ctx->function_registry;
+    if (xpath_function_registry_get(reg, name)) return 1;
+    const char* colon = strchr(name, ':');
+    if (!colon || colon == name || !colon[1]) return 0;
+    size_t plen = (size_t)(colon - name);
+    const char* uri = leptris_xpath_ns_lookup(
+        (const struct leptris_xpath_ns_map*)ctx->ns_set, name, plen);
+    if (!uri) {
+        char pfx[64];
+        if (plen < sizeof(pfx)) {
+            memcpy(pfx, name, plen);
+            pfx[plen] = '\0';
+            uri = xpath_function_ns_for_prefix(pfx);
+        }
+    }
+    if (!uri || !xpath_uri_is_function_ns(uri)) return 0;
+    const char* cpfx = xpath_function_ns_canonical_prefix(uri);
+    if (cpfx) {
+        char canonical[160];
+        if (snprintf(canonical, sizeof(canonical), "%s:%s", cpfx,
+                     colon + 1) < (int)sizeof(canonical) &&
+            xpath_function_registry_get(reg, canonical))
+            return 1;
+    }
+    return xpath_function_registry_get(reg, colon + 1) != NULL;
+}
+
 /* §14.2 function-available(name): the XPath 1.0 core + the XSLT
  * and EXSLT bridge surface. */
 static struct leptris_xpath_result* xslt_fn_function_available(
@@ -1448,8 +1557,7 @@ static struct leptris_xpath_result* xslt_fn_function_available(
     int avail = 0;
     if (name && ctx) {
         if (ctx->function_registry) {
-            avail = xpath_function_registry_get(
-                (XPathFunctionRegistry*)ctx->function_registry, name) != NULL;
+            avail = xslt_extension_registered(ctx, name);
         } else {
             avail = xpath_function_registry_get(
                 xpath_function_registry_get_standard(), name) != NULL;
@@ -1461,6 +1569,7 @@ static struct leptris_xpath_result* xslt_fn_function_available(
                 "format-number", "document", "unparsed-entity-uri",
                 "element-available", "function-available",
                 "exslt:node-set", "node-set", "xalan:nodeset",
+                "xalan:evaluate",
                 "regexp:test",
                 "regexp:match", "regexp:replace", "date:date-time",
                 NULL };
@@ -1639,6 +1748,10 @@ void xslt_register_bridge_static(XPathFunctionRegistry* r, void* exec) {
      * prefix bound to http://xml.apache.org/xalan resolves here through
      * the canonical-prefix lookup. */
     xslt_register_handler(r, "xalan:nodeset", xslt_fn_node_set, 1, 1, exec);
+    /* Xalan dynamic XPath evaluation (SRL/arrolio compatibility):
+     * xalan:evaluate($expr) compiles and evaluates the expression in
+     * the current focus and returns its typed result. */
+    xslt_register_handler(r, "xalan:evaluate", xslt_fn_evaluate, 1, 1, exec);
     xslt_register_handler(r, "regexp:test", xslt_fn_regexp_test, 2, 2, exec);
     xslt_register_handler(r, "regexp:match", xslt_fn_regexp_match_v1, 2, 2, exec);
     xslt_register_handler(r, "regexp:replace", xslt_fn_regexp_replace_v1, 3, 3, exec);
