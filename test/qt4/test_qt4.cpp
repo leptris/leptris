@@ -33,6 +33,7 @@
 #include "leptris/xquery/xquery.h"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1272,6 +1273,18 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
                     inner.back() == inner[0]) {
                     std::string lit = inner.substr(1, inner.size() - 2);
                     if (got == lit) return true;
+                    /* xs:hexBinary's string value is its canonical
+                     * upper-case hex spelling: compare a hexBinary
+                     * expected literal case-insensitively so
+                     * xs:hexBinary('bb') matches the canonical 'BB'. */
+                    if (ate.compare(0, 13, "xs:hexBinary(") == 0) {
+                        std::string gu = got, lu = lit;
+                        for (size_t qi = 0; qi < gu.size(); qi++)
+                            gu[qi] = (char)toupper((unsigned char)gu[qi]);
+                        for (size_t qi = 0; qi < lu.size(); qi++)
+                            lu[qi] = (char)toupper((unsigned char)lu[qi]);
+                        if (gu == lu) return true;
+                    }
                     if (is_number(lit) && is_number(got))
                         return strtod(lit.c_str(), NULL) ==
                                strtod(got.c_str(), NULL);
@@ -3171,6 +3184,31 @@ TEST(Qt4Subset, FnEnvironmentVariable) {
 TEST(Qt4Subset, FnAvailableEnvironmentVariables) {
     run_test_set("fn/available-environment-variables.xml", kCtxEnvs,
                  kParamEnvs, 11);
+}
+
+/* xs:hexBinary / xs:base64Binary comparison sets (slice 47).
+ * Binary values compare by octets (cross-family allowed under XPath
+ * 4.0 PR2168), string() spells the canonical lexical form, and
+ * order-by / min / max sort binary values by octets. The skipped
+ * cases are dependency-gated (XP31/XQ31 or XQ31-only). */
+TEST(Qt4Subset, OpHexBinaryEqual) {
+    run_test_set("op/hexBinary-equal.xml", kCtxEnvs, kParamEnvs, 36);
+}
+TEST(Qt4Subset, OpHexBinaryLessThan) {
+    run_test_set("op/hexBinary-less-than.xml", kCtxEnvs, kParamEnvs, 31);
+}
+TEST(Qt4Subset, OpHexBinaryGreaterThan) {
+    run_test_set("op/hexBinary-greater-than.xml", kCtxEnvs, kParamEnvs, 31);
+}
+TEST(Qt4Subset, OpBase64BinaryEqual) {
+    run_test_set("op/base64Binary-equal.xml", kCtxEnvs, kParamEnvs, 39);
+}
+TEST(Qt4Subset, OpBase64BinaryLessThan) {
+    run_test_set("op/base64Binary-less-than.xml", kCtxEnvs, kParamEnvs, 36);
+}
+TEST(Qt4Subset, OpBase64BinaryGreaterThan) {
+    run_test_set("op/base64Binary-greater-than.xml", kCtxEnvs, kParamEnvs,
+                 35);
 }
 
 /* XPath 4.0 math function family and xs type-kind sets (slice 46).

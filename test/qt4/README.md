@@ -411,9 +411,15 @@ widening the adopted set.
 | `math/tanh` | 9 | 9 | 0 | — |
 | `xs/anyAtomicType` | 2 | 2 | 0 | — |
 | `xs/notation` | 2 | 2 | 0 | — |
-| **total** | **7550** | **7163** | **204** | **183** |
+| `hexBinary-equal` | 37 | 36 | 0 | 1 (dep-spec XP31 XQ31) |
+| `hexBinary-less-than` | 32 | 31 | 0 | 1 (dep-spec XQ10 … XP31) |
+| `hexBinary-greater-than` | 32 | 31 | 0 | 1 (dep-spec XQ10 … XP31) |
+| `base64Binary-equal` | 53 | 39 | 0 | 14 (dep-spec XP30 XP31 XQ30 XQ31) |
+| `base64Binary-less-than` | 42 | 36 | 0 | 6 (dep-spec XP31/XQ31/XQ10 …) |
+| `base64Binary-greater-than` | 36 | 35 | 0 | 1 (dep-spec XQ10 … XP31) |
+| **total** | **7782** | **7371** | **204** | **207** |
 
-The 7550 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 7782 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1570,6 +1576,26 @@ names the `math:` registry family); XPath 4.0 QName literals (`#local`,
 `#prefix:local`, `#Q{uri}local`) parsed as a zero-child operator and
 evaluated to an `xs:QName` carrying the canonical `{uri}local`
 expanded name (`#math:e`).
+
+Slice 47 additions (totals 7782 vendored / 7371 adopted / 204
+named-excluded / 207 other-skipped / 0 red; `test_qt4` 230/230): the
+xs:hexBinary / xs:base64Binary comparison sets — **`hexBinary-equal`**
+(36/37 run), **`hexBinary-less-than`** (31/32), **`hexBinary-greater-than`**
+(31/32), **`base64Binary-equal`** (39/53), **`base64Binary-less-than`**
+(36/42), **`base64Binary-greater-than`** (35/36); the skipped cases are
+dependency-gated (XQ31-only, XP31/XQ31 or pre-4.0-only specs). Engine
+changes (PR2168 binary value space): `xs:hexBinary`/`xs:base64Binary`
+value comparisons compare by decoded octets, cross-family equality and
+ordering allowed, `xs:string` vs binary raises `XPTY0004` and an
+`xs:untypedAtomic` operand casts to the binary family of the other
+operand (`xs:untypedAtomic()` now carries its atomic type);
+constructors canonicalise the binary lexical (upper-case hexBinary) and
+cast between the binary families; `fn:deep-equal`, `fn:distinct-values`,
+`fn:atomic-equal`, `fn:min`/`fn:max`, `sort()` and `order by` compare
+binary values by octets; `instance of xs:hexBinary`/`xs:base64Binary`/
+`xs:QName` matches typed scalar results and sequence carriers; the
+harness compares an `xs:hexBinary(...)` expected literal
+case-insensitively against the canonical upper-case string value.
 
 ### P4 (XQuery 4.0) scoping note
 
