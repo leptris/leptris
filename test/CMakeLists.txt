@@ -521,6 +521,9 @@ leptris_add_test(test_xslt_streaming_s5 xslt/test_xslt_streaming_s5.cpp)
 # #2684 S6: bounded residency over a large streamed file (peak-RSS
 # delta via getrusage) vs the one-shot DOM path.
 leptris_add_test(test_xslt_streaming_memory xslt/test_xslt_streaming_memory.cpp)
+# Scoped RTF fragment ownership: local content-valued xsl:variable
+# fragments are released on scope pop (peak-RSS regression guard).
+leptris_add_test(test_xslt_rtf_memory xslt/test_xslt_rtf_memory.cpp)
 # Self-hosted XSLT 3.0 conformance runner (streaming S6 #2684 + schema-
 # aware S4 #2685; upstream saxon-xslt30tests is not publicly available).
 leptris_add_test(test_xslt30 xslt30/test_xslt30.cpp)

@@ -787,12 +787,21 @@ char* xslt_apply_output_charmaps(const XsltStylesheet* sheet,
 
 /* ---- Execution state ---- */
 
+/* RTF fragment ownership entry (defined in xslt_exec.c): one
+ * scratch document built by xslt_capture_content / op_func_result.
+ * Frames own their entries and free them on scope pop unless the
+ * entry was pinned (escaped) to the exec-lifetime chain. */
+struct xslt_rtf_entry;
+
 /* Variable frame chain — innermost shadows outer; materialized
  * newest-first into an XPathVariableSet per evaluation so lookup
  * (first-match scan) sees the innermost binding. */
 typedef struct xslt_var {
     const char* name;
     struct leptris_xpath_result* value;   /* owned */
+    struct xslt_rtf_entry* rtf_docs;      /* RTF fragments owned by
+                                           * this binding — freed on
+                                           * scope pop. */
     struct xslt_var* prev;
 } XsltVar;
 
@@ -932,6 +941,10 @@ typedef struct xslt_exec {
     int iterate_signal;
     int iterate_depth;
     XsltVar* iter_params;
+    /* Frame-chain floor of the xsl:iterate iteration body in flight:
+     * RTF docs owned by frames above this mark (body locals) may be
+     * transferred into the next-iteration params list. */
+    XsltVar* iterate_scope_floor;
 
     /* §11.7 tunnel parameters: xsl:with-param tunnel="yes" pushes
      * here (never popped by the call — flows to every template the
@@ -990,14 +1003,23 @@ typedef struct xslt_exec {
      * like the AVT cache. Freed by xslt_exec_free. */
     void* compiled_cache;
 
-    /* RTF ownership chain: result-tree-fragment documents built by
-     * <xsl:variable> bodies whose lifetime must outlive the
-     * nodeset that references their nodes (§11.4 — the spec calls
-     * these RTFs; their lifetime is the binding's). Nodesets
-     * returned from op_variable carry heap-owned nodeset arrays
-     * pointing into one of these documents. Freed by
-     * xslt_exec_free. */
-    void* rtf_chain;
+    /* RTF ownership chains: result-tree-fragment documents built by
+     * <xsl:variable>/<xsl:param>/<xsl:with-param> bodies (§11.4).
+     * Their lifetime is the binding's, unless pinned (escaped):
+     *  - rtf_chain holds the exec-lifetime docs (globals, accumulators,
+     *    xsl:function/EXSLT-function bodies, pinned escapees); freed
+     *    at exec teardown.
+     *  - each XsltVar frame / tunnel / iterate-param entry owns its
+     *    own rtf_docs list, freed on scope pop.
+     *  - rtf_all is the registry of every live entry (pinning moves an
+     *    entry from its owner list to rtf_chain), and rtf_target is
+     *    the capture sink the enclosing evaluation chose (NULL =
+     *    rtf_chain). rtf_pin_depth > 0 pins every capture to
+     *    rtf_chain (function bodies, whose result nodes may escape). */
+    struct xslt_rtf_entry* rtf_chain;
+    struct xslt_rtf_entry* rtf_all;
+    struct xslt_rtf_entry** rtf_target;
+    int rtf_pin_depth;
 
     /* Fragment-output tails (#682): fragment-level appends (no
      * pending parent) chain after the result root's sibling tail,
@@ -1099,6 +1121,9 @@ void xslt_stylesheet_free(XsltStylesheet* sheet);
 typedef struct xslt_type_map XsltTypeMap;
 XsltTypeMap* xslt_type_map_new(void);
 void xslt_type_map_free(XsltTypeMap* m);
+/* Drop annotations whose key nodes belong to an RTF document being
+ * freed (the map outlives local frames in schema-aware transforms). */
+void xslt_type_map_forget_doc(XsltTypeMap* m, LeptrisDocument doc);
 void xslt_type_map_set(XsltTypeMap* m, const void* node,
                        const char* type_name);
 const XsltImportedSchema* xslt_schema_for_doc(const XsltStylesheet* sheet,
@@ -1225,8 +1250,21 @@ struct leptris_xpath_result* xslt_call_xsl_function(
     struct leptris_xpath_result* const* argv, size_t argc);
 void xslt_push_var(XsltExec* ex, const char* name,
                    struct leptris_xpath_result* v);
+/* Push a binding that owns RTF fragment documents (freed when the
+ * frame pops unless an escape pinned them to exec lifetime). */
+void xslt_push_var_owned(XsltExec* ex, const char* name,
+                         struct leptris_xpath_result* v,
+                         struct xslt_rtf_entry* rtf_docs);
 void xslt_pop_var(XsltExec* ex, const char* name);
 void xslt_pop_vars_to(XsltExec* ex, XsltVar* mark);
+/* Pin RTF docs referenced by a node / result to exec lifetime (the
+ * escape hatch for nodes handed to extension functions, tunnel
+ * parameter values, and xsl:iterate next-iteration values). */
+void xslt_rtf_pin_node(XsltExec* ex, LeptrisNodeRef node);
+void xslt_rtf_pin_result(XsltExec* ex,
+                         const struct leptris_xpath_result* r);
+/* Owning document of a DOM / XPath-synthetic node (NULL if unknown). */
+struct leptris_document* xslt_node_owner_doc(LeptrisNodeRef node);
 struct leptris_xpath_result* xslt_copy_result(
     const struct leptris_xpath_result* r);
 
@@ -1241,6 +1279,12 @@ XPathFunctionRegistry* xslt_bridge_registry(XsltExec* ex);
 void xslt_bridge_free(XsltExec* ex);
 void xslt_keys_free(XsltExec* ex);
 void xslt_accs_free(XsltExec* ex);
+/* Invalidate per-document caches (key indexes, accumulator maps,
+ * generate-id groups) when an RTF fragment document is freed, so a
+ * later document reusing the address never sees stale entries. */
+void xslt_keys_forget_doc(XsltExec* ex, LeptrisDocument doc);
+void xslt_accs_forget_doc(XsltExec* ex, LeptrisDocument doc);
+void xslt_gids_forget_doc(XsltExec* ex, LeptrisDocument doc);
 /* xslt_functions.c: snapshot copy of an accumulator value (shared with
  * the streaming accumulator state machine in xslt_stream.c). */
 struct leptris_xpath_result* xslt_acc_result_copy(

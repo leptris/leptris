@@ -115,10 +115,25 @@ static double arg_number(XPathContext* ctx, XPathASTNode** args,
 /* generate-id numbering (bug-224): libxslt's deterministic
  * per-transform counter — "id" + 1-based sequence assigned in
  * first-request order; the same node re-queried returns the same
- * id. The map is exec-owned (freed with the transform). */
+ * id. The map is exec-owned (freed with the transform) and grouped
+ * by owning document so freeing an RTF fragment document can drop
+ * its group (a later document reusing the address must not inherit
+ * the old nodes' identities). */
 typedef struct {
-    const void** nodes;
+    const void* node;
+    size_t id;
+} XsltGidEntry;
+
+typedef struct xslt_gid_doc {
+    struct leptris_document* doc;
+    XsltGidEntry* entries;
     size_t n, cap;
+    struct xslt_gid_doc* next;
+} XsltGidDoc;
+
+typedef struct {
+    XsltGidDoc* docs;
+    size_t next_id;
 } XsltGidMap;
 
 static size_t gid_for(XsltExec* ex, const void* node) {
@@ -128,24 +143,60 @@ static size_t gid_for(XsltExec* ex, const void* node) {
         if (!m) return 0;
         ex->gids = m;
     }
-    for (size_t i = 0; i < m->n; i++)
-        if (m->nodes[i] == node) return i + 1;
-    if (m->n == m->cap) {
-        size_t cap = m->cap ? m->cap * 2 : 16;
-        const void** grown =
-            (const void**)realloc(m->nodes, cap * sizeof(*grown));
-        if (!grown) return 0;
-        m->nodes = grown;
-        m->cap = cap;
+    struct leptris_document* doc =
+        xslt_node_owner_doc((LeptrisNodeRef)node);
+    XsltGidDoc* gd = m->docs;
+    while (gd && gd->doc != doc) gd = gd->next;
+    if (!gd) {
+        gd = (XsltGidDoc*)calloc(1, sizeof(*gd));
+        if (!gd) return 0;
+        gd->doc = doc;
+        gd->next = m->docs;
+        m->docs = gd;
     }
-    m->nodes[m->n++] = node;
-    return m->n;
+    for (size_t i = 0; i < gd->n; i++)
+        if (gd->entries[i].node == node) return gd->entries[i].id;
+    if (gd->n == gd->cap) {
+        size_t cap = gd->cap ? gd->cap * 2 : 16;
+        XsltGidEntry* grown = (XsltGidEntry*)realloc(
+            gd->entries, cap * sizeof(*grown));
+        if (!grown) return 0;
+        gd->entries = grown;
+        gd->cap = cap;
+    }
+    size_t id = ++m->next_id;
+    gd->entries[gd->n].node = node;
+    gd->entries[gd->n].id = id;
+    gd->n++;
+    return id;
+}
+
+void xslt_gids_forget_doc(XsltExec* ex, LeptrisDocument doc) {
+    if (!ex || !ex->gids || !doc) return;
+    XsltGidMap* m = (XsltGidMap*)ex->gids;
+    XsltGidDoc** pp = &m->docs;
+    while (*pp) {
+        if ((*pp)->doc == doc) {
+            XsltGidDoc* g = *pp;
+            *pp = g->next;
+            free(g->entries);
+            free(g);
+            continue;
+        }
+        pp = &(*pp)->next;
+    }
 }
 
 void xslt_gids_free(XsltExec* ex) {
     XsltGidMap* m = ex ? (XsltGidMap*)ex->gids : NULL;
     if (!m) return;
-    free(m->nodes);
+    XsltGidDoc* g = m->docs;
+    while (g) {
+        XsltGidDoc* nx = g->next;
+        free(g->entries);
+        free(g);
+        g = nx;
+    }
     free(m);
     ex->gids = NULL;
 }
@@ -588,6 +639,23 @@ void xslt_keys_free(XsltExec* ex) {
     ex->keys = NULL;
 }
 
+/* Drop every key index built over a document that is being freed
+ * (an RTF fragment): its node pointers would otherwise dangle or
+ * alias a later document allocated at the same address. */
+void xslt_keys_forget_doc(XsltExec* ex, LeptrisDocument doc) {
+    if (!ex || !ex->keys || !doc) return;
+    XsltKeyIndex** pp = (XsltKeyIndex**)&ex->keys;
+    while (*pp) {
+        if ((*pp)->doc == (struct leptris_document*)doc) {
+            XsltKeyIndex* k = *pp;
+            *pp = k->next;
+            key_index_free(k);
+            continue;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
 /* ============================================================
  * xsl:accumulator (3.0 §18.2) — per-(accumulator, tree) value map
  *
@@ -998,6 +1066,21 @@ void xslt_accs_free(XsltExec* ex) {
         m = nx;
     }
     ex->accs = NULL;
+}
+
+/* Drop accumulator maps keyed on a document being freed. */
+void xslt_accs_forget_doc(XsltExec* ex, LeptrisDocument doc) {
+    if (!ex || !ex->accs || !doc) return;
+    XsltAccMap** pp = (XsltAccMap**)&ex->accs;
+    while (*pp) {
+        if ((*pp)->doc == (struct leptris_document*)doc) {
+            XsltAccMap* m = *pp;
+            *pp = m->next;
+            acc_map_free(m);
+            continue;
+        }
+        pp = &(*pp)->next;
+    }
 }
 
 /* ============================================================
@@ -1633,6 +1716,10 @@ static struct leptris_xpath_result* xslt_fn_user_func(
     ex->pending_parent = NULL;
     ex->fn_result = NULL;
     ex->fn_yield = 0;
+    /* func:result / local content variables inside the body may
+     * return nodes from RTF fragments that escape the call: pin all
+     * captures made inside the body to exec lifetime. */
+    ex->rtf_pin_depth++;
 
     /* Argument binding (func:param): declaration-order params pair
      * with the call's argument expressions, evaluated in the
@@ -1658,6 +1745,7 @@ static struct leptris_xpath_result* xslt_fn_user_func(
     ex->fn_result = NULL;
     ex->fn_yield = saved_yield;
     xslt_pop_vars_to(ex, fn_mark);
+    ex->rtf_pin_depth--;
 
     leptris_document_free(ex->result);
     ex->result = main_result;
@@ -2305,6 +2393,17 @@ static struct leptris_xpath_result* xslt_host_fn_thunk(
             call_release_args(&call);
             return NULL;
         }
+    }
+    /* Node handles handed to a host callback are documented valid for
+     * the whole transform: pin any RTF fragment documents containing
+     * the argument / focus / current() nodes to exec lifetime so the
+     * callback may retain them past the binding's lexical scope. */
+    if (ex) {
+        xslt_rtf_pin_node(ex, (LeptrisNodeRef)ctx->context_node);
+        if (ex->current_node)
+            xslt_rtf_pin_node(ex, (LeptrisNodeRef)ex->current_node);
+        for (size_t i = 0; i < arg_count; i++)
+            xslt_rtf_pin_result(ex, call.args[i]);
     }
 
     int rc = entry->callback(&call, entry->user_data);

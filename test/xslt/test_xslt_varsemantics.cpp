@@ -23,6 +23,7 @@ extern "C" {
 #include "leptris.h"
 #include <leptris/error.h>
 }
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -1077,4 +1078,188 @@ TEST(XsltVarSemantics, RtfDocumentChildrenOrderAndStringValue) {
     EXPECT_EQ(got,
         "<out><s>Hello bold tail</s><c>3</c><t>2</t><e>1</e>"
         "<f>Hello </f><l> tail</l><x>0</x></out>");
+}
+
+/* Scoped RTF ownership: local content variables own their fragment
+ * documents until the enclosing frame pops. This covers the shapes
+ * that must keep working across that lifetime: nested captures,
+ * scope shadowing, content-valued and select-valued template
+ * params, $b := $a (borrowed nodes), exsl:node-set($a), and global
+ * content variables (which stay alive until the transform ends). */
+TEST(XsltVarSemantics, LocalRtfScopeShadowingParamsAndGlobals) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " xmlns:exsl='http://exslt.org/common'"
+        " exclude-result-prefixes='exsl' version='1.0'>"
+        "<xsl:template name='t'>"
+        "<xsl:param name='p'><d>default</d></xsl:param>"
+        "<xsl:variable name='v'><a><xsl:copy-of select='$p'/></a></xsl:variable>"
+        "<r1><xsl:value-of select='$v'/></r1>"
+        "<xsl:variable name='v'><b>shadow</b></xsl:variable>"
+        "<r2><xsl:copy-of select='$v'/></r2>"
+        "<r3><xsl:value-of select='$p'/></r3>"
+        "</xsl:template>"
+        "<xsl:variable name='g'><gv><x>global</x></gv></xsl:variable>"
+        "<xsl:template match='/'>"
+        "<out>"
+        "<xsl:call-template name='t'>"
+        "<xsl:with-param name='p'><c>caller</c></xsl:with-param>"
+        "</xsl:call-template>"
+        "<xsl:call-template name='t'/>"
+        "<xsl:variable name='a'><a1><b1>one</b1></a1></xsl:variable>"
+        "<xsl:variable name='b' select='$a'/>"
+        "<xsl:variable name='c'"
+        " select='exsl:node-set($a)/a1/b1'/>"
+        "<xsl:variable name='d'>"
+        "<d1><xsl:copy-of select='$c'/></d1>"
+        "</xsl:variable>"
+        "<x1><xsl:copy-of select='$a'/></x1>"
+        "<x2><xsl:copy-of select='$b'/></x2>"
+        "<x3><xsl:copy-of select='$c'/></x3>"
+        "<x4><xsl:copy-of select='$d'/></x4>"
+        "<g1><xsl:copy-of select='$g/gv/x'/></g1>"
+        "<g2><xsl:value-of select='$g'/></g2>"
+        "</out></xsl:template>"
+        "</xsl:stylesheet>",
+        "<src/>");
+    EXPECT_EQ(got,
+        "<out>"
+        "<r1>caller</r1><r2><b>shadow</b></r2><r3>caller</r3>"
+        "<r1>default</r1><r2><b>shadow</b></r2><r3>default</r3>"
+        "<x1><a1><b1>one</b1></a1></x1>"
+        "<x2><a1><b1>one</b1></a1></x2>"
+        "<x3><b1>one</b1></x3>"
+        "<x4><d1><b1>one</b1></d1></x4>"
+        "<g1><x>global</x></g1><g2>global</g2>"
+        "</out>");
+}
+
+/* A tunnel with-param whose SELECT borrows a caller-local RTF
+ * fragment escapes the local scope (tunnel vars live for the
+ * transform): the engine pins the fragment document to exec lifetime
+ * so the later template still reads live nodes. */
+TEST(XsltVarSemantics, TunnelParamFromLocalRtfOutlivesScope) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " version='3.0'>"
+        "<xsl:template name='inner'>"
+        "<xsl:param name='p' tunnel='yes'/>"
+        "<got><xsl:value-of select='$p/x/@id'/></got>"
+        "</xsl:template>"
+        "<xsl:template name='readlater'>"
+        "<xsl:param name='p' tunnel='yes'/>"
+        "<later><xsl:value-of select='$p/x/@id'/></later>"
+        "</xsl:template>"
+        "<xsl:template match='/'>"
+        "<out>"
+        "<xsl:for-each select='/root/item[1]'>"
+        "<xsl:variable name='v'><x id='{@id}'/></xsl:variable>"
+        "<xsl:call-template name='inner'>"
+        "<xsl:with-param name='p' select='$v' tunnel='yes'/>"
+        "</xsl:call-template>"
+        "</xsl:for-each>"
+        "<xsl:call-template name='readlater'/>"
+        "</out></xsl:template>"
+        "</xsl:stylesheet>",
+        "<root><item id='7'/></root>");
+    EXPECT_EQ(got, "<out><got>7</got><later>7</later></out>");
+}
+
+/* xsl:iterate escapes: a next-iteration SELECT may borrow a body-local
+ * RTF fragment (ownership transfers to the new param binding) and an
+ * older param's fragment may be borrowed by another param's value
+ * (kept alive until the last borrower is replaced). */
+TEST(XsltVarSemantics, IterateNextIterationLocalRtfAndBorrowedParam) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " version='3.0'>"
+        "<xsl:template match='/'>"
+        "<out><xsl:iterate select='/root/item'>"
+        "<xsl:param name='p'><init>start</init></xsl:param>"
+        "<xsl:param name='q' select=\"'none'\"/>"
+        "<xsl:variable name='v'>"
+        "<a><xsl:value-of select='.'/></a>"
+        "</xsl:variable>"
+        "<xsl:if test='position()=1'>"
+        "<first><xsl:value-of select='$p'/></first>"
+        "</xsl:if>"
+        "<xsl:if test='position()=2'>"
+        "<second><xsl:value-of select='$p'/></second>"
+        "</xsl:if>"
+        "<xsl:if test='position()=2'>"
+        "<borrowed><xsl:value-of select='$q'/></borrowed>"
+        "</xsl:if>"
+        "<xsl:next-iteration>"
+        "<xsl:with-param name='p' select='$v'/>"
+        "<xsl:with-param name='q' select='$p'/>"
+        "</xsl:next-iteration>"
+        "</xsl:iterate></out>"
+        "</xsl:template>"
+        "</xsl:stylesheet>",
+        "<root><item>one</item><item>two</item></root>");
+    EXPECT_EQ(got,
+        "<out><first>start</first><second>one</second>"
+        "<borrowed>start</borrowed></out>");
+}
+
+/* A global content variable lazily resolved from inside a local
+ * variable's capture: the global fragment must stay exec-scoped while
+ * the triggering local fragment stays frame-scoped (the capture
+ * target is saved/restored across the global evaluation). */
+TEST(XsltVarSemantics, GlobalLazyResolvedInsideLocalCapture) {
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " version='1.0'>"
+        "<xsl:variable name='g'><g>"
+        "<xsl:variable name='inner'><i><xsl:value-of"
+        " select='/root/item[1]'/></i></xsl:variable>"
+        "<xsl:copy-of select='$inner'/>"
+        "</g></xsl:variable>"
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='/root/item'>"
+        "<xsl:variable name='v'><a>"
+        "<xsl:copy-of select='$g/g/i'/>"
+        "</a></xsl:variable>"
+        "<r><xsl:copy-of select='$v'/></r>"
+        "</xsl:for-each></out>"
+        "</xsl:template>"
+        "</xsl:stylesheet>",
+        "<root><item>x</item><item>y</item></root>");
+    EXPECT_EQ(got, "<out><r><a><i>x</i></a></r><r><a><i>x</i></a></r></out>");
+}
+
+/* Repeated per-iteration RTF variables: each loop iteration frees the
+ * previous iteration's fragment while producing identical output for
+ * every item (no dangling or cross-iteration aliasing). */
+TEST(XsltVarSemantics, LocalRtfReleasedPerIterationStress) {
+    std::string xml = "<root>";
+    for (int i = 0; i < 200; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "<item id='%d'>%d</item>", i, i);
+        xml += buf;
+    }
+    xml += "</root>";
+    std::string got = run_sheet(
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform'"
+        " version='1.0'>"
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='/root/item'>"
+        "<xsl:variable name='v'>"
+        "<rec id='{@id}'><inner><xsl:value-of select='.'/></inner></rec>"
+        "</xsl:variable>"
+        "<xsl:variable name='n' select='$v/rec/inner'/>"
+        "<r><xsl:copy-of select='$n'/></r>"
+        "</xsl:for-each></out>"
+        "</xsl:template>"
+        "</xsl:stylesheet>",
+        xml.c_str());
+    EXPECT_NE(got.find("<r><inner>0</inner></r>"), std::string::npos)
+        << got.substr(0, 80);
+    EXPECT_NE(got.find("<r><inner>199</inner></r>"), std::string::npos);
+    size_t count = 0, pos = 0;
+    while ((pos = got.find("<r>", pos)) != std::string::npos) {
+        count++;
+        pos += 3;
+    }
+    EXPECT_EQ(count, size_t(200));
 }
