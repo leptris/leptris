@@ -250,7 +250,8 @@ LEPTRIS_API LeptrisXPathResultType leptris_xpath_result_type(LeptrisXPathResult 
     switch (result->type) {
         case XPATH_RESULT_NODESET:
             /* A function item rides a one-member synthetic nodeset
-             * ("\x03FN" closure / "\x03FR" named reference) —
+             * ("\x03FN" closure / "\x03FR" named reference / "\x03FP"
+             * partial application / "\x03FB" builtin closure) —
              * classify it here, at the public boundary. Only the
              * synthetic carrier qualifies; a single-member REAL
              * nodeset is an ordinary nodeset. */
@@ -259,10 +260,8 @@ LEPTRIS_API LeptrisXPathResultType leptris_xpath_result_type(LeptrisXPathResult 
                 void* n = result->value.nodeset_value->nodes[0];
                 if (n && XPATH_NODE_TYPE(n) == LEPTRIS_NODE_TEXT) {
                     XPathTextNode* tn = (XPathTextNode*)n;
-                    if (tn->content &&
-                        (strncmp(tn->content, "\x03" "FN", 3) == 0 ||
-                         strncmp(tn->content, "\x03" "FR", 3) == 0 ||
-                         strncmp(tn->content, "\x03" "FP", 3) == 0))
+                    if (tn->content && strlen(tn->content) >= 3 &&
+                        xpath_carrier_is_fn(tn->content))
                         return LEPTRIS_XPATH_FUNCTION;
                 }
             }
@@ -469,6 +468,388 @@ LEPTRIS_API LeptrisElement leptris_xpath_result_node_owner(
         return ((LeptrisNamespaceNode*)node)->owner;
     }
     return NULL;
+}
+
+/* ---- Typed result view (#136) ------------------------------------- */
+
+/* XSD type name for a single-character atomic carrier marker. */
+static const char* xp_marker_type_name(char m) {
+    switch (m) {
+        case 'N': return "xs:integer";
+        case 'D': return "xs:decimal";
+        case 'O': return "xs:double";
+        case 'F': return "xs:float";
+        case 'B': return "xs:boolean";
+        case 'U': return "xs:untypedAtomic";
+        case 'E': return "xs:date";
+        case 'T': return "xs:dateTime";
+        case 't': return "xs:time";
+        case 'd': return "xs:duration";
+        case 'Y': return "xs:gYear";
+        case 'J': return "xs:gYearMonth";
+        case 'K': return "xs:gMonthDay";
+        case 'Q': return "xs:gDay";
+        case 'H': return "xs:gMonth";
+        case 'Z': return "xs:QName";
+        case 'X': return "xs:hexBinary";
+        case 'W': return "xs:base64Binary";
+        default: return NULL;
+    }
+}
+
+static int xp_is_fn_carrier(const char* c) {
+    return c && strlen(c) >= 3 && xpath_carrier_is_fn(c);
+}
+
+static LeptrisXPathItemKind xp_carrier_item_kind(const char* c) {
+    if (!c) return LEPTRIS_XPATH_ITEM_NODE;
+    if (c[0] != '\x03') return LEPTRIS_XPATH_ITEM_ATOMIC;
+    if (xpath_carrier_is_map(c)) return LEPTRIS_XPATH_ITEM_MAP;
+    if (xpath_carrier_is_array(c)) return LEPTRIS_XPATH_ITEM_ARRAY;
+    if (xp_is_fn_carrier(c))
+        return LEPTRIS_XPATH_ITEM_FUNCTION;
+    return LEPTRIS_XPATH_ITEM_ATOMIC;
+}
+
+LEPTRIS_API const char* leptris_xpath_result_atomic_type(
+        LeptrisXPathResult result) {
+    return result ? result->atomic_type : NULL;
+}
+
+LEPTRIS_API int leptris_xpath_result_is_int(LeptrisXPathResult result) {
+    return result ? result->is_int : 0;
+}
+
+LEPTRIS_API long long leptris_xpath_result_int_value(
+        LeptrisXPathResult result) {
+    return result ? result->int_value : 0;
+}
+
+LEPTRIS_API const char* leptris_xpath_result_decimal_lex(
+        LeptrisXPathResult result) {
+    return result ? result->decimal_lex : NULL;
+}
+
+LEPTRIS_API size_t leptris_xpath_result_item_count(
+        LeptrisXPathResult result) {
+    if (!result) return 0;
+    if (result->type == XPATH_RESULT_NODESET)
+        return result->value.nodeset_value
+                   ? result->value.nodeset_value->count : 0;
+    return 1;
+}
+
+LEPTRIS_API LeptrisXPathItemKind leptris_xpath_result_item_kind(
+        LeptrisXPathResult result, size_t index) {
+    if (!result) return LEPTRIS_XPATH_ITEM_NODE;
+    if (result->type != XPATH_RESULT_NODESET) {
+        if (index != 0) return LEPTRIS_XPATH_ITEM_NODE;
+        return LEPTRIS_XPATH_ITEM_ATOMIC;
+    }
+    void* node = xp_result_node(result, index);
+    if (!node) return LEPTRIS_XPATH_ITEM_NODE;
+    if ((int)XPATH_NODE_TYPE(node) != LEPTRIS_NODE_TEXT)
+        return LEPTRIS_XPATH_ITEM_NODE;
+    const char* c = ((XPathTextNode*)node)->content;
+    return xp_carrier_item_kind(c);
+}
+
+LEPTRIS_API const char* leptris_xpath_result_item_atomic_type(
+        LeptrisXPathResult result, size_t index) {
+    if (!result) return NULL;
+    if (result->type != XPATH_RESULT_NODESET) {
+        if (index != 0) return NULL;
+        if (result->type == XPATH_RESULT_BOOLEAN) return "xs:boolean";
+        if (result->type == XPATH_RESULT_NUMBER) {
+            if (result->atomic_type) return result->atomic_type;
+            return result->is_int ? "xs:integer" : "xs:double";
+        }
+        if (result->type == XPATH_RESULT_STRING)
+            return result->atomic_type ? result->atomic_type : "xs:string";
+        return NULL;
+    }
+    void* node = xp_result_node(result, index);
+    if (!node || (int)XPATH_NODE_TYPE(node) != LEPTRIS_NODE_TEXT)
+        return NULL;
+    const char* c = ((XPathTextNode*)node)->content;
+    if (!c) return NULL;
+    if (c[0] != '\x03') return "xs:string";
+    if (xpath_carrier_is_map(c) || xpath_carrier_is_array(c)) return NULL;
+    if (xp_is_fn_carrier(c)) return NULL;
+    if (c[1] == 'A') return "xs:string";
+    if (c[1] == 'B') return "xs:boolean";
+    if (c[1] == 'Z') return "xs:QName";
+    return xp_marker_type_name(c[1]);
+}
+
+LEPTRIS_API char* leptris_xpath_result_item_string(
+        LeptrisXPathResult result, size_t index) {
+    if (!result) return NULL;
+    if (result->type != XPATH_RESULT_NODESET) {
+        if (index != 0) return NULL;
+        if (result->type == XPATH_RESULT_STRING)
+            return leptris_strdup(result->value.string_value
+                                      ? result->value.string_value : "");
+        if (result->type == XPATH_RESULT_BOOLEAN)
+            return leptris_strdup(result->value.boolean_value
+                                      ? "true" : "false");
+        if (result->type == XPATH_RESULT_NUMBER)
+            return leptris_xpath_result_string(result);
+        return NULL;
+    }
+    void* node = xp_result_node(result, index);
+    if (!node) return NULL;
+    if ((int)XPATH_NODE_TYPE(node) != LEPTRIS_NODE_TEXT) {
+        const char* v = leptris_xpath_result_node_value(result, index);
+        return v ? leptris_strdup(v) : NULL;
+    }
+    const char* c = ((XPathTextNode*)node)->content;
+    if (!c) return NULL;
+    if (c[0] != '\x03') return leptris_strdup(c);
+    if (xpath_carrier_is_map(c) || xpath_carrier_is_array(c)) return NULL;
+    if (xp_is_fn_carrier(c)) return NULL;
+    if (c[1] == 'A') {
+        const char* sep = strchr(c, '\x01');
+        return leptris_strdup(sep ? sep + 1 : "");
+    }
+    if (c[1] == 'B')
+        return leptris_strdup(c[2] == 't' ? "true" : "false");
+    if (c[1] == 'Z') {
+        /* Dual QName carrier: return the LEXICAL name (before the
+         * \x1A separator); node_value exposes the canonical one. */
+        const char* lex = c + 2;
+        const char* sep = strchr(lex, '\x1A');
+        if (!sep) return leptris_strdup(lex);
+        size_t n = (size_t)(sep - lex);
+        char* out = (char*)malloc(n + 1);
+        if (!out) return NULL;
+        memcpy(out, lex, n);
+        out[n] = '\0';
+        return out;
+    }
+    if (xp_marker_type_name(c[1]))
+        return leptris_strdup(c + 2);
+    return leptris_strdup(c + 1);
+}
+
+LEPTRIS_API const char* leptris_xpath_result_item_raw(
+        LeptrisXPathResult result, size_t index) {
+    if (!result || result->type != XPATH_RESULT_NODESET) return NULL;
+    void* node = xp_result_node(result, index);
+    if (!node || (int)XPATH_NODE_TYPE(node) != LEPTRIS_NODE_TEXT)
+        return NULL;
+    return ((XPathTextNode*)node)->content;
+}
+
+/* ---- Function-item introspection ---------------------------------- */
+
+/* The carrier of a top-level function-item result: one synthetic
+ * text member holding \x03FN / \x03FR / \x03FP / \x03FB. */
+static const char* xp_function_carrier(LeptrisXPathResult result) {
+    if (!result || result->type != XPATH_RESULT_NODESET) return NULL;
+    XPathNodeSet* ns = result->value.nodeset_value;
+    if (!ns || ns->count != 1 || !ns->nodes[0]) return NULL;
+    void* n = ns->nodes[0];
+    if ((int)XPATH_NODE_TYPE(n) != LEPTRIS_NODE_TEXT) return NULL;
+    const char* c = ((XPathTextNode*)n)->content;
+    if (!c || strlen(c) < 3 || !xpath_carrier_is_fn(c)) return NULL;
+    return c;
+}
+
+/* FN carrier params segment: "\x03FN\x02" + params + "\x02" + body
+ * pointer hex. */
+static const char* xp_fn_params_span(const char* c, const char** end) {
+    if (!c || strncmp(c, "\x03" "FN", 3) != 0) return NULL;
+    if (c[3] != '\x02') {
+        *end = c + 3;
+        return c + 3;
+    }
+    const char* s = c + 4;
+    const char* e = strchr(s, '\x02');
+    if (!e) e = s + strlen(s);
+    *end = e;
+    return s;
+}
+
+static int xp_fn_param_slice(const char* ps, const char* pe, size_t index,
+                             const char** out_s, const char** out_e) {
+    if (!ps || ps == pe) return 0;
+    size_t cur = 0;
+    const char* s = ps;
+    for (const char* p = ps; p <= pe; p++) {
+        if (p == pe || *p == '\x01') {
+            if (cur == index) {
+                *out_s = s;
+                *out_e = p;
+                return 1;
+            }
+            cur++;
+            s = p + 1;
+        }
+    }
+    return 0;
+}
+
+LEPTRIS_API LeptrisXPathFunctionKind leptris_xpath_function_kind(
+        LeptrisXPathResult result) {
+    const char* c = xp_function_carrier(result);
+    if (!c) return LEPTRIS_XPATH_FN_NAMED;
+    if (c[2] == 'B') return LEPTRIS_XPATH_FN_BUILTIN;
+    if (c[2] == 'P') return LEPTRIS_XPATH_FN_PARTIAL;
+    if (c[2] == 'R') return LEPTRIS_XPATH_FN_NAMED;
+    if (c[2] == 'N') {
+        const char* pe = NULL;
+        const char* ps = xp_fn_params_span(c, &pe);
+        if (!ps || ps == pe) return LEPTRIS_XPATH_FN_INLINE;
+        /* All-%n placeholder parameter list (the `?` partial-
+         * application wrapper) classifies as PARTIAL. */
+        int all_ph = 1;
+        for (const char* p = ps; p < pe;) {
+            if (*p != '%') { all_ph = 0; break; }
+            while (p < pe && *p != '\x01') p++;
+            if (p < pe && *p == '\x01') p++;
+        }
+        return all_ph ? LEPTRIS_XPATH_FN_PARTIAL
+                      : LEPTRIS_XPATH_FN_INLINE;
+    }
+    return LEPTRIS_XPATH_FN_NAMED;
+}
+
+LEPTRIS_API char* leptris_xpath_function_name(LeptrisXPathResult result) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'R') return NULL;
+    const char* s = c + 3;
+    const char* hash = strrchr(s, '#');
+    size_t n = hash ? (size_t)(hash - s) : strlen(s);
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+LEPTRIS_API int leptris_xpath_function_arity(LeptrisXPathResult result) {
+    const char* c = xp_function_carrier(result);
+    return c ? (int)xpath_fn_carrier_arity(c) : 0;
+}
+
+LEPTRIS_API size_t leptris_xpath_function_param_count(
+        LeptrisXPathResult result) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'N') return 0;
+    const char* pe = NULL;
+    const char* ps = xp_fn_params_span(c, &pe);
+    if (!ps || ps == pe) return 0;
+    size_t n = 1;
+    for (const char* p = ps; p < pe; p++)
+        if (*p == '\x01') n++;
+    return n;
+}
+
+LEPTRIS_API char* leptris_xpath_function_param_name(
+        LeptrisXPathResult result, size_t index) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'N') return NULL;
+    const char* pe = NULL;
+    const char* ps = xp_fn_params_span(c, &pe);
+    const char* s = NULL;
+    const char* e = NULL;
+    if (!xp_fn_param_slice(ps, pe, index, &s, &e)) return NULL;
+    if (e - s == 1 && s[0] == '\x04') return NULL;  /* focus param */
+    const char* ne = s;
+    while (ne < e && *ne != '\x0B' && *ne != '\x0D') ne++;
+    size_t n = (size_t)(ne - s);
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+LEPTRIS_API char* leptris_xpath_function_param_type(
+        LeptrisXPathResult result, size_t index) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'N') return NULL;
+    const char* pe = NULL;
+    const char* ps = xp_fn_params_span(c, &pe);
+    const char* s = NULL;
+    const char* e = NULL;
+    if (!xp_fn_param_slice(ps, pe, index, &s, &e)) return NULL;
+    const char* ts = NULL;
+    for (const char* q = s; q < e; q++) {
+        if (*q == '\x0B') { ts = q + 1; break; }
+        if (*q == '\x0D') break;
+    }
+    if (!ts) return NULL;
+    const char* te = ts;
+    while (te < e && *te != '\x0D') te++;
+    size_t n = (size_t)(te - ts);
+    if (!n) return NULL;
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, ts, n);
+    out[n] = '\0';
+    return out;
+}
+
+LEPTRIS_API char* leptris_xpath_function_return_type(
+        LeptrisXPathResult result) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'N') return NULL;
+    const char* pe = NULL;
+    const char* ps = xp_fn_params_span(c, &pe);
+    if (!ps) return NULL;
+    const char* rs = NULL;
+    for (const char* q = ps; q < pe; q++) {
+        if (*q == '\x0D') { rs = q + 1; break; }
+    }
+    if (!rs) return NULL;
+    size_t n = (size_t)(pe - rs);
+    if (!n) return NULL;
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, rs, n);
+    out[n] = '\0';
+    return out;
+}
+
+LEPTRIS_API size_t leptris_xpath_function_bound_count(
+        LeptrisXPathResult result) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'P') return 0;
+    long* pos = NULL;
+    size_t n = 0;
+    if (!xpath_partial_unpack(c, NULL, &pos, NULL, &n)) return 0;
+    free(pos);
+    return n;
+}
+
+LEPTRIS_API int leptris_xpath_function_bound_position(
+        LeptrisXPathResult result, size_t bound_index) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'P') return 0;
+    long* pos = NULL;
+    size_t n = 0;
+    if (!xpath_partial_unpack(c, NULL, &pos, NULL, &n)) return 0;
+    int out = bound_index < n ? (int)pos[bound_index] : 0;
+    free(pos);
+    return out;
+}
+
+LEPTRIS_API char* leptris_xpath_function_bound_value(
+        LeptrisXPathResult result, size_t bound_index) {
+    const char* c = xp_function_carrier(result);
+    if (!c || c[2] != 'P') return NULL;
+    long* pos = NULL;
+    char** val = NULL;
+    size_t n = 0;
+    if (!xpath_partial_unpack(c, NULL, &pos, &val, &n)) return NULL;
+    char* out = (bound_index < n && val[bound_index])
+                    ? leptris_strdup(val[bound_index]) : NULL;
+    free(pos);
+    for (size_t i = 0; i < n; i++) free(val[i]);
+    free(val);
+    return out;
 }
 
 LEPTRIS_API int leptris_xpath_result_boolean(LeptrisXPathResult result) {
