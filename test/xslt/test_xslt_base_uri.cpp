@@ -9,9 +9,18 @@ extern "C" {
 }
 #include <sys/stat.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
+#ifdef _WIN32
+#include <direct.h>
+#define LEPT_BU_MKDIR(p) _mkdir(p)
+#define LEPT_BU_RMDIR(p) _rmdir(p)
+#else
+#define LEPT_BU_MKDIR(p) mkdir(p, 0755)
+#define LEPT_BU_RMDIR(p) rmdir(p)
+#endif
 
 namespace {
 
@@ -19,11 +28,21 @@ const char* KXSL = "xmlns:xsl='http://www.w3.org/1999/XSL/Transform'";
 
 std::string make_dir(const char* tag) {
     static int seq = 0;
-    char buf[160];
+    char buf[256];
+#ifdef _WIN32
+    const char* base = std::getenv("TEMP");
+    if (!base || !*base) base = std::getenv("TMP");
+    if (!base || !*base) base = ".";
+    std::snprintf(buf, sizeof buf, "%s/leptris-bu-%s-%d-%d", base, tag,
+                  seq++, (int)(clock() & 0xffff));
+    for (char* p = buf; *p; p++)
+        if (*p == '\\') *p = '/';
+#else
     std::snprintf(buf, sizeof buf, "/tmp/leptris-bu-%s-%d-%d", tag, seq++,
                   (int)(clock() & 0xffff));
+#endif
     std::string d(buf);
-    mkdir(d.c_str(), 0755);
+    LEPT_BU_MKDIR(d.c_str());
     return d;
 }
 
@@ -67,7 +86,7 @@ TEST(XsltBaseUri, IncludeRelativeToStylesheetPath) {
     leptris_xslt_free(x);
     std::remove((dir + "/main.xsl").c_str());
     std::remove((dir + "/mod.xsl").c_str());
-    rmdir(dir.c_str());
+    LEPT_BU_RMDIR(dir.c_str());
 }
 
 TEST(XsltBaseUri, ImportRelativeToStylesheetPath) {
@@ -83,7 +102,7 @@ TEST(XsltBaseUri, ImportRelativeToStylesheetPath) {
     leptris_xslt_free(x);
     std::remove((dir + "/main.xsl").c_str());
     std::remove((dir + "/lib.xsl").c_str());
-    rmdir(dir.c_str());
+    LEPT_BU_RMDIR(dir.c_str());
 }
 
 TEST(XsltBaseUri, DocumentRelativeToStylesheetPath) {
@@ -98,7 +117,7 @@ TEST(XsltBaseUri, DocumentRelativeToStylesheetPath) {
     leptris_xslt_free(x);
     std::remove((dir + "/main.xsl").c_str());
     std::remove((dir + "/data.xml").c_str());
-    rmdir(dir.c_str());
+    LEPT_BU_RMDIR(dir.c_str());
 }
 
 TEST(XsltBaseUri, DocumentFileUriAndAbsolutePath) {
@@ -116,7 +135,7 @@ TEST(XsltBaseUri, DocumentFileUriAndAbsolutePath) {
     leptris_xslt_free(x);
     std::remove(main_path.c_str());
     std::remove((dir + "/data.xml").c_str());
-    rmdir(dir.c_str());
+    LEPT_BU_RMDIR(dir.c_str());
 }
 
 TEST(XsltBaseUri, DocumentRelativeWithExplicitCompileBaseUri) {
@@ -135,7 +154,7 @@ TEST(XsltBaseUri, DocumentRelativeWithExplicitCompileBaseUri) {
     EXPECT_EQ(apply_file(x, "<r/>"), "<out>9</out>");
     leptris_xslt_free(x);
     std::remove((dir + "/data.xml").c_str());
-    rmdir(dir.c_str());
+    LEPT_BU_RMDIR(dir.c_str());
 }
 
 }  // namespace
