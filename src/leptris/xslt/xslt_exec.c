@@ -2290,15 +2290,15 @@ static int op_document(XsltExec* ex, const XsltInstr* in,
  * characters are replaced in text spans and inside attribute-value
  * quotes — never elsewhere in markup (comments/PIs count as markup).
  * Returns a fresh string, or NULL when no active map matches. */
-char* xslt_apply_output_charmaps(const XsltStylesheet* sheet,
-                                 const char* s) {
-    if (!sheet || !s || !sheet->out_charmap_name_count) return NULL;
+char* xslt_apply_charmaps_named(const XsltStylesheet* sheet,
+                                const char* const* names, size_t count,
+                                const char* s) {
+    if (!sheet || !s || !names || !count) return NULL;
     size_t active = 0;
-    for (size_t i = 0; i < sheet->out_charmap_name_count; i++)
+    for (size_t i = 0; i < count; i++)
         for (size_t m = 0; m < sheet->charmap_count; m++)
-            if (sheet->charmaps[m].name &&
-                strcmp(sheet->out_charmap_names[i],
-                       sheet->charmaps[m].name) == 0)
+            if (sheet->charmaps[m].name && names[i] &&
+                strcmp(names[i], sheet->charmaps[m].name) == 0)
                 active += sheet->charmaps[m].count;
     if (!active) return NULL;
     size_t cap = strlen(s) + 64, len = 0;
@@ -2309,12 +2309,10 @@ char* xslt_apply_output_charmaps(const XsltStylesheet* sheet,
         const char* repl = NULL;
         size_t clen = 1;
         if (!in_tag || quote) {
-            for (size_t n = 0; n < sheet->out_charmap_name_count && !repl;
-                 n++)
+            for (size_t n = 0; n < count && !repl; n++)
                 for (size_t m = 0; m < sheet->charmap_count && !repl; m++) {
-                    if (!sheet->charmaps[m].name ||
-                        strcmp(sheet->out_charmap_names[n],
-                               sheet->charmaps[m].name) != 0)
+                    if (!sheet->charmaps[m].name || !names[n] ||
+                        strcmp(names[n], sheet->charmaps[m].name) != 0)
                         continue;
                     for (size_t k = 0; k < sheet->charmaps[m].count; k++) {
                         const char* c = sheet->charmaps[m].chars[k];
@@ -2358,6 +2356,14 @@ char* xslt_apply_output_charmaps(const XsltStylesheet* sheet,
     if (!changed) { free(out); return NULL; }
     out[len] = '\0';
     return out;
+}
+
+char* xslt_apply_output_charmaps(const XsltStylesheet* sheet,
+                                 const char* s) {
+    if (!sheet || !s || !sheet->out_charmap_name_count) return NULL;
+    return xslt_apply_charmaps_named(
+        sheet, (const char* const*)sheet->out_charmap_names,
+        sheet->out_charmap_name_count, s);
 }
 
 /* Create every directory component of a file path (best effort). */
@@ -2413,41 +2419,565 @@ static char* resolve_output_path(const XsltExec* ex, const char* href) {
     return out;
 }
 
-/* 2.0/3.0 §11.8 xsl:result-document: build the content in a fresh
- * scratch document, serialize it (with the sheet's character maps),
- * and write it to the href file. The principal result is unchanged. */
-static int op_result_document(XsltExec* ex, const XsltInstr* in,
-                              LeptrisElement node) {
-    if (!in->name || !in->child) return 0;
-    LeptrisDocument saved_res = ex->result;
-    LeptrisElement saved_pp = ex->pending_parent;
-    ex->result = leptris_document_create();
-    ex->pending_parent = NULL;
-    xslt_exec_instrs(ex, in->child, node);
-    LeptrisDocument rd = ex->result;
-    ex->result = saved_res;
-    ex->pending_parent = saved_pp;
+/* ---- §11.8 xsl:result-document output pipeline ----
+ *
+ * Effective serialization properties merge built-in defaults -> the
+ * unnamed xsl:output -> the named xsl:output selected by @format ->
+ * the instruction's own AVT attributes. The body builds a result-tree
+ * fragment (redirect_capture_doc) that is serialized with the merged
+ * method/encoding/indent/omit-declaration/version/standalone/
+ * cdata-section-elements/doctype/character-map/item-separator
+ * settings. Output routing: a registered output sink whose scheme
+ * prefixes the href (or the resolved path) receives the bytes and a
+ * close_destination; otherwise the bytes go to the href file. A
+ * catch-all sink (scheme "") turns every result-document - including
+ * ones in imported modules - into in-memory capture with no file
+ * I/O. (#2691 / moxml-rs #139) */
+
+static LeptrisDocument redirect_capture_doc(XsltExec* ex,
+                                            const XsltInstr* child,
+                                            LeptrisElement node);
+static void redirect_append_text(LeptrisDocument doc, char** out,
+                                 size_t* len, size_t* cap);
+static const XsltHostOutputSink* output_sink_lookup(
+        const XsltStylesheet* sheet, const char* destination);
+
+typedef struct xslt_rd_props {
+    int method;           /* 0 xml, 1 text, 2 html, 3 unknown */
+    int method_set;
+    int omit_decl;
+    int indent;           /* -1 unset, 0 no, 1 yes */
+    int standalone;       /* -1 absent */
+    char* encoding;
+    char* version;
+    char* doctype_public;
+    char* doctype_system;
+    char* media_type;
+    char* item_separator;
+    char** cdata;
+    size_t cdata_count;
+    char** charmaps;
+    size_t charmap_count;
+} XsltRdProps;
+
+static void rd_props_free(XsltRdProps* p) {
+    free(p->encoding);
+    free(p->version);
+    free(p->doctype_public);
+    free(p->doctype_system);
+    free(p->media_type);
+    free(p->item_separator);
+    for (size_t i = 0; i < p->cdata_count; i++) free(p->cdata[i]);
+    free(p->cdata);
+    for (size_t i = 0; i < p->charmap_count; i++) free(p->charmaps[i]);
+    free(p->charmaps);
+    memset(p, 0, sizeof(*p));
+}
+
+static void rd_set_str(char** dst, const char* v) {
+    free(*dst);
+    *dst = v ? leptris_strdup(v) : NULL;
+}
+
+/* Split a whitespace/comma separated QName/name list into an owned
+ * NUL-terminated token array (empty string clears the list). */
+static void rd_split_list(char*** dst, size_t* cnt, const char* v) {
+    for (size_t i = 0; i < *cnt; i++) free((*dst)[i]);
+    free(*dst);
+    *dst = NULL;
+    *cnt = 0;
+    if (!v) return;
+    const char* p = v;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+               *p == ',')
+            p++;
+        if (!*p) break;
+        const char* s = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' &&
+               *p != ',')
+            p++;
+        size_t l = (size_t)(p - s);
+        char* tok = (char*)malloc(l + 1);
+        if (!tok) break;
+        memcpy(tok, s, l);
+        tok[l] = '\0';
+        char** grown = (char**)realloc(*dst, (*cnt + 2) * sizeof(char*));
+        if (!grown) { free(tok); break; }
+        *dst = grown;
+        (*dst)[(*cnt)++] = tok;
+        (*dst)[*cnt] = NULL;
+    }
+}
+
+static int rd_yes(const char* v) {
+    return strcmp(v, "yes") == 0 || strcmp(v, "true") == 0 ||
+           strcmp(v, "1") == 0;
+}
+
+static void rd_apply_method(XsltRdProps* p, const char* v) {
+    if (!v) return;
+    p->method_set = 1;
+    if (strcmp(v, "text") == 0) p->method = 1;
+    else if (strcmp(v, "html") == 0 || strcmp(v, "html5") == 0)
+        p->method = 2;
+    else if (strcmp(v, "xml") == 0) p->method = 0;
+    else p->method = 3;
+}
+
+static void rd_apply_attrs(XsltRdProps* p, const char* method,
+                           const char* indent, const char* omit,
+                           const char* standalone, const char* encoding,
+                           const char* version, const char* doctype_public,
+                           const char* doctype_system, const char* cdata,
+                           const char* media_type, const char* charmaps,
+                           const char* item_separator) {
+    if (method) rd_apply_method(p, method);
+    if (indent) p->indent = rd_yes(indent) ? 1 : 0;
+    if (omit) p->omit_decl = rd_yes(omit) ? 1 : 0;
+    if (standalone &&
+        (strcmp(standalone, "yes") == 0 || strcmp(standalone, "no") == 0))
+        p->standalone = strcmp(standalone, "yes") == 0 ? 1 : 0;
+    if (encoding) rd_set_str(&p->encoding, encoding);
+    if (version) rd_set_str(&p->version, version);
+    if (doctype_public) rd_set_str(&p->doctype_public, doctype_public);
+    if (doctype_system) rd_set_str(&p->doctype_system, doctype_system);
+    if (cdata) rd_split_list(&p->cdata, &p->cdata_count, cdata);
+    if (media_type) rd_set_str(&p->media_type, media_type);
+    if (charmaps) rd_split_list(&p->charmaps, &p->charmap_count, charmaps);
+    if (item_separator) rd_set_str(&p->item_separator, item_separator);
+}
+
+/* Overlay the unnamed xsl:output (sheet out_* fields). */
+static void rd_apply_sheet_defaults(const XsltStylesheet* sh,
+                                    XsltRdProps* p) {
+    if (!sh) return;
+    if (sh->out_method_set)
+        rd_apply_method(p, sh->out_method_text ? "text" :
+                           (sh->out_method_html ? "html" : "xml"));
+    if (sh->out_indent >= 0) p->indent = sh->out_indent;
+    p->omit_decl = sh->out_omit_decl ? 1 : 0;
+    if (sh->out_standalone >= 0) p->standalone = sh->out_standalone;
+    if (sh->out_encoding) rd_set_str(&p->encoding, sh->out_encoding);
+    if (sh->out_version) rd_set_str(&p->version, sh->out_version);
+    if (sh->out_doctype_public)
+        rd_set_str(&p->doctype_public, sh->out_doctype_public);
+    if (sh->out_doctype_system)
+        rd_set_str(&p->doctype_system, sh->out_doctype_system);
+    if (sh->out_media_type) rd_set_str(&p->media_type, sh->out_media_type);
+    if (sh->out_item_separator)
+        rd_set_str(&p->item_separator, sh->out_item_separator);
+    for (size_t i = 0; i < sh->out_cdata_count; i++) {
+        char** grown = (char**)realloc(
+            p->cdata, (p->cdata_count + 2) * sizeof(char*));
+        if (!grown) break;
+        p->cdata = grown;
+        p->cdata[p->cdata_count++] = leptris_strdup(sh->out_cdata[i]);
+        p->cdata[p->cdata_count] = NULL;
+    }
+    for (size_t i = 0; i < sh->out_charmap_name_count; i++) {
+        char** grown = (char**)realloc(
+            p->charmaps, (p->charmap_count + 2) * sizeof(char*));
+        if (!grown) break;
+        p->charmaps = grown;
+        p->charmaps[p->charmap_count++] =
+            leptris_strdup(sh->out_charmap_names[i]);
+        p->charmaps[p->charmap_count] = NULL;
+    }
+}
+
+static void rd_apply_output_decl(XsltRdProps* p, const XsltOutputDecl* d) {
+    if (!d) return;
+    rd_apply_attrs(p, d->method, d->indent, d->omit_xml_decl,
+                   d->standalone, d->encoding, d->version, d->doctype_public,
+                   d->doctype_system, d->cdata, d->media_type,
+                   d->use_character_maps, d->item_separator);
+}
+
+/* Named xsl:output lookup by @format (expanded or local name). */
+static const XsltOutputDecl* rd_find_format(const XsltStylesheet* sh,
+                                            const char* format) {
+    if (!sh || !format || !*format) return NULL;
+    const char* colon = strrchr(format, ':');
+    const char* local = colon ? colon + 1 : format;
+    for (const XsltOutputDecl* d = sh->named_outputs; d; d = d->next) {
+        if (!d->name) continue;
+        if (strcmp(d->name, format) == 0) return d;
+        const char* dc = strrchr(d->name, ':');
+        const char* dn = dc ? dc + 1 : d->name;
+        if (strcmp(dn, local) == 0) return d;
+    }
+    return NULL;
+}
+
+static void rd_append_bytes(char** out, size_t* len, size_t* cap,
+                            const char* s, size_t n) {
+    if (!s || !n) return;
+    while (*len + n + 1 > *cap) {
+        size_t ncap = *cap ? *cap * 2 : 64;
+        char* grown = (char*)realloc(*out, ncap);
+        if (!grown) return;
+        *out = grown;
+        *cap = ncap;
+    }
+    memcpy(*out + *len, s, n);
+    *len += n;
+    (*out)[*len] = '\0';
+}
+
+static void rd_append_str(char** out, size_t* len, size_t* cap,
+                          const char* s) {
+    if (s) rd_append_bytes(out, len, cap, s, strlen(s));
+}
+
+/* Serialize one non-element top-level result-fragment node. */
+static char* rd_leaf_node_text(LeptrisNodeRef n) {
+    int ty = leptris_node_get_type(n);
+    if (ty == LEPTRIS_NODE_TYPE_TEXT) {
+        const char* t = leptris_text_node_get_content(n);
+        if (!t) return NULL;
+        size_t cap = strlen(t) * 5 + 1, len = 0;
+        char* out = (char*)malloc(cap);
+        if (!out) return NULL;
+        out[0] = '\0';
+        for (const char* p = t; *p; p++) {
+            const char* rep = *p == '&' ? "&amp;"
+                            : *p == '<' ? "&lt;"
+                            : *p == '>' ? "&gt;" : NULL;
+            if (rep) rd_append_bytes(&out, &len, &cap, rep, strlen(rep));
+            else rd_append_bytes(&out, &len, &cap, p, 1);
+        }
+        return out;
+    }
+    if (ty == LEPTRIS_NODE_TYPE_CDATA) {
+        const char* t = leptris_cdata_get_content((LeptrisCDATANode*)n);
+        size_t tl = t ? strlen(t) : 0;
+        char* out = (char*)malloc(tl + 16);
+        if (!out) return NULL;
+        snprintf(out, tl + 16, "<![CDATA[%s]]>", t ? t : "");
+        return out;
+    }
+    if (ty == LEPTRIS_NODE_TYPE_COMMENT) {
+        const char* t =
+            leptris_comment_get_content((LeptrisCommentNode*)n);
+        size_t tl = t ? strlen(t) : 0;
+        char* out = (char*)malloc(tl + 8);
+        if (!out) return NULL;
+        snprintf(out, tl + 8, "<!--%s-->", t ? t : "");
+        return out;
+    }
+    if (ty == LEPTRIS_NODE_TYPE_PI) {
+        const char* target = leptris_pi_get_target((LeptrisPINode*)n);
+        const char* data = leptris_pi_get_data((LeptrisPINode*)n);
+        size_t cap = (target ? strlen(target) : 0) +
+                     (data ? strlen(data) : 0) + 8;
+        char* out = (char*)malloc(cap);
+        if (!out) return NULL;
+        snprintf(out, cap, "<?%s%s%s?>", target ? target : "",
+                 data && *data ? " " : "", data ? data : "");
+        return out;
+    }
+    return NULL;
+}
+
+/* Serialize a result-tree fragment with the merged output
+ * properties. Returns a fresh string (NULL on allocation failure or
+ * an unknown output method). */
+static char* rd_serialize_doc(XsltExec* ex, LeptrisDocument rd,
+                              const XsltRdProps* p) {
+    /* §16.3 text method: every text/CDATA node in document order. */
+    if (p->method == 1) {
+        size_t cap = 64, len = 0;
+        char* out = (char*)calloc(1, cap);
+        if (!out) return NULL;
+        redirect_append_text(rd, &out, &len, &cap);
+        if (out && p->charmap_count && ex && ex->sheet) {
+            char* mapped = xslt_apply_charmaps_named(
+                ex->sheet, (const char* const*)p->charmaps,
+                p->charmap_count, out);
+            if (mapped) { free(out); out = mapped; }
+        }
+        if (out && p->encoding) {
+            char* conv = xslt_transcode_output(p->encoding, out);
+            if (conv) { free(out); out = conv; }
+        }
+        return out;
+    }
+    if (p->method == 3) return NULL;
+    LeptrisElement root = leptris_document_root(rd);
+    int html = p->method == 2;
+    if (!p->method_set && root &&
+        leptris_element_get_namespace_uri(root) == NULL) {
+        const char* rn = leptris_element_get_name(root);
+        if (rn && (rn[0] == 'h' || rn[0] == 'H') &&
+            (rn[1] == 't' || rn[1] == 'T') &&
+            (rn[2] == 'm' || rn[2] == 'M') &&
+            (rn[3] == 'l' || rn[3] == 'L') && rn[4] == '\0')
+            html = 1;
+    }
+    int indent = p->indent >= 0 ? p->indent : (html ? 1 : 0);
     LeptrisSerializeOptions opts;
     memset(&opts, 0, sizeof(opts));
-    opts.xml_declaration = 1;
-    opts.encoding = "UTF-8";
-    char* out = leptris_document_serialize(rd, &opts);
-    leptris_document_free(rd);
-    if (!out) return 0;
-    char* mapped = xslt_apply_output_charmaps(ex->sheet, out);
-    if (mapped) { free(out); out = mapped; }
-    char* target = resolve_output_path(ex, in->name);
-    if (target) {
-        mkpath_for_file(target);
-        FILE* f = fopen(target, "wb");
-        if (f) {
-            fwrite(out, 1, strlen(out), f);
-            fclose(f);
-        }
-        free(target);
+    opts.xml_declaration = (!html && !p->omit_decl) ? 1 : 0;
+    opts.indent = indent ? 2 : 0;
+    opts.encoding = p->encoding ? p->encoding : "UTF-8";
+    LeptrisSerializeExtended ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.html_method = html ? 1 : 0;
+    if (!html && opts.indent) ext.ws_mixed = 1;
+    ext.decl_encoding_verbatim = p->encoding ? 1 : 0;
+    if (p->cdata_count) {
+        ext.cdata_elements = (const char* const*)p->cdata;
+        ext.cdata_element_count = p->cdata_count;
     }
+    /* §16.1 version / standalone ride the result document state the
+     * shared serializer reads for the declaration. */
+    struct leptris_document* doc = (struct leptris_document*)rd;
+    if (p->version && p->version[0] && !doc->xml_version)
+        doc->xml_version = leptris_strdup(p->version);
+    if (p->standalone >= 0) doc->standalone = p->standalone;
+
+    /* §16.1 doctype after the declaration. */
+    char doctype[512];
+    doctype[0] = '\0';
+    size_t dlen = 0;
+    if (root) {
+        const char* pub = p->doctype_public;
+        const char* sys = p->doctype_system;
+        int html5 = html && p->version && p->version[0] == '5';
+        const char* name = leptris_element_get_name(root);
+        if (!name) name = "doc";
+        if (html5)
+            dlen = (size_t)snprintf(doctype, sizeof doctype,
+                                    "<!DOCTYPE html>");
+        else if (pub && sys)
+            dlen = (size_t)snprintf(doctype, sizeof doctype,
+                                    "<!DOCTYPE %s PUBLIC \"%s\" \"%s\">",
+                                    name, pub, sys);
+        else if (pub)
+            dlen = (size_t)snprintf(doctype, sizeof doctype,
+                                    "<!DOCTYPE %s PUBLIC \"%s\">", name, pub);
+        else if (sys)
+            dlen = (size_t)snprintf(doctype, sizeof doctype,
+                                    "<!DOCTYPE %s SYSTEM \"%s\">", name, sys);
+        if (dlen >= sizeof doctype) dlen = 0;
+    }
+
+    char* body = NULL;
+    if (p->item_separator && p->item_separator[0]) {
+        /* Join the serialized top-level items with the separator. */
+        size_t blen = 0, bcap = 0;
+        int first = 1;
+        for (LeptrisNodeRef c = doc->doc_children_head; c;
+             c = leptris_node_next_sibling(c)) {
+            char* piece = NULL;
+            if (leptris_node_get_type(c) == LEPTRIS_NODE_TYPE_ELEMENT)
+                piece = leptris_element_serialize_ex((LeptrisElement)c,
+                                                     &opts, &ext);
+            else
+                piece = rd_leaf_node_text(c);
+            if (!piece) continue;
+            if (!first)
+                rd_append_str(&body, &blen, &bcap, p->item_separator);
+            rd_append_str(&body, &blen, &bcap, piece);
+            free(piece);
+            first = 0;
+        }
+        body = body ? body : leptris_strdup("");
+    } else {
+        body = leptris_document_serialize_ex(rd, &opts, &ext);
+    }
+    if (!body) return NULL;
+
+    char* acc = NULL;
+    size_t alen = 0, acap = 0;
+    size_t decl_len = 0;
+    if (strncmp(body, "<?xml", 5) == 0) {
+        const char* end = strstr(body, "?>");
+        if (end) decl_len = (size_t)(end - body) + 2;
+    }
+    if (decl_len) rd_append_bytes(&acc, &alen, &acap, body, decl_len);
+    const char* rest = body + decl_len;
+    if (dlen) {
+        if (decl_len) rd_append_bytes(&acc, &alen, &acap, "\n", 1);
+        rd_append_bytes(&acc, &alen, &acap, doctype, dlen);
+        rd_append_bytes(&acc, &alen, &acap, "\n", 1);
+        if (rest[0] == '\n') rest++;
+    }
+    rd_append_str(&acc, &alen, &acap, rest);
+    free(body);
+    if (acc && p->charmap_count && ex && ex->sheet) {
+        char* mapped = xslt_apply_charmaps_named(
+            ex->sheet, (const char* const*)p->charmaps,
+            p->charmap_count, acc);
+        if (mapped) { free(acc); acc = mapped; }
+    }
+    if (acc && p->encoding) {
+        char* conv = xslt_transcode_output(p->encoding, acc);
+        if (conv) { free(acc); acc = conv; }
+    }
+    return acc;
+}
+
+/* 2.0/3.0 §11.8 xsl:result-document: build the content in a fresh
+ * result-tree fragment, serialize it with the merged output
+ * properties, and write it to the href output sink or file. The
+ * principal result is unchanged. */
+static int op_result_document(XsltExec* ex, const XsltInstr* in,
+                              LeptrisElement node) {
+    if (!in) return 0;
+    const XsltRdSpec* sp = in->rd;
+    char* v_href = NULL, *v_format = NULL, *v_method = NULL;
+    char* v_version = NULL, *v_encoding = NULL, *v_omit = NULL;
+    char* v_standalone = NULL, *v_dpub = NULL, *v_dsys = NULL;
+    char* v_cdata = NULL, *v_indent = NULL, *v_media = NULL;
+    char* v_charmaps = NULL, *v_isep = NULL;
+    if (sp) {
+        v_href = sp->href ? eval_avt(ex, sp->href, node) : NULL;
+        v_format = sp->format ? eval_avt(ex, sp->format, node) : NULL;
+        v_method = sp->method ? eval_avt(ex, sp->method, node) : NULL;
+        v_version = sp->version ? eval_avt(ex, sp->version, node) : NULL;
+        v_encoding = sp->encoding ? eval_avt(ex, sp->encoding, node) : NULL;
+        v_omit = sp->omit_xml_decl
+            ? eval_avt(ex, sp->omit_xml_decl, node) : NULL;
+        v_standalone = sp->standalone
+            ? eval_avt(ex, sp->standalone, node) : NULL;
+        v_dpub = sp->doctype_public
+            ? eval_avt(ex, sp->doctype_public, node) : NULL;
+        v_dsys = sp->doctype_system
+            ? eval_avt(ex, sp->doctype_system, node) : NULL;
+        v_cdata = sp->cdata ? eval_avt(ex, sp->cdata, node) : NULL;
+        v_indent = sp->indent ? eval_avt(ex, sp->indent, node) : NULL;
+        v_media = sp->media_type
+            ? eval_avt(ex, sp->media_type, node) : NULL;
+        v_charmaps = sp->use_character_maps
+            ? eval_avt(ex, sp->use_character_maps, node) : NULL;
+        v_isep = sp->item_separator
+            ? eval_avt(ex, sp->item_separator, node) : NULL;
+    } else if (in->name) {
+        v_href = leptris_strdup(in->name);
+    }
+    int rc = 0;
+    char* path = NULL;
+    char* out = NULL;
+    XsltRdProps props;
+    memset(&props, 0, sizeof(props));
+    props.method = 0;
+    props.indent = -1;
+    props.standalone = -1;
+    if (ex->eval_error) { rc = 1; goto done; }
+    if (!v_href || !v_href[0]) goto done;
+    {
+        const XsltHostOutputSink* sink =
+            output_sink_lookup(ex->sheet, v_href);
+        if (!sink) {
+            path = resolve_output_path(ex, v_href);
+            if (!path || !path[0]) {
+                free(path);
+                path = NULL;
+                goto done;
+            }
+            sink = output_sink_lookup(ex->sheet, path);
+        }
+        const char* dest = sink ? (path ? path : v_href) : path;
+        rd_apply_sheet_defaults(ex->sheet, &props);
+        if (v_format && v_format[0]) {
+            const XsltOutputDecl* d = rd_find_format(ex->sheet, v_format);
+            if (!d) {
+                ex->eval_error = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "XTDE1460: xsl:result-document format '%s' matches "
+                         "no named xsl:output declaration", v_format);
+                rc = 1;
+                goto done;
+            }
+            rd_apply_output_decl(&props, d);
+        }
+        rd_apply_attrs(&props, v_method, v_indent, v_omit, v_standalone,
+                       v_encoding, v_version, v_dpub, v_dsys, v_cdata,
+                       v_media, v_charmaps, v_isep);
+        if (props.method == 3) {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "XTDE1570: xsl:result-document unknown output method");
+            rc = 1;
+            goto done;
+        }
+        LeptrisDocument rd = redirect_capture_doc(ex, in->child, node);
+        if (!rd) {
+            if (!ex->eval_error) {
+                ex->eval_error = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "xsl:result-document: body evaluation failed for '%s'",
+                         dest);
+            }
+            rc = 1;
+            goto done;
+        }
+        out = rd_serialize_doc(ex, rd, &props);
+        leptris_document_free(rd);
+        if (!out) {
+            ex->eval_error = 1;
+            snprintf(ex->error, sizeof(ex->error),
+                     "xsl:result-document: serialization failed for '%s'",
+                     dest);
+            rc = 1;
+            goto done;
+        }
+        size_t olen = strlen(out);
+        if (sink && sink->write) {
+            size_t consumed = sink->write(sink->user_data, dest, out, olen);
+            if (consumed != olen) {
+                ex->eval_error = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "xsl:result-document: output sink for '%s' wrote "
+                         "%zu of %zu bytes", dest, consumed, olen);
+                rc = 1;
+                goto done;
+            }
+            if (sink->close_destination)
+                sink->close_destination(sink->user_data, dest);
+        } else if (path) {
+            mkpath_for_file(path);
+            FILE* f = fopen(path, "wb");
+            if (!f) {
+                ex->eval_error = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "xsl:result-document: cannot open '%s' for writing",
+                         path);
+                rc = 1;
+                goto done;
+            }
+            size_t wrote = olen ? fwrite(out, 1, olen, f) : 0;
+            int cerr = fclose(f);
+            if (wrote != olen || cerr != 0) {
+                ex->eval_error = 1;
+                snprintf(ex->error, sizeof(ex->error),
+                         "xsl:result-document: write to '%s' failed", path);
+                rc = 1;
+                goto done;
+            }
+        }
+    }
+done:
     free(out);
-    return 0;
+    free(path);
+    rd_props_free(&props);
+    free(v_href);
+    free(v_format);
+    free(v_method);
+    free(v_version);
+    free(v_encoding);
+    free(v_omit);
+    free(v_standalone);
+    free(v_dpub);
+    free(v_dsys);
+    free(v_cdata);
+    free(v_indent);
+    free(v_media);
+    free(v_charmaps);
+    free(v_isep);
+    return rc;
 }
 
 static int op_on_non_empty(XsltExec* ex, const XsltInstr* in,
