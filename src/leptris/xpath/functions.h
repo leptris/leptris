@@ -57,6 +57,10 @@ struct leptris_xpath_result* xpath_array_builder_finish(void* b);
 /* Sequence-valued map entries (#2612 slice 13): "\x05"-marked value
  * encoding shared by the map constructor and the map:* combiners. */
 char* xpath_map_encode_value(struct leptris_xpath_result* vr);
+/* Array member value encoding: like xpath_map_encode_value, but a
+ * single element/comment/PI/document node rides a "\x03P" pointer
+ * carrier so node identity survives array operations. */
+char* xpath_array_encode_value(struct leptris_xpath_result* vr);
 int xpath_map_seq_items(const char* raw, char*** items, size_t* n);
 struct leptris_xpath_result* xpath_map_decode_seq_value(const char* raw);
 /* FLWOR for member / key / value helpers (#2612 slice 17). */
@@ -85,6 +89,9 @@ char* xpath_map_key_from_result(struct leptris_xpath_result* r);
 char* xpath_decimal_canonical(const char* s, size_t len);
 /* Structural equality of map/array carriers (maps order-insensitive). */
 int xpath_carrier_deep_equal(const char* a, const char* b);
+/* Structural equality of two serialized node markups (deep-equal
+ * tree compare, attribute order insignificant). */
+int xpath_markup_deep_equal(const char* a, const char* b);
 /* Typed map lookup: the entry value with any atomic mark decoded
  * into *atype_out (NULL for plain / carrier values). */
 char* xpath_map_lookup_typed(struct leptris_xpath_result* r,

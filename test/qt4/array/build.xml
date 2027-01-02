@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<test-set xmlns="http://www.w3.org/2010/09/qt-fots-catalog" covers-40="PR360"
+    name="array-build">
+    <description>Tests for the array:build function introduced in XPath 4.0</description>
+    <link type="spec" document="http://www.w3.org/TR/xpath-functions-31/" idref="func-array-build"/>
+    <dependency type="spec" value="XP40+ XQ40+"/>
+
+ 
+
+    <test-case name="array-build-001">
+        <description>Empty array</description>
+        <created by="Michael Kay" on="2023-03-22"/>
+        <environment ref="array"/>
+        <test>array:build(())</test>
+        <result>
+            <all-of>                
+                <assert-type>array(*)</assert-type>
+                <assert>array:size($result) eq 0</assert>
+                <assert-count>1</assert-count>
+                <assert-deep-eq>[]</assert-deep-eq>
+            </all-of>
+        </result>
+    </test-case>
+    
+    <test-case name="array-build-002">
+        <description>Simple atomic array</description>
+        <created by="Michael Kay" on="2023-03-22"/>
+        <environment ref="array"/>
+        <test>array:build(1 to 3)</test>
+        <result>
+            <all-of>                
+                <assert-type>array(*)</assert-type>
+                <assert>array:size($result) eq 3</assert>
+                <assert-count>1</assert-count>
+                <assert-deep-eq>[1, 2, 3]</assert-deep-eq>
+            </all-of>
+        </result>
+    </test-case>
+    
+    <test-case name="array-build-003">
+        <description>Simple atomic array with mapping function</description>
+        <created by="Michael Kay" on="2023-03-22"/>
+        <environment ref="array"/>
+        <test>array:build(1 to 3, function {.+1})</test>
+        <result>
+            <all-of>                
+                <assert-type>array(*)</assert-type>
+                <assert>array:size($result) eq 3</assert>
+                <assert-count>1</assert-count>
+                <assert-deep-eq>[2, 3, 4]</assert-deep-eq>
+            </all-of>
+        </result>
+    </test-case>
+    
+    <test-case name="array-build-004">
+        <description>Empty array with mapping function</description>
+        <created by="Michael Kay" on="2023-03-22"/>
+        <environment ref="array"/>
+        <test>array:build((), function {.+1})</test>
+        <result>
+            <all-of>                
+                <assert-type>array(*)</assert-type>
+                <assert>array:size($result) eq 0</assert>
+                <assert-count>1</assert-count>
+                <assert-deep-eq>[]</assert-deep-eq>
+            </all-of>
+        </result>
+    </test-case>
+    
+    <test-case name="array-build-005" covers-40="PR1174">
+        <description>Simple atomic array with mapping function, positional access</description>
+        <created by="Michael Kay" on="2024-06-26"/>
+        <environment ref="array"/>
+        <test>array:build(("A", "B", "C", "D"), function($val, $pos) {`{$val}-{$pos}`})</test>
+        <result>
+            <all-of>                
+                <assert-type>array(*)</assert-type>
+                <assert>array:size($result) eq 4</assert>
+                <assert-count>1</assert-count>
+                <assert-deep-eq>["A-1", "B-2", "C-3", "D-4"]</assert-deep-eq>
+            </all-of>
+        </result>
+    </test-case>
+    
+    <test-case name="array-build-006" covers-40="PR1174">
+        <description>Arity-0 callback</description>
+        <created by="Michael Kay" on="2024-06-26"/>
+        <environment ref="array"/>
+        <test>array:build(1 to 10, function() {"abcd"})</test>
+        <result>
+            <all-of>                
+                <assert-type>array(*)</assert-type>
+                <assert>array:size($result) eq 10</assert>
+                <assert>count(distinct-values($result)) = 1</assert>
+            </all-of>
+        </result>
+    </test-case>
+
+    <test-case name="array-build-010">
+        <description>Evaluation of array:build.</description>
+        <created by="Christian Gruen" on="2026-11-17"/>
+        <test>array:build(1 to 3, ())</test>
+        <result>
+            <assert-deep-eq>[1, 2, 3]</assert-deep-eq>
+        </result>
+    </test-case>
+
+    <test-case name="array-build-011">
+        <description>Evaluation of array:build.</description>
+        <created by="Christian Gruen" on="2026-11-17"/>
+        <test>array:build((1, 2), fn { (., .) })</test>
+        <result>
+            <assert-deep-eq>[(1, 1), (2, 2)]</assert-deep-eq>
+        </result>
+    </test-case>
+
+    <test-case name="array-build-012">
+        <description>Evaluation of array:build.</description>
+        <created by="Christian Gruen" on="2026-11-17"/>
+        <test>array:build((1, 2), fn { () })</test>
+        <result>
+            <assert-deep-eq>[(), ()]</assert-deep-eq>
+        </result>
+    </test-case>
+
+    <test-case name="array-build-013">
+        <description>Evaluation of array:build.</description>
+        <created by="Christian Gruen" on="2026-11-17"/>
+        <test>array:build(1 to 3, fn($a, $b, $c) { $a })</test>
+        <result>
+            <error code="XPTY0004"/>
+        </result>
+    </test-case>
+
+    <test-case name="array-build-014">
+        <description>Evaluation of array:build.</description>
+        <created by="Christian Gruen" on="2026-11-17"/>
+        <test>array:build((1, 2), fn($x as xs:string) { $x })</test>
+        <result>
+            <error code="XPTY0004"/>
+        </result>
+    </test-case>
+    
+ 
+ 
+
+</test-set>

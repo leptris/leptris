@@ -1055,7 +1055,7 @@ TEST(XQueryCore, ArrayConstructorAndChainedLookup) {
     ASSERT_NE(doc, nullptr);
     EXPECT_EQ(seq_string(doc, "array { 1, 2 }?2"), "2");
     EXPECT_EQ(seq_string(doc, "array { //book/title }?1"),
-              "AA");
+              "<title>AA</title>");
     EXPECT_EQ(seq_string(doc, "map { 'k': array { 1, 2 } }?k?2"), "2");
     EXPECT_EQ(seq_string(doc, "array:size(array { 1 to 5 })"), "5");
     leptris_document_free(doc);

@@ -1643,6 +1643,59 @@ static struct leptris_xpath_result* evaluate_function_call_impl(XPathContext* ct
     size_t arg_count = ast->child_count;
     if ((int)arg_count < func_def->min_args ||
         (func_def->max_args >= 0 && (int)arg_count > func_def->max_args)) {
+        /* XPath 4.0 focus constructor: a zero-argument atomic type
+         * constructor call applies the constructor to the context
+         * item (`"0" ! xs:integer()`, misc/FocusConstructors). */
+        if (arg_count == 0 && func_name && strncmp(func_name, "xs:", 3) == 0 &&
+            func_def->min_args == 1 &&
+            (ctx->context_value || ctx->context_node)) {
+            XPathVariableSet* scratch = NULL;
+            if (!ctx->variable_set) {
+                scratch = xpath_variable_set_new();
+                if (!scratch) return NULL;
+                ctx->variable_set = scratch;
+            }
+            XPathNodeSet* one = xpath_nodeset_new_ctx(ctx);
+            if (!one) {
+                if (scratch) {
+                    ctx->variable_set = NULL;
+                    xpath_variable_set_free(scratch);
+                }
+                return NULL;
+            }
+            if (ctx->context_value) {
+                XPathNodeSet* cv = (XPathNodeSet*)ctx->context_value;
+                for (size_t i = 0; cv && i < cv->count; i++)
+                    xpath_nodeset_add(one, cv->nodes[i]);
+            } else if (ctx->context_node) {
+                xpath_nodeset_add(one, (LeptrisNode*)ctx->context_node);
+            }
+            const char* vname = "\x01FOCUSCTX";
+            XPathVariable* var = xpath_variable_set_add(
+                ctx->variable_set, vname, XPATH_VAR_TYPE_NODE_SET);
+            if (!var) {
+                xpath_nodeset_free_ctx(ctx, one);
+                if (scratch) {
+                    ctx->variable_set = NULL;
+                    xpath_variable_set_free(scratch);
+                }
+                return NULL;
+            }
+            xpath_variable_set_nodeset(var, one);
+            XPathASTNode argn;
+            memset(&argn, 0, sizeof(argn));
+            argn.type = XPATH_AST_VARIABLE_REFERENCE;
+            argn.value = (char*)vname;
+            XPathASTNode* argv1[1] = { &argn };
+            struct leptris_xpath_result* zr =
+                func_def->handler(ctx, argv1, 1);
+            xpath_variable_set_remove(ctx->variable_set, vname);
+            if (scratch) {
+                ctx->variable_set = NULL;
+                xpath_variable_set_free(scratch);
+            }
+            return zr;
+        }
         /* A stylesheet function (or host extension function) called
          * with the wrong arity is a type error XPTY0004 (XSLT 2.0
          * §10.3). */

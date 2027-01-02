@@ -1105,6 +1105,13 @@ static int de_markup_equal_n(const char* a, size_t al,
     return eq;
 }
 
+/* Shared dialog for result-level deep-equal callers (F&O 4.0
+ * array:index-of): compare two serialized node markups. */
+int xpath_markup_deep_equal(const char* a, const char* b) {
+    if (!a || !b) return a == b;
+    return de_markup_equal_n(a, strlen(a), b, strlen(b));
+}
+
 /* Strip one synthetic atom mark ("\x03N1" -> "1", "\x03Dt" ...): the
  * same atomic value rides marked when it comes from a sequence item
  * and plain when it came from a literal, and deep-equal compares the
@@ -1186,6 +1193,16 @@ static int de_entry_value_eq(const char* va, size_t la,
                              const char* vb, size_t lb,
                              const leptris_collation* coll) {
     if (la == lb && memcmp(va, vb, la) == 0) return 1;
+    if (la == 18 && lb == 18 && va[0] == '\x03' && va[1] == 'P' &&
+        vb[0] == '\x03' && vb[1] == 'P') {
+        char pa[19], pb[19];
+        memcpy(pa, va, 18); pa[18] = '\0';
+        memcpy(pb, vb, 18); pb[18] = '\0';
+        void* na = xpath_carrier_node_of(pa);
+        void* nb = xpath_carrier_node_of(pb);
+        if (na && nb)
+            return de_node_equal((LeptrisNodeRef)na, (LeptrisNodeRef)nb);
+    }
     /* sequence-valued entries ("\x05"-framed or a plain single value
      * standing for a one-item sequence) compare item-wise */
     if (la > 0 && lb > 0 && (va[0] == '\x05' || vb[0] == '\x05'))
@@ -1656,6 +1673,36 @@ static int ascii_ci_contains(const char* hay, const char* needle) {
     return 0;
 }
 
+/* XQuery 2.0+ function conversion: is this result acceptable for an
+ * xs:string? parameter (string-class atomics, empty sequence, or
+ * nodes that atomize to strings; numeric/boolean/typed atoms are not)? */
+static int xq_fn_string_class_arg(const struct leptris_xpath_result* r) {
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_STRING) {
+        if (!r->atomic_type) return 1;
+        return strcmp(r->atomic_type, "xs:string") == 0 ||
+               strcmp(r->atomic_type, "xs:anyURI") == 0 ||
+               strcmp(r->atomic_type, "xs:untypedAtomic") == 0;
+    }
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count > 1) return 0;
+        for (size_t i = 0; i < ns->count; i++) {
+            void* nd = ns->nodes[i];
+            if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+                const char* mc = ((XPathTextNode*)nd)->content;
+                if (mc && mc[0] == '\x03' && mc[1]) {
+                    char mk = mc[1];
+                    if (mk == 'U') continue;
+                    if (strchr("NDOFBEtYJKQHXWdZ", mk)) return 0;
+                }
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* contains(string, string[, collation]) - Check if string contains
  * substring. The 3-arg form carries a collation URI: codepoint is
  * the default semantics; html-ascii-case-insensitive folds ASCII. */
@@ -1675,6 +1722,17 @@ static struct leptris_xpath_result* xpath_func_contains(XPathContext* context,
     struct leptris_xpath_result* substr_result = xpath_evaluate(context, args[1]);
     if (!substr_result) {
         xpath_result_free(str_result);
+        return NULL;
+    }
+    if (context->xquery_spelling &&
+        (!xq_fn_string_class_arg(str_result) ||
+         !xq_fn_string_class_arg(substr_result))) {
+        xpath_result_free(str_result);
+        xpath_result_free(substr_result);
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "XPTY0004");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "contains(): arguments must be xs:string");
         return NULL;
     }
 
@@ -4092,6 +4150,14 @@ static struct leptris_xpath_result* xpath_func_upper_case(
 ) {
     struct leptris_xpath_result* arg = xpath_evaluate(context, args[0]);
     if (!arg) return NULL;
+    if (context->xquery_spelling && !xq_fn_string_class_arg(arg)) {
+        xpath_result_free(arg);
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "XPTY0004");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "upper-case(): argument must be xs:string");
+        return NULL;
+    }
     char* src = result_to_string(arg);
     xpath_result_free(arg);
     if (!src) return NULL;
@@ -4127,6 +4193,14 @@ static struct leptris_xpath_result* xpath_func_lower_case(
 ) {
     struct leptris_xpath_result* arg = xpath_evaluate(context, args[0]);
     if (!arg) return NULL;
+    if (context->xquery_spelling && !xq_fn_string_class_arg(arg)) {
+        xpath_result_free(arg);
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "XPTY0004");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "lower-case(): argument must be xs:string");
+        return NULL;
+    }
     char* src = result_to_string(arg);
     xpath_result_free(arg);
     if (!src) return NULL;

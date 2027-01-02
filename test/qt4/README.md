@@ -82,6 +82,31 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `map/merge.xml` | 51 | `map:merge` (F&O 4.0 §17.4.12; insertion order, duplicates options) |
 | `map/put.xml` | 28 | `map:put` (F&O 4.0 §17.4.14; typed key replacement) |
 | `fn/map-to-element.xml` | 233 | `fn:map-to-element` (F&O 4.0 §14.6.15; inverse of element-to-map: layout selection, plan, escaping, nilled markers) |
+| `array/append.xml` | 8 | `array:append` (F&O 3.1/4.0) |
+| `array/build.xml` | 11 | `array:build` (F&O 4.0 §15.2.2; callback arity/coercion) |
+| `array/empty.xml` | 6 | `array:empty` (F&O 4.0) |
+| `array/filter.xml` | 19 | `array:filter` (F&O 4.0; predicate(value[, position])) |
+| `array/flatten.xml` | 10 | `array:flatten` (F&O 3.1/4.0; nested arrays, element/map items) |
+| `array/fold-left.xml` | 11 | `array:fold-left` (F&O 4.0; callback arity) |
+| `array/fold-right.xml` | 12 | `array:fold-right` (F&O 4.0; callback arity) |
+| `array/foot.xml` | 9 | `array:foot` (F&O 4.0) |
+| `array/for-each.xml` | 14 | `array:for-each` (F&O 4.0; member sequence, position) |
+| `array/for-each-pair.xml` | 15 | `array:for-each-pair` (F&O 4.0; arity 0–3 callbacks) |
+| `array/get.xml` | 25 | `array:get` (F&O 4.0; out-of-range FOAY0001, 3-argument default) |
+| `array/head.xml` | 9 | `array:head` (F&O 4.0) |
+| `array/index-of.xml` | 13 | `array:index-of` (F&O 4.0; deep-equal search and collation) |
+| `array/index-where.xml` | 26 | `array:index-where` (F&O 4.0; predicate(value, position)) |
+| `array/insert-before.xml` | 13 | `array:insert-before` (F&O 3.1/4.0; node identity) |
+| `array/items.xml` | 8 | `array:items` (F&O 4.0) |
+| `array/join.xml` | 11 | `array:join` (F&O 3.1/4.0; 8 further upstream cases are XML-commented) |
+| `array/put.xml` | 15 | `array:put` (F&O 3.1/4.0; node identity) |
+| `array/remove.xml` | 17 | `array:remove` (F&O 4.0; multiple positions) |
+| `array/reverse.xml` | 19 | `array:reverse` (F&O 4.0; sequence/nested members) |
+| `array/size.xml` | 7 | `array:size` (F&O 3.1/4.0) |
+| `array/split.xml` | 11 | `array:split` (F&O 4.0; singleton-array sequence) |
+| `array/subarray.xml` | 24 | `array:subarray` (F&O 3.1/4.0; bounds checking) |
+| `array/tail.xml` | 6 | `array:tail` (F&O 4.0) |
+| `array/trunk.xml` | 6 | `array:trunk` (F&O 4.0) |
 | `prod/DecimalFormatDecl.xml` | 47 | `declare [default] decimal-format` declarations (XQuery `fn:format-number` decimal formats) |
 | `fn/parse-csv/*.csv` | — | `csv-doc()` fixtures (`bom-*.csv`, `csv-doc-*.csv`) |
 | `fn/csv-to-xml/schema-for-csv.xsd` | — | specimen-schema environment fixture (schema cases env-skipped) |
@@ -120,8 +145,8 @@ with optional `*`, the canonical calendar lexicals `xs:date`,
 `xs:gYearMonth`, `xs:gMonth`, `xs:gMonthDay`, `xs:gDay`,
 `fn:dateTime-record` / `record(*)` via an `instance of` probe,
 `document-node(element(Q{uri}local))` via an `instance of` probe,
-`map(*)` / `map(K, V)` via an `instance of` probe, `xs:string+` /
-`xs:NCName+`, `item()`, `function(*)` /
+`map(*)` / `map(K, V)` / `array(*)` / `array(…)` via an `instance of` probe,
+`xs:string+` / `xs:NCName+`, `item()`, `item()*` / `item()+`, `function(*)` /
 `function(…) as …` for the focus-function signature; an `xs:string`
 assertion on a sequence-valued result falls back to an `instance of`
 probe), `assert` (XPath
@@ -201,7 +226,7 @@ widening the adopted set.
 | `partial-apply` | 20 | 19 | 1 | — |
 | `EnumerationType` | 35 | 32 | 3 | — |
 | `RecordType` | 23 | 19 | 4 | — |
-| `ChoiceItemType` | 50 | 25 | 16 | 9 |
+| `ChoiceItemType` | 50 | 25 | 17 | 8 |
 | `FnGenerate` (`fn/generate`) | 16 | 14 | 2 | — |
 | `ForClause.member` | 48 | 43 | 5 | — |
 | `ForClause.map` | 65 | 63 | 0 | 2 |
@@ -241,17 +266,43 @@ widening the adopted set.
 | `map-to-element` | 233 | 233 | 0 | — |
 | `DecimalFormatDecl` | 47 | 45 | 1 | 1 |
 | `LetClause` | 189 | 158 | 14 | 17 |
-| **total** | **3386** | **3127** | **169** | **90** |
+| `array/append` | 8 | 8 | 0 | — |
+| `array/build` | 11 | 11 | 0 | — |
+| `array/empty` | 6 | 6 | 0 | — |
+| `array/filter` | 19 | 18 | 0 | 1 (spec-gated XP30/XP31/XQ30/XQ31: `array-filter-013`) |
+| `array/flatten` | 10 | 10 | 0 | — |
+| `array/fold-left` | 11 | 11 | 0 | — |
+| `array/fold-right` | 12 | 12 | 0 | — |
+| `array/foot` | 9 | 9 | 0 | — |
+| `array/for-each` | 14 | 13 | 0 | 1 (spec-gated `array-for-each-006`) |
+| `array/for-each-pair` | 15 | 13 | 1 | 1 (spec-gated XP31 `array-for-each-pair-308`) |
+| `array/get` | 25 | 25 | 0 | — |
+| `array/head` | 9 | 9 | 0 | — |
+| `array/index-of` | 13 | 13 | 0 | — |
+| `array/index-where` | 26 | 26 | 0 | — |
+| `array/insert-before` | 13 | 13 | 0 | — |
+| `array/items` | 8 | 8 | 0 | — |
+| `array/join` | 11 | 11 | 0 | — |
+| `array/put` | 15 | 15 | 0 | — |
+| `array/remove` | 17 | 17 | 0 | — |
+| `array/reverse` | 19 | 19 | 0 | — |
+| `array/size` | 7 | 7 | 0 | — |
+| `array/split` | 11 | 11 | 0 | — |
+| `array/subarray` | 24 | 24 | 0 | — |
+| `array/tail` | 6 | 6 | 0 | — |
+| `array/trunk` | 6 | 6 | 0 | — |
+| **total** | **3711** | **3448** | **171** | **92** |
 
-The 3386 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 3711 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
-`string-template-028` (`assert-type element(a)`), 17 ChoiceItemType
+`string-template-028` (`assert-type element(a)`), 16 ChoiceItemType
 assertion probes (slice 29 makes six of the twelve assert-wrap probes
 parse through the let `as` parser — three adopt, six are named
-excluded — leaving 4 assert-wrap + 5 assert-type over user-defined-type
-names as other-skipped), the two ForClause.map schema/dependency cases,
+excluded — leaving 4 assert-wrap + 4 assert-type over user-defined-type
+names as other-skipped; `choice-type-155` is named-excluded for the
+typed-array `instance of array(xs:integer)` gap), the two ForClause.map schema/dependency cases,
 37 element-to-map
 cases carrying the `specimen` schema environment, 10 element-to-map
 `<assert>` cases whose wrapped query needs `jvalue($x)` / `$result//'@nr'`
@@ -261,10 +312,13 @@ resource), the two `csv-to-xml` specimen-schema cases
 (`csv-to-xml-202`/`-203`), the dependency-gated `decimal-format-911err`
 (`XQ30 XQ31`), seven spec-gated cases in the new map sets
 (`map-get-406a`, three `map-merge` and three `map-put` cases covered
-only by XPath/XQuery 3.1), and 17 LetClause cases (15 dependency-gated to
+only by XPath/XQuery 3.1), 17 LetClause cases (15 dependency-gated to
 exact-version `XP..`/`XQ10 XQ30 XQ31` tests, `letexprwith-30`'s
 unsupported `assert-type`, and `K2-LetExprWithout-19`'s absent-context
-`empty` environment). The four 500,000-entry map cases
+`empty` environment), three array spec-gated cases
+(`array-filter-013`, `array-for-each-006`, `array-for-each-pair-308`)
+and the named-excluded `array-for-each-pair-420` (the cross-operator
+default-collation / op-item matrix). The four 500,000-entry map cases
 (`map-items-014`, `map-entries-014`, `map-keys-014`, `map-remove-012`)
 and `map-for-each-014` are named-excluded along with the
 record-function-coercion case
@@ -1017,6 +1071,48 @@ attributes and elements by expanded name (namespace URI + local) so
 prefix differences no longer break equality; `fn:parse-json` maps JSON
 `null` to the empty sequence (F&O default); `fn:array:build` added
 (F&O 4.0 §15.2.2).
+
+Slice 32 additions (totals 3711 vendored / 3448 adopted / 171
+named-excluded / 92 other-skipped / 0 red; `test_qt4` 108/108,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): **F&O 4.0 array utility family**
+— the 25 `array/` sets `append`, `build`, `empty`, `filter`, `flatten`,
+`fold-left`, `fold-right`, `foot`, `for-each`, `for-each-pair`, `get`,
+`head`, `index-of`, `index-where`, `insert-before`, `items`, `join`,
+`put`, `remove`, `reverse`, `size`, `split`, `subarray`, `tail`,
+`trunk` (325 sets/cases; 321 adopt, 3 spec-gated, 1 named-excluded).
+Engine work: (1) **array carrier discipline** — all accessors require
+a single array (XPTY0004), preserve sequence-valued / nested array-map
+members verbatim, renumber positional keys, check positional bounds
+(FOAY0001/FOAY0002), and expose element/comment/PI/document node
+members through `\x03P` pointer carriers so node identity survives
+append/put/insert-before/join/flatten (insert-before-510/put-010 node
+identity) while `array { E }` keeps typed scalar marks and emits real
+nodes for element items; `xpath_array_members_of` unescapes nested
+aggregate carriers recursively; `fn:deep-equal` compares pointer
+carriers by node tree. (2) **F&O 4.0 functions** — `array:empty`,
+`array:head`/`foot`/`tail`/`trunk`, `array:items` (member sequence
+expansion), `array:split` (singleton-array sequence), `array:reverse`,
+`array:insert-before`, `array:index-of` (deep-equal search with
+collation, structural markup compare), `array:index-where`
+(predicate(value, position), untypedAtomic boolean coercion),
+`array:for-each-pair` (arity 0–3 callbacks, member sequences),
+`array:flatten` (recursive arrays, maps leave items), plus rewrites of
+`array:append`/`get`/`put`/`remove` (multi-position)/`join`/`subarray`/
+`for-each`/`filter`/`fold-left`/`fold-right`/`build` (callback arity
+coercion 0–2, declared `xs:string` parameter check, position
+arguments, callback result sequence encoding). (3) **supporting
+fixes** — `array:` prefix resolves keyword signatures (`array:get`
+`default :=`, `array:split` `array :=`); `?` lookup on arrays raises
+FOAY0001/ XPTY0004 for out-of-range/non-integer keys and callable
+arrays check bounds; FLWOR `for`/`let` return preserves array/map
+function carriers instead of stringifying; `array { E }` keeps node
+items and typed scalar marks; zero-argument atomic constructors apply
+to the focus item (`xs:integer()`); `union` keyword parses in XQuery
+expressions; `idiv` by zero always raises FOAR0001; `contains`/
+`upper-case`/`lower-case` reject non-string atomic arguments in XQuery
+spelling; the harness accepts `assert-type array(...)`, `item()*` and
+`item()+` probes.
 
 ### P4 (XQuery 4.0) scoping note
 
