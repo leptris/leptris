@@ -106,6 +106,7 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `array/remove.xml` | 17 | `array:remove` (F&O 4.0; multiple positions) |
 | `array/reverse.xml` | 19 | `array:reverse` (F&O 4.0; sequence/nested members) |
 | `array/size.xml` | 7 | `array:size` (F&O 3.1/4.0) |
+| `array/slice.xml` | 91 | `array:slice` (F&O 4.0 §15.2.24; positional member selection with start/end/step, negative offsets, array-coerced integer args) |
 | `array/split.xml` | 11 | `array:split` (F&O 4.0; singleton-array sequence) |
 | `array/subarray.xml` | 24 | `array:subarray` (F&O 3.1/4.0; bounds checking) |
 | `array/tail.xml` | 6 | `array:tail` (F&O 4.0) |
@@ -293,13 +294,14 @@ widening the adopted set.
 | `array/remove` | 17 | 17 | 0 | — |
 | `array/reverse` | 19 | 19 | 0 | — |
 | `array/size` | 7 | 7 | 0 | — |
+| `array/slice` | 91 | 91 | 0 | — |
 | `array/split` | 11 | 11 | 0 | — |
 | `array/subarray` | 24 | 24 | 0 | — |
 | `array/tail` | 6 | 6 | 0 | — |
 | `array/trunk` | 6 | 6 | 0 | — |
-| **total** | **3800** | **3537** | **171** | **92** |
+| **total** | **3891** | **3628** | **171** | **92** |
 
-The 3800 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 3891 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1158,6 +1160,17 @@ synthetic sequence member bound through a closure parameter) raises
 `XPTY0004` instead of returning the empty string; nested `group by`
 return-collection preserves synthetic text carrier members using the
 internal `LEPTRIS_NODE_TEXT` tag.
+
+Slice 35 additions (totals 3891 vendored / 3628 adopted / 171
+named-excluded / 92 other-skipped / 0 red; `test_qt4` 112/112,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): **`array/slice`** (F&O 4.0
+§15.2.24) — 91/91 adopted. Added `array:slice` with the shared
+`fn:slice` bounds resolver (start/end/step defaults, negative offsets,
+direction inference, clamping, no out-of-bounds errors) over array
+members, preserving member encodings; integer arguments accept a
+single-member array wrapper (array-slice-168..170). `fn:slice` now
+shares the extracted bounds resolver.
 
 ### P4 (XQuery 4.0) scoping note
 
