@@ -973,8 +973,15 @@ typedef struct xslt_exec {
     /* Recursion fence (hardening C1, nightly 44278536885): template
      * invocations in flight. apply-templates select="." identity
      * loops recurse unbounded and die on the C stack — the engine
-     * fails the transform cleanly past the fence instead. */
+     * fails the transform cleanly past the fence instead. The total
+     * depth allows legitimately deep descending recursion (SRL ISO
+     * collection presentation trees); repeated invocations on the
+     * SAME node are still capped at the legacy 100 across the active
+     * chain so a self-loop cannot exhaust the C stack. */
     int apply_depth;
+    const void** apply_chain_t;   /* active (template, node) pairs */
+    const void** apply_chain_n;
+    size_t apply_chain_cap;
 
     /* §4: the in-scope ns bindings of the instruction in flight —
      * installed by the walker, consumed by xslt_eval. */

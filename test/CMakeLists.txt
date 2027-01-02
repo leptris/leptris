@@ -486,6 +486,9 @@ leptris_add_test(test_xslt_result_document xslt/test_xslt_result_document.cpp)
 leptris_add_test(test_xslt_late_attr xslt/test_xslt_late_attr.cpp)
 # XSLT base-URI resolution for xsl:include/import and document().
 leptris_add_test(test_xslt_base_uri xslt/test_xslt_base_uri.cpp)
+# Template recursion fence: deep descending recursion allowed to 1000,
+# same-node loops still rejected at the legacy 100 bound.
+leptris_add_test(test_xslt_recursion xslt/test_xslt_recursion.cpp)
 # #2703: XSLT 2.0 xsl:function stylesheet-defined functions.
 leptris_add_test(test_xslt_functions_user xslt/test_xslt_functions_user.cpp)
 # XSLT 1.0 variable/param semantics: xsl:number in variable content,
