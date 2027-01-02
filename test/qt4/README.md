@@ -346,9 +346,10 @@ widening the adopted set.
 | `KeywordArguments` | 1 | 1 | 0 | — |
 | `LambdaExpr` | 8 | 8 | 0 | — |
 | `ParenthesizedExpr` | 20 | 16 | 0 | 4 |
-| **total** | **5019** | **4724** | **172** | **123** |
+| `type-of` | 40 | 29 | 7 | 4 (env `simple`) |
+| **total** | **5059** | **4753** | **179** | **127** |
 
-The 5019 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 5059 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1293,6 +1294,28 @@ batch — **`op/anyURI-equal`** (22/22), **`op/anyURI-greater-than`**
 sets exercise the existing comparison operators, keyword-argument
 canonicalisation, XQuery 4.0 lambda expressions, and parenthesized
 expressions with no engine changes required.
+
+Slice 39 additions (totals 5059 vendored / 4753 adopted / 179
+named-excluded / 127 other-skipped / 0 red; `test_qt4` 160/160,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): **`fn/type-of`** (F&O 4.0
+§14.2.15; 29/29 run, 7 named-excluded, 4 schema-environment skips).
+Implemented `fn:type-of` returning the inferred item/sequence type
+string: `empty-sequence()`, node kinds (`document-node()`,
+`element()`, `attribute()`, `text()`, `comment()`,
+`processing-instruction()`, `namespace-node()`), map/array/function
+types (`map(*)`, `array(*)`, `fn(*)`), atomic types from typed
+results/carriers (`xs:integer`/`decimal`/`double`/`float`/`long`/…,
+durational/canonical families, QName, untypedAtomic), and homogeneous
+`T+` / heterogeneous `(T1|T2)+` sequence classification. Supporting
+fixes: `xs_int_bound` constructors stamp their derived atomic type
+(`xs:long` etc); `namespace-uri()` returns `xs:anyURI`; `fn:data()`
+marks atomized real-node results as `xs:untypedAtomic` in XPath 4.0
+mode (preserving schema-aware typed atomization in XSLT/XSD lanes).
+Named exclusions: `type-of-008` (`namespace #p {}` constructor),
+`type-of-206`/`-208` (labeled record map types), `type-of-207`
+(`atomic-type-annotation`), `type-of-209` (`declare record`),
+`type-of-220`/`-221` (`jtree`/JNode lookup).
 
 ### P4 (XQuery 4.0) scoping note
 

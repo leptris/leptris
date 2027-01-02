@@ -721,9 +721,26 @@ static struct leptris_xpath_result* fn_data(XPathContext* ctx,
      * atom "\x03U" so `instance of` tells the two apart. */
     unsigned char* root_mask = NULL;
     size_t root_mask_n = 0;
+    int mark_untyped = 0;
     {
         struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
         if (!r) return NULL;
+        /* Atomizing real nodes yields xs:untypedAtomic items; mark
+         * them "\x03U" so type-of/data see the untyped type. */
+        if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value &&
+            r->value.nodeset_value->count > 0) {
+            XPathNodeSet* ns0 = r->value.nodeset_value;
+            int all_real = 1;
+            for (size_t i = 0; i < ns0->count; i++) {
+                void* nd0 = ns0->nodes[i];
+                if (!nd0 ||
+                    (int)XPATH_NODE_TYPE(nd0) == LEPTRIS_NODE_TEXT) {
+                    all_real = 0;
+                    break;
+                }
+            }
+            if (all_real && ctx->xpath40) mark_untyped = 1;
+        }
         if (ctx->assert_data_model && ctx->context_node) {
             /* Mirror collect_items(atomize=1)'s per-node item layout:
              * an array carrier expands to its members, every other node
@@ -787,6 +804,19 @@ static struct leptris_xpath_result* fn_data(XPathContext* ctx,
     if (root_mask && root_mask_n == cnt) {
         for (size_t i = 0; i < cnt; i++) {
             if (!root_mask[i] || !items[i]) continue;
+            size_t l = strlen(items[i]);
+            char* marked = (char*)malloc(l + 3);
+            if (!marked) continue;
+            marked[0] = '\x03';
+            marked[1] = 'U';
+            memcpy(marked + 2, items[i], l + 1);
+            free(items[i]);
+            items[i] = marked;
+        }
+    }
+    if (mark_untyped && items) {
+        for (size_t i = 0; i < cnt; i++) {
+            if (!items[i] || items[i][0] == '\x03') continue;
             size_t l = strlen(items[i]);
             char* marked = (char*)malloc(l + 3);
             if (!marked) continue;
@@ -4838,6 +4868,7 @@ static struct leptris_xpath_result* xs_int_bound(
     out->value.number_value = (double)iv;
     out->is_int = 1;
     out->int_value = iv;
+    out->atomic_type = tname;
     (void)n;
     return out;
 }
@@ -24412,6 +24443,178 @@ static struct leptris_xpath_result* fn_collation_available(
     return out;
 }
 
+/* ---- F&O 4.0 fn:type-of (slice 39) ---- */
+static const char* fn40_typeof_tag(int tag) {
+    switch (tag) {
+        case (int)LEPTRIS_NODE_TYPE_ELEMENT: return "element()";
+        case (int)LEPTRIS_NODE_TYPE_TEXT:
+        case (int)LEPTRIS_NODE_TYPE_CDATA: return "text()";
+        case (int)LEPTRIS_NODE_TYPE_COMMENT: return "comment()";
+        case (int)LEPTRIS_NODE_TYPE_PI:
+            return "processing-instruction()";
+        case (int)LEPTRIS_NODE_TYPE_DOCUMENT: return "document-node()";
+        case (int)LEPTRIS_NODE_ATTRIBUTE: return "attribute()";
+        case (int)LEPTRIS_NODE_NAMESPACE: return "namespace-node()";
+        default: return "item()";
+    }
+}
+
+static void fn40_typeof_member(void* nd, char* buf, size_t cap) {
+    int tag = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+    if (tag == (int)LEPTRIS_NODE_TEXT) {
+        const char* c = ((XPathTextNode*)nd)->content;
+        if (c && c[0] == '\x03' && c[1]) {
+            char m = c[1];
+            if (strncmp(c, "\x03MAP", 4) == 0) {
+                snprintf(buf, cap, "map(*)");
+                return;
+            }
+            if (strncmp(c, "\x03LST", 4) == 0 ||
+                strncmp(c, "\x03SEQ", 4) == 0) {
+                snprintf(buf, cap, "array(*)");
+                return;
+            }
+            if (m == 'F' &&
+                (c[2] == 'R' ||
+                 (c[2] == 'N' && c[3] == '\x02') || c[2] == 'P' ||
+                 c[2] == 'B')) {
+                snprintf(buf, cap, "fn(*)");
+                return;
+            }
+            if (m == 'P') {
+                void* cn = xpath_carrier_node_of(c);
+                if (cn) {
+                    snprintf(buf, cap, "%s",
+                             fn40_typeof_tag((int)XPATH_NODE_TYPE(cn)));
+                    return;
+                }
+                snprintf(buf, cap, "xs:string");
+                return;
+            }
+            if (m == 'd') {
+                double tmp = 0;
+                snprintf(buf, cap,
+                         leptris_dur_try_seconds(c + 2, &tmp)
+                             ? "xs:dayTimeDuration"
+                             : "xs:yearMonthDuration");
+                return;
+            }
+            static const struct {
+                char m;
+                const char* t;
+            } k_marks[] = {
+                {'N', "xs:integer"}, {'D', "xs:decimal"},
+                {'O', "xs:double"}, {'F', "xs:float"},
+                {'B', "xs:boolean"}, {'T', "xs:dateTime"},
+                {'E', "xs:date"}, {'t', "xs:time"},
+                {'Y', "xs:gYear"}, {'J', "xs:gYearMonth"},
+                {'K', "xs:gMonthDay"}, {'Q', "xs:gDay"},
+                {'H', "xs:gMonth"}, {'X', "xs:hexBinary"},
+                {'W', "xs:base64Binary"}, {'Z', "xs:QName"},
+                {'U', "xs:untypedAtomic"},
+            };
+            for (size_t i = 0; i < sizeof k_marks / sizeof k_marks[0]; i++)
+                if (m == k_marks[i].m) {
+                    snprintf(buf, cap, "%s", k_marks[i].t);
+                    return;
+                }
+        }
+        snprintf(buf, cap, "xs:string");
+        return;
+    }
+    if (tag >= 0) {
+        snprintf(buf, cap, "%s", fn40_typeof_tag(tag));
+        return;
+    }
+    snprintf(buf, cap, "xs:string");
+}
+
+static struct leptris_xpath_result* fn_type_of(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    char out[256];
+    out[0] = 0;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        int empty = 0;
+        size_t i0 = 0;
+        if (ns->count == 0) {
+            empty = 1;
+        } else {
+            /* synthetic empty-sequence marker member */
+            while (i0 < ns->count && ns->nodes[i0] &&
+                   (int)XPATH_NODE_TYPE(ns->nodes[i0]) ==
+                       LEPTRIS_NODE_TEXT) {
+                const char* c =
+                    ((XPathTextNode*)ns->nodes[i0])->content;
+                if (c && strcmp(c, "\x03E") == 0) {
+                    i0++;
+                    continue;
+                }
+                break;
+            }
+            if (i0 >= ns->count) empty = 1;
+        }
+        if (empty) {
+            snprintf(out, sizeof out, "empty-sequence()");
+        } else if (ns->count - i0 == 1) {
+            fn40_typeof_member(ns->nodes[i0], out, sizeof out);
+        } else {
+            char types[16][64];
+            size_t nt = 0;
+            for (size_t i = i0; i < ns->count; i++) {
+                if (!ns->nodes[i]) continue;
+                char tb[64];
+                fn40_typeof_member(ns->nodes[i], tb, sizeof tb);
+                if (strcmp(tb, "empty-sequence()") == 0) continue;
+                int found = 0;
+                for (size_t j = 0; j < nt; j++)
+                    if (strcmp(types[j], tb) == 0) { found = 1; break; }
+                if (!found && nt < 16)
+                    snprintf(types[nt++], sizeof types[0], "%s", tb);
+            }
+            if (nt == 0) {
+                snprintf(out, sizeof out, "empty-sequence()");
+            } else if (nt == 1) {
+                snprintf(out, sizeof out, "%s+", types[0]);
+            } else {
+                size_t o = 0;
+                o += (size_t)snprintf(out + o, sizeof out - o, "(");
+                for (size_t j = 0;
+                     j < nt && o + 4 < sizeof out; j++) {
+                    if (j)
+                        o += (size_t)snprintf(out + o,
+                                              sizeof out - o, "|");
+                    o += (size_t)snprintf(out + o, sizeof out - o,
+                                          "%s", types[j]);
+                }
+                snprintf(out + o, sizeof out - o, ")+");
+            }
+        }
+    } else if (r->type == XPATH_RESULT_NUMBER) {
+        const char* at = r->atomic_type;
+        if (!at)
+            snprintf(out, sizeof out, "xs:integer");
+        else
+            snprintf(out, sizeof out, "%s", at);
+    } else if (r->type == XPATH_RESULT_BOOLEAN) {
+        snprintf(out, sizeof out, "xs:boolean");
+    } else if (r->type == XPATH_RESULT_STRING) {
+        snprintf(out, sizeof out, "%s",
+                 r->atomic_type ? r->atomic_type : "xs:string");
+    } else {
+        snprintf(out, sizeof out, "item()");
+    }
+    xpath_result_free(r);
+    struct leptris_xpath_result* res =
+        xpath_result_new(XPATH_RESULT_STRING);
+    if (!res) return NULL;
+    res->value.string_value = leptris_strdup(out);
+    return res;
+}
+
 void xpath_register_fn31(XPathFunctionRegistry* registry) {
     if (!registry) return;
     xpath_function_registry_register(registry, "exists", fn_exists, 1, 1);
@@ -24525,6 +24728,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "seconds", fn_seconds, 1, 1);
     xpath_function_registry_register(registry, "duration-to-seconds", fn_duration_to_seconds, 1, 1);
     xpath_function_registry_register(registry, "days-in-month", fn_days_in_month, 1, 1);
+    xpath_function_registry_register(registry, "type-of", fn_type_of, 1, 1);
     xpath_function_registry_register(registry, "default-language", fn_default_language, 0, 0);
     xpath_function_registry_register(registry, "string-to-codepoints", fn_string_to_codepoints, 1, 1);
     xpath_function_registry_register(registry, "codepoints-to-string", fn_codepoints_to_string, 1, 1);

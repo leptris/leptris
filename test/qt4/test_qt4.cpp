@@ -2895,3 +2895,11 @@ TEST(Qt4Subset, ProdLambdaExpr) {
 TEST(Qt4Subset, ProdParenthesizedExpr) {
     run_test_set("prod/ParenthesizedExpr.xml", kCtxEnvs, kParamEnvs, 16);
 }
+
+/* F&O 4.0 fn:type-of (slice 39). */
+TEST(Qt4Subset, FnTypeOf) {
+    run_test_set("fn/type-of.xml", kCtxEnvs, kParamEnvs, 29, {},
+                 {"type-of-008", "type-of-206", "type-of-207",
+                  "type-of-208", "type-of-209", "type-of-220",
+                  "type-of-221"});
+}
