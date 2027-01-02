@@ -76,6 +76,17 @@ static int x10_has_3x_syntax(const char* e) {
     return 0;
 }
 
+static struct leptris_xpath_result* xpath_eval_string_ex(
+    LeptrisDocument doc,
+    LeptrisElement context,
+    const char* expression,
+    struct leptris_xpath_ns_map* ns,
+    XPathVariableSet* vars,
+    size_t pos,
+    size_t size,
+    int syntax_error_to_channel,
+    const LeptrisXPathEvalOptions* opts);
+
 LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
     LeptrisDocument doc,
     LeptrisElement context,
@@ -103,6 +114,38 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
     return leptris_xpath_eval(doc, context, expression);
 }
 
+LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_with_options(
+    LeptrisDocument doc,
+    LeptrisElement context,
+    const char* expression,
+    LeptrisXPathVariableSet variables,
+    LeptrisXPathNsSet namespaces,
+    LeptrisXPathVersion version,
+    const LeptrisXPathEvalOptions* options,
+    LeptrisStatus* status
+) {
+    if (status) *status = LEPTRIS_OK;
+    if (!doc || !expression) {
+        if (status) *status = LEPTRIS_ERROR_NULL_ARG;
+        return NULL;
+    }
+    if (version != LEPTRIS_XPATH_10 && version != LEPTRIS_XPATH_31) {
+        if (status) *status = LEPTRIS_ERROR_INVALID_ARG;
+        return NULL;
+    }
+    if (version == LEPTRIS_XPATH_10 && x10_has_3x_syntax(expression)) {
+        leptris_set_error(
+            (leptris_error_code)LEPTRIS_ERROR_INVALID_ARG,
+            "XPath 3.x syntax rejected in LEPTRIS_XPATH_10 mode");
+        if (status) *status = LEPTRIS_ERROR_INVALID_ARG;
+        return NULL;
+    }
+    return xpath_eval_string_ex(
+        doc, context, expression,
+        (struct leptris_xpath_ns_map*)namespaces,
+        (XPathVariableSet*)variables, 1, 1, 1, options);
+}
+
 /* Shared string-expression evaluation for the public string APIs.
  *
  * AST + bytecode cache (TODO 113 + TODO 120 Phase F + #2476): repeated
@@ -119,7 +162,7 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
  * are the XPath context position defaults (1/1). `syntax_error_to_channel`
  * preserves leptris_set_error reporting for the ns/vars entry points,
  * which historically routed through leptris_xpath_compile. */
-static struct leptris_xpath_result* xpath_eval_string(
+static struct leptris_xpath_result* xpath_eval_string_ex(
     LeptrisDocument doc,
     LeptrisElement context,
     const char* expression,
@@ -127,7 +170,8 @@ static struct leptris_xpath_result* xpath_eval_string(
     XPathVariableSet* vars,
     size_t pos,
     size_t size,
-    int syntax_error_to_channel
+    int syntax_error_to_channel,
+    const LeptrisXPathEvalOptions* opts
 ) {
     if (!doc || !expression) return NULL;
 
@@ -192,6 +236,12 @@ static struct leptris_xpath_result* xpath_eval_string(
     xpath_ctx->variable_set = vars;
     xpath_ctx->context_position = pos;
     xpath_ctx->context_size = size ? size : 1;
+    if (opts && opts->has_clock) {
+        xpath_ctx->clock_injected = 1;
+        xpath_ctx->clock_sec = opts->current_time;
+        xpath_ctx->clock_has_tz = opts->has_timezone ? 1 : 0;
+        xpath_ctx->clock_tz_min = opts->tz_offset_minutes;
+    }
 
     struct leptris_xpath_result* result = NULL;
     if (bc) {
@@ -233,6 +283,21 @@ static struct leptris_xpath_result* xpath_eval_string(
     xpath_ast_cache_release(ast);
 
     return xpath_result_publish(result);
+}
+
+/* Plain evaluation (no options) wrapper for the historical callers. */
+static struct leptris_xpath_result* xpath_eval_string(
+    LeptrisDocument doc,
+    LeptrisElement context,
+    const char* expression,
+    struct leptris_xpath_ns_map* ns,
+    XPathVariableSet* vars,
+    size_t pos,
+    size_t size,
+    int syntax_error_to_channel
+) {
+    return xpath_eval_string_ex(doc, context, expression, ns, vars, pos,
+                                size, syntax_error_to_channel, NULL);
 }
 
 LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(

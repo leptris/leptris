@@ -100,6 +100,23 @@ typedef enum {
     LEPTRIS_XPATH_FN_BUILTIN       /* builtin closure (e.g. fn:parse-csv()?get) */
 } LeptrisXPathFunctionKind;
 
+/* Evaluation options for leptris_xpath_eval_with_options (append-only
+ * ABI: pass struct_size = sizeof(LeptrisXPathEvalOptions)).
+ *
+ * Injected clock (moxml #136): when has_clock is set, the XPath
+ * current-dateTime() / current-date() / current-time() functions and
+ * fn:implicit-timezone() read this instant and offset instead of the
+ * system clock. Without has_clock the engine keeps its default
+ * (system UTC clock, implicit timezone PT0S). */
+typedef struct LeptrisXPathEvalOptions {
+    size_t struct_size;          /* sizeof(LeptrisXPathEvalOptions) */
+    int has_clock;               /* 1 = injected clock below applies */
+    long long current_time;      /* seconds since 1970-01-01T00:00:00Z */
+    int has_timezone;            /* 1 = tz_offset_minutes applies */
+    int tz_offset_minutes;       /* offset from UTC, e.g. 120 = +02:00 */
+    unsigned flags;              /* reserved: 0 */
+} LeptrisXPathEvalOptions;
+
 /* ============================================================================
  * Node Kinds
  * ============================================================================ */

@@ -146,6 +146,10 @@ void xpath_context_init(XPathContext* context,
     context->context_position = 1;
     context->context_size = 1;
     context->now_cached = 0;
+    context->clock_injected = 0;
+    context->clock_sec = 0;
+    context->clock_tz_min = 0;
+    context->clock_has_tz = 0;
     context->error_msg[0] = '\0';
     context->current_predicate_node = NULL;
     context->to_boolean = 0;

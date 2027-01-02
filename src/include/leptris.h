@@ -3545,6 +3545,39 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
 );
 
 /**
+ * Evaluate an XPath expression with variables, namespaces, a pinned
+ * language version and evaluation options (injected clock/timezone).
+ *
+ * `variables` and `namespaces` may be NULL. `version` is
+ * LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31. `options` (may be NULL) carries
+ * the injected evaluation clock (moxml #136): current-dateTime(),
+ * current-date(), current-time() and fn:implicit-timezone() then read
+ * the supplied instant/offset instead of the system clock.
+ *
+ * @param doc Document to evaluate against
+ * @param context Context node (NULL = document root)
+ * @param expression Expression text
+ * @param variables Variable set (can be NULL)
+ * @param namespaces Namespace set (can be NULL)
+ * @param version LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31
+ * @param options Evaluation options (can be NULL)
+ * @param status Optional status out-param
+ * @return Result handle, or NULL on error (free with
+ *         leptris_xpath_result_free)
+ * Memory: Caller owns the result.
+ */
+LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_with_options(
+    LeptrisDocument doc,
+    LeptrisElement context,
+    const char* expression,
+    LeptrisXPathVariableSet variables,
+    LeptrisXPathNsSet namespaces,
+    LeptrisXPathVersion version,
+    const LeptrisXPathEvalOptions* options,
+    LeptrisStatus* status
+);
+
+/**
  * Compile an XPath expression once, evaluate many times
  *
  * Skips the per-call expression hash + cache probe that
