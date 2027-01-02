@@ -173,12 +173,15 @@ static int xpath_scan_forbidden(const char* e, LeptrisXPathVersion v) {
             }
         }
         /* Square array constructor (3.1): '[' in expression-start
-         * position. */
+         * position.  A '*' before '[' is a wildcard NameTest with a
+         * predicate (`*[@id]`, `*[1]`, `descendant *[last()]`) —
+         * valid XPath 1.0 — not a multiplication leading an array
+         * constructor. */
         if (rank < 31 && *p == '[') {
             int start_pos = 1;
             if (prev) {
                 char pc = *prev;
-                start_pos = (strchr("(,:=!&|+-*/<>", pc) != NULL);
+                start_pos = (strchr("(,:=!&|+-/<>", pc) != NULL);
             }
             if (start_pos) return 1;
         }
