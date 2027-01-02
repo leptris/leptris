@@ -337,9 +337,18 @@ widening the adopted set.
 | `contains-token` | 51 | 43 | 1 | 7 (env `dyn`) |
 | `ends-with` | 70 | 60 | 0 | 10 (env `dyn`) |
 | `string-join` | 48 | 45 | 0 | 3 (spec-gated) |
-| **total** | **4916** | **4625** | **172** | **119** |
+| `anyURI-equal` | 22 | 22 | 0 | — |
+| `anyURI-greater-than` | 10 | 10 | 0 | — |
+| `anyURI-less-than` | 8 | 8 | 0 | — |
+| `string-equal` | 15 | 15 | 0 | — |
+| `string-greater-than` | 9 | 9 | 0 | — |
+| `string-less-than` | 10 | 10 | 0 | — |
+| `KeywordArguments` | 1 | 1 | 0 | — |
+| `LambdaExpr` | 8 | 8 | 0 | — |
+| `ParenthesizedExpr` | 20 | 16 | 0 | 4 |
+| **total** | **5019** | **4724** | **172** | **123** |
 
-The 4916 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 5019 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1271,6 +1280,19 @@ empty collation arguments denote the default collation in
 `collation_mode_c`; `contains-token` accepts the 3-argument collation
 form (HTML ASCII case-insensitive) and keyword signature;
 `contains`/`starts-with`/`ends-with` keyword signatures added.
+
+Slice 38 additions (totals 5019 vendored / 4724 adopted / 172
+named-excluded / 123 other-skipped / 0 red; `test_qt4` 159/159,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): small `op/` and `prod/` sets
+batch — **`op/anyURI-equal`** (22/22), **`op/anyURI-greater-than`**
+(10/10), **`op/anyURI-less-than`** (8/8), **`op/string-equal`**
+(15/15), **`op/string-greater-than`** (9/9), **`op/string-less-than`**
+(10/10), **`prod/KeywordArguments`** (1/1), **`prod/LambdaExpr`**
+(8/8), and **`prod/ParenthesizedExpr`** (16/16 run; 4 skipped). These
+sets exercise the existing comparison operators, keyword-argument
+canonicalisation, XQuery 4.0 lambda expressions, and parenthesized
+expressions with no engine changes required.
 
 ### P4 (XQuery 4.0) scoping note
 
