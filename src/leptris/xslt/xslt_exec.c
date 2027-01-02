@@ -6860,6 +6860,12 @@ static int op_element(XsltExec* ex, const XsltInstr* in,
 static int op_attribute(XsltExec* ex, const XsltInstr* in,
                         LeptrisElement node) {
     if (!in->name || !ex->pending_parent) return 0;
+    /* §7.1.3: an attribute instantiated after the target element
+     * already has a child node is ignored (Xalan drops it and logs
+     * "Cannot add attribute ... after child nodes"; XSLT 1.0
+     * recovery rule). Attributes are not children, so a run of
+     * xsl:attribute instructions before any content all survive. */
+    if (leptris_elem_first_child(ex->pending_parent)) return 0;
     /* §7.1.3: the name is an ATTRIBUTE VALUE TEMPLATE; the content
      * is the string-value of ALL child instructions (the shared
      * capture — value-of, xsl:number, xsl:text all contribute). */
