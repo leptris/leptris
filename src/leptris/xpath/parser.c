@@ -5780,6 +5780,7 @@ static XPathASTNode* parse_location_path(XPathParser* parser) {
             !current_token_is(parser, TOK_RPAREN) &&
             !current_token_is(parser, TOK_RBRACKET) &&
             !current_token_is(parser, TOK_COMMA) &&
+            !current_token_is(parser, TOK_BANG) &&
             !current_token_is(parser, TOK_PIPE)) {
 
             XPathASTNode* rel = parse_relative_location_path(parser);
