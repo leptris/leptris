@@ -1544,13 +1544,23 @@ int leptris_atom_seq_eq_n(const char* a, const char* b, int nan_equal) {
     }
     /* Typed families (calendar/binary/QName) are comparable only
      * within the same family; mixed marked pairs (family vs
-     * numeric) never eq — both sides strtod to 0.0 otherwise. */
+     * numeric) never eq — both sides strtod to 0.0 otherwise.
+     * xs:hexBinary and xs:base64Binary share the binary value space
+     * (PR2168) and compare by octets across the two families. */
     if (ka && kb && ka != kb) {
+        int a_bin = (ka == 'X' || ka == 'W');
+        int b_bin = (kb == 'X' || kb == 'W');
+        if (a_bin && b_bin)
+            return xpath_binary_lexical_equal(ka == 'W', a + 2,
+                                              kb == 'W', b + 2);
         int na_num = (ka == 'N' || ka == 'F' || ka == 'D');
         int nb_num = (kb == 'N' || kb == 'F' || kb == 'D');
         if (!(na_num && nb_num)) return 0;
     }
     if (ka && ka == kb && strchr("ETtYJKQHXWZdU", ka)) {
+        if (ka == 'X' || ka == 'W')
+            return xpath_binary_lexical_equal(ka == 'W', a + 2,
+                                              kb == 'W', b + 2);
         if (ka == 'Z') {
             /* QName eq is namespace+local; a dual carrier embeds
              * "<lexical>\x1A{uri}local", a stored key is canonical-only.
@@ -1626,6 +1636,14 @@ static char* op_node_raw_text(void* node) {
 /* Order-by key compare: time-shaped keys order by the
  * timezone-normalized instant (cbcl-distinct-values-007). */
 static int ob_key_cmp(const char* ka, const char* kb) {
+    /* binary keys ride a \x03X / \x03W mark: order by octets, not
+     * by lexical text (hexBinary-lt-15 / base64Binary-lt-15). */
+    if (ka && kb && ka[0] == '\x03' && (ka[1] == 'X' || ka[1] == 'W') &&
+        kb[0] == '\x03' && (kb[1] == 'X' || kb[1] == 'W')) {
+        int bc = xpath_binary_compare(ka[1] == 'W', ka + 2,
+                                      kb[1] == 'W', kb + 2);
+        if (bc != -2) return bc;
+    }
     double ta, tb;
     if (leptris_time_norm_seconds(ka, NULL, &ta) &&
         leptris_time_norm_seconds(kb, NULL, &tb))
@@ -1986,6 +2004,15 @@ static int xq_temporal_lex_cmp(int op, const char* lvs, const char* rvs) {
                : c >= 0;
     }
     return -2;
+}
+
+/* xs:hexBinary / xs:base64Binary result classifier for value
+ * comparisons (1 = hexBinary, 2 = base64Binary, 0 = other). */
+static int xp40_binary_kind(const struct leptris_xpath_result* r) {
+    if (!r || r->type != XPATH_RESULT_STRING || !r->atomic_type) return 0;
+    if (strcmp(r->atomic_type, "xs:hexBinary") == 0) return 1;
+    if (strcmp(r->atomic_type, "xs:base64Binary") == 0) return 2;
+    return 0;
 }
 
 /* ---- XPath 4.0 (QT4CG drafts) helpers ---- */
@@ -5521,6 +5548,49 @@ grp_cleanup:
                             struct leptris_xpath_result* kr =
                                 evaluate_expr(ctx, ast->children[2 + ki * 2]);
                             char* kv = kr ? xpath_to_string(kr) : NULL;
+                            /* binary order-by keys keep their atomic
+                             * family as a \x03X / \x03W mark so the
+                             * comparator orders by octets, not
+                             * lexical text. */
+                            if (kr && kv) {
+                                char bmark = 0;
+                                if (kr->type == XPATH_RESULT_STRING &&
+                                    kr->atomic_type) {
+                                    if (strcmp(kr->atomic_type,
+                                               "xs:hexBinary") == 0)
+                                        bmark = 'X';
+                                    else if (strcmp(kr->atomic_type,
+                                                    "xs:base64Binary") == 0)
+                                        bmark = 'W';
+                                } else if (kr->type == XPATH_RESULT_NODESET &&
+                                           kr->value.nodeset_value &&
+                                           kr->value.nodeset_value->count == 1) {
+                                    void* nd =
+                                        kr->value.nodeset_value->nodes[0];
+                                    const char* c =
+                                        (nd && XPATH_NODE_TYPE(nd) ==
+                                                   LEPTRIS_NODE_TEXT)
+                                            ? ((XPathTextNode*)nd)->content
+                                            : NULL;
+                                    if (c && c[0] == '\x03' &&
+                                        (c[1] == 'X' || c[1] == 'W')) {
+                                        bmark = c[1];
+                                        free(kv);
+                                        kv = leptris_strdup(c + 2);
+                                    }
+                                }
+                                if (bmark && kv) {
+                                    size_t kvl = strlen(kv);
+                                    char* mk = (char*)malloc(kvl + 3);
+                                    if (mk) {
+                                        mk[0] = '\x03';
+                                        mk[1] = bmark;
+                                        memcpy(mk + 2, kv, kvl + 1);
+                                        free(kv);
+                                        kv = mk;
+                                    }
+                                }
+                            }
                             if (n_obit == 0 && kr &&
                                 kr->type == XPATH_RESULT_STRING)
                                 ob_strmask |= 1u << ki;
@@ -8875,6 +8945,16 @@ grp_cleanup:
                                        leptris_dur_try_seconds(mc + 2,
                                                                &sv));
                         }
+                    } else if (strcmp(base, "xs:hexBinary") == 0 ||
+                               strcmp(base, "xs:base64Binary") == 0 ||
+                               strcmp(base, "xs:QName") == 0) {
+                        /* binary/QName sequence carriers keep their
+                         * atomic type as the \x03<mark> carrier */
+                        char want = strcmp(base, "xs:hexBinary") == 0
+                                        ? 'X'
+                                    : strcmp(base, "xs:base64Binary") == 0
+                                        ? 'W' : 'Z';
+                        m = mc && mc[0] == '\x03' && mc[1] == want;
                     } else if (is_num_ty) {
                         m = is_num_member;
                         if (m && is_int_ty && mc) {
@@ -8907,6 +8987,11 @@ grp_cleanup:
                         v->atomic_type &&
                         strcmp(v->atomic_type, base) == 0;
                 }
+                else if (strcmp(base, "xs:hexBinary") == 0 ||
+                         strcmp(base, "xs:base64Binary") == 0 ||
+                         strcmp(base, "xs:QName") == 0)
+                    m = v->type == XPATH_RESULT_STRING && v->atomic_type &&
+                        strcmp(v->atomic_type, base) == 0;
                 else if (is_num_ty) {
                     /* Map lookups decode stored numeric marks into a
                      * STRING result carrying atomic_type (#2612 slice
@@ -10212,6 +10297,71 @@ grp_cleanup:
             else if ((is_equality_op || ctx->xquery_spelling) &&
                      left->type == XPATH_RESULT_STRING &&
                      right->type == XPATH_RESULT_STRING) {
+                /* xs:hexBinary / xs:base64Binary value comparison
+                 * (PR2168): compare by decoded octets, cross-family
+                 * allowed; a binary value compared with a non-binary
+                 * string is a type error (hexBinary-lt-26). */
+                int lbk = xp40_binary_kind(left);
+                int rbk = xp40_binary_kind(right);
+                if (lbk || rbk) {
+                    /* General comparison: an xs:untypedAtomic operand
+                     * casts to the binary type of the other operand
+                     * (hexBinary-lt-24/gt-24); any other non-binary
+                     * string comparison is a type error
+                     * (hexBinary-lt-26). */
+                    int lu = left->type == XPATH_RESULT_STRING &&
+                             left->atomic_type &&
+                             strcmp(left->atomic_type,
+                                    "xs:untypedAtomic") == 0;
+                    int ru = right->type == XPATH_RESULT_STRING &&
+                             right->atomic_type &&
+                             strcmp(right->atomic_type,
+                                    "xs:untypedAtomic") == 0;
+                    int lfam = lbk ? lbk : ((rbk && lu) ? rbk : 0);
+                    int rfam = rbk ? rbk : ((lbk && ru) ? lbk : 0);
+                    if (!lfam || !rfam) {
+                        snprintf(ctx->error_code,
+                                 sizeof(ctx->error_code), "XPTY0004");
+                        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                                 "binary value compared with xs:string");
+                        xpath_result_free_ctx(ctx, left);
+                        xpath_result_free_ctx(ctx, right);
+                        if (result) xpath_result_free_ctx(ctx, result);
+                        return NULL;
+                    }
+                    int bcmp = xpath_binary_compare(
+                        lfam == 2,
+                        left->value.string_value
+                            ? left->value.string_value : "",
+                        rfam == 2,
+                        right->value.string_value
+                            ? right->value.string_value : "");
+                    if (bcmp != -2) {
+                        switch (op) {
+                            case XPATH_OP_EQUAL:
+                                result->value.boolean_value = (bcmp == 0);
+                                break;
+                            case XPATH_OP_NOT_EQUAL:
+                                result->value.boolean_value = (bcmp != 0);
+                                break;
+                            case XPATH_OP_LESS:
+                                result->value.boolean_value = (bcmp < 0);
+                                break;
+                            case XPATH_OP_LESS_EQUAL:
+                                result->value.boolean_value = (bcmp <= 0);
+                                break;
+                            case XPATH_OP_GREATER:
+                                result->value.boolean_value = (bcmp > 0);
+                                break;
+                            default:
+                                result->value.boolean_value = (bcmp >= 0);
+                                break;
+                        }
+                        xpath_result_free_ctx(ctx, left);
+                        xpath_result_free_ctx(ctx, right);
+                        return result;
+                    }
+                }
                 /* Canonical comparison lexical: QName atoms keep the
                  * lexical in string_value (the F&O string value) and
                  * the resolved "{uri}local" expanded name in

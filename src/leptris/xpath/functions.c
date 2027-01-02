@@ -1415,6 +1415,18 @@ static int de_item_equal(DeItem* a, DeItem* b,
         case 2: {
             const char* as = a->str ? a->str : (a->borrow ? a->borrow : "");
             const char* bs = b->str ? b->str : (b->borrow ? b->borrow : "");
+            int abin = a->type && (strcmp(a->type, "xs:hexBinary") == 0 ||
+                                   strcmp(a->type, "xs:base64Binary") == 0);
+            int bbin = b->type && (strcmp(b->type, "xs:hexBinary") == 0 ||
+                                   strcmp(b->type, "xs:base64Binary") == 0);
+            if (abin || bbin) {
+                /* binary value space: octet equality across
+                 * xs:hexBinary and xs:base64Binary (PR2168) */
+                if (!(abin && bbin)) return 0;
+                return xpath_binary_lexical_equal(
+                    strcmp(a->type, "xs:base64Binary") == 0, as,
+                    strcmp(b->type, "xs:base64Binary") == 0, bs);
+            }
             if (de_str_class(a->type) && de_str_class(b->type)) {
                 if (xpath_carrier_is_agg(as) && xpath_carrier_is_agg(bs) &&
                     as[1] == bs[1])
@@ -1496,6 +1508,14 @@ static size_t de_collect(struct leptris_xpath_result* r, DeItem* out,
                         out[i].kind = 2;
                         out[i].borrow = c;
                     }
+                } else if (c[0] == '\x03' &&
+                           (c[1] == 'X' || c[1] == 'W')) {
+                    /* binary atom carrier: typed item, octet-equal
+                     * across xs:hexBinary and xs:base64Binary */
+                    out[i].kind = 2;
+                    out[i].type = c[1] == 'X' ? "xs:hexBinary"
+                                              : "xs:base64Binary";
+                    out[i].str = leptris_strdup(c + 2);
                 } else if (c[0] == '\x03' && c[1] == 'A') {
                     /* attribute ctor carrier: kind 4 compares
                      * name + value (K2-SeqDeepEqualFunc-25/31/32) */

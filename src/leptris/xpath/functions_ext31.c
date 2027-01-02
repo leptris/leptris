@@ -181,6 +181,8 @@ static int num_int_lexical(const char* s) {
 #define AVG_KIND_FLT 2
 #define AVG_KIND_DEC 3
 #define AVG_KIND_NON 4
+#define AVG_KIND_HEX 5
+#define AVG_KIND_B64 6
 
 static unsigned char avg_kind_of(const char* content, int is_text) {
     if (!is_text || !content) return AVG_KIND_NON;
@@ -191,6 +193,11 @@ static unsigned char avg_kind_of(const char* content, int is_text) {
             return AVG_KIND_FLT;
         if (content[1] == 'O') return AVG_KIND_DBL;
         if (content[1] == 'D') return AVG_KIND_DEC;
+        /* xs:untypedAtomic promotes to xs:double in the numeric
+         * aggregate ladder (K-SeqMAXFunc-13/15/18). */
+        if (content[1] == 'U') return AVG_KIND_DBL;
+        if (content[1] == 'X') return AVG_KIND_HEX;
+        if (content[1] == 'W') return AVG_KIND_B64;
         if (content[1] == 'N') {
             const char* body = content + 2;
             if (body[0] == '\x02') body++;
@@ -371,6 +378,12 @@ static char** collect_items(XPathContext* ctx, XPathASTNode** args,
             else if (r->atomic_type &&
                      strcmp(r->atomic_type, "xs:decimal") == 0)
                 **out_kinds = AVG_KIND_DEC;
+            else if (r->atomic_type &&
+                     strcmp(r->atomic_type, "xs:hexBinary") == 0)
+                **out_kinds = AVG_KIND_HEX;
+            else if (r->atomic_type &&
+                     strcmp(r->atomic_type, "xs:base64Binary") == 0)
+                **out_kinds = AVG_KIND_B64;
             else {
                 char* sc = scalar_str(r);
                 /* Integer kind needs a NUMBER carrier: a STRING
@@ -1293,6 +1306,36 @@ static struct leptris_xpath_result* fn_avg_min_max(XPathContext* ctx,
                                           sizeof mbuf);
                 out->value.string_value = leptris_strdup(mbuf);
                 out->atomic_type = "xs:yearMonthDuration";
+            }
+            free_items(items, cnt);
+            free(kinds);
+            return out;
+        }
+    }
+    /* min/max over xs:hexBinary / xs:base64Binary: compare by octets
+     * and return the winning original item with its binary type
+     * (hexBinary-lt-14/gt-14, PR2168 cross-type ordering). */
+    if (which >= 2 && kinds) {
+        int all_bin = 1;
+        for (size_t k = 0; k < cnt && all_bin; k++)
+            if (kinds[k] != AVG_KIND_HEX && kinds[k] != AVG_KIND_B64)
+                all_bin = 0;
+        if (all_bin && cnt > 0) {
+            size_t bi = 0;
+            for (size_t k = 1; k < cnt; k++) {
+                int c = xpath_binary_compare(
+                    kinds[k] == AVG_KIND_B64, items[k],
+                    kinds[bi] == AVG_KIND_B64, items[bi]);
+                if ((which == 2 && c < 0) || (which == 3 && c > 0))
+                    bi = k;
+            }
+            xpath_result_free(out);
+            out = xpath_result_new(XPATH_RESULT_STRING);
+            if (out) {
+                out->value.string_value = leptris_strdup(items[bi]);
+                out->atomic_type = kinds[bi] == AVG_KIND_B64
+                                       ? "xs:base64Binary"
+                                       : "xs:hexBinary";
             }
             free_items(items, cnt);
             free(kinds);
@@ -3827,8 +3870,120 @@ TYPED_STRING_CTOR(fn_gyearmonth_ctor, "xs:gYearMonth")
 TYPED_STRING_CTOR(fn_gmonthday_ctor, "xs:gMonthDay")
 TYPED_STRING_CTOR(fn_gmonth_ctor, "xs:gMonth")
 TYPED_STRING_CTOR(fn_gday_ctor, "xs:gDay")
-TYPED_STRING_CTOR(fn_hexbinary_ctor, "xs:hexBinary")
-TYPED_STRING_CTOR(fn_base64binary_ctor, "xs:base64Binary")
+/* Binary constructors: casting between xs:hexBinary and
+ * xs:base64Binary converts the octets and re-spells them in the
+ * target lexical (XPath 4.0 PR2168); other inputs are lexical
+ * passthrough. */
+static char* xpath_bin_encode_hex(const unsigned char* b, size_t n) {
+    static const char hx[] = "0123456789ABCDEF";
+    char* out = (char*)malloc(n * 2 + 1);
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2] = hx[b[i] >> 4];
+        out[i * 2 + 1] = hx[b[i] & 15];
+    }
+    out[n * 2] = '\0';
+    return out;
+}
+
+static char* xpath_bin_encode_b64(const unsigned char* b, size_t n) {
+    static const char tb[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char* out = (char*)malloc(((n + 2) / 3) * 4 + 1);
+    if (!out) return NULL;
+    size_t k = 0, i = 0;
+    while (i + 2 < n) {
+        unsigned v = ((unsigned)b[i] << 16) | ((unsigned)b[i + 1] << 8) |
+                     (unsigned)b[i + 2];
+        out[k++] = tb[(v >> 18) & 63];
+        out[k++] = tb[(v >> 12) & 63];
+        out[k++] = tb[(v >> 6) & 63];
+        out[k++] = tb[v & 63];
+        i += 3;
+    }
+    if (i < n) {
+        unsigned v = (unsigned)b[i] << 16;
+        if (i + 1 < n) v |= (unsigned)b[i + 1] << 8;
+        out[k++] = tb[(v >> 18) & 63];
+        out[k++] = tb[(v >> 12) & 63];
+        if (i + 1 < n) {
+            out[k++] = tb[(v >> 6) & 63];
+            out[k++] = '=';
+        } else {
+            out[k++] = '=';
+            out[k++] = '=';
+        }
+    }
+    out[k] = '\0';
+    return out;
+}
+
+static struct leptris_xpath_result* fn_binary_ctor(XPathContext* ctx,
+        XPathASTNode** args, size_t n, int to_b64) {
+    (void)n;
+    const char* target = to_b64 ? "xs:base64Binary" : "xs:hexBinary";
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    int is_hex = r->type == XPATH_RESULT_STRING && r->atomic_type &&
+                 strcmp(r->atomic_type, "xs:hexBinary") == 0;
+    int is_b64 = r->type == XPATH_RESULT_STRING && r->atomic_type &&
+                 strcmp(r->atomic_type, "xs:base64Binary") == 0;
+    if ((is_hex || is_b64) && (to_b64 ? is_hex : is_b64) &&
+        r->value.string_value) {
+        const char* lex = r->value.string_value;
+        unsigned char* bytes = NULL;
+        size_t nb = 0;
+        int ok = xpath_binary_decode(is_b64, lex, strlen(lex), &bytes,
+                                     &nb);
+        xpath_result_free(r);
+        if (!ok) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "FOCA0002");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "%s: invalid binary lexical", target);
+            return NULL;
+        }
+        char* enc = to_b64 ? xpath_bin_encode_b64(bytes, nb)
+                           : xpath_bin_encode_hex(bytes, nb);
+        free(bytes);
+        struct leptris_xpath_result* out =
+            xpath_result_new(XPATH_RESULT_STRING);
+        if (!out) { free(enc); return NULL; }
+        out->value.string_value = enc;
+        out->atomic_type = target;
+        return out;
+    }
+    char* s = (r->type == XPATH_RESULT_NODESET)
+                  ? leptris_xpath_result_string(r) : scalar_str(r);
+    xpath_result_free(r);
+    if (s) {
+        /* Canonical lexical form: upper-case hexBinary digits and the
+         * canonical base64 spelling (the string value of a binary
+         * value is its canonical lexical representation). */
+        unsigned char* bytes = NULL;
+        size_t nb = 0;
+        if (xpath_binary_decode(to_b64, s, strlen(s), &bytes, &nb)) {
+            char* enc = to_b64 ? xpath_bin_encode_b64(bytes, nb)
+                               : xpath_bin_encode_hex(bytes, nb);
+            free(bytes);
+            if (enc) { free(s); s = enc; }
+        }
+    }
+    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) { free(s); return NULL; }
+    out->value.string_value = s ? s : leptris_strdup("");
+    out->atomic_type = target;
+    return out;
+}
+
+static struct leptris_xpath_result* fn_hexbinary_ctor(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    return fn_binary_ctor(ctx, args, n, 0);
+}
+
+static struct leptris_xpath_result* fn_base64binary_ctor(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    return fn_binary_ctor(ctx, args, n, 1);
+}
 TYPED_STRING_CTOR(fn_duration_ctor, "xs:duration")
 TYPED_STRING_CTOR(fn_daytimeduration_ctor, "xs:dayTimeDuration")
 TYPED_STRING_CTOR(fn_yearmonthduration_ctor, "xs:yearMonthDuration")
@@ -3841,10 +3996,19 @@ TYPED_STRING_CTOR(fn_nmtoken_ctor, "xs:NMTOKEN")
 TYPED_STRING_CTOR(fn_id_ctor, "xs:ID")
 TYPED_STRING_CTOR(fn_idref_ctor, "xs:IDREF")
 TYPED_STRING_CTOR(fn_entity_ctor, "xs:ENTITY")
-/* NOTE: xs:untypedAtomic() stays fn_passthrough_ctor (no 'U' family
- * mark): tagging its sequence members with 'U' changes fn:max/min
- * type promotion (QT3 K-SeqMAXFunc-13/15/18) — the value-model work
- * for the untypedAtomic constructor is P3. */
+/* xs:untypedAtomic() constructor: carries atomic_type xs:untypedAtomic
+ * on the scalar result (and therefore the \x03U family mark in
+ * sequences, matching cast as xs:untypedAtomic) so general
+ * comparisons can apply the untypedAtomic casting rules against
+ * typed operands (e.g. the binary comparison cast, hexBinary-lt-24)
+ * and the numeric aggregate ladder promotes it to xs:double
+ * (avg_kind_of). */
+static struct leptris_xpath_result* fn_untypedatomic_ctor(
+        XPathContext* ctx, XPathASTNode** args, size_t n) {
+    struct leptris_xpath_result* out = fn_passthrough_ctor(ctx, args, n);
+    if (out) out->atomic_type = "xs:untypedAtomic";
+    return out;
+}
 
 /* Extract an integer field from an ISO date/dateTime/time/duration
  * string. which: 1 year 2 month 3 day 4 hours 5 minutes
@@ -6242,6 +6406,40 @@ static int map_bin_keys_equal(char ma, const char* a, size_t al,
     free(ba);
     free(bb);
     return eq;
+}
+
+/* Public binary value-space helpers (functions.h): decode, octet
+ * equality across the two binary families, and octet ordering. */
+int xpath_binary_decode(int is_b64, const char* s, size_t n,
+                        unsigned char** out, size_t* outn) {
+    return is_b64 ? map_b64_decode(s, n, out, outn)
+                  : map_hex_decode(s, n, out, outn);
+}
+
+int xpath_binary_lexical_equal(int b64_a, const char* a, int b64_b,
+                               const char* b) {
+    if (!a || !b) return 0;
+    return map_bin_keys_equal(b64_a ? 'W' : 'X', a, strlen(a),
+                              b64_b ? 'W' : 'X', b, strlen(b));
+}
+
+int xpath_binary_compare(int b64_a, const char* a, int b64_b,
+                         const char* b) {
+    if (!a || !b) return -2;
+    unsigned char* ba = NULL;
+    unsigned char* bb = NULL;
+    size_t na = 0, nb = 0;
+    int oka = xpath_binary_decode(b64_a, a, strlen(a), &ba, &na);
+    int okb = xpath_binary_decode(b64_b, b, strlen(b), &bb, &nb);
+    int cmp = -2;
+    if (oka && okb) {
+        size_t m = na < nb ? na : nb;
+        int c = m ? memcmp(ba, bb, m) : 0;
+        cmp = c ? (c < 0 ? -1 : 1) : (na < nb ? -1 : na > nb ? 1 : 0);
+    }
+    free(ba);
+    free(bb);
+    return cmp;
 }
 
 /* Canonical expanded-name slice of a QName key payload: a synthetic
@@ -23038,6 +23236,15 @@ static struct leptris_xpath_result* fn_atomic_equal(
                 if (isnan(da) && isnan(db)) eq = 1;
                 else if (isnan(da) || isnan(db)) eq = 0;
                 else eq = (da == db);
+            } else if (ta && tb &&
+                       (strcmp(ta, "xs:hexBinary") == 0 ||
+                        strcmp(ta, "xs:base64Binary") == 0) &&
+                       (strcmp(tb, "xs:hexBinary") == 0 ||
+                        strcmp(tb, "xs:base64Binary") == 0)) {
+                /* binary value space: octets across both families */
+                eq = xpath_binary_lexical_equal(
+                    strcmp(ta, "xs:base64Binary") == 0, la,
+                    strcmp(tb, "xs:base64Binary") == 0, lb);
             } else {
                 eq = strcmp(la, lb) == 0;
             }
@@ -25328,7 +25535,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     /* String-classed and gREG surface (QT3 deep-equal/index-of/
      * distinct-values families): untypedAtomic is string-equal;
      * binary/gREG compare by lexical form in this engine. */
-    xpath_function_registry_register(registry, "xs:untypedAtomic", fn_passthrough_ctor, 1, 1);
+    xpath_function_registry_register(registry, "xs:untypedAtomic", fn_untypedatomic_ctor, 1, 1);
     xpath_function_registry_register(registry, "xs:hexBinary", fn_hexbinary_ctor, 1, 1);
     xpath_function_registry_register(registry, "xs:base64Binary", fn_base64binary_ctor, 1, 1);
     xpath_function_registry_register(registry, "xs:gYear", fn_gyear_ctor, 1, 1);
