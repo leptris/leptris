@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [1.10.41] - 2027-01-02
+
+### Added
+
+- **AVX2 structural-index fast paths (#2611, #2753).** Runtime-dispatched x86_64 AVX2 kernels (`target("avx2")`, `leptris_cpu_detect()` gate) for short attributes, exact rows, long values and quoted-value scanning, mirroring the NEON contracts while keeping SWAR/SSE2 as the generic path. `LEPTRIS_INDEX_NO_AVX2` override and `leptris_index_avx2_for_tests` differential hook; new tests `Avx2ShortAttrAndExactRowBoundaries`, `Avx2LongValueBoundaries`, `Avx2AttributePathMatchesGeneric` (43/43 index tests; verified on emulated x86_64 AVX2, generic, compiled-out, thin-LTO, amalgamated, ASAN and UBSan lanes).
+
+### Fixed
+
+- **glibc 2.17 `MAP_ANONYMOUS` compatibility (#2611, #2752).** `src/leptris/index/index.c` now defines `_BSD_SOURCE` alongside `_DEFAULT_SOURCE` before its includes, matching `memory/arena.c`. glibc < 2.19 (manylinux2014 is 2.17) exposes the BSD mmap names only via `_BSD_SOURCE`; without it the phase-12 mmap-backed index tables failed to compile (`MAP_ANONYMOUS undeclared`) on manylinux2014 wheel builds.
+
 ## [1.10.40] - 2027-01-02
 
 Supersedes v1.10.39: restores the complete PGO / build-manifest / attestation publish set and fixes the defects exposed by its release run.
