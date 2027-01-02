@@ -4569,6 +4569,177 @@ LEPTRIS_API const char* leptris_xpath_result_node_value(
 LEPTRIS_API LeptrisElement leptris_xpath_result_node_owner(
     LeptrisXPathResult result, size_t index);
 
+/* ---- Typed result view (XPath 2.0/3.1/4.0 typed atoms) ------------ */
+
+/**
+ * Typed-atom type name of a single-atomic result.
+ *
+ * Returns the engine's interned type name ("xs:date", "xs:dateTime",
+ * "xs:time", "xs:duration", "xs:decimal", "xs:QName", ...) when the
+ * result carries a typed atom, or NULL for untyped/string-class
+ * atoms and non-scalar results.
+ *
+ * Memory: Static string. Do not free.
+ */
+LEPTRIS_API const char* leptris_xpath_result_atomic_type(
+    LeptrisXPathResult result);
+
+/**
+ * True when a NUMBER result carries an exact int64 value (xs:integer
+ * fidelity). Use leptris_xpath_result_int_value for the value.
+ */
+LEPTRIS_API int leptris_xpath_result_is_int(LeptrisXPathResult result);
+
+/**
+ * Exact int64 value of an integer-fidelity NUMBER result (0 otherwise).
+ * Valid when leptris_xpath_result_is_int() returns 1.
+ */
+LEPTRIS_API long long leptris_xpath_result_int_value(
+    LeptrisXPathResult result);
+
+/**
+ * Canonical lexical form carried by a single-atomic result: the
+ * canonical xs:decimal spelling for decimals, the resolved
+ * "{uri}local" expanded name for xs:QName, NULL otherwise.
+ *
+ * Memory: Owned by the result; valid until leptris_xpath_result_free.
+ */
+LEPTRIS_API const char* leptris_xpath_result_decimal_lex(
+    LeptrisXPathResult result);
+
+/**
+ * Number of items in the typed result view: the nodeset member count
+ * for a nodeset (0 for the empty sequence), 1 for a scalar
+ * BOOLEAN/NUMBER/STRING or function-item result.
+ */
+LEPTRIS_API size_t leptris_xpath_result_item_count(
+    LeptrisXPathResult result);
+
+/**
+ * Kind of item `index` in the typed result view.
+ *
+ * Nodeset members: real DOM nodes and synthetic attribute/namespace
+ * nodes report LEPTRIS_XPATH_ITEM_NODE; synthetic sequence members
+ * report ATOMIC / MAP / ARRAY / FUNCTION by their carrier.
+ *
+ * @return Item kind; LEPTRIS_XPATH_ITEM_NODE for a NULL result or an
+ *         out-of-range index.
+ */
+LEPTRIS_API LeptrisXPathItemKind leptris_xpath_result_item_kind(
+    LeptrisXPathResult result, size_t index);
+
+/**
+ * Atomic type name of item `index` ("xs:integer", "xs:date",
+ * "xs:boolean", "xs:untypedAtomic", "xs:QName", ...), or NULL for
+ * nodes, maps, arrays and function items. Unmarked string atoms
+ * report "xs:string".
+ *
+ * Memory: Static string. Do not free.
+ */
+LEPTRIS_API const char* leptris_xpath_result_item_atomic_type(
+    LeptrisXPathResult result, size_t index);
+
+/**
+ * Lexical string value of item `index`, with the internal type
+ * marker stripped (QName atoms return their lexical name).
+ *
+ * Memory: Caller must call leptris_free_string() when done. Returns
+ * NULL for maps, arrays, function items and out-of-range indexes.
+ */
+LEPTRIS_API char* leptris_xpath_result_item_string(
+    LeptrisXPathResult result, size_t index);
+
+/**
+ * Raw carrier bytes of a synthetic sequence member (including its
+ * leading type marker), or NULL for a real DOM node or non-nodeset
+ * result.
+ *
+ * Memory: Owned by the result; valid until leptris_xpath_result_free.
+ */
+LEPTRIS_API const char* leptris_xpath_result_item_raw(
+    LeptrisXPathResult result, size_t index);
+
+/* ---- Function-item introspection ----------------------------------- */
+
+/**
+ * Kind of a single function-item result (leptris_xpath_result_type
+ * reports LEPTRIS_XPATH_FUNCTION for named references, inline
+ * functions, partial applications and builtin closures). Returns
+ * LEPTRIS_XPATH_FN_NAMED for a non-function or NULL result.
+ */
+LEPTRIS_API LeptrisXPathFunctionKind leptris_xpath_function_kind(
+    LeptrisXPathResult result);
+
+/**
+ * Lexical name of a named function reference ("upper-case" from
+ * upper-case#1), or NULL for other kinds.
+ *
+ * Memory: Caller must call leptris_free_string() when done.
+ */
+LEPTRIS_API char* leptris_xpath_function_name(LeptrisXPathResult result);
+
+/**
+ * Arity of a function item (0 for a non-function or NULL result).
+ */
+LEPTRIS_API int leptris_xpath_function_arity(LeptrisXPathResult result);
+
+/**
+ * Number of declared parameters of an inline function (0 for named
+ * references, partial applications and builtin closures).
+ */
+LEPTRIS_API size_t leptris_xpath_function_param_count(
+    LeptrisXPathResult result);
+
+/**
+ * Parameter name at `index` of an inline function.
+ *
+ * Memory: Caller must call leptris_free_string() when done. Returns
+ * NULL out of range, for the implicit focus parameter (`fn { ... }`),
+ * or for non-inline kinds.
+ */
+LEPTRIS_API char* leptris_xpath_function_param_name(
+    LeptrisXPathResult result, size_t index);
+
+/**
+ * Declared `as` sequence type of parameter `index` of an inline
+ * function, or NULL when unannotated / out of range / non-inline.
+ *
+ * Memory: Caller must call leptris_free_string() when done.
+ */
+LEPTRIS_API char* leptris_xpath_function_param_type(
+    LeptrisXPathResult result, size_t index);
+
+/**
+ * Declared `as` return sequence type of an inline function, or NULL
+ * when unannotated / non-inline.
+ *
+ * Memory: Caller must call leptris_free_string() when done.
+ */
+LEPTRIS_API char* leptris_xpath_function_return_type(
+    LeptrisXPathResult result);
+
+/**
+ * Number of bound arguments of a partial application (0 otherwise).
+ */
+LEPTRIS_API size_t leptris_xpath_function_bound_count(
+    LeptrisXPathResult result);
+
+/**
+ * 1-based parameter position bound by partial application `index`
+ * (0 out of range).
+ */
+LEPTRIS_API int leptris_xpath_function_bound_position(
+    LeptrisXPathResult result, size_t index);
+
+/**
+ * Bound argument value of partial application `index`.
+ *
+ * Memory: Caller must call leptris_free_string() when done. Returns
+ * NULL out of range.
+ */
+LEPTRIS_API char* leptris_xpath_function_bound_value(
+    LeptrisXPathResult result, size_t bound_index);
+
 /**
  * Get boolean value (for BOOLEAN results or type conversion)
  *

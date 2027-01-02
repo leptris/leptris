@@ -80,6 +80,26 @@ typedef enum {
     LEPTRIS_XPATH_31 = 3    /* full 3.1 grammar */
 } LeptrisXPathVersion;
 
+/* Kind of one item in the typed result view
+ * (leptris_xpath_result_item_kind). */
+typedef enum {
+    LEPTRIS_XPATH_ITEM_NODE = 0,   /* real DOM or synthetic attribute/namespace node */
+    LEPTRIS_XPATH_ITEM_ATOMIC,     /* atomic value (typed or untyped) */
+    LEPTRIS_XPATH_ITEM_MAP,        /* XPath 3.1 map */
+    LEPTRIS_XPATH_ITEM_ARRAY,      /* XPath 3.1 array */
+    LEPTRIS_XPATH_ITEM_FUNCTION    /* function item (named/inline/partial/builtin) */
+} LeptrisXPathItemKind;
+
+/* Kind of an XPath 3.0/4.0 function item
+ * (leptris_xpath_function_kind). Appended — existing values keep
+ * their ABI numbers. */
+typedef enum {
+    LEPTRIS_XPATH_FN_NAMED = 0,    /* named function reference name#arity */
+    LEPTRIS_XPATH_FN_INLINE,       /* inline function / closure */
+    LEPTRIS_XPATH_FN_PARTIAL,      /* partial application (fn:partial-apply or ? hole) */
+    LEPTRIS_XPATH_FN_BUILTIN       /* builtin closure (e.g. fn:parse-csv()?get) */
+} LeptrisXPathFunctionKind;
+
 /* ============================================================================
  * Node Kinds
  * ============================================================================ */
