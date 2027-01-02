@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+## [1.10.42] - 2027-01-02
+
+### Added
+
+- **Built-in Xalan compatibility: `xalan:evaluate` and `redirect:write` (#2612, #2756).** `xalan:evaluate` (namespace `http://xml.apache.org/xalan`, any prefix) evaluates its string argument against the current XPath context (focus, namespaces, XSLT variables, extension registry) and returns the typed result; errors ride the XPath error channel; `function-available()` resolves prefixed extension names through canonical namespaces. `redirect:write` is recognized for `http://xml.apache.org/xalan/redirect` (plus legacy `org.apache.xalan.xslt.extensions.Redirect` and `http://xml.apache.org/xalan`) under `extension-element-prefixes`, serializes its body per `xsl:output` (text/XML, omit-xml-declaration, indent, character maps), honors `select`/`file` AVT, `append`, `mkdirs`, routes to registered output sinks, and shares the `xsl:result-document` base-URI resolver. 16 new tests in `test_xslt_ext_compat` (27/27). Unblocks the SRL/ISO FO stylesheet flow (19 real `xalan:evaluate` calls; `redirect:write` debug-only).
+- **QT4 slice 30 — map family sets (#2612, #2755).** Vendored and adopted `map/contains`, `map/entry`, `map/for-each`, `map/get`, `map/merge`, `map/put` (186 cases, 178 adopted, 1 named-excluded, 7 spec-gated); typed cast marks in map values improved `fn/element-to-map` 168 → 175/233. Overall QT4: 3153 vendored / 2894 adopted / 169 named-excluded / 90 other-skipped / 0 red; `test_qt4` 82/82.
+
 ## [1.10.41] - 2027-01-02
 
 ### Added
