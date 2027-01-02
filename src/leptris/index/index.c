@@ -25,9 +25,16 @@
 /* glibc hides MAP_ANONYMOUS under -std=c99 (__STRICT_ANSI__), and the
  * build's _POSIX_C_SOURCE=200809L puts Apple's headers in strict mode;
  * restore the BSD/POSIX names before any system include (same pattern
- * as memory/arena.c). */
+ * as memory/arena.c). glibc < 2.19 (manylinux2014 is 2.17) predates
+ * _DEFAULT_SOURCE: there the BSD feature macro is what exposes the BSD
+ * names (MAP_ANON/MAP_ANONYMOUS), so define it too. Newer glibc
+ * accepts both (the deprecation warning only fires when _BSD_SOURCE is
+ * set without _DEFAULT_SOURCE). */
 #if defined(__linux__) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE 1
+#endif
+#if defined(__linux__) && !defined(_BSD_SOURCE)
+#define _BSD_SOURCE 1
 #endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
