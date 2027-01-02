@@ -589,6 +589,10 @@ typedef enum {
 /* Opaque variable set type */
 typedef struct leptris_xpath_variable_set* LeptrisXPathVariableSet;
 
+/* Opaque item-sequence builder for external variable values
+ * (leptris_xpath_seq_* / leptris_xpath_variable_set_sequence). */
+typedef struct leptris_xpath_seq* LeptrisXPathSeq;
+
 /* External namespace bindings for XPath/XPointer evaluation
  * (leptris_xpath_ns_set_* below). */
 typedef struct leptris_xpath_ns_map* LeptrisXPathNsSet;

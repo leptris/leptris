@@ -1098,6 +1098,194 @@ LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_string(LeptrisXPathVariable
     return LEPTRIS_OK;
 }
 
+/* ---- Sequence-valued external variables (#136) -------------------- */
+
+struct xpath_seq_item {
+    int is_node;
+    void* node;
+    char* carrier;
+};
+
+struct leptris_xpath_seq {
+    struct xpath_seq_item* items;
+    size_t count;
+    size_t cap;
+};
+
+static LeptrisStatus xp_seq_push(LeptrisXPathSeq seq, int is_node,
+                                 void* node, char* owned_carrier) {
+    if (seq->count == seq->cap) {
+        size_t nc = seq->cap ? seq->cap * 2 : 8;
+        struct xpath_seq_item* grown =
+            (struct xpath_seq_item*)realloc(
+                seq->items, nc * sizeof(*seq->items));
+        if (!grown) {
+            free(owned_carrier);
+            return LEPTRIS_ERROR_MEMORY;
+        }
+        seq->items = grown;
+        seq->cap = nc;
+    }
+    seq->items[seq->count].is_node = is_node;
+    seq->items[seq->count].node = node;
+    seq->items[seq->count].carrier = owned_carrier;
+    seq->count++;
+    return LEPTRIS_OK;
+}
+
+static LeptrisStatus xp_seq_push_carrier(LeptrisXPathSeq seq,
+                                         char* carrier) {
+    if (!carrier) return LEPTRIS_ERROR_MEMORY;
+    return xp_seq_push(seq, 0, NULL, carrier);
+}
+
+/* "\x03<mark><lexical>" atomic carrier. */
+static char* xp_mark_carrier(char mark, const char* lex) {
+    size_t n = strlen(lex);
+    char* out = (char*)malloc(n + 3);
+    if (!out) return NULL;
+    out[0] = '\x03';
+    out[1] = mark;
+    memcpy(out + 2, lex, n + 1);
+    return out;
+}
+
+LEPTRIS_API LeptrisXPathSeq leptris_xpath_seq_new(void) {
+    return (LeptrisXPathSeq)calloc(1, sizeof(struct leptris_xpath_seq));
+}
+
+LEPTRIS_API void leptris_xpath_seq_free(LeptrisXPathSeq seq) {
+    if (!seq) return;
+    for (size_t i = 0; i < seq->count; i++) free(seq->items[i].carrier);
+    free(seq->items);
+    free(seq);
+}
+
+LEPTRIS_API size_t leptris_xpath_seq_count(const LeptrisXPathSeq seq) {
+    return seq ? seq->count : 0;
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_string(
+        LeptrisXPathSeq seq, const char* value) {
+    if (!seq || !value) return LEPTRIS_ERROR_NULL_ARG;
+    return xp_seq_push_carrier(seq, leptris_strdup(value));
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_typed_string(
+        LeptrisXPathSeq seq, const char* type_name, const char* lexical) {
+    if (!seq || !type_name || !lexical) return LEPTRIS_ERROR_NULL_ARG;
+    char mark = xpath_atomic_mark_for_type(type_name);
+    if (!mark && strncmp(type_name, "xs:", 3) != 0 &&
+        strncmp(type_name, "Q{", 2) != 0) {
+        char prefixed[64];
+        snprintf(prefixed, sizeof prefixed, "xs:%.56s", type_name);
+        mark = xpath_atomic_mark_for_type(prefixed);
+    }
+    if (!mark || mark == 'A' || mark == 'M' || mark == 'L' || mark == 'P')
+        return leptris_xpath_seq_add_string(seq, lexical);
+    if (mark == 'B') {
+        char carrier[4];
+        carrier[0] = '\x03';
+        carrier[1] = 'B';
+        carrier[2] = (strcmp(lexical, "true") == 0 ||
+                      strcmp(lexical, "1") == 0) ? 't' : 'f';
+        carrier[3] = '\0';
+        return xp_seq_push_carrier(seq, leptris_strdup(carrier));
+    }
+    return xp_seq_push_carrier(seq, xp_mark_carrier(mark, lexical));
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_boolean(
+        LeptrisXPathSeq seq, int value) {
+    if (!seq) return LEPTRIS_ERROR_NULL_ARG;
+    char carrier[4] = {'\x03', 'B', value ? 't' : 'f', '\0'};
+    return xp_seq_push_carrier(seq, leptris_strdup(carrier));
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_int(
+        LeptrisXPathSeq seq, long long value) {
+    if (!seq) return LEPTRIS_ERROR_NULL_ARG;
+    char buf[32];
+    snprintf(buf, sizeof buf, "%lld", value);
+    return xp_seq_push_carrier(seq, xp_mark_carrier('N', buf));
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_number(
+        LeptrisXPathSeq seq, double value) {
+    if (!seq) return LEPTRIS_ERROR_NULL_ARG;
+    char buf[64];
+    if (isnan(value)) snprintf(buf, sizeof buf, "NaN");
+    else if (isinf(value))
+        snprintf(buf, sizeof buf, value > 0 ? "INF" : "-INF");
+    else snprintf(buf, sizeof buf, "%.17g", value);
+    return xp_seq_push_carrier(seq, xp_mark_carrier('O', buf));
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_node(
+        LeptrisXPathSeq seq, LeptrisNodeRef node) {
+    if (!seq || !node) return LEPTRIS_ERROR_NULL_ARG;
+    return xp_seq_push(seq, 1, (void*)node, NULL);
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_raw(
+        LeptrisXPathSeq seq, const char* raw) {
+    if (!seq || !raw) return LEPTRIS_ERROR_NULL_ARG;
+    if (raw[0] == '\x03' && raw[1] == 'P') {
+        void* nd = xpath_carrier_node_of(raw);
+        if (nd) return xp_seq_push(seq, 1, nd, NULL);
+    }
+    if (raw[0] != '\x03') return leptris_xpath_seq_add_string(seq, raw);
+    return xp_seq_push_carrier(seq, leptris_strdup(raw));
+}
+
+LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_sequence(
+        LeptrisXPathVariableSet set, const char* name,
+        const LeptrisXPathSeq seq) {
+    if (!set || !name || !name[0] || !seq) return LEPTRIS_ERROR_NULL_ARG;
+    XPathNodeSet* ns = xpath_nodeset_new_with_capacity(
+        seq->count ? seq->count : 1);
+    if (!ns) return LEPTRIS_ERROR_MEMORY;
+    ns->is_sequence = 1;
+    int any_carrier = 0;
+    for (size_t i = 0; i < seq->count; i++)
+        if (!seq->items[i].is_node) { any_carrier = 1; break; }
+    /* Flag before adding: a failed add/free releases the synthetic
+     * text refs through this flag. */
+    ns->owns_synthetic_text = any_carrier;
+    for (size_t i = 0; i < seq->count; i++) {
+        const struct xpath_seq_item* it = &seq->items[i];
+        if (it->is_node) {
+            xpath_nodeset_add(ns, it->node);
+        } else {
+            const char* c = it->carrier ? it->carrier : "";
+            XPathTextNode* tn = xpath_synth_text(c, strlen(c));
+            if (!tn) {
+                xpath_nodeset_free(ns);
+                return LEPTRIS_ERROR_MEMORY;
+            }
+            xpath_nodeset_add(ns, tn);
+        }
+    }
+    XPathVariable* var =
+        xpath_variable_set_get((XPathVariableSet*)set, name);
+    if (var && var->value.type != XPATH_VAR_TYPE_NODE_SET) {
+        xpath_variable_set_remove((XPathVariableSet*)set, name);
+        var = NULL;
+    }
+    if (!var)
+        var = xpath_variable_set_add((XPathVariableSet*)set, name,
+                                     XPATH_VAR_TYPE_NODE_SET);
+    if (!var) {
+        xpath_nodeset_free(ns);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+    if (!xpath_variable_set_nodeset(var, ns)) {
+        xpath_nodeset_free(ns);
+        return LEPTRIS_ERROR_MEMORY;
+    }
+    return LEPTRIS_OK;
+}
+
 /* ---- External namespace bindings (v1.2.0) ---------------------------
  * Expression prefix -> URI pairs for namespace-aware name tests;
  * XPointer xmlns() is the canonical producer. */

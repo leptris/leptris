@@ -439,6 +439,8 @@ leptris_add_test(test_xpath40    xpath/test_xpath40.cpp)
 leptris_add_test(test_typed_result xpath/test_typed_result.cpp)
 # Injected evaluation clock + implicit timezone (#136).
 leptris_add_test(test_eval_clock xpath/test_eval_clock.cpp)
+# Sequence-valued external variables + builder API (#136).
+leptris_add_test(test_seq_vars xpath/test_seq_vars.cpp)
 leptris_add_test(test_exslt       xpath/test_exslt.cpp)
 leptris_add_test(test_compiled   xpath/test_compiled.cpp)
 leptris_add_test(test_xpath_conf xpath/test_xpath_conformance.cpp)
