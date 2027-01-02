@@ -30,50 +30,165 @@
 #include <ctype.h>
 
 
-/* Lane 15: versioned eval — LEPTRIS_XPATH_10 gates the 3.x-only
- * SYNTAX (arrow, bang, lookup, let, inline functions, string
- * templates) off with a lexical scan outside literals; 3.1 is the
- * unmodified leptris_xpath_eval. A back-tick is never XPath 1.0
- * syntax (XQuery string constructors / XPath 4.0 string templates),
- * so any back-tick outside a quoted literal is rejected. */
-static int x10_has_3x_syntax(const char* e) {
+/* Lane 15: versioned eval — lexical grammar gate.
+ *
+ * LEPTRIS_XPATH_10 keeps the strict XPath 1.0 surface; LEPTRIS_XPATH_20
+ * rejects 3.0+ constructs (inline functions, named function
+ * references, simple map !, string concat ||, dynamic function calls);
+ * LEPTRIS_XPATH_30 additionally rejects the 3.1 surface (map/array
+ * constructors, lookup ?, arrow =>) and 4.0-only string templates;
+ * LEPTRIS_XPATH_31 is the unmodified full grammar.
+ *
+ * The scan skips quoted literals (with doubled-quote escapes) and
+ * XPath comments ((: ... :), nested). Square-array constructors are
+ * recognized by an expression-start '[' (start, after an operator or
+ * opening delimiter); a predicate '[' follows a name, ')' or ']'. */
+static int xp_name_char(unsigned char c) {
+    return isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+static int xp_keyword_at(const char* p, const char* kw, size_t n) {
+    return strncmp(p, kw, n) == 0;
+}
+
+static int xp_ver_rank(LeptrisXPathVersion v) {
+    switch (v) {
+        case LEPTRIS_XPATH_10: return 10;
+        case LEPTRIS_XPATH_20: return 20;
+        case LEPTRIS_XPATH_30: return 30;
+        case LEPTRIS_XPATH_31: return 31;
+        default: return 0;
+    }
+}
+
+static int xpath_scan_forbidden(const char* e, LeptrisXPathVersion v) {
+    const int rank = xp_ver_rank(v);
     int q = 0;   /* 0 none, '\'' , '"' */
+    int comment_depth = 0;
+    const char* prev = NULL;   /* last non-space char outside literals */
     for (const char* p = e; *p; p++) {
+        if (comment_depth > 0) {
+            if (p[0] == '(' && p[1] == ':') {
+                comment_depth++;
+                p++;
+            } else if (p[0] == ':' && p[1] == ')') {
+                comment_depth--;
+                p++;
+            }
+            continue;
+        }
         if (q) {
-            if (*p == q) q = 0;
+            if (*p == q) {
+                if (p[1] == q) {   /* doubled-quote escape */
+                    p++;
+                } else {
+                    q = 0;
+                }
+            }
+            continue;
+        }
+        if (p[0] == '(' && p[1] == ':') {
+            comment_depth = 1;
+            p++;
             continue;
         }
         if (*p == '\'' || *p == '"') {
             q = *p;
+            prev = p;
             continue;
         }
-        if (*p == '`') return 1;
-        if (p[0] == '=' && p[1] == '>') return 1;
-        /* `!=` is the XPath 1.0 not-equal operator — only a bare
-         * bang (the 3.x simple-map operator) is 3.x-only (#2537). */
-        if ((*p == '!' && p[1] != '=') || *p == '?') return 1;
-        if ((p == e || !isalnum((unsigned char)p[-1])) &&
-            strncmp(p, "let ", 4) == 0) return 1;
-        if ((p == e || !isalnum((unsigned char)p[-1])) &&
-            strncmp(p, "function", 8) == 0 &&
-            (p[8] == '(' || p[8] == ' ')) return 1;
-        /* map/array constructors: the keyword at a name boundary
-         * followed by optional whitespace and '{' — a '{' can
-         * never follow a name in valid 1.0 syntax (the { } forms
-         * are 3.x-only; square arrays are caught by their '?'
-         * lookups or fail 1.0 predicate parsing anyway). */
-        if (p == e || !isalnum((unsigned char)p[-1])) {
-            size_t kw = (strncmp(p, "map", 3) == 0) ? 3
-                      : (strncmp(p, "array", 5) == 0) ? 5 : 0;
-            if (kw) {
-                const char* b = p + kw;
-                while (*b == ' ' || *b == '\t' || *b == '\n' || *b == '\r')
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            continue;
+        if (rank < 31 && *p == '`') return 1;
+        if (p[0] == '=' && p[1] == '>') return 1;      /* 3.1 arrow */
+        if (rank < 30) {
+            if (*p == '!' && p[1] != '=') return 1;    /* 3.0 simple map */
+            if (p[0] == '|' && p[1] == '|') return 1;  /* 3.0 concat */
+            if (*p == '#') return 1;                   /* 3.0 named ref */
+            /* Dynamic function calls: $var( or )( or ](. */
+            if (*p == '$') {
+                const char* b = p + 1;
+                while (xp_name_char((unsigned char)*b) || *b == ':') b++;
+                while (*b == ' ' || *b == '\t' || *b == '\n' ||
+                       *b == '\r')
                     b++;
-                if (*b == '{') return 1;
+                if (b > p + 1 && *b == '(') return 1;
+            }
+            if ((*p == ')' || *p == ']')) {
+                const char* b = p + 1;
+                while (*b == ' ' || *b == '\t' || *b == '\n' ||
+                       *b == '\r')
+                    b++;
+                if (*b == '(') return 1;
             }
         }
+        /* Lookup ? (3.1). At 3.0 a standalone `?` argument placeholder
+         * (followed by `,` or `)`) is partial application, not lookup. */
+        if (*p == '?' && rank < 31) {
+            if (rank < 30) return 1;
+            const char* b = p + 1;
+            while (*b == ' ' || *b == '\t' || *b == '\n' || *b == '\r')
+                b++;
+            if (*b != ',' && *b != ')') return 1;
+        }
+        if (v == LEPTRIS_XPATH_10 &&
+            xp_keyword_at(p, "let", 3) &&
+            (p == e || !xp_name_char((unsigned char)p[-1])) &&
+            (p[3] == ' ' || p[3] == '\t' || p[3] == '\n' ||
+             p[3] == '\r'))
+            return 1;
+        if (p == e || !xp_name_char((unsigned char)p[-1])) {
+            /* Inline functions / focus functions (3.0): function(...),
+             * fn(...), fn { ... }. */
+            if (rank < 30) {
+                int is_fn = 0;
+                const char* b = p;
+                if (xp_keyword_at(p, "function", 8) &&
+                    !xp_name_char((unsigned char)p[8])) {
+                    is_fn = 1;
+                    b = p + 8;
+                } else if (xp_keyword_at(p, "fn", 2) &&
+                           !xp_name_char((unsigned char)p[2])) {
+                    is_fn = 1;
+                    b = p + 2;
+                }
+                if (is_fn) {
+                    while (*b == ' ' || *b == '\t' || *b == '\n' ||
+                           *b == '\r')
+                        b++;
+                    if (*b == '(' || *b == '{') return 1;
+                }
+            }
+            /* map { ... } / array { ... } constructors (3.1). */
+            if (rank < 31) {
+                size_t kw = xp_keyword_at(p, "map", 3) ? 3
+                          : xp_keyword_at(p, "array", 5) ? 5 : 0;
+                if (kw && !xp_name_char((unsigned char)p[kw])) {
+                    const char* b = p + kw;
+                    while (*b == ' ' || *b == '\t' || *b == '\n' ||
+                           *b == '\r')
+                        b++;
+                    if (*b == '{') return 1;
+                }
+            }
+        }
+        /* Square array constructor (3.1): '[' in expression-start
+         * position. */
+        if (rank < 31 && *p == '[') {
+            int start_pos = 1;
+            if (prev) {
+                char pc = *prev;
+                start_pos = (strchr("(,:=!&|+-*/<>", pc) != NULL);
+            }
+            if (start_pos) return 1;
+        }
+        prev = p;
     }
     return 0;
+}
+
+static int x10_has_3x_syntax(const char* e) {
+    return xpath_scan_forbidden(e, LEPTRIS_XPATH_10);
 }
 
 static struct leptris_xpath_result* xpath_eval_string_ex(
@@ -99,15 +214,21 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
         if (status) *status = LEPTRIS_ERROR_NULL_ARG;
         return NULL;
     }
-    if (version != LEPTRIS_XPATH_10 && version != LEPTRIS_XPATH_31) {
+    if (version != LEPTRIS_XPATH_10 && version != LEPTRIS_XPATH_20 &&
+        version != LEPTRIS_XPATH_30 && version != LEPTRIS_XPATH_31) {
         if (status) *status = LEPTRIS_ERROR_INVALID_ARG;
         return NULL;
     }
-    if (version == LEPTRIS_XPATH_10 &&
-        x10_has_3x_syntax(expression)) {
+    if (version != LEPTRIS_XPATH_31 &&
+        xpath_scan_forbidden(expression, version)) {
+        const char* msg =
+            version == LEPTRIS_XPATH_10
+                ? "XPath 2.0+ syntax rejected in LEPTRIS_XPATH_10 mode"
+            : version == LEPTRIS_XPATH_20
+                ? "XPath 3.0+ syntax rejected in LEPTRIS_XPATH_20 mode"
+                : "XPath 3.1+ syntax rejected in LEPTRIS_XPATH_30 mode";
         leptris_set_error(
-            (leptris_error_code)LEPTRIS_ERROR_INVALID_ARG,
-            "XPath 3.x syntax rejected in LEPTRIS_XPATH_10 mode");
+            (leptris_error_code)LEPTRIS_ERROR_INVALID_ARG, msg);
         if (status) *status = LEPTRIS_ERROR_INVALID_ARG;
         return NULL;
     }
@@ -129,14 +250,21 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_with_options(
         if (status) *status = LEPTRIS_ERROR_NULL_ARG;
         return NULL;
     }
-    if (version != LEPTRIS_XPATH_10 && version != LEPTRIS_XPATH_31) {
+    if (version != LEPTRIS_XPATH_10 && version != LEPTRIS_XPATH_20 &&
+        version != LEPTRIS_XPATH_30 && version != LEPTRIS_XPATH_31) {
         if (status) *status = LEPTRIS_ERROR_INVALID_ARG;
         return NULL;
     }
-    if (version == LEPTRIS_XPATH_10 && x10_has_3x_syntax(expression)) {
+    if (version != LEPTRIS_XPATH_31 &&
+        xpath_scan_forbidden(expression, version)) {
+        const char* msg =
+            version == LEPTRIS_XPATH_10
+                ? "XPath 2.0+ syntax rejected in LEPTRIS_XPATH_10 mode"
+            : version == LEPTRIS_XPATH_20
+                ? "XPath 3.0+ syntax rejected in LEPTRIS_XPATH_20 mode"
+                : "XPath 3.1+ syntax rejected in LEPTRIS_XPATH_30 mode";
         leptris_set_error(
-            (leptris_error_code)LEPTRIS_ERROR_INVALID_ARG,
-            "XPath 3.x syntax rejected in LEPTRIS_XPATH_10 mode");
+            (leptris_error_code)LEPTRIS_ERROR_INVALID_ARG, msg);
         if (status) *status = LEPTRIS_ERROR_INVALID_ARG;
         return NULL;
     }

@@ -3522,16 +3522,23 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval(
 
 /**
  * Evaluate an XPath expression under a pinned language version
- * (lane 15). LEPTRIS_XPATH_10 keeps the strict XPath 1.0 surface
- * (3.x-only syntax — arrow, bang, lookup, let, inline functions,
- * string templates — is rejected with LEPTRIS_ERROR_INVALID_ARG);
- * LEPTRIS_XPATH_31 evaluates the full grammar (identical to
- * leptris_xpath_eval).
+ * (lane 15). The grammar gate rejects constructs above the pinned
+ * level with LEPTRIS_ERROR_INVALID_ARG:
+ * - LEPTRIS_XPATH_10: strict XPath 1.0 (2.0+ surface rejected —
+ *   let, arrow/bang/lookup, inline functions, string templates,
+ *   map/array constructors, dynamic calls, named references, errors);
+ * - LEPTRIS_XPATH_20: XPath 2.0 (3.0+ surface rejected — inline/focus
+ *   functions, named function references, simple map !, string concat
+ *   ||, dynamic function calls; 3.1 constructors/lookup/arrow too);
+ * - LEPTRIS_XPATH_30: XPath 3.0 (3.1+ surface rejected — map/array
+ *   constructors incl. square arrays, lookup ?, arrow =>, 4.0 string
+ *   templates);
+ * - LEPTRIS_XPATH_31: the full grammar (identical to leptris_xpath_eval).
  *
  * @param doc Document to evaluate against
  * @param context Context element (NULL = the document node)
  * @param expression Expression text
- * @param version LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31
+ * @param version LEPTRIS_XPATH_10 / _20 / _30 / _31
  * @param status Optional status out-param
  * @return Result handle, or NULL on error
  * Memory: Caller owns the result (leptris_xpath_result_free).
@@ -3548,18 +3555,20 @@ LEPTRIS_API LeptrisXPathResult leptris_xpath_eval_versioned(
  * Evaluate an XPath expression with variables, namespaces, a pinned
  * language version and evaluation options (injected clock/timezone).
  *
- * `variables` and `namespaces` may be NULL. `version` is
- * LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31. `options` (may be NULL) carries
- * the injected evaluation clock (moxml #136): current-dateTime(),
- * current-date(), current-time() and fn:implicit-timezone() then read
- * the supplied instant/offset instead of the system clock.
+ * `variables` and `namespaces` may be NULL. `version` is one of
+ * LEPTRIS_XPATH_10, LEPTRIS_XPATH_20, LEPTRIS_XPATH_30 or
+ * LEPTRIS_XPATH_31 (same grammar gate as leptris_xpath_eval_versioned).
+ * `options` (may be NULL) carries the injected evaluation clock
+ * (moxml #136): current-dateTime(), current-date(), current-time()
+ * and fn:implicit-timezone() then read the supplied instant/offset
+ * instead of the system clock.
  *
  * @param doc Document to evaluate against
  * @param context Context node (NULL = document root)
  * @param expression Expression text
  * @param variables Variable set (can be NULL)
  * @param namespaces Namespace set (can be NULL)
- * @param version LEPTRIS_XPATH_10 or LEPTRIS_XPATH_31
+ * @param version LEPTRIS_XPATH_10 / _20 / _30 / _31
  * @param options Evaluation options (can be NULL)
  * @param status Optional status out-param
  * @return Result handle, or NULL on error (free with
