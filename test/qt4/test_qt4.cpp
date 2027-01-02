@@ -2732,3 +2732,12 @@ TEST(Qt4Subset, ArrayTrunk) {
 TEST(Qt4Subset, FnElementToMapPlan) {
     run_test_set("fn/element-to-map-plan.xml", kCtxEnvs, kParamEnvs, 23);
 }
+
+/* fn/every and fn:some — F&O 4.0 §2.5.4 / §2.5.17 quantified
+ * predicate functions (33 cases each). */
+TEST(Qt4Subset, FnEvery) {
+    run_test_set("fn/every.xml", kCtxEnvs, kParamEnvs, 33);
+}
+TEST(Qt4Subset, FnSome) {
+    run_test_set("fn/some.xml", kCtxEnvs, kParamEnvs, 33);
+}

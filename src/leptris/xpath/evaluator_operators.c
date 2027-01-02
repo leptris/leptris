@@ -4882,7 +4882,7 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
                                 xpath_nodeset_add(out, nd);
                                 continue;
                             }
-                            if (mt == (int)LEPTRIS_NODE_TYPE_TEXT) {
+                            if (mt == (int)LEPTRIS_NODE_TEXT) {
                                 const char* c =
                                     ((XPathTextNode*)nd)->content;
                                 if (c && (xpath_carrier_is_agg(c) ||
