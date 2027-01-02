@@ -172,3 +172,4 @@ void leptris_dur_format_precise(double secs, char* buf, size_t cap);
  * values use the implicit UTC zone). Returns 0 when `ds` is not a
  * date/dateTime lexical. */
 int leptris_dt_epoch_seconds(const char* ds, double* out);
+int leptris_time_epoch_seconds(const char* ts, double* out);
