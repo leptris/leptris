@@ -166,6 +166,7 @@ struct Assertion {
     std::string kind;
     std::string text;
     std::vector<Assertion> children;
+    bool normalize_space = false;
 };
 
 /* Flatten all-of; keep any-of and not as groups; <error> stays its own kind. */
@@ -178,6 +179,8 @@ void collect(LeptrisElement e, std::vector<Assertion>* out) {
     }
     Assertion a;
     a.kind = ln;
+    const char* nsattr = leptris_element_attribute(e, "normalize-space");
+    a.normalize_space = nsattr && strcmp(nsattr, "true") == 0;
     if (strcmp(ln, "any-of") == 0 || strcmp(ln, "not") == 0) {
         for (LeptrisElement c = first_child_elem(e); c; c = next_elem(c))
             collect(c, &a.children);
@@ -187,6 +190,20 @@ void collect(LeptrisElement e, std::vector<Assertion>* out) {
     const char* t = leptris_element_text(e);
     a.text = t ? t : "";
     out->push_back(a);
+}
+
+/* Collapse whitespace runs to single spaces and trim (the
+ * assert-string-value normalize-space="true" contract). */
+std::string collapse_ws(const std::string& s) {
+    std::string out;
+    int pending = 0;
+    for (char ch : s) {
+        if (isspace((unsigned char)ch)) { pending = 1; continue; }
+        if (pending && !out.empty()) out += ' ';
+        pending = 0;
+        out += ch;
+    }
+    return out;
 }
 
 std::string trim_copy(const std::string& s) {
@@ -1240,7 +1257,10 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
     if (a.kind == "assert-permutation")
         return permutation_eq_items(a.text, result_items(r));
     std::string got = result_string(r);
-    if (a.kind == "assert-string-value") return got == a.text;
+    if (a.kind == "assert-string-value") {
+        if (!a.normalize_space) return got == a.text;
+        return collapse_ws(got) == collapse_ws(a.text);
+    }
     /* assert-eq: a quoted literal compares verbatim; true()/false()
      * literals compare to the boolean spelling; numeric literals
      * numerically; other literals verbatim. */
@@ -3301,4 +3321,45 @@ TEST(Qt4Subset, ProdOrderingModeDecl) {
 }
 TEST(Qt4Subset, ProdCurlyArrayConstructor) {
     run_test_set("prod/CurlyArrayConstructor.xml", kCtxEnvs, kParamEnvs, 5);
+}
+
+/* Direct element constructor attribute hoisting, serialization option
+ * prolog static checks, and axis-step sets (slice 49). */
+TEST(Qt4Subset, ProdReturnClause) {
+    run_test_set("prod/ReturnClause.xml", kCtxEnvs, kParamEnvs, 21);
+}
+/* 8 cases use serialization assertion kinds (other-skipped). */
+TEST(Qt4Subset, ProdOptionDeclSerialization) {
+    run_test_set("prod/OptionDecl.serialization.xml", kCtxEnvs, kParamEnvs,
+                 32);
+}
+/* Named exclude: unabbreviatedSyntax-5 — the FLWOR-bound $result
+ * loses node identity (self::axis / instance of node() on the bound
+ * sequence), so the assert-wrapped queries over $result are false. */
+TEST(Qt4Subset, ProdAxisStepUnabbr) {
+    run_test_set("prod/AxisStep.unabbr.xml", kCtxEnvs, kParamEnvs, 25, {},
+                 {"unabbreviatedSyntax-5"});
+}
+/* Named exclude: K2-followingAxis-4 — `root($i)//count(...)` uses
+ * the XPath 4.0 axis-step function-call spelling not yet parsed.
+ * 1 case dependency-gated. */
+TEST(Qt4Subset, ProdAxisStepFollowing) {
+    run_test_set("prod/AxisStep.following.xml", kCtxEnvs, kParamEnvs, 25,
+                 {}, {"K2-followingAxis-4"});
+}
+/* Named exclude: K2-preceding-siblingAxis-5 — `root($i)//count(...)`
+ * XPath 4.0 axis-step function-call spelling not yet parsed.
+ * 1 case dependency-gated. */
+TEST(Qt4Subset, ProdAxisStepPrecedingSibling) {
+    run_test_set("prod/AxisStep.preceding-sibling.xml", kCtxEnvs,
+                 kParamEnvs, 27, {}, {"K2-preceding-siblingAxis-5"});
+}
+/* Named excludes: K2-following-siblingAxis-4 (`root($i)//count(...)`
+ * parse gap) and K2-following-siblingAxis-6 (FLWOR-bound $result
+ * loses node identity). 1 case dependency-gated. */
+TEST(Qt4Subset, ProdAxisStepFollowingSibling) {
+    run_test_set("prod/AxisStep.following-sibling.xml", kCtxEnvs,
+                 kParamEnvs, 31, {},
+                 {"K2-following-siblingAxis-4",
+                  "K2-following-siblingAxis-6"});
 }
