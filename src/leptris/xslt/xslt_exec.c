@@ -5225,26 +5225,69 @@ static int xslt_bind_param_defaults(XsltExec* ex, const XsltInstr* body,
     return pushed;
 }
 
+/* Recursion fence (hardening C1, nightly 44278536885): an identity
+ * template whose apply-templates select re-selects the same node
+ * recurses until the OS stack dies. The fence fails the transform
+ * cleanly instead. Deep DESCENDING recursion (127 MB SRL ISO
+ * collection presentation trees) legitimately exceeds the original
+ * 100-level cap, so the total depth allows up to 1000 while the same
+ * node appearing more than 100 times in the active template chain
+ * (the self-loop signature, unchanged from the original fence) still
+ * fails at the old bound — far below the C stack even under ASan. */
+#define XSLT_MAX_APPLY_DEPTH 1000
+#define XSLT_MAX_SAME_NODE_DEPTH 100
+
 /* Execute a template rule body: current-template tracking (§5.6
  * apply-imports), with-param scope, param defaults. */
 static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
                                 LeptrisElement node,
                                 const XsltInstr* with_params) {
-    /* Recursion fence (hardening C1, nightly 44278536885): an identity
-     * template whose apply-templates select re-selects the same node
-     * recurses until the OS stack dies. The fence fails the
-     * transform cleanly instead. 100 sits far below the C stack even
-     * under ASan's frame inflation (~60KB/level measured on the
-     * nightly input) while covering every legitimate rule chain —
-     * libxslt dies on the OS stack for the same input. */
-    if (++ex->apply_depth > 100) {
+    if (ex->apply_depth >= XSLT_MAX_APPLY_DEPTH) {
         snprintf(ex->error, sizeof(ex->error),
-                 "template recursion exceeded 100 levels "
-                 "(apply-templates/call-template loop)");
+                 "template recursion exceeded %d levels "
+                 "(apply-templates/call-template loop)",
+                 XSLT_MAX_APPLY_DEPTH);
         ex->eval_error = 1;
-        ex->apply_depth--;
         return -2;
     }
+    int same_node = 0;
+    for (int i = 0; i < ex->apply_depth; i++)
+        if (ex->apply_chain_n && ex->apply_chain_n[i] == (const void*)node)
+            same_node++;
+    if (same_node >= XSLT_MAX_SAME_NODE_DEPTH) {
+        snprintf(ex->error, sizeof(ex->error),
+                 "template recursion loop: %d invocations on the same "
+                 "node (apply-templates/call-template loop)",
+                 XSLT_MAX_SAME_NODE_DEPTH);
+        ex->eval_error = 1;
+        return -2;
+    }
+    if ((size_t)ex->apply_depth >= ex->apply_chain_cap) {
+        size_t nc = ex->apply_chain_cap ? ex->apply_chain_cap * 2 : 64;
+        if (nc > XSLT_MAX_APPLY_DEPTH) nc = XSLT_MAX_APPLY_DEPTH;
+        const void** nt = (const void**)realloc(
+            (void*)ex->apply_chain_t, nc * sizeof(*nt));
+        if (!nt) {
+            snprintf(ex->error, sizeof(ex->error),
+                     "template recursion: out of memory");
+            ex->eval_error = 1;
+            return -2;
+        }
+        ex->apply_chain_t = nt;
+        const void** nn = (const void**)realloc(
+            (void*)ex->apply_chain_n, nc * sizeof(*nn));
+        if (!nn) {
+            snprintf(ex->error, sizeof(ex->error),
+                     "template recursion: out of memory");
+            ex->eval_error = 1;
+            return -2;
+        }
+        ex->apply_chain_n = nn;
+        ex->apply_chain_cap = nc;
+    }
+    ex->apply_chain_t[ex->apply_depth] = (const void*)t;
+    ex->apply_chain_n[ex->apply_depth] = (const void*)node;
+    ex->apply_depth++;
     const XsltTemplate* saved_t = ex->current_template;
     ex->current_template = t;
     /* §11: with-param expressions evaluate in the CALLER's scope;
@@ -7926,6 +7969,8 @@ void xslt_exec_free(XsltExec* ex) {
         free(f);
     }
     free(ex->rtf_text);
+    free((void*)ex->apply_chain_t);
+    free((void*)ex->apply_chain_n);
     if (ex->varset) xpath_variable_set_free(ex->varset);
     if (ex->rtf_chain) {
         xslt_rtf_free_entry_list(ex, ex->rtf_chain);
