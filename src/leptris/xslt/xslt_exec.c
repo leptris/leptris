@@ -87,13 +87,270 @@ void xslt_register_op(XsltInstrKind kind, XsltInstrFn fn) {
 }
 
 /* Forward decl (xslt_exec.c) — result-tree-fragment ownership
- * chain. The node pointers in a variable's nodeset-reference RTF
- * live for the binding's lifetime; the exec owns the chain so
- * nodes stay alive until xslt_exec_free. */
+ * entry. A fragment document built by xslt_capture_content /
+ * op_func_result is owned by the binding whose evaluation captured
+ * it (XsltVar.rtf_docs) and freed when that frame pops; entries
+ * that escape (globals, function returns, values exposed to
+ * extension functions / tunnel params, ...) are pinned to the
+ * exec-lifetime rtf_chain instead. rtf_all lists every live entry so
+ * pinning can move one out of its owner list. */
 struct xslt_rtf_entry {
     LeptrisDocument doc;
-    struct xslt_rtf_entry* next;
+    struct xslt_rtf_entry* next;          /* owner-list link */
+    struct xslt_rtf_entry** prev_link;    /* link pointing at this */
+    struct xslt_rtf_entry* all_prev;      /* live-registry links */
+    struct xslt_rtf_entry* all_next;
+    XsltVar* owner_var;                   /* owning binding/frame or
+                                           * NULL (exec / transient) */
 };
+
+/* Free one entry: drop its doc from the live registry, forget its
+ * per-document caches, release the document and the entry. The caller
+ * has already unlinked it from the owner list (or is discarding that
+ * whole list). */
+static void xslt_rtf_free_one(XsltExec* ex,
+                              struct xslt_rtf_entry* ent) {
+    if (!ent) return;
+    if (ent->all_prev) {
+        ent->all_prev->all_next = ent->all_next;
+    } else if (ex && ex->rtf_all == ent) {
+        ex->rtf_all = ent->all_next;
+    }
+    if (ent->all_next) ent->all_next->all_prev = ent->all_prev;
+    if (ent->doc) {
+        if (ex) {
+            xslt_keys_forget_doc(ex, ent->doc);
+            xslt_accs_forget_doc(ex, ent->doc);
+            xslt_gids_forget_doc(ex, ent->doc);
+            if (ex->types)
+                xslt_type_map_forget_doc(ex->types, ent->doc);
+        }
+        leptris_document_free(ent->doc);
+    }
+    free(ent);
+}
+
+static void xslt_rtf_free_entry_list(XsltExec* ex,
+                                     struct xslt_rtf_entry* head) {
+    while (head) {
+        struct xslt_rtf_entry* next = head->next;
+        xslt_rtf_free_one(ex, head);
+        head = next;
+    }
+}
+
+/* Append `doc` to the capture target's owner list and register the
+ * entry in ex->rtf_all. target NULL = the exec-lifetime rtf_chain. */
+static void xslt_rtf_attach(XsltExec* ex, LeptrisDocument doc,
+                            struct xslt_rtf_entry** target) {
+    if (!doc) return;
+    struct xslt_rtf_entry* ent =
+        (struct xslt_rtf_entry*)malloc(sizeof(*ent));
+    if (!ent) {
+        leptris_document_free(doc);
+        return;
+    }
+    struct xslt_rtf_entry** slot = target ? target : &ex->rtf_chain;
+    ent->doc = doc;
+    ent->next = *slot;
+    if (ent->next) ent->next->prev_link = &ent->next;
+    ent->prev_link = slot;
+    *slot = ent;
+    ent->all_prev = NULL;
+    ent->all_next = ex->rtf_all;
+    if (ex->rtf_all) ex->rtf_all->all_prev = ent;
+    ex->rtf_all = ent;
+    ent->owner_var = NULL;
+}
+
+/* Move a freshly built owner list from its temporary bucket into the
+ * owning frame/param slot (the head's prev_link must follow), tagging
+ * every entry with its owner. */
+static void xslt_rtf_adopt_list(struct xslt_rtf_entry** slot,
+                                struct xslt_rtf_entry* head,
+                                XsltVar* owner) {
+    *slot = head;
+    if (head) head->prev_link = slot;
+    for (struct xslt_rtf_entry* e = head; e; e = e->next)
+        e->owner_var = owner;
+}
+
+/* Remove one entry from its owner list (registry links stay). */
+static void xslt_rtf_unlink(struct xslt_rtf_entry* ent) {
+    if (!ent || !ent->prev_link) return;
+    *ent->prev_link = ent->next;
+    if (ent->next) ent->next->prev_link = ent->prev_link;
+    ent->prev_link = NULL;
+    ent->next = NULL;
+}
+
+/* Move a live entry to the exec-lifetime chain. */
+static void xslt_rtf_move_to_chain(XsltExec* ex,
+                                   struct xslt_rtf_entry* ent) {
+    xslt_rtf_unlink(ent);
+    ent->next = ex->rtf_chain;
+    if (ent->next) ent->next->prev_link = &ent->next;
+    ent->prev_link = &ex->rtf_chain;
+    ex->rtf_chain = ent;
+    ent->owner_var = NULL;
+}
+
+/* Pin the RTF document owning `doc` to the exec lifetime. Docs that
+ * are not RTF fragments (source / stylesheet / result / scratch) are
+ * ignored. */
+static void xslt_rtf_pin_doc(XsltExec* ex, LeptrisDocument doc) {
+    if (!ex || !doc) return;
+    if (doc == ex->source || doc == ex->sheet_doc ||
+        doc == ex->result || doc == ex->scratch)
+        return;
+    for (struct xslt_rtf_entry* ent = ex->rtf_all; ent;
+         ent = ent->all_next) {
+        if (ent->doc == doc) {
+            xslt_rtf_move_to_chain(ex, ent);
+            return;
+        }
+    }
+}
+
+/* Owning document of a DOM/synthetic node, or NULL. */
+struct leptris_document* xslt_node_owner_doc(LeptrisNodeRef n) {
+    if (!n) return NULL;
+    uint8_t ty = n->type;
+    if (ty == (uint8_t)LEPTRIS_NODE_TYPE_ELEMENT)
+        return (LeptrisDocument)leptris_element_get_document(
+            (LeptrisElement)n);
+    if (ty == (uint8_t)LEPTRIS_NODE_TYPE_DOCUMENT) {
+        return ((LeptrisDocumentNode*)n)->doc;
+    }
+    if (ty == (uint8_t)LEPTRIS_NODE_ATTRIBUTE) {
+        LeptrisElement owner = ((LeptrisAttributeNode*)n)->owner;
+        return owner ? (LeptrisDocument)leptris_element_get_document(
+                           owner) : NULL;
+    }
+    if (ty == (uint8_t)LEPTRIS_NODE_NAMESPACE) {
+        LeptrisElement owner = ((LeptrisNamespaceNode*)n)->owner;
+        return owner ? (LeptrisDocument)leptris_element_get_document(
+                           owner) : NULL;
+    }
+    if (ty == (uint8_t)LEPTRIS_NODE_TEXT) {   /* synthetic text() node */
+        LeptrisElement owner = ((XPathTextNode*)n)->owner;
+        return owner ? (LeptrisDocument)leptris_element_get_document(
+                           owner) : NULL;
+    }
+    switch (ty) {
+        case LEPTRIS_NODE_TYPE_TEXT:
+        case LEPTRIS_NODE_TYPE_CDATA:
+        case LEPTRIS_NODE_TYPE_COMMENT:
+        case LEPTRIS_NODE_TYPE_PI:
+            return leptris_leaf_owner_doc((LeptrisNode*)n);
+        default:
+            return NULL;
+    }
+}
+
+void xslt_rtf_pin_node(XsltExec* ex, LeptrisNodeRef node) {
+    if (!ex || !node) return;
+    xslt_rtf_pin_doc(ex, xslt_node_owner_doc(node));
+}
+
+void xslt_rtf_pin_result(XsltExec* ex,
+                         const struct leptris_xpath_result* r) {
+    if (!ex || !r || r->type != XPATH_RESULT_NODESET ||
+        !r->value.nodeset_value)
+        return;
+    for (size_t i = 0; i < r->value.nodeset_value->count; i++) {
+        xslt_rtf_pin_node(ex,
+            (LeptrisNodeRef)r->value.nodeset_value->nodes[i]);
+    }
+}
+
+/* Does any node of `r` belong to `doc`? */
+static int rtf_result_refs_doc(const struct leptris_xpath_result* r,
+                               const void* doc) {
+    if (!r || !doc || r->type != XPATH_RESULT_NODESET ||
+        !r->value.nodeset_value)
+        return 0;
+    for (size_t i = 0; i < r->value.nodeset_value->count; i++) {
+        if ((const void*)xslt_node_owner_doc(
+                (LeptrisNodeRef)r->value.nodeset_value->nodes[i]) == doc)
+            return 1;
+    }
+    return 0;
+}
+
+/* Does a doc's fragment get referenced by a surviving binding: another
+ * iterate parameter (not `skip`) or a pending next-iteration value? */
+static int rtf_doc_used_by_params(const void* doc, XsltVar* params,
+                                  XsltVar* skip, XsltVar* pending) {
+    for (XsltVar* pv = params; pv; pv = pv->prev) {
+        if (pv == skip) continue;
+        if (rtf_result_refs_doc(pv->value, doc)) return 1;
+    }
+    for (XsltVar* np = pending; np; np = np->prev) {
+        if (rtf_result_refs_doc(np->value, doc)) return 1;
+    }
+    return 0;
+}
+
+/* Release retired param fragments no longer referenced by any current
+ * iterate parameter value. A doc kept alive only because an older
+ * param value borrowed it can go once that value has been replaced. */
+static void rtf_retired_gc(XsltExec* ex, struct xslt_rtf_entry** retired,
+                           XsltVar* params) {
+    struct xslt_rtf_entry** pp = retired;
+    while (*pp) {
+        struct xslt_rtf_entry* ent = *pp;
+        int used = 0;
+        for (XsltVar* pv = params; pv && !used; pv = pv->prev)
+            if (rtf_result_refs_doc(pv->value, ent->doc)) used = 1;
+        if (used) {
+            pp = &ent->next;
+            continue;
+        }
+        xslt_rtf_unlink(ent);
+        xslt_rtf_free_one(ex, ent);
+    }
+}
+
+static int rtf_owner_in_body_scope(XsltExec* ex, XsltVar* owner) {
+    if (!owner || ex->iterate_depth <= 0) return 0;
+    /* iterate_scope_floor may legitimately be NULL (templates with no
+     * enclosing locals/globals): the loop then simply ends at NULL. */
+    for (XsltVar* f = ex->vars;
+         f && f != ex->iterate_scope_floor; f = f->prev) {
+        if (f == owner) return 1;
+    }
+    return 0;
+}
+
+/* Transfer RTF docs referenced by a next-iteration SELECT value that
+ * are owned by frames of the current iteration body (they are about
+ * to pop) onto the new param binding. Docs owned by outer frames or
+ * other iterate params stay with their existing owner. */
+static void xslt_rtf_move_body_docs_to(
+        XsltExec* ex, const struct leptris_xpath_result* r,
+        struct xslt_rtf_entry** target_slot, XsltVar* target_owner) {
+    if (!ex || !r || r->type != XPATH_RESULT_NODESET ||
+        !r->value.nodeset_value || ex->iterate_depth <= 0)
+        return;
+    for (size_t i = 0; i < r->value.nodeset_value->count; i++) {
+        LeptrisDocument doc = xslt_node_owner_doc(
+            (LeptrisNodeRef)r->value.nodeset_value->nodes[i]);
+        if (!doc) continue;
+        for (struct xslt_rtf_entry* ent = ex->rtf_all; ent;
+             ent = ent->all_next) {
+            if (ent->doc != doc) continue;
+            if (!rtf_owner_in_body_scope(ex, ent->owner_var)) break;
+            xslt_rtf_unlink(ent);
+            ent->next = *target_slot;
+            if (ent->next) ent->next->prev_link = &ent->next;
+            ent->prev_link = target_slot;
+            *target_slot = ent;
+            ent->owner_var = target_owner;
+            break;
+        }
+    }
+}
 
 /* §11.4 global variable/parameter dependency-driven evaluation.
  * Every declared top-level xsl:variable/xsl:param (not bound by a
@@ -386,11 +643,26 @@ static struct leptris_xpath_result* xslt_eval_absent_focus(
 
 void xslt_push_var(XsltExec* ex, const char* name,
                    struct leptris_xpath_result* v) {
-    if (!ex || !name) return;
+    xslt_push_var_owned(ex, name, v, NULL);
+}
+
+void xslt_push_var_owned(XsltExec* ex, const char* name,
+                         struct leptris_xpath_result* v,
+                         struct xslt_rtf_entry* rtf_docs) {
+    if (!ex || !name) {
+        if (v) leptris_xpath_result_free(v);
+        if (rtf_docs) xslt_rtf_free_entry_list(ex, rtf_docs);
+        return;
+    }
     XsltVar* fv = (XsltVar*)calloc(1, sizeof(*fv));
-    if (!fv) return;
+    if (!fv) {
+        xslt_rtf_free_entry_list(ex, rtf_docs);
+        return;
+    }
     fv->name = name;
     fv->value = v;
+    fv->rtf_docs = NULL;
+    xslt_rtf_adopt_list(&fv->rtf_docs, rtf_docs, fv);
     fv->prev = ex->vars;
     ex->vars = fv;
     /* #2475: keep a live scratch mirror in step with this binding —
@@ -407,6 +679,7 @@ void xslt_pop_var(XsltExec* ex, const char* name) {
     if (!ex || !ex->vars) return;
     XsltVar* top = ex->vars;
     const char* popped_name = top->name;
+    struct xslt_rtf_entry* rtf_docs = top->rtf_docs;
     int live_mirror = (ex->varset && !ex->vars_dirty);
     ex->vars = top->prev;
     if (top->value) leptris_xpath_result_free(top->value);
@@ -417,6 +690,9 @@ void xslt_pop_var(XsltExec* ex, const char* name) {
         xslt_scratch_unbind(ex, popped_name);
     else
         ex->vars_dirty = 1;
+    /* Scoped RTF ownership: the binding's fragment documents die with
+     * the frame (pinned escapees already left this list). */
+    if (rtf_docs) xslt_rtf_free_entry_list(ex, rtf_docs);
     (void)name;
 }
 
@@ -1824,9 +2100,18 @@ static int op_evaluate(XsltExec* ex, const XsltInstr* in,
     for (const XsltInstr* w = in->child; w; w = w->next) {
         if (w->kind != XSLT_INSTR_WITH_PARAM || !w->name) continue;
         struct leptris_xpath_result* v = NULL;
+        struct xslt_rtf_entry* pdocs = NULL;
+        struct xslt_rtf_entry** saved_target = ex->rtf_target;
+        ex->rtf_target = &pdocs;
         if (w->select) v = xslt_eval(ex, w->select, node);
-        else if (w->child) v = xslt_capture_content(ex, w->child, node);
-        xslt_push_var(ex, w->name, v);
+        else if (w->child)
+            v = xslt_capture_content(ex, w->child, node);
+        ex->rtf_target = saved_target;
+        if (!v) {
+            xslt_rtf_free_entry_list(ex, pdocs);
+            pdocs = NULL;
+        }
+        xslt_push_var_owned(ex, w->name, v, pdocs);
     }
     struct leptris_xpath_result* r = ctx ? xslt_eval(ex, c, ctx) : NULL;
     xslt_pop_vars_to(ex, scope_mark);
@@ -2563,13 +2848,27 @@ static int op_for_each(XsltExec* ex, const XsltInstr* in,
 static struct leptris_xpath_result* xslt_capture_content(
         XsltExec* ex, const XsltInstr* child, LeptrisElement node);
 
-static void iter_params_free(XsltVar* p) {
+static void iter_params_free(XsltExec* ex, XsltVar* p) {
     while (p) {
         XsltVar* prev = p->prev;
         if (p->value) leptris_xpath_result_free(p->value);
+        if (p->rtf_docs) xslt_rtf_free_entry_list(ex, p->rtf_docs);
         free(p);
         p = prev;
     }
+}
+
+/* Splice `src` (from an owner list) in front of the local bucket
+ * `*dst`; both become one list whose head prev_link points at dst. */
+static void rtf_list_splice(struct xslt_rtf_entry** dst,
+                            struct xslt_rtf_entry* src) {
+    if (!src) return;
+    struct xslt_rtf_entry* tail = src;
+    while (tail->next) tail = tail->next;
+    tail->next = *dst;
+    if (*dst) (*dst)->prev_link = &tail->next;
+    *dst = src;
+    src->prev_link = dst;
 }
 
 /* Per-iteration param binding: a clone whose nodeset BORROWS the
@@ -2626,17 +2925,29 @@ static int op_iterate(XsltExec* ex, const XsltInstr* in,
     if (!items) { leptris_xpath_result_free(r); return n ? -1 : 0; }
 
     /* Initial param values evaluate ONCE, in the caller's scope
-     * (§12.5: outside the iteration). */
+     * (§12.5: outside the iteration). Their RTF fragments are owned
+     * by the params list and live until the iterate ends. */
     XsltVar* params = NULL;
+    struct xslt_rtf_entry* retired = NULL;
     for (const XsltInstr* c = in->child; c; c = c->next) {
         if (c->kind != XSLT_INSTR_VARIABLE || !c->is_param) break;
         struct leptris_xpath_result* v = NULL;
+        struct xslt_rtf_entry* pdocs = NULL;
+        struct xslt_rtf_entry** saved_target = ex->rtf_target;
+        ex->rtf_target = &pdocs;
         if (c->select) v = xslt_eval(ex, c->select, node);
         else if (c->child) v = xslt_capture_content(ex, c->child, node);
+        ex->rtf_target = saved_target;
+        if (!v) { xslt_rtf_free_entry_list(ex, pdocs); pdocs = NULL; }
         XsltVar* pv = (XsltVar*)calloc(1, sizeof(*pv));
-        if (!pv) { if (v) leptris_xpath_result_free(v); break; }
+        if (!pv) {
+            if (v) leptris_xpath_result_free(v);
+            xslt_rtf_free_entry_list(ex, pdocs);
+            break;
+        }
         pv->name = c->name;
         pv->value = v;
+        xslt_rtf_adopt_list(&pv->rtf_docs, pdocs, pv);
         pv->prev = params;
         params = pv;
     }
@@ -2644,11 +2955,13 @@ static int op_iterate(XsltExec* ex, const XsltInstr* in,
     int rc = 0;
     size_t saved_pos = ex->current_pos;
     size_t saved_size = ex->current_size;
+    XsltVar* saved_floor = ex->iterate_scope_floor;
     ex->current_size = n;
     ex->iterate_depth++;
     for (size_t i = 0; i < n; i++) {
         ex->current_pos = i + 1;
         XsltVar* scope_mark = ex->vars;
+        ex->iterate_scope_floor = scope_mark;
         size_t nparams = 0;
         for (XsltVar* pv = params; pv; pv = pv->prev) {
             xslt_push_var(ex, pv->name, result_clone_borrowed(pv->value));
@@ -2672,6 +2985,29 @@ static int op_iterate(XsltExec* ex, const XsltInstr* in,
                     if (found->value)
                         leptris_xpath_result_free(found->value);
                     found->value = np->value;
+                    struct xslt_rtf_entry* newdocs = np->rtf_docs;
+                    np->rtf_docs = NULL;
+                    struct xslt_rtf_entry* olddocs = found->rtf_docs;
+                    found->rtf_docs = NULL;
+                    /* Free the replaced param's fragments unless some
+                     * surviving binding (another param, or a pending
+                     * next-iteration value) still borrows their nodes;
+                     * in that case retire them until the iterate ends. */
+                    if (olddocs) {
+                        int keep = 0;
+                        for (struct xslt_rtf_entry* ent = olddocs;
+                             ent && !keep; ent = ent->next) {
+                            if (rtf_doc_used_by_params(ent->doc, params,
+                                                       found, np))
+                                keep = 1;
+                        }
+                        if (keep)
+                            rtf_list_splice(&retired, olddocs);
+                        else
+                            xslt_rtf_free_entry_list(ex, olddocs);
+                    }
+                    xslt_rtf_adopt_list(&found->rtf_docs, newdocs,
+                                        found);
                     free(np);
                 } else {
                     np->prev = params;
@@ -2682,6 +3018,8 @@ static int op_iterate(XsltExec* ex, const XsltInstr* in,
             ex->iter_params = NULL;
         }
         xslt_pop_vars_to(ex, scope_mark);
+        ex->iterate_scope_floor = saved_floor;
+        if (retired) rtf_retired_gc(ex, &retired, params);
         if (nparams && ex->vars == scope_mark) { /* balanced */ }
         if (sig == 2) break;
         if (rc) break;
@@ -2694,19 +3032,23 @@ static int op_iterate(XsltExec* ex, const XsltInstr* in,
         for (const XsltInstr* c = in->child; c; c = c->next) {
             if (c->kind != XSLT_INSTR_ON_COMPLETION) continue;
             XsltVar* oc_mark = ex->vars;
+            ex->iterate_scope_floor = oc_mark;
             for (XsltVar* pv = params; pv; pv = pv->prev)
                 xslt_push_var(ex, pv->name,
                               result_clone_borrowed(pv->value));
             rc = xslt_exec_instrs(ex, c->child, node);
             xslt_pop_vars_to(ex, oc_mark);
+            ex->iterate_scope_floor = saved_floor;
             break;
         }
     }
     ex->iterate_depth--;
     ex->iterate_signal = 0;
-    iter_params_free(ex->iter_params);
+    ex->iterate_scope_floor = saved_floor;
+    iter_params_free(ex, ex->iter_params);
     ex->iter_params = NULL;
-    iter_params_free(params);
+    iter_params_free(ex, params);
+    xslt_rtf_free_entry_list(ex, retired);
     ex->current_pos = saved_pos;
     ex->current_size = saved_size;
     free(items);
@@ -2717,17 +3059,34 @@ static int op_iterate(XsltExec* ex, const XsltInstr* in,
 static int op_next_iteration(XsltExec* ex, const XsltInstr* in,
                              LeptrisElement node) {
     if (ex->iterate_depth <= 0) return 0;   /* no enclosing iterate */
-    iter_params_free(ex->iter_params);
+    iter_params_free(ex, ex->iter_params);
     ex->iter_params = NULL;
     for (const XsltInstr* c = in->child; c; c = c->next) {
         if (c->kind != XSLT_INSTR_WITH_PARAM || !c->name) continue;
         struct leptris_xpath_result* v = NULL;
+        struct xslt_rtf_entry* pdocs = NULL;
+        struct xslt_rtf_entry** saved_target = ex->rtf_target;
+        ex->rtf_target = &pdocs;
         if (c->select) v = xslt_eval(ex, c->select, node);
         else if (c->child) v = xslt_capture_content(ex, c->child, node);
+        ex->rtf_target = saved_target;
+        if (!v) { xslt_rtf_free_entry_list(ex, pdocs); pdocs = NULL; }
         XsltVar* pv = (XsltVar*)calloc(1, sizeof(*pv));
-        if (!pv) { if (v) leptris_xpath_result_free(v); continue; }
+        if (!pv) {
+            if (v) leptris_xpath_result_free(v);
+            xslt_rtf_free_entry_list(ex, pdocs);
+            continue;
+        }
         pv->name = c->name;
         pv->value = v;
+        xslt_rtf_adopt_list(&pv->rtf_docs, pdocs, pv);
+        if (v && !pdocs) {
+            /* A SELECT value may reference RTF fragments owned by
+             * this iteration's body frames (which pop right after
+             * the merge): transfer those documents to the new param
+             * binding, which lives for the remaining iterations. */
+            xslt_rtf_move_body_docs_to(ex, v, &pv->rtf_docs, pv);
+        }
         pv->prev = ex->iter_params;
         ex->iter_params = pv;
     }
@@ -3570,7 +3929,18 @@ static struct leptris_xpath_result* eval_variable_value(
 static int op_variable(XsltExec* ex, const XsltInstr* in,
                        LeptrisElement node) {
     if (!in->name) return 0;
-    xslt_push_var(ex, in->name, eval_variable_value(ex, in, node));
+    /* The binding owns any RTF fragments built while evaluating its
+     * content; the frame frees them on scope pop. */
+    struct xslt_rtf_entry* docs = NULL;
+    struct xslt_rtf_entry** saved_target = ex->rtf_target;
+    ex->rtf_target = &docs;
+    struct leptris_xpath_result* v = eval_variable_value(ex, in, node);
+    ex->rtf_target = saved_target;
+    if (!v) {
+        xslt_rtf_free_entry_list(ex, docs);
+        docs = NULL;
+    }
+    xslt_push_var_owned(ex, in->name, v, docs);
     return 0;
 }
 
@@ -3582,6 +3952,13 @@ static int op_variable(XsltExec* ex, const XsltInstr* in,
 static struct leptris_xpath_result* xslt_capture_content(
         XsltExec* ex, const XsltInstr* child, LeptrisElement node) {
     struct leptris_xpath_result* v = NULL;
+    /* Owner chosen when the capture started: NULL = exec-lifetime
+     * rtf_chain (globals, accumulators, function bodies), otherwise
+     * the bucket the enclosing evaluation handed us. Pinned function
+     * bodies never take a local owner. */
+    struct xslt_rtf_entry** rtf_target =
+        (ex->rtf_target && ex->rtf_pin_depth == 0) ? ex->rtf_target
+                                                   : NULL;
     LeptrisDocument main_result = ex->result;
     LeptrisElement saved = ex->pending_parent;
     /* A capture builds an RTF fragment, never streamed output: run the
@@ -3698,20 +4075,13 @@ static struct leptris_xpath_result* xslt_capture_content(
     }
     free(frag_text);
     /* The nodeset's node pointers live in the fragment document.
-     * Move ownership into the exec's RTF chain so the nodes outlive
-     * the variable's frame — for BOTH shapes: element-rooted
-     * fragments and pure-text ones (their nodeset points at the
-     * document node whose child is the text). */
+     * Attach it to the owner selected when this capture started —
+     * the binding's frame list (freed on scope pop) or the exec
+     * chain — for BOTH shapes: element-rooted fragments and
+     * pure-text ones (their nodeset points at the document node
+     * whose child is the text). */
     if (rr || (v && v->type == XPATH_RESULT_NODESET)) {
-        struct xslt_rtf_entry* ent =
-            (struct xslt_rtf_entry*)malloc(sizeof(*ent));
-        if (ent) {
-            ent->doc = frag_doc;
-            ent->next = (struct xslt_rtf_entry*)ex->rtf_chain;
-            ex->rtf_chain = ent;
-        } else {
-            leptris_document_free(frag_doc);
-        }
+        xslt_rtf_attach(ex, frag_doc, rtf_target);
     } else {
         leptris_document_free(frag_doc);
     }
@@ -3816,10 +4186,16 @@ static int xslt_eval_global_slot(XsltExec* ex, XsltGlobalsRt* gr,
     ex->current_pos = 1;
     ex->current_size = 1;
     ex->current_template = NULL;
+    /* Global RTF fragments live until exec teardown even when this
+     * lazy resolution is triggered from inside a template that is
+     * itself capturing a local variable's fragment. */
+    struct xslt_rtf_entry** saved_target = ex->rtf_target;
+    ex->rtf_target = NULL;
 
     struct leptris_xpath_result* gv =
         eval_variable_value(ex, g, gr->ctx);
 
+    ex->rtf_target = saved_target;
     ex->current_ns = saved_gns;
     ex->current_template = saved_tmpl;
     ex->current_node = saved_cur;
@@ -3896,7 +4272,14 @@ struct leptris_xpath_result* xslt_eval_constructor(
             return r;
         }
     }
-    return xslt_capture_content(ex, body, node);
+    /* Constructor RTF values feed accumulator maps / function
+     * parameter defaults, both of which may outlive the current
+     * frame — pin to the exec-lifetime chain. */
+    struct xslt_rtf_entry** saved_target = ex->rtf_target;
+    ex->rtf_target = NULL;
+    struct leptris_xpath_result* r = xslt_capture_content(ex, body, node);
+    ex->rtf_target = saved_target;
+    return r;
 }
 
 static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
@@ -4278,6 +4661,9 @@ static int xslt_bind_param_defaults(XsltExec* ex, const XsltInstr* body,
             if (hit) continue;
         }
         struct leptris_xpath_result* v = NULL;
+        struct xslt_rtf_entry* pdocs = NULL;
+        struct xslt_rtf_entry** saved_target = ex->rtf_target;
+        ex->rtf_target = &pdocs;
         if (p->num_count) {
             /* 4.0 @default expression takes precedence. */
             v = xslt_eval(ex, p->num_count, node);
@@ -4293,7 +4679,12 @@ static int xslt_bind_param_defaults(XsltExec* ex, const XsltInstr* body,
              * the binding came out empty.) */
             v = xslt_capture_content(ex, p->child, node);
         }
-        xslt_push_var(ex, p->name, v);
+        ex->rtf_target = saved_target;
+        if (!v) {
+            xslt_rtf_free_entry_list(ex, pdocs);
+            pdocs = NULL;
+        }
+        xslt_push_var_owned(ex, p->name, v, pdocs);
         pushed++;
     }
     return pushed;
@@ -4325,29 +4716,45 @@ static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
      * the body runs on globals + its own params/locals — the
      * caller's local frames are not visible (bug-40-/42-). */
     struct leptris_xpath_result* vals[16];
+    struct xslt_rtf_entry* vdocs[16];
     const char* names[16];
     size_t nv = 0;
     /* §11.6: a with-param binds only names the callee DECLARES as
      * xsl:param (leading is_param children) — others are ignored
      * and the callee sees the global (libxslt bugs 41-/43-). */
-    for (const XsltInstr* wp = with_params; wp && nv < 16; wp = wp->next) {
+    for (const XsltInstr* wp = with_params; wp && nv < 16;
+         wp = wp->next) {
         if (wp->kind != XSLT_INSTR_WITH_PARAM || !wp->name) continue;
         if (wp->tunnel) {
-            /* §11.7: tunnel with-params ride the exec chain for the
-             * whole subtree, independent of the callee's
-             * declarations. */
+            /* §11.7: tunnel with-params ride a chain that lives to
+             * exec teardown, independent of the callee's
+             * declarations. Their RTF docs must share that lifetime;
+             * a select value borrowing a caller-local RTF doc is
+             * pinned to the exec chain (escaped). */
             struct leptris_xpath_result* tv = NULL;
+            struct xslt_rtf_entry* tdocs = NULL;
+            struct xslt_rtf_entry** saved_target = ex->rtf_target;
+            ex->rtf_target = &tdocs;
             if (wp->select) tv = xslt_eval(ex, wp->select, node);
-            else if (wp->child) tv = xslt_capture_content(ex, wp->child, node);
+            else if (wp->child)
+                tv = xslt_capture_content(ex, wp->child, node);
+            ex->rtf_target = saved_target;
+            if (tv && !tdocs) xslt_rtf_pin_result(ex, tv);
+            if (!tv) {
+                xslt_rtf_free_entry_list(ex, tdocs);
+                tdocs = NULL;
+            }
             if (tv) {
                 XsltVar* pv = (XsltVar*)calloc(1, sizeof(*pv));
                 if (pv) {
                     pv->name = wp->name;
                     pv->value = tv;
+                    xslt_rtf_adopt_list(&pv->rtf_docs, tdocs, pv);
                     pv->prev = ex->tunnel_vars;
                     ex->tunnel_vars = pv;
                 } else {
                     leptris_xpath_result_free(tv);
+                    xslt_rtf_free_entry_list(ex, tdocs);
                 }
             }
             continue;
@@ -4361,11 +4768,21 @@ static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
             }
         }
         if (!declared) continue;
+        struct xslt_rtf_entry* pdocs = NULL;
+        struct xslt_rtf_entry** saved_target = ex->rtf_target;
+        ex->rtf_target = &pdocs;
         vals[nv] = wp->select
                       ? xslt_eval(ex, wp->select, node)
                       : (wp->child
                              ? xslt_capture_content(ex, wp->child, node)
                              : NULL);
+        ex->rtf_target = saved_target;
+        if (!vals[nv]) {
+            xslt_rtf_free_entry_list(ex, pdocs);
+            vdocs[nv] = NULL;
+        } else {
+            vdocs[nv] = pdocs;
+        }
         names[nv] = wp->name;
         nv++;
     }
@@ -4374,7 +4791,7 @@ static int xslt_invoke_template(XsltExec* ex, const XsltTemplate* t,
     ex->vars = mark;
     ex->vars_dirty = 1;   /* #2475: direct chain swap — mirror stale */
     for (size_t i = 0; i < nv; i++)
-        xslt_push_var(ex, names[i], vals[i]);
+        xslt_push_var_owned(ex, names[i], vals[i], vdocs[i]);
     xslt_bind_param_defaults(ex, t->body, node);
     int rc = xslt_exec_instrs(ex, t->body, node);
     ex->current_template = saved_t;
@@ -4645,6 +5062,10 @@ struct leptris_xpath_result* xslt_call_xsl_function(
         return NULL;
     }
     ex->fn_depth++;
+    /* §10.3 function bodies may return nodes built by local content
+     * variables (xsl:sequence / node-constructing return); pin every
+     * RTF document captured inside the body to exec lifetime. */
+    ex->rtf_pin_depth++;
     XsltVar* caller = ex->vars;
     LeptrisElement saved_cur = ex->current_node;
     size_t saved_pos = ex->current_pos;
@@ -4746,6 +5167,7 @@ struct leptris_xpath_result* xslt_call_xsl_function(
     }
 
     xslt_pop_vars_to(ex, mark);
+    ex->rtf_pin_depth--;
     ex->vars = caller;
     ex->vars_dirty = 1;   /* direct chain restore — mirror stale */
     /* Re-sync the shared scratch varset to the CALLER's frames: an
@@ -5792,6 +6214,9 @@ static int op_apply_templates(XsltExec* ex, const XsltInstr* in,
                     continue;
                 struct leptris_xpath_result* tv =
                     wp->select ? xslt_eval(ex, wp->select, items[i]) : NULL;
+                /* Tunnel values live to exec teardown: pin any RTF
+                 * docs they borrow from caller-local frames. */
+                if (tv) xslt_rtf_pin_result(ex, tv);
                 XsltVar* pv = (XsltVar*)calloc(1, sizeof(*pv));
                 if (pv) {
                     pv->name = wp->name;
@@ -6744,6 +7169,9 @@ static int op_func_result(XsltExec* ex, const XsltInstr* in,
          * are NODE-SETS (the fragment's document node) — value-of
          * contexts see the string value, copy-of copies the nodes
          * (EXSLT: bug-209 <result/>, bug-212 'a'). */
+        struct xslt_rtf_entry** rtf_target =
+            (ex->rtf_target && ex->rtf_pin_depth == 0) ? ex->rtf_target
+                                                       : NULL;
         LeptrisDocument main_result = ex->result;
         LeptrisElement saved = ex->pending_parent;
         ex->result = leptris_document_create();
@@ -6775,18 +7203,11 @@ static int op_func_result(XsltExec* ex, const XsltInstr* in,
                             ex->fn_result->value.nodeset_value, dn);
                 }
             }
-            /* The nodeset's nodes live in frag_doc — move it into
-             * the exec's RTF chain so they outlive the call. */
+            /* The nodeset's nodes live in frag_doc — attach it to
+             * the owner selected above (exec-lifetime chain in
+             * EXSLT function bodies, where the result escapes). */
             if (rr) {
-                struct xslt_rtf_entry* ent =
-                    (struct xslt_rtf_entry*)malloc(sizeof(*ent));
-                if (ent) {
-                    ent->doc = frag_doc;
-                    ent->next = (struct xslt_rtf_entry*)ex->rtf_chain;
-                    ex->rtf_chain = ent;
-                } else {
-                    leptris_document_free(frag_doc);
-                }
+                xslt_rtf_attach(ex, frag_doc, rtf_target);
             } else {
                 leptris_document_free(frag_doc);
             }
@@ -6955,6 +7376,7 @@ void xslt_exec_free(XsltExec* ex) {
         XsltVar* t = ex->tunnel_vars;
         ex->tunnel_vars = t->prev;
         if (t->value) leptris_xpath_result_free(t->value);
+        if (t->rtf_docs) xslt_rtf_free_entry_list(ex, t->rtf_docs);
         free(t);
     }
     while (ex->frag_nodes) {
@@ -6964,9 +7386,15 @@ void xslt_exec_free(XsltExec* ex) {
     }
     free(ex->rtf_text);
     if (ex->varset) xpath_variable_set_free(ex->varset);
-    while (ex->rtf_chain) {
-        struct xslt_rtf_entry* ent = (struct xslt_rtf_entry*)ex->rtf_chain;
-        ex->rtf_chain = ent->next;
+    if (ex->rtf_chain) {
+        xslt_rtf_free_entry_list(ex, ex->rtf_chain);
+        ex->rtf_chain = NULL;
+    }
+    /* Defensive sweep: any live entry that escaped every owner list
+     * (should not exist) is still released exactly once. */
+    while (ex->rtf_all) {
+        struct xslt_rtf_entry* ent = ex->rtf_all;
+        ex->rtf_all = ent->all_next;
         if (ent->doc) leptris_document_free(ent->doc);
         free(ent);
     }

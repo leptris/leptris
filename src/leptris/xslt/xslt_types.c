@@ -16,6 +16,7 @@
 
 typedef struct xslt_type_slot {
     const void* node;   /* NULL = empty slot */
+    const void* doc;    /* owning document (for RTF-scope purge) */
     char* type;         /* owned copy of the assessed type name */
 } XsltTypeSlot;
 
@@ -24,6 +25,7 @@ typedef struct xslt_type_slot {
  * types are keyed by (owner element pointer, attribute local name). */
 typedef struct xslt_attr_slot {
     const void* owner;  /* owning element (NULL = empty) */
+    const void* doc;    /* owning document (for RTF-scope purge) */
     char* name;         /* owned local attribute name */
     char* type;         /* owned assessed type name */
 } XsltAttrSlot;
@@ -69,6 +71,76 @@ void xslt_type_map_free(XsltTypeMap* m) {
     free(m);
 }
 
+static size_t attr_slot_hash(const void* owner, const char* local);
+
+/* Drop every annotation keyed on a node owned by `doc` (an RTF
+ * fragment document being freed). Rebuilds the open-addressed tables
+ * so probe chains stay valid. */
+void xslt_type_map_forget_doc(XsltTypeMap* m, LeptrisDocument doc) {
+    if (!m || !doc) return;
+    int hit = 0;
+    for (size_t i = 0; m->slots && i < m->cap; i++)
+        if (m->slots[i].node && m->slots[i].doc == doc) {
+            hit = 1;
+            break;
+        }
+    if (!hit) {
+        for (size_t i = 0; m->attr_slots && i < m->attr_cap; i++)
+            if (m->attr_slots[i].owner && m->attr_slots[i].doc == doc) {
+                hit = 1;
+                break;
+            }
+    }
+    if (!hit) return;
+    if (m->slots && m->cap) {
+        size_t cap = m->cap;
+        XsltTypeSlot* fresh =
+            (XsltTypeSlot*)calloc(cap, sizeof(*fresh));
+        if (fresh) {
+            size_t count = 0;
+            for (size_t i = 0; i < cap; i++) {
+                XsltTypeSlot sl = m->slots[i];
+                if (!sl.node) continue;
+                if (sl.doc == doc) {
+                    free(sl.type);
+                    continue;
+                }
+                size_t k = type_slot_hash(sl.node) & (cap - 1);
+                while (fresh[k].node) k = (k + 1) & (cap - 1);
+                fresh[k] = sl;
+                count++;
+            }
+            free(m->slots);
+            m->slots = fresh;
+            m->count = count;
+        }
+    }
+    if (m->attr_slots && m->attr_cap) {
+        size_t cap = m->attr_cap;
+        XsltAttrSlot* fresh =
+            (XsltAttrSlot*)calloc(cap, sizeof(*fresh));
+        if (fresh) {
+            size_t count = 0;
+            for (size_t i = 0; i < cap; i++) {
+                XsltAttrSlot sl = m->attr_slots[i];
+                if (!sl.owner) continue;
+                if (sl.doc == doc) {
+                    free(sl.name);
+                    free(sl.type);
+                    continue;
+                }
+                size_t k = attr_slot_hash(sl.owner, sl.name) & (cap - 1);
+                while (fresh[k].owner) k = (k + 1) & (cap - 1);
+                fresh[k] = sl;
+                count++;
+            }
+            free(m->attr_slots);
+            m->attr_slots = fresh;
+            m->attr_count = count;
+        }
+    }
+}
+
 void xslt_type_map_set(XsltTypeMap* m, const void* node, const char* type) {
     if (!m || !node || !type || !type[0]) return;
     if ((m->count + 1) * 10 >= m->cap * 7) {
@@ -103,6 +175,7 @@ void xslt_type_map_set(XsltTypeMap* m, const void* node, const char* type) {
     char* dup = leptris_strdup(type);
     if (!dup) return;
     m->slots[i].node = node;
+    m->slots[i].doc = xslt_node_owner_doc((LeptrisNodeRef)node);
     m->slots[i].type = dup;
     m->count++;
 }
@@ -637,6 +710,7 @@ void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,
         return;
     }
     m->attr_slots[i].owner = owner;
+    m->attr_slots[i].doc = xslt_node_owner_doc((LeptrisNodeRef)owner);
     m->attr_slots[i].name = dupn;
     m->attr_slots[i].type = dupt;
     m->attr_count++;

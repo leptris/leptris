@@ -85,6 +85,33 @@ int cb_ud_prefix(LeptrisXsltFnCall call, void* ud) {
     return 0;
 }
 
+/* Stash the first arg node handle; recall returns it as a node-set
+ * on a later call. Used to verify node handles exposed to a host
+ * callback remain valid for the transform even after the binding's
+ * lexical scope ends. */
+struct StashNode {
+    LeptrisNodeRef node;
+};
+
+int cb_stash_first_node(LeptrisXsltFnCall call, void* ud) {
+    StashNode* s = (StashNode*)ud;
+    if (leptris_xslt_fn_arg_kind(call, 0) != LEPTRIS_XSLT_FN_ARG_NODESET)
+        return 1;
+    if (leptris_xslt_fn_arg_node_count(call, 0) >= 1)
+        s->node = leptris_xslt_fn_arg_node(call, 0, 0);
+    return 0;
+}
+
+int cb_recall_stashed_node(LeptrisXsltFnCall call, void* ud) {
+    StashNode* s = (StashNode*)ud;
+    if (!s->node) {
+        leptris_xslt_fn_fail(call, "FOER0000", "no stashed node");
+        return 1;
+    }
+    leptris_xslt_fn_return_nodes(call, &s->node, 1);
+    return 0;
+}
+
 /* Returns true when the first arg's string value is "yes". */
 int cb_is_yes(LeptrisXsltFnCall call, void* ud) {
     (void)ud;
@@ -416,6 +443,35 @@ TEST(XsltExtFunctions, ReturnNodesAndEmptyResult) {
               LEPTRIS_OK);
     EXPECT_EQ(apply_str(x, "<r><item>a</item><item>b</item></r>"),
               "<out><item>a</item><item>b</item></out>");
+    leptris_xslt_free(x);
+}
+
+TEST(XsltExtFunctions, HostStashedNodeSurvivesLocalRtfScope) {
+    StashNode stash = {nullptr};
+    LeptrisXslt x = compile_sheet(
+        "<xsl:template match='/'><out>"
+        "<xsl:for-each select='//item[1]'>"
+        "<xsl:variable name='v'>"
+        "<x><xsl:value-of select='.'/></x>"
+        "</xsl:variable>"
+        "<xsl:value-of select='my:stash($v/x)'/>"
+        "</xsl:for-each>"
+        "<xsl:for-each select='//item'>"
+        "<xsl:variable name='f'>"
+        "<y><xsl:value-of select='.'/></y>"
+        "</xsl:variable>"
+        "</xsl:for-each>"
+        "<recalled><xsl:copy-of select='my:recall()'/></recalled>"
+        "</out></xsl:template>");
+    ASSERT_NE(x, nullptr);
+    ASSERT_EQ(leptris_xslt_register_function(x, EXT, "stash", 1, 1,
+                                             cb_stash_first_node, &stash),
+              LEPTRIS_OK);
+    ASSERT_EQ(leptris_xslt_register_function(x, EXT, "recall", 0, 0,
+                                             cb_recall_stashed_node, &stash),
+              LEPTRIS_OK);
+    EXPECT_EQ(apply_str(x, "<r><item>kept</item><item>filler</item></r>"),
+              "<out><recalled><x>kept</x></recalled></out>");
     leptris_xslt_free(x);
 }
 

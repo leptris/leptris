@@ -1135,6 +1135,42 @@ TEST(XsltCore, ExsltUserFunction) {
     leptris_xslt_free(x);
 }
 
+/* EXSLT func:function returning nodes from a local RTF variable:
+ * the fragment document is created inside the function body and the
+ * func:result select borrows its nodes, so it must outlive the call
+ * (function-body captures stay exec-pinned). */
+TEST(XsltCore, ExsltUserFunctionLocalRtfReturn) {
+    const char* sheet =
+        "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' version='1.0'"
+        " xmlns:func='http://exslt.org/functions'"
+        " xmlns:myf='urn:myf' extension-element-prefixes='func'>"
+        "<xsl:template match='/'>"
+        "<out><xsl:for-each select='/root/i'>"
+        "<xsl:copy-of select='myf:make(.)'/>"
+        "</xsl:for-each></out>"
+        "</xsl:template>"
+        "<func:function name='myf:make'>"
+        "<xsl:param name='n'/>"
+        "<xsl:variable name='r'>"
+        "<item n='{$n}'><xsl:value-of select='$n'/></item>"
+        "</xsl:variable>"
+        "<func:result select='$r/item'/>"
+        "</func:function>"
+        "</xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet, strlen(sheet));
+    ASSERT_NE(x, (LeptrisXslt) nullptr);
+    const char* xml = "<root><i>1</i><i>2</i></root>";
+    LeptrisDocument d = leptris_parse_string(xml, strlen(xml), nullptr);
+    ASSERT_NE(d, (LeptrisDocument) nullptr);
+    char* out = leptris_xslt_apply_string(x, d);
+    ASSERT_NE(out, (char*) nullptr);
+    EXPECT_EQ(body(out),
+              "<out><item n=\"1\">1</item><item n=\"2\">2</item></out>");
+    leptris_free_string(out);
+    leptris_document_free(d);
+    leptris_xslt_free(x);
+}
+
 /* §16.2 raw text elements: script/style content (HTML5 rawtext,
  * libxml2 dataMode >= DATA_RAWTEXT) emits VERBATIM under
  * method=html — no &lt; re-escaping (bug-33-). */

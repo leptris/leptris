@@ -13,6 +13,7 @@ extern "C" {
 #include "leptris.h"
 #include <leptris/error.h>
 }
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -442,6 +443,61 @@ TEST(XsltUserFunctions, RecursionFenceXPDY0130) {
     ASSERT_NE(x, nullptr) << last_err();
     expect_apply_error(x, "<r/>", "XPDY0130");
     leptris_xslt_free(x);
+}
+
+/* §10.3: a function body may bind a content-valued local variable
+ * (an RTF fragment) and return nodes from it — via xsl:sequence
+ * (value-only body) or as a node-constructing result. Those fragment
+ * documents escape the call, so the engine must pin them to exec
+ * lifetime instead of freeing them when the function frame pops. */
+TEST(XsltUserFunctions, ReturnNodesFromLocalRtfVariables) {
+    LeptrisXslt x = sheet_with(
+        "<xsl:function name='my:make'><xsl:param name='n'/>"
+        "<xsl:variable name='r'>"
+        "<item n='{$n}'><xsl:value-of select='$n'/></item>"
+        "</xsl:variable>"
+        "<xsl:sequence select='$r/item'/></xsl:function>"
+        "<xsl:function name='my:lit'><xsl:param name='n'/>"
+        "<lit><xsl:value-of select='$n'/></lit></xsl:function>",
+        "<xsl:for-each select='/r/i'>"
+        "<xsl:copy-of select='my:make(.)'/>"
+        "<xsl:copy-of select='my:lit(.)'/>"
+        "</xsl:for-each>");
+    ASSERT_NE(x, nullptr) << last_err();
+    EXPECT_EQ(apply_str(x, "<r><i>1</i><i>2</i></r>"),
+              "<out><item n=\"1\">1</item><lit>1</lit>"
+              "<item n=\"2\">2</item><lit>2</lit></out>");
+    leptris_xslt_free(x);
+
+    /* Repeated calls: every returned node must stay valid until the
+     * result is copied, independent of frame-reuse timing. */
+    std::string xml = "<r>";
+    for (int i = 0; i < 50; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "<i>%d</i>", i);
+        xml += buf;
+    }
+    xml += "</r>";
+    LeptrisXslt y = sheet_with(
+        "<xsl:function name='my:make'><xsl:param name='n'/>"
+        "<xsl:variable name='r'>"
+        "<item n='{$n}'><xsl:value-of select='$n'/></item>"
+        "</xsl:variable>"
+        "<xsl:sequence select='$r/item'/></xsl:function>",
+        "<xsl:for-each select='/r/i'>"
+        "<xsl:copy-of select='my:make(.)'/>"
+        "</xsl:for-each>");
+    ASSERT_NE(y, nullptr) << last_err();
+    std::string out = apply_str(y, xml.c_str());
+    EXPECT_NE(out.find("<item n=\"0\">0</item>"), std::string::npos);
+    EXPECT_NE(out.find("<item n=\"49\">49</item>"), std::string::npos);
+    size_t count = 0, pos = 0;
+    while ((pos = out.find("<item ", pos)) != std::string::npos) {
+        count++;
+        pos += 6;
+    }
+    EXPECT_EQ(count, size_t(50));
+    leptris_xslt_free(y);
 }
 
 /* ---- Metanorma-style stylesheet: xsl:function + for-each-group ---- */
