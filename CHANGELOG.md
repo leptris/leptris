@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+## [1.10.45] - 2027-01-02
+
+### Added
+
+- **Sequence-valued external XPath variables (#136, #2766).** `LeptrisXPathSeq` builder (`leptris_xpath_seq_new/_free/_count`, `_add_string/_add_typed_string/_add_boolean/_add_int/_add_number/_add_node/_add_raw`) plus `leptris_xpath_variable_set_sequence` bind an arbitrary item sequence (typed atoms, nodes, maps/arrays, raw carriers) to a variable, replacing any existing binding of another type (`test_seq_vars` 6/6).
+- **Versioned XPath grammar selectors (#136, #2767).** `LeptrisXPathVersion` gains `LEPTRIS_XPATH_20` and `LEPTRIS_XPATH_30`; evaluation in 2.0/3.0/3.1/4.0 modes rejects later-version-only syntax with clear diagnostics while 1.0/3.1/4.0 behavior is unchanged (`test_xpath_versions` 7/7).
+- **QT4 slice 31 — `fn:map-to-element` (#2612, #2768).** Vendored and adopted the qt4tests `fn/map-to-element` set (233/233 cases): the F&O 4.0 §14.6.15 inverse of `fn:element-to-map` — plan/fallback/default layout selection, reconstruction for all layouts, record array expansion, nested map/array carriers, sequence-valued entries, `#comment`/`#processing-instruction` array members, `#fn:null` nilled markers (`xsi:nil`), `name-format`/`escape-names`/`attribute-marker`/`content-key`, static namespace prefix resolution, synthesized attribute prefixes, `Q{uri}local` names, and `xml` layout parsing. Supporting fixes: QName map values keep their `\x03Z<lexical>\x1A<canonical>` dual carrier; `fn:serialize` emits XML markup for real DOM nodes; `fn:deep-equal` compares attributes and elements by expanded name (namespace URI + local); `fn:parse-json` maps JSON `null` to the empty sequence; `fn:array:build` added (F&O 4.0 §15.2.2). QT4 lane: 83 sets / 3386 vendored / 3127 adopted / 0 red.
+- **XSLT template recursion fence (#2769).** Total template-depth fence raised from 100 to 1000 for legitimate deep descending recursion (SRL 43-part ISO collection presentation trees); same-node self-loops still fail cleanly at the legacy 100 node-repeat bound; new `test_xslt_recursion` 4/4.
+
+### Fixed
+
+- **XML serialization, deep equality, JSON null, array build (QT4 slice 31).** `fn:serialize` returns XML markup for element/comment/PI/text/document nodes instead of the string value; `fn:deep-equal` compares attributes and elements by expanded name so prefix differences no longer break equality; `fn:parse-json` maps JSON `null` to the empty sequence.
+
 ## [1.10.44] - 2027-01-02
 
 ### Added
