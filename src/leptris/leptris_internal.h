@@ -1345,7 +1345,14 @@ typedef enum {
      * children[0] = condition (evaluated for its effective boolean
      * value), children[1] = true-branch, children[2] = false-branch.
      * Lazy: only the selected branch is evaluated. */
-    XPATH_OP_TERNARY
+    XPATH_OP_TERNARY,
+    /* XQuery 3.0 `for $v in D group by $k := K, ... return R`
+     * (nested/parenthesized FLWOR — the top-level XQuery clause path
+     * lives in xquery.c). ->value = loop binding header (FOR encoding)
+     * followed by "\x07groupvar" segments; children [0] = domain,
+     * [1] = return expr, [2..2+ng-1] = grouping key exprs, and an
+     * optional trailing where expr when present. */
+    XPATH_OP_GROUP
 } XPathOperatorType;
 
 /* XPathAxisType defined above (near XPathASTType) so it's in scope
