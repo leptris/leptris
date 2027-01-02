@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+## [1.10.46] - 2027-01-02
+
+### Added
+
+- core F&O function sets batch (slice 41) (#2781) (qt4)
+- vendor and adopt QName/function sets (slice 40) (#2780) (qt4)
+- fn:type-of implementation and test set (slice 39) (#2779) (qt4)
+- small op/ and prod/ sets batch (slice 38) (#2778) (qt4)
+- core F&O function sets batch (slice 37) (#2777) (qt4)
+- small F&O 4.0 fn sets batch (slice 36) (#2776) (qt4)
+- array:slice with shared fn:slice bounds resolver (slice 35) (#2775) (qt4)
+- fn:every and fn:some sets with node()? argument type checks (slice 34) (#2774) (qt4)
+- element-to-map-plan, every/some, expanded-QName and nested group by (slice 33) (#2773) (qt4)
+- F&O 4.0 array utility family sets and carrier fixes (slice 32) (#2772) (qt4)
+
+
+
 ## [1.10.45] - 2027-01-02
 
 ### Added
