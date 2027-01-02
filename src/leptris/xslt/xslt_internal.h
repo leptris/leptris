@@ -1257,6 +1257,12 @@ void xslt_type_map_set_attr(XsltTypeMap* m, const void* owner,
                             const char* local, const char* type_name);
 const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
                                       const char* local);
+/* Schema-aware typed kind tests `element(name, T)` / `attribute(name, T)`
+ * (#2784): does the assessed type name derive from the test's type QName
+ * (base_local in base_uri)? */
+int xslt_type_map_type_matches(const void* map, const char* assessed,
+                               const char* base_local,
+                               const char* base_uri);
 
 /* xslt_pattern.c — pattern matching (§5.2). ns carries the owning
  * template's in-scope bindings so prefixed name tests resolve by

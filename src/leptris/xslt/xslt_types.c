@@ -729,3 +729,37 @@ const char* xslt_type_map_lookup_attr(const void* map, const void* owner,
     }
     return NULL;
 }
+
+int xslt_type_map_type_matches(const void* map, const char* assessed,
+                               const char* base_local,
+                               const char* base_uri) {
+    const XsltTypeMap* m = (const XsltTypeMap*)map;
+    static const char k_xs_ns[] = "http://www.w3.org/2001/XMLSchema";
+    if (!assessed || !assessed[0] || !base_local || !base_local[0])
+        return 0;
+    const char* alocal = assessed;
+    const char* acolon = strchr(assessed, ':');
+    if (acolon) alocal = acolon + 1;
+    int base_is_xs = base_uri && strcmp(base_uri, k_xs_ns) == 0;
+    char base_canon[256];
+    const char* base = base_local;
+    if (base_is_xs) {
+        snprintf(base_canon, sizeof base_canon, "xs:%s", base_local);
+        base = base_canon;
+        if (strcmp(assessed, base) == 0) return 1;
+    } else if (strcmp(alocal, base_local) == 0) {
+        return 1;
+    }
+    if (m && m->sheet) {
+        for (const XsltImportedSchema* is = m->sheet->schemas; is;
+             is = is->next) {
+            const char* tns = is->target_ns ? is->target_ns : "";
+            if (!base_is_xs && base_uri && base_uri[0] &&
+                strcmp(tns, base_uri) != 0)
+                continue;
+            if (xsd_type_derives_from(is->schema, assessed, base))
+                return 1;
+        }
+    }
+    return 0;
+}

@@ -1508,14 +1508,20 @@ static int token_starts_path(XPathToken* t) {
     }
 }
 
-/* #2685: XSLT 3.0 schema-aware kind tests — schema-element(QName) /
- * schema-attribute(QName) are node tests, never function calls. */
+/* #2685/#2784: schema-aware kind tests — schema-element(QName) /
+ * schema-attribute(QName) and XPath 3.0 typed kind tests
+ * element(name, type) / attribute(name, type) are node tests, never
+ * function calls. */
 static int tok_is_schema_kind_test(XPathToken* t) {
     return t && t->type == TOK_NCNAME && t->value &&
            ((t->value_len == 14 &&
              memcmp(t->value, "schema-element", 14) == 0) ||
             (t->value_len == 16 &&
-             memcmp(t->value, "schema-attribute", 16) == 0));
+             memcmp(t->value, "schema-attribute", 16) == 0) ||
+            (t->value_len == 7 &&
+             memcmp(t->value, "element", 7) == 0) ||
+            (t->value_len == 9 &&
+             memcmp(t->value, "attribute", 9) == 0));
 }
 
 static XPathASTNode* parse_intersect_except_expr(XPathParser* parser) {
@@ -6429,6 +6435,91 @@ static XPathASTNode* parse_node_test(XPathParser* parser) {
             node->local_hash_set = 1;
             node->value = token_to_string(tok);
             advance_token(parser);
+            return node;
+        }
+    }
+
+    /* XPath 3.0 typed kind tests (#2784): element(name, type) /
+     * attribute(name, type). The optional name is an EQName or `*`;
+     * the optional second argument is a type QName (with optional `?`
+     * nillable marker). node->value names the kind, prefix/local_name
+     * carry the element/attribute name, number_lex the type QName. */
+    if (tok->type == TOK_NCNAME && tok->value &&
+        ((tok->value_len == 7 &&
+          memcmp(tok->value, "element", 7) == 0) ||
+         (tok->value_len == 9 &&
+          memcmp(tok->value, "attribute", 9) == 0))) {
+        XPathToken* next = peek_token(parser, 1);
+        if (next && next->type == TOK_LPAREN) {
+            int is_attr = tok->value_len == 9;
+            advance_token(parser);   /* keyword */
+            advance_token(parser);   /* '(' */
+            XPathASTNode* node = ast_node_new(XPATH_AST_NODE_TEST_TYPE);
+            if (!node) return NULL;
+            node->value = leptris_strdup(is_attr ? "attribute" : "element");
+            if (!node->value) { ast_node_free(node); return NULL; }
+            if (!current_token_is(parser, TOK_RPAREN) &&
+                !current_token_is(parser, TOK_COMMA)) {
+                XPathToken* nt = current_token(parser);
+                if (nt && nt->type == TOK_STAR) {
+                    advance_token(parser);
+                } else if (nt && (nt->type == TOK_NCNAME ||
+                                  nt->type == TOK_QNAME)) {
+                    char full[256];
+                    size_t fl = nt->value_len < sizeof(full) - 1
+                                    ? nt->value_len : sizeof(full) - 1;
+                    memcpy(full, nt->value, fl);
+                    full[fl] = '\0';
+                    char* colon = strchr(full, ':');
+                    if (colon && colon != full) {
+                        size_t pl = (size_t)(colon - full);
+                        node->prefix = LEPTRIS_ALLOC_N(char, pl + 1);
+                        if (!node->prefix) { ast_node_free(node); return NULL; }
+                        memcpy(node->prefix, full, pl);
+                        node->prefix[pl] = '\0';
+                        node->local_name = leptris_strdup(colon + 1);
+                    } else {
+                        node->local_name = leptris_strdup(full);
+                    }
+                    if (!node->local_name) { ast_node_free(node); return NULL; }
+                    node->local_hash =
+                        leptris_name_hash_compute(node->local_name);
+                    node->local_hash_set = 1;
+                    advance_token(parser);
+                } else {
+                    ast_node_free(node);
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Expected name or '*' in %s()",
+                             is_attr ? "attribute" : "element");
+                    return NULL;
+                }
+            }
+            if (current_token_is(parser, TOK_COMMA)) {
+                advance_token(parser);
+                XPathToken* tt = current_token(parser);
+                if (!tt || (tt->type != TOK_NCNAME &&
+                            tt->type != TOK_QNAME)) {
+                    ast_node_free(node);
+                    snprintf(parser->error_msg, sizeof(parser->error_msg),
+                             "Expected type QName in %s()",
+                             is_attr ? "attribute" : "element");
+                    return NULL;
+                }
+                size_t tl = tt->value_len < 240 ? tt->value_len : 240;
+                char* ty = LEPTRIS_ALLOC_N(char, tl + 1);
+                if (!ty) { ast_node_free(node); return NULL; }
+                memcpy(ty, tt->value, tl);
+                ty[tl] = '\0';
+                node->number_lex = ty;
+                advance_token(parser);
+                if (current_token_is(parser, TOK_QUESTION))
+                    advance_token(parser);   /* nillable marker */
+            }
+            if (!consume_token(parser, TOK_RPAREN,
+                               "Expected ')' after kind test")) {
+                ast_node_free(node);
+                return NULL;
+            }
             return node;
         }
     }
