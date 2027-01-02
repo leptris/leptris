@@ -1227,6 +1227,56 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         if (!parse_decimal_format_decl(s, out, 0)) return 0;
         return 1;
     }
+    if (word_is(w, wl, "option")) {
+        /* `declare option [QName] "value";` — option declarations are
+         * implementation-defined; a prefixed option name must use a
+         * prefix that is declared (or predeclared) in the prolog
+         * (XPST0081 otherwise); an unprefixed option name is accepted
+         * in XQ 3.0+ (K-OptionDeclarationProlog-2/3/4). */
+        scan_ws(s);
+        const char* qs = s->p;
+        const char* qw;
+        size_t qwl = scan_word(s, &qw);
+        if (!qwl) return 0;
+        const char* prefix_c = qs;
+        size_t prefix_l = qwl;
+        int has_prefix = 0;
+        s->p = qw + qwl;
+        if (s->p < s->end && *s->p == ':') {
+            s->p++;
+            const char* lw;
+            size_t lwl = scan_word(s, &lw);
+            if (!lwl) return 0;               /* localpartmissing: */
+            s->p = lw + lwl;
+            if (s->p < s->end && *s->p == ':') return 0;
+            has_prefix = 1;
+        }
+        if (has_prefix) {
+            char* prefix = span_dup(prefix_c, prefix_c + prefix_l);
+            if (!prefix) return 0;
+            int declared =
+                strcmp(prefix, "local") == 0 ||
+                strcmp(prefix, "xml") == 0 || strcmp(prefix, "xs") == 0 ||
+                strcmp(prefix, "xsi") == 0 || strcmp(prefix, "fn") == 0 ||
+                strcmp(prefix, "math") == 0 || strcmp(prefix, "map") == 0 ||
+                strcmp(prefix, "array") == 0 || strcmp(prefix, "err") == 0;
+            for (size_t di = 0; !declared && di < q->ndecls; di++) {
+                if (q->decls[di].kind == XQ_DECL_NS && q->decls[di].name &&
+                    strcmp(q->decls[di].name, prefix) == 0)
+                    declared = 1;
+            }
+            free(prefix);
+            if (!declared) return 0;          /* XPST0081 */
+        }
+        scan_ws(s);
+        if (s->p >= s->end || (*s->p != '"' && *s->p != '\''))
+            return 0;
+        scan_string(s);
+        scan_ws(s);
+        if (s->p < s->end && *s->p == ';') s->p++;
+        out->kind = XQ_DECL_SKIP;
+        return 1;
+    }
     if (word_is(w, wl, "variable")) {
         char* name = parse_dollar_name(s);
         if (!name) return 0;

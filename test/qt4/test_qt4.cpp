@@ -2968,3 +2968,38 @@ TEST(Qt4Subset, FnNamespaceUriFromQName) {
 TEST(Qt4Subset, FnPrefixFromQName) {
     run_test_set("fn/prefix-from-QName.xml", kCtxEnvs, kParamEnvs, 25);
 }
+
+/* Core F&O function sets batch (slice 41). */
+TEST(Qt4Subset, FnUpperCase) {
+    run_test_set("fn/upper-case.xml", kCtxEnvs, kParamEnvs, 29);
+}
+TEST(Qt4Subset, OpQNameEqual) {
+    run_test_set("op/QName-equal.xml", kCtxEnvs, kParamEnvs, 38);
+}
+TEST(Qt4Subset, ProdOptionDecl) {
+    run_test_set("prod/OptionDecl.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, FnEmpty) {
+    run_test_set("fn/empty.xml", kCtxEnvs, kParamEnvs, 54);
+}
+TEST(Qt4Subset, FnExists) {
+    run_test_set("fn/exists.xml", kCtxEnvs, kParamEnvs, 59);
+}
+TEST(Qt4Subset, FnZeroOrOne) {
+    run_test_set("fn/zero-or-one.xml", kCtxEnvs, kParamEnvs, 51);
+}
+TEST(Qt4Subset, FnOneOrMore) {
+    run_test_set("fn/one-or-more.xml", kCtxEnvs, kParamEnvs, 56);
+}
+TEST(Qt4Subset, FnExactlyOne) {
+    run_test_set("fn/exactly-one.xml", kCtxEnvs, kParamEnvs, 54);
+}
+TEST(Qt4Subset, FnInsertBefore) {
+    run_test_set("fn/insert-before.xml", kCtxEnvs, kParamEnvs, 51);
+}
+TEST(Qt4Subset, FnTranslate) {
+    run_test_set("fn/translate.xml", kCtxEnvs, kParamEnvs, 44);
+}
+TEST(Qt4Subset, FnStartsWith) {
+    run_test_set("fn/starts-with.xml", kCtxEnvs, kParamEnvs, 71);
+}

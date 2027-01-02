@@ -153,8 +153,8 @@ static int unicode_ci_compare(const char* a, size_t alen, const char* b,
                               size_t blen) {
 #if LEPTRIS_HAS_UTF8PROC
     size_t fa_len = 0, fb_len = 0;
-    char* fa = leptris_unicode_casefold(a, alen, &fa_len);
-    char* fb = leptris_unicode_casefold(b, blen, &fb_len);
+    char* fa = leptris_unicode_ci_key(a, alen, &fa_len);
+    char* fb = leptris_unicode_ci_key(b, blen, &fb_len);
     if (!fa || !fb) {
         free(fa);
         free(fb);
@@ -432,7 +432,7 @@ int leptris_collation_sortkey(const char* s, size_t len,
     if (c->kind == LEPTRIS_COLL_UNICODE_CI) {
 #if LEPTRIS_HAS_UTF8PROC
         size_t flen = 0;
-        char* f = leptris_unicode_casefold(s, len, &flen);
+        char* f = leptris_unicode_ci_key(s, len, &flen);
         if (!f) return -1;
         *out = (unsigned char*)f;
         *out_len = flen;

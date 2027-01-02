@@ -2593,35 +2593,73 @@ static struct leptris_xpath_result* xpath_func_translate(XPathContext* context,
         return NULL;
     }
 
-    /* Evaluate arguments */
-    struct leptris_xpath_result* str_result = xpath_evaluate(context, args[0]);
-    if (!str_result) return NULL;
-    char* str = result_to_string(str_result);
-    xpath_result_free(str_result);
-    if (!str) return NULL;
+    /* Evaluate arguments.  Under the XQuery spelling the signature is
+     * translate($arg as xs:string?, $mapString as xs:string,
+     * $transString as xs:string): numeric/boolean atomics and empty
+     * map/translation strings raise XPTY0004 (fn-translate3args-5..7,
+     * K2-TranslateFunc-1/2). */
+    char* str = NULL;
+    char* from = NULL;
+    char* to = NULL;
+    if (context->xquery_spelling) {
+        int e_str = 0, e_from = 0, e_to = 0;
+        if (!sblast_string_arg(context, args[0], &str, &e_str))
+            return NULL;
+        if (!sblast_string_arg(context, args[1], &from, &e_from)) {
+            LEPTRIS_FREE(str);
+            return NULL;
+        }
+        if (!sblast_string_arg(context, args[2], &to, &e_to)) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            return NULL;
+        }
+        if (e_from || e_to) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            LEPTRIS_FREE(to);
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "translate(): map and translation strings must not be empty");
+            return NULL;
+        }
+        if (e_str || !str) {
+            LEPTRIS_FREE(str);
+            str = leptris_strdup("");
+        }
+        if (!from) from = leptris_strdup("");
+        if (!to) to = leptris_strdup("");
+    } else {
+        struct leptris_xpath_result* str_result = xpath_evaluate(context, args[0]);
+        if (!str_result) return NULL;
+        str = result_to_string(str_result);
+        xpath_result_free(str_result);
+        if (!str) return NULL;
 
-    struct leptris_xpath_result* from_result = xpath_evaluate(context, args[1]);
-    if (!from_result) {
-        LEPTRIS_FREE(str);
-        return NULL;
-    }
-    char* from = result_to_string(from_result);
-    xpath_result_free(from_result);
+        struct leptris_xpath_result* from_result = xpath_evaluate(context, args[1]);
+        if (!from_result) {
+            LEPTRIS_FREE(str);
+            return NULL;
+        }
+        from = result_to_string(from_result);
+        xpath_result_free(from_result);
 
-    struct leptris_xpath_result* to_result = xpath_evaluate(context, args[2]);
-    if (!to_result) {
-        LEPTRIS_FREE(str);
-        LEPTRIS_FREE(from);
-        return NULL;
-    }
-    char* to = result_to_string(to_result);
-    xpath_result_free(to_result);
+        struct leptris_xpath_result* to_result = xpath_evaluate(context, args[2]);
+        if (!to_result) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            return NULL;
+        }
+        to = result_to_string(to_result);
+        xpath_result_free(to_result);
 
-    if (!from || !to) {
-        LEPTRIS_FREE(str);
-        LEPTRIS_FREE(from);
-        LEPTRIS_FREE(to);
-        return NULL;
+        if (!from || !to) {
+            LEPTRIS_FREE(str);
+            LEPTRIS_FREE(from);
+            LEPTRIS_FREE(to);
+            return NULL;
+        }
     }
 
     /* Codepoint-correct translate (QT3 fn-translate): UTF-8 strings
@@ -2813,6 +2851,33 @@ static struct leptris_xpath_result* xpath_func_boolean(XPathContext* context,
     /* Evaluate argument */
     struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
     if (!arg_result) return NULL;
+
+    /* Effective boolean value of a sequence whose first item is atomic:
+     * more than one item raises FORG0006 (cbcl-one-or-more-005:
+     * boolean(one-or-more(sequence))).  A node first item — including a
+     * \x03P pointer carrier — keeps the node-existence rule. */
+    if (context->xquery_spelling &&
+        arg_result->type == XPATH_RESULT_NODESET &&
+        arg_result->value.nodeset_value &&
+        arg_result->value.nodeset_value->is_sequence) {
+        XPathNodeSet* bns = arg_result->value.nodeset_value;
+        if (xpath_nodeset_count(bns) > 1 && bns->nodes[0]) {
+            void* first = bns->nodes[0];
+            int first_is_node = 1;
+            if ((int)XPATH_NODE_TYPE(first) == LEPTRIS_NODE_TEXT) {
+                const char* fc = ((XPathTextNode*)first)->content;
+                first_is_node = (fc && fc[0] == '\x03' && fc[1] == 'P');
+            }
+            if (!first_is_node) {
+                xpath_result_free(arg_result);
+                snprintf(context->error_code, sizeof(context->error_code),
+                         "FORG0006");
+                snprintf(context->error_msg, sizeof(context->error_msg),
+                         "effective boolean value undefined for an atomic sequence");
+                return NULL;
+            }
+        }
+    }
 
     /* Effective boolean value: xpath_to_boolean handles the typed
      * synthetic atom carriers (numeric 0 / false boolean items from

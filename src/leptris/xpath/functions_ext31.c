@@ -90,6 +90,21 @@ static void seq_push_str(struct leptris_xpath_result* seq, const char* s) {
     if (tn) xpath_nodeset_add(seq->value.nodeset_value, tn);
 }
 
+/* Push a raw item KEEPING node identity: a "\x03P" pointer carrier
+ * adds the node itself to the sequence (fn:reverse over a node
+ * sequence — boolean(reverse(local:generate(5))) sees NODES, so its
+ * effective boolean value is the node-existence rule, not the atomic
+ * sequence FORG0006; cbcl-boolean-001). Every other item keeps the
+ * seq_push_str markup/string path. */
+static void seq_push_item(struct leptris_xpath_result* seq, const char* s) {
+    void* cn = xpath_carrier_node_of(s ? s : "");
+    if (cn) {
+        xpath_nodeset_add(seq->value.nodeset_value, (LeptrisNode*)cn);
+        return;
+    }
+    seq_push_str(seq, s);
+}
+
 static void seq_push_num(struct leptris_xpath_result* seq, double d) {
     char* s = xpath_number_to_string(d);
     if (!s) return;
@@ -624,7 +639,7 @@ static struct leptris_xpath_result* fn_reverse(XPathContext* ctx,
     if (!items) return NULL;
     struct leptris_xpath_result* out = seq_new();
     if (out)
-        for (size_t k = cnt; k > 0; k--) seq_push_str(out, items[k - 1]);
+        for (size_t k = cnt; k > 0; k--) seq_push_item(out, items[k - 1]);
     free_items(items, cnt);
     return out;
 }
@@ -648,10 +663,14 @@ static struct leptris_xpath_result* fn_collection(XPathContext* ctx,
 static struct leptris_xpath_result* fn_unordered(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     size_t cnt;
-    char** items = collect_items(ctx, args, n, 0, &cnt, NULL, 0, NULL);
+    /* Raw items keep node identity through the copy (K2-SeqReverseFunc-3:
+     * unordered(reverse((<a/>, <b/>))) stays a two-node sequence that
+     * deep-equals the source sequence). */
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
     if (!items) return NULL;
     struct leptris_xpath_result* out = seq_new();
-    if (out) seq_from_items(out, items, cnt, 1, -1);
+    if (out)
+        for (size_t k = 0; k < cnt; k++) seq_push_item(out, items[k]);
     free_items(items, cnt);
     return out;
 }
@@ -913,23 +932,34 @@ static struct leptris_xpath_result* fn_remove(XPathContext* ctx,
 static struct leptris_xpath_result* fn_insert_before(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     size_t cnt;
-    char** items = collect_items(ctx, args, n, 0, &cnt, NULL, 0, NULL);
+    /* Raw items keep the typed carriers (\x03F float shortest
+     * lexical, \x03T/\x03t/\x03E calendar marks) through the splice
+     * (fn-insert-before-mix-args-008/018/019/020). */
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
     if (!items) return NULL;
     struct leptris_xpath_result* iv = xpath_evaluate(ctx, args[1]);
-    long at = iv ? (long)leptris_xpath_result_number(iv) : 1;
+    double pos = iv ? leptris_xpath_result_number(iv) : 1.0;
     if (iv) leptris_xpath_result_free(iv);
     size_t icnt;
-    char** ins = collect_items(ctx, args, n, 2, &icnt, NULL, 0, NULL);
+    char** ins = collect_items_raw(ctx, args, n, 2, &icnt);
     struct leptris_xpath_result* out = seq_new();
     /* F&O: position < 1 inserts at 1; a position beyond the tail
-     * inserts at the end (K-SeqInsertBeforeFunc-5/10/14/15). */
-    if (at < 1) at = 1;
-    if (at > (long)cnt + 1) at = (long)cnt + 1;
+     * inserts at the end (K-SeqInsertBeforeFunc-5/10/14/15). The
+     * clamp runs in double space so out-of-long-range positions
+     * (fn-insert-before-001..008: 2^64, LONG_MAX, …) cannot
+     * overflow the integer conversion. */
+    size_t at;
+    if (pos != pos || pos < 1.0)
+        at = 1;
+    else if (pos >= (double)cnt + 1.0)
+        at = cnt + 1;
+    else
+        at = (size_t)pos;
     if (out && ins) {
-        for (long k = 1; k <= (long)(cnt + icnt); k++) {
+        for (size_t k = 1; k <= cnt + icnt; k++) {
             if (k == at)
                 for (size_t j = 0; j < icnt; j++) seq_push_str(out, ins[j]);
-            if (k <= (long)cnt) seq_push_str(out, items[k - 1]);
+            if (k <= cnt) seq_push_str(out, items[k - 1]);
         }
     }
     free_items(items, cnt);

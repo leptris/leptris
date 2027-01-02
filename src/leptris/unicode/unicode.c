@@ -118,6 +118,8 @@ char* leptris_unicode_normalize(const char* str, size_t len,
  * mapped form of a BMP codepoint is <= 3 bytes, so a 4-byte worst
  * case per input byte is a safe bound (surrogates never appear in
  * valid UTF-8). */
+#include "unicode_upper_special.inc"
+
 char* leptris_unicode_to_upper(const char* str, size_t len, size_t* out_len) {
     if (!str || !out_len) {
         return NULL;
@@ -132,11 +134,27 @@ char* leptris_unicode_to_upper(const char* str, size_t len, size_t* out_len) {
             (const utf8proc_uint8_t*)str + i,
             (utf8proc_ssize_t)(len - i), &cp);
         if (used < 1) { free(out); return NULL; }
-        cp = utf8proc_toupper(cp);
-        utf8proc_ssize_t written = utf8proc_encode_char(
-            cp, (utf8proc_uint8_t*)out + w);
-        if (written < 1) { free(out); return NULL; }
-        w += (size_t)written;
+        int special = 0;
+        for (size_t k = 0;
+             k < sizeof(k_upper_special) / sizeof(k_upper_special[0]); k++) {
+            if (k_upper_special[k].cp != cp) continue;
+            special = 1;
+            for (unsigned char j = 0; j < k_upper_special[k].n; j++) {
+                utf8proc_ssize_t written = utf8proc_encode_char(
+                    k_upper_special[k].out[j],
+                    (utf8proc_uint8_t*)out + w);
+                if (written < 1) { free(out); return NULL; }
+                w += (size_t)written;
+            }
+            break;
+        }
+        if (!special) {
+            cp = utf8proc_toupper(cp);
+            utf8proc_ssize_t written = utf8proc_encode_char(
+                cp, (utf8proc_uint8_t*)out + w);
+            if (written < 1) { free(out); return NULL; }
+            w += (size_t)written;
+        }
         i += (size_t)used;
     }
     out[w] = 0;
@@ -189,6 +207,72 @@ char* leptris_unicode_casefold(const char* str, size_t len, size_t* out_len) {
     }
     *out_len = (size_t)n;
     return (char*)result;
+}
+
+/**
+ * Collation key for the F&O 4.0 unicode-case-insensitive collation:
+ * lower-case mapping with the SpecialCasing Final_Sigma context (Σ at
+ * the end of a cased sequence lowers to ς), then canonical decomposition
+ * with combining marks stripped (PR3108: U+0130 matches "i").
+ */
+char* leptris_unicode_ci_key(const char* str, size_t len, size_t* out_len) {
+    if (!str || !out_len) return NULL;
+    utf8proc_int32_t* cps =
+        (utf8proc_int32_t*)malloc((len ? len : 1) * sizeof(*cps));
+    if (!cps) return NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < len; ) {
+        utf8proc_int32_t cp;
+        utf8proc_ssize_t used = utf8proc_iterate(
+            (const utf8proc_uint8_t*)str + i,
+            (utf8proc_ssize_t)(len - i), &cp);
+        if (used < 1) { free(cps); return NULL; }
+        cps[n++] = cp;
+        i += (size_t)used;
+    }
+    char* low = (char*)malloc(len * 4 + 1);
+    if (!low) { free(cps); return NULL; }
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        utf8proc_int32_t cp = cps[i];
+        if (cp == 0x03A3) {
+            int before = 0, after = 0;
+            for (size_t k = i; k > 0; k--) {
+                utf8proc_category_t c = utf8proc_category(cps[k - 1]);
+                if (c == UTF8PROC_CATEGORY_LU || c == UTF8PROC_CATEGORY_LL ||
+                    c == UTF8PROC_CATEGORY_LT) { before = 1; break; }
+                if (c == UTF8PROC_CATEGORY_MN || c == UTF8PROC_CATEGORY_ME ||
+                    c == UTF8PROC_CATEGORY_CF || c == UTF8PROC_CATEGORY_LM ||
+                    c == UTF8PROC_CATEGORY_SK) continue;
+                break;
+            }
+            for (size_t k = i + 1; k < n; k++) {
+                utf8proc_category_t c = utf8proc_category(cps[k]);
+                if (c == UTF8PROC_CATEGORY_LU || c == UTF8PROC_CATEGORY_LL ||
+                    c == UTF8PROC_CATEGORY_LT) { after = 1; break; }
+                if (c == UTF8PROC_CATEGORY_MN || c == UTF8PROC_CATEGORY_ME ||
+                    c == UTF8PROC_CATEGORY_CF || c == UTF8PROC_CATEGORY_LM ||
+                    c == UTF8PROC_CATEGORY_SK) continue;
+                break;
+            }
+            cp = (before && !after) ? 0x03C2 : 0x03C3;
+        } else {
+            cp = utf8proc_tolower(cp);
+        }
+        utf8proc_ssize_t wr = utf8proc_encode_char(
+            cp, (utf8proc_uint8_t*)low + w);
+        if (wr < 1) { free(cps); free(low); return NULL; }
+        w += (size_t)wr;
+    }
+    free(cps);
+    utf8proc_uint8_t* res = NULL;
+    utf8proc_ssize_t rn = utf8proc_map(
+        (const utf8proc_uint8_t*)low, (utf8proc_ssize_t)w, &res,
+        UTF8PROC_STABLE | UTF8PROC_DECOMPOSE | UTF8PROC_STRIPMARK);
+    free(low);
+    if (rn < 0) return NULL;
+    *out_len = (size_t)rn;
+    return (char*)res;
 }
 
 /**
