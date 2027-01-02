@@ -60,6 +60,55 @@
 #  include <arm_neon.h>
 #endif
 
+/* Phase 13: x86_64 AVX2 attribute/long-value fast paths. The kernels
+ * live in this TU under __attribute__((target("avx2"))) so a plain
+ * x86_64 build (no -mavx2 on this file) gets them; they are entered
+ * only when the load-time cached leptris_cpu_detect() verdict reports
+ * AVX2 — including the SIGILL execute-canary that guards Rosetta 2 /
+ * QEMU CPUID masks (common/cpu.c, #2039). Toolchains without the target
+ * attribute (MSVC), non-x86_64 targets, and builds that define
+ * LEPTRIS_INDEX_DISABLE_AVX2 keep the SWAR/SSE2/NEON paths. */
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(LEPTRIS_INDEX_DISABLE_AVX2)
+#  define IDX_HAS_AVX2_ATTR 1
+#  include <immintrin.h>
+#  include "../common/cpu.h"
+#  define IDX_AVX2_TARGET __attribute__((target("avx2")))
+/* Bit range [lo, hi) as a 32-bit mask (0 <= lo, hi <= 32; never shifts
+ * by 32 or more). */
+static inline uint32_t idx_bits_range(unsigned lo, unsigned hi) {
+    if (hi <= lo || lo >= 32u) return 0;
+    if (hi > 32u) hi = 32u;
+    return (uint32_t)((((uint64_t)1u << (hi - lo)) - 1u) << lo);
+}
+/* Cached runtime verdict, computed once at library load (the same
+ * load-time init model as simd_text.c; a lazy first-use check would race
+ * under the parallel scanner). LEPTRIS_INDEX_NO_AVX2 is a test /
+ * differential hook to exercise the generic SWAR path on AVX2 hardware. */
+static int idx_avx2_attr_runtime;
+static int idx_avx2_attr_enabled;
+static void idx_avx2_attr_init(void) {
+    const char* off = getenv("LEPTRIS_INDEX_NO_AVX2");
+    idx_avx2_attr_runtime = (!off || !*off) &&
+        leptris_cpu_detect() >= LEPTRIS_CPU_AVX2;
+    idx_avx2_attr_enabled = idx_avx2_attr_runtime;
+}
+LEPTRIS_CONSTRUCTOR(idx_avx2_attr_init)
+/* Test hook: 0 forces the generic path, 1 restores the runtime verdict;
+ * returns the effective state (1 = AVX2 attribute/long-value path active). */
+int leptris_index_avx2_for_tests(int mode) {
+    if (mode == 0) idx_avx2_attr_enabled = 0;
+    else if (mode == 1) idx_avx2_attr_enabled = idx_avx2_attr_runtime;
+    return idx_avx2_attr_enabled;
+}
+#else
+int leptris_index_avx2_for_tests(int mode) {
+    (void)mode;
+    return 0;
+}
+#endif
+
 #if defined(__EMSCRIPTEN__) || defined(__wasm__) || defined(__wasm32__) || \
     defined(__wasm64__)
 /* Every wasm target (Emscripten, wasm32-unknown-unknown for wasm-pack /
@@ -635,6 +684,54 @@ static inline long idx_swar_quote_word_off(uint64_t dm, uint64_t w,
     }
     return -1;
 }
+#if defined(IDX_HAS_AVX2_ATTR)
+/* AVX2 32-byte quoted-value scan (same contract as the block loop of
+ * idx_scan_quoted): starts at buf[pos], writes the closing-quote offset
+ * to *ve and ORs LEPTRIS_INDEX_ATTR_* flags into *flags, returning 1;
+ * returns 0 when no quote occurs before len. Suspect lanes ('&' or any
+ * byte < 0x20) are an over-approximation — only flagged prefixes run
+ * the exact scalar classifier. Never reads past buf + len. */
+static IDX_AVX2_TARGET int idx_scan_quoted_avx2(const char* buf, size_t len,
+                           size_t pos, unsigned char q, size_t* ve,
+                           uint32_t* flags) {
+    const __m256i vq = _mm256_set1_epi8((char)q);
+    const __m256i vamp = _mm256_set1_epi8('&');
+    const __m256i vlim = _mm256_set1_epi8(0x1f);
+    size_t i = pos;
+    uint32_t fl = *flags;
+    while (len - i >= 32) {
+        __m256i c = _mm256_loadu_si256((const __m256i*)(buf + i));
+        uint32_t mq = (uint32_t)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(c, vq));
+        uint32_t ms = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(
+            _mm256_cmpeq_epi8(c, vamp),
+            _mm256_cmpeq_epi8(_mm256_min_epu8(c, vlim), c)));
+        if (mq) {
+            uint32_t tz = (uint32_t)LEPTRIS_CTZ(mq);
+            if (ms & idx_bits_range(0, tz))
+                fl |= idx_attr_flags_span(buf + i, tz);
+            *ve = i + tz;
+            *flags = fl;
+            return 1;
+        }
+        if (ms) fl |= idx_attr_flags_span(buf + i, 32);
+        i += 32;
+    }
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == q) {
+            *ve = i;
+            *flags = fl;
+            return 1;
+        }
+        if (c == '&') fl |= LEPTRIS_INDEX_ATTR_HAS_ENTITY;
+        else if (c == '\t' || c == '\n' || c == '\r')
+            fl |= LEPTRIS_INDEX_ATTR_HAS_WS;
+    }
+    return 0;
+}
+#endif
+
 static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
                            size_t len, size_t pos, unsigned char q,
                            size_t* ve, uint32_t* flags) {
@@ -710,7 +807,17 @@ static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
         if (mf) fl |= idx_attr_flags_span(buf + i, 32);
         i += 32;
     }
-#elif defined(IDX_SIMD_SSE2)
+#else
+#  if defined(IDX_HAS_AVX2_ATTR)
+    if (idx_avx2_attr_enabled && len - i >= 32) {
+        if (idx_scan_quoted_avx2(buf, len, i, q, ve, &fl)) {
+            *flags = fl;
+            return 1;
+        }
+        return 0;
+    }
+#  endif
+#  if defined(IDX_SIMD_SSE2)
     const __m128i vq = _mm_set1_epi8((char)q);
     const __m128i vamp = _mm_set1_epi8('&');
     const __m128i vtab = _mm_set1_epi8('\t');
@@ -735,7 +842,7 @@ static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
         if (mf) fl |= idx_attr_flags_span(buf + i, 16);
         i += 16;
     }
-#elif defined(IDX_SIMD_NEON)
+#  elif defined(IDX_SIMD_NEON)
     const uint8x16_t vq = vdupq_n_u8(q);
     const uint8x16_t vamp = vdupq_n_u8('&');
     const uint8x16_t v32 = vdupq_n_u8(0x20);
@@ -768,6 +875,7 @@ static LEPTRIS_ALWAYS_INLINE int idx_scan_quoted(const char* buf,
         if (vmaxvq_u8(fq) != 0) fl |= idx_attr_flags_span(buf + i, 16);
         i += 16;
     }
+#  endif
 #endif
     for (; i < len; i++) {
         unsigned char c = (unsigned char)buf[i];
@@ -1111,6 +1219,194 @@ static IDX_NOINLINE int idx_fast_attr_long(uint32_t tagidx, const char* buf,
     return 1;
 }
 
+#if defined(IDX_HAS_AVX2_ATTR)
+/* Phase 13: AVX2 attribute/long-value fast path. Mirrors the contracts
+ * of idx_fast_attr_short / idx_fast_attr_long and the NEON exact-row
+ * branch: name validation against idx_name_class256, double-quoted
+ * values only, exact HAS_ENTITY/HAS_WS flags (suspect lanes over the
+ * window are classified exactly over the value span by
+ * idx_attr_flags_span), and the same hand-back position on any shape the
+ * fast path does not take. AVX2 compare masks are exact (no SWAR borrow
+ * artifacts), so the closing quote is simply the first '"' bit after the
+ * opening quote. All 16-byte/32-byte loads use the same len - p bounds
+ * as the scalar steps:
+ *   short: len - p >= 17 -> 16 readable bytes at the name
+ *   long:  len - p >= 33 -> 32 readable bytes at the name
+ */
+static IDX_AVX2_TARGET LEPTRIS_ALWAYS_INLINE int
+idx_avx2_name_ok(const char* p, unsigned eq) {
+    if (eq == 0 || eq > 14) return 0;
+    if (!(idx_name_class256[(unsigned char)p[0]] & 0x01u)) return 0;
+    if (eq == 1) return 1;
+    if (eq == 2)
+        return (idx_name_class256[(unsigned char)p[1]] & 0x02u) != 0;
+    for (unsigned k = 1; k < eq; k++)
+        if (!(idx_name_class256[(unsigned char)p[k]] & 0x02u)) return 0;
+    return 1;
+}
+
+/* Suspect lanes over 16/32 bytes: '&' or any byte < 0x20 (tab/LF/CR
+ * and other controls; an over-approximation — flagged spans run the
+ * exact scalar classifier). The unsigned min() keeps bytes >= 0x80
+ * (UTF-8) out of the suspect mask. */
+static IDX_AVX2_TARGET unsigned idx_avx2_suspect16(__m128i c) {
+    const __m128i vamp = _mm_set1_epi8('&');
+    const __m128i vlim = _mm_set1_epi8(0x1f);
+    __m128i s = _mm_or_si128(
+        _mm_cmpeq_epi8(c, vamp),
+        _mm_cmpeq_epi8(_mm_min_epu8(c, vlim), c));
+    return (unsigned)_mm_movemask_epi8(s);
+}
+
+static IDX_AVX2_TARGET unsigned idx_avx2_suspect32(__m256i c) {
+    const __m256i vamp = _mm256_set1_epi8('&');
+    const __m256i vlim = _mm256_set1_epi8(0x1f);
+    __m256i s = _mm256_or_si256(
+        _mm256_cmpeq_epi8(c, vamp),
+        _mm256_cmpeq_epi8(_mm256_min_epu8(c, vlim), c));
+    return (unsigned)_mm256_movemask_epi8(s);
+}
+
+/* AVX2 short-attribute step (name 1..6 chars, double-quoted value closing
+ * in the 16-byte window). The NEON exact-row shape ` aN="<10 bytes>"`
+ * (quote mask exactly bits 3 and 14) takes the constant-fill branch;
+ * every other short attribute derives the closing quote from the exact
+ * quote mask after validating the name and the opening quote at eq+1. */
+static IDX_AVX2_TARGET LEPTRIS_ALWAYS_INLINE int
+idx_fast_attr_short_avx2(uint32_t tagidx, const char* buf, size_t len,
+                         size_t p, LeptrisIndexAttr* a, size_t* pnext) {
+    if (len - p < 17 || buf[p] != ' ') return 0;
+    size_t as = p + 1;
+    __m128i c = _mm_loadu_si128((const __m128i*)(buf + as));
+    uint32_t eqm = (uint32_t)_mm_movemask_epi8(
+        _mm_cmpeq_epi8(c, _mm_set1_epi8('=')));
+    uint32_t qm = (uint32_t)_mm_movemask_epi8(
+        _mm_cmpeq_epi8(c, _mm_set1_epi8('"')));
+    if (!eqm) return 0;
+    unsigned eq = (unsigned)LEPTRIS_CTZ(eqm);
+    if (eq < 1u || eq > 6u) return 0;
+    if (!idx_avx2_name_ok(buf + as, eq)) return 0;
+    /* Opening quote directly after '=': no quote before it, bit eq+1 set. */
+    if (qm & idx_bits_range(0, eq + 1)) return 0;
+    if (!(qm & (1u << (eq + 1)))) return 0;
+    unsigned sm = idx_avx2_suspect16(c);
+    if (eq == 2u && qm == 0x4008u) {
+        /* Exact 16-byte row: aN="<10 bytes>" (quotes only at 3 and 14). */
+        uint32_t fl = 0;
+        if (sm & idx_bits_range(4, 14))
+            fl = idx_attr_flags_span(buf + as + 4, 10);
+        a->owner = tagidx;
+        a->name_off = (uint32_t)as;
+        a->name_len = 2;
+        a->value_off = (uint32_t)(as + 4);
+        a->value_len = 10;
+        a->flags = fl;
+        *pnext = as + 15;
+        return 1;
+    }
+    uint32_t after = qm & idx_bits_range(eq + 2, 16);
+    if (!after) return 0;
+    unsigned rel = (unsigned)LEPTRIS_CTZ(after);
+    size_t vs = (size_t)eq + 2;
+    uint32_t fl = 0;
+    if (sm & idx_bits_range((unsigned)vs, rel))
+        fl = idx_attr_flags_span(buf + as + vs, (size_t)rel - vs);
+    a->owner = tagidx;
+    a->name_off = (uint32_t)as;
+    a->name_len = eq;
+    a->value_off = (uint32_t)(as + vs);
+    a->value_len = (uint32_t)((size_t)rel - vs);
+    a->flags = fl;
+    *pnext = as + rel + 1;
+    return 1;
+}
+
+/* AVX2 long-attribute step (out of line): names 7..14, or a 1..6-char
+ * name whose value closes past the short 16-byte window; closing quote
+ * inside the 32-byte window at the name, else continue with the AVX2
+ * quoted-value scan from as+32 (the value prefix's flags folded first). */
+static IDX_NOINLINE IDX_AVX2_TARGET int
+idx_fast_attr_long_avx2(uint32_t tagidx, const char* buf, size_t len,
+                        size_t p, LeptrisIndexAttr* a, size_t* pnext) {
+    if (len - p < 33 || buf[p] != ' ') return 0;
+    size_t as = p + 1;
+    __m256i c = _mm256_loadu_si256((const __m256i*)(buf + as));
+    uint32_t eqm = (uint32_t)_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(c, _mm256_set1_epi8('=')));
+    if (!eqm) return 0;
+    unsigned eq = (unsigned)LEPTRIS_CTZ(eqm);
+    if (eq < 1u || eq > 14u) return 0;
+    if (!idx_avx2_name_ok(buf + as, eq)) return 0;
+    uint32_t qm = (uint32_t)_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(c, _mm256_set1_epi8('"')));
+    if (qm & idx_bits_range(0, eq + 1)) return 0;
+    if (!(qm & (1u << (eq + 1)))) return 0;
+    size_t vs = (size_t)eq + 2;
+    uint32_t after = qm & idx_bits_range((unsigned)vs, 32);
+    unsigned sm = idx_avx2_suspect32(c);
+    if (after) {
+        unsigned rel = (unsigned)LEPTRIS_CTZ(after);
+        uint32_t fl = 0;
+        if (sm & idx_bits_range((unsigned)vs, rel))
+            fl = idx_attr_flags_span(buf + as + vs, (size_t)rel - vs);
+        a->owner = tagidx;
+        a->name_off = (uint32_t)as;
+        a->name_len = eq;
+        a->value_off = (uint32_t)(as + vs);
+        a->value_len = (uint32_t)((size_t)rel - vs);
+        a->flags = fl;
+        *pnext = as + rel + 1;
+        return 1;
+    }
+    /* No quote in bytes 0..31: bytes vs..31 are value. Fold their exact
+     * flags and continue at as+32. */
+    uint32_t fl = 0;
+    if (sm & idx_bits_range((unsigned)vs, 32))
+        fl = idx_attr_flags_span(buf + as + vs, 32 - vs);
+    size_t ve = 0;
+    if (!idx_scan_quoted_avx2(buf, len, as + 32, '"', &ve, &fl)) return 0;
+    a->owner = tagidx;
+    a->name_off = (uint32_t)as;
+    a->name_len = eq;
+    a->value_off = (uint32_t)(as + vs);
+    a->value_len = (uint32_t)(ve - (as + vs));
+    a->flags = fl;
+    *pnext = ve + 1;
+    return 1;
+}
+
+/* Run consecutive fast-path attributes from the space at pos; returns
+ * the position after the last consumed attribute (or pos unchanged). */
+static IDX_AVX2_TARGET size_t idx_fast_attr_run_avx2(uint32_t tagidx,
+                            const char* buf, size_t len, size_t pos,
+                            LeptrisIndex* ix) {
+    size_t n = ix->nattrs;
+    if (n >= ix->cattrs) return pos;
+    LeptrisIndexAttr* a = ix->attrs + n;
+    LeptrisIndexAttr* const aend = ix->attrs + ix->cattrs;
+    size_t p = pos;
+    for (;;) {
+        while (len - p >= 17 && a < aend && buf[p] == ' ') {
+            size_t np;
+            if (!idx_fast_attr_short_avx2(tagidx, buf, len, p, a, &np)) break;
+            a++;
+            p = np;
+        }
+        if (len - p >= 33 && buf[p] == ' ' && a < aend) {
+            size_t np;
+            if (idx_fast_attr_long_avx2(tagidx, buf, len, p, a, &np)) {
+                a++;
+                p = np;
+                continue;
+            }
+        }
+        break;
+    }
+    ix->nattrs = (size_t)(a - ix->attrs);
+    return p;
+}
+#endif /* IDX_HAS_AVX2_ATTR */
+
 /* Phase 12: the run is split into a tight short-only loop (no call on
  * its back edge, so the constants stay in registers and the short step
  * needs no spills) and an outer loop that hands long attributes to the
@@ -1136,6 +1432,10 @@ static LEPTRIS_ALWAYS_INLINE size_t idx_fast_attr_short_run(LeptrisIndex* ix,
 static LEPTRIS_ALWAYS_INLINE size_t idx_fast_attr_run(LeptrisIndex* ix,
                             uint32_t tagidx, const char* buf, size_t len,
                             size_t pos) {
+#if defined(IDX_HAS_AVX2_ATTR)
+    if (idx_avx2_attr_enabled)
+        return idx_fast_attr_run_avx2(tagidx, buf, len, pos, ix);
+#endif
     size_t p = pos;
     for (;;) {
         size_t n1 = idx_fast_attr_short_run(ix, tagidx, buf, len, p);
