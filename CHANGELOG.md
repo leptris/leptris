@@ -4,16 +4,14 @@
 
 ### Added
 
-- injected evaluation clock and implicit timezone options (#136) (#2764) (xpath)
-- public typed result view and function-item introspection (#136) (#2763) (xpath)
-- xsl:result-document AVT href, output properties and virtual capture (#2691) (#2760) (xslt)
+- **Public typed XPath result view and function-item introspection (#136, #2763).** `leptris_xpath_result_atomic_type/_is_int/_int_value/_decimal_lex` expose single-atom metadata (xs:date/dateTime/time/duration/decimal/QName, integer fidelity, canonical decimal and QName lexical forms); `leptris_xpath_result_item_count/_kind/_atomic_type/_string/_raw` give a per-item view over sequences (NODE/ATOMIC/MAP/ARRAY/FUNCTION kinds, carrier-derived atomic types, allocated lexical strings, raw carrier bytes). `leptris_xpath_function_kind/_name/_arity/_param_count/_param_name/_param_type/_return_type/_bound_count/_bound_position/_bound_value` classify NAMED/INLINE/PARTIAL/BUILTIN function items, and `\x03FB` builtin closures now report `LEPTRIS_XPATH_FUNCTION`.
+- **Injected XPath evaluation clock (#136, #2764).** `LeptrisXPathEvalOptions` + `leptris_xpath_eval_with_options` combine variables, namespaces, language version and an injected clock/implicit timezone: `current-dateTime()`, `current-date()`, `current-time()` and `fn:implicit-timezone()` render the supplied instant and offset (`Z` or `±HH:MM`) instead of the system clock.
+- **xsl:result-document output pipeline and virtual capture (#2691, #2760).** All `xsl:result-document` attributes are evaluated as AVTs; named `xsl:output` declarations are selected via `@format`; effective output properties merge defaults → unnamed `xsl:output` → named format → instruction (method xml/text/html, indent, omit-xml-declaration, cdata-section-elements, doctype-public/system, version/standalone, character maps, output-encoding transcoding, item-separator). Serialized output routes through the registered output-sink registry — a catch-all sink (scheme `""`) captures every result-document, including ones in `xsl:include`/`xsl:import` modules, in memory keyed by raw href with `close_destination`, with no file I/O.
 
 ### Fixed
 
-- resolve relative xsl:include/import and document() hrefs against the stylesheet base URI (#2762) (xslt)
-- ignore xsl:attribute added after child content (XSLT 1.0 §7.1.3) (#2761) (xslt)
-
-
+- **Late `xsl:attribute` semantics (#2761).** An `xsl:attribute` instantiated after the target element already has a child node is ignored (XSLT 1.0 §7.1.3, matching Xalan) instead of being set; fixes shifted output and S-4 IHO list labels. Attributes added before any content still apply.
+- **Stylesheet base-URI resolution (#2762).** Relative `xsl:include`/`xsl:import` hrefs and `document()` references resolve against the compiled stylesheet's base URI (the file path for `parse_file` / `CompileOptions.base_uri`) instead of the process CWD, and `file://` hrefs decode to paths; output-target resolution shares the same helper.
 
 ## [1.10.43] - 2027-01-02
 
