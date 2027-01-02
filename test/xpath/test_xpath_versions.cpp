@@ -137,6 +137,22 @@ TEST(XPathVersions, V30Rejects31And4xConstructs) {
     leptris_document_free(doc);
 }
 
+TEST(XPathVersions, V10AcceptsWildcardPredicates) {
+    constexpr const char* kDoc =
+        "<r a='1' b='2'><a id='1'>x</a><b/></r>";
+    LeptrisDocument doc =
+        leptris_parse_string(kDoc, std::strlen(kDoc), nullptr);
+    ASSERT_NE(doc, nullptr);
+    /* A '[' after a wildcard '*' is a predicate, not a 3.1 square
+     * array constructor (libxml2 differential oracle corpus). */
+    EXPECT_EQ(eval_ver(doc, "count(//*[@id])", LEPTRIS_XPATH_10), "1");
+    EXPECT_EQ(eval_ver(doc, "count(//*[@id='1'])", LEPTRIS_XPATH_10), "1");
+    EXPECT_EQ(eval_ver(doc, "count(//*[1])", LEPTRIS_XPATH_10), "2");
+    EXPECT_EQ(eval_ver(doc, "count(//*[last()])", LEPTRIS_XPATH_10), "2");
+    EXPECT_EQ(eval_ver(doc, "count(*[1])", LEPTRIS_XPATH_10), "1");
+    leptris_document_free(doc);
+}
+
 TEST(XPathVersions, V31AcceptsFullGrammar) {
     LeptrisDocument doc = parse_doc();
     ASSERT_NE(doc, nullptr);
