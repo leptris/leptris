@@ -938,20 +938,28 @@ static struct leptris_xpath_result* fn_insert_before(XPathContext* ctx,
     char** items = collect_items_raw(ctx, args, n, 0, &cnt);
     if (!items) return NULL;
     struct leptris_xpath_result* iv = xpath_evaluate(ctx, args[1]);
-    long at = iv ? (long)leptris_xpath_result_number(iv) : 1;
+    double pos = iv ? leptris_xpath_result_number(iv) : 1.0;
     if (iv) leptris_xpath_result_free(iv);
     size_t icnt;
     char** ins = collect_items_raw(ctx, args, n, 2, &icnt);
     struct leptris_xpath_result* out = seq_new();
     /* F&O: position < 1 inserts at 1; a position beyond the tail
-     * inserts at the end (K-SeqInsertBeforeFunc-5/10/14/15). */
-    if (at < 1) at = 1;
-    if (at > (long)cnt + 1) at = (long)cnt + 1;
+     * inserts at the end (K-SeqInsertBeforeFunc-5/10/14/15). The
+     * clamp runs in double space so out-of-long-range positions
+     * (fn-insert-before-001..008: 2^64, LONG_MAX, …) cannot
+     * overflow the integer conversion. */
+    size_t at;
+    if (pos != pos || pos < 1.0)
+        at = 1;
+    else if (pos >= (double)cnt + 1.0)
+        at = cnt + 1;
+    else
+        at = (size_t)pos;
     if (out && ins) {
-        for (long k = 1; k <= (long)(cnt + icnt); k++) {
+        for (size_t k = 1; k <= cnt + icnt; k++) {
             if (k == at)
                 for (size_t j = 0; j < icnt; j++) seq_push_str(out, ins[j]);
-            if (k <= (long)cnt) seq_push_str(out, items[k - 1]);
+            if (k <= cnt) seq_push_str(out, items[k - 1]);
         }
     }
     free_items(items, cnt);
