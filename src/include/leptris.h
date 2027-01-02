@@ -4884,6 +4884,81 @@ LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_number(LeptrisXPathVariable
  */
 LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_string(LeptrisXPathVariableSet set, const char* name, const char* value);
 
+/* ---- Sequence-valued external variables (#136) -------------------- */
+
+/**
+ * Create an empty item-sequence builder for an external XPath
+ * variable (XPath 2.0/3.1 sequences, typed atoms, maps, arrays,
+ * function items and node references).
+ *
+ * Memory: free with leptris_xpath_seq_free.
+ */
+LEPTRIS_API LeptrisXPathSeq leptris_xpath_seq_new(void);
+
+/** Free a sequence builder (can be NULL). */
+LEPTRIS_API void leptris_xpath_seq_free(LeptrisXPathSeq seq);
+
+/** Number of items appended to the sequence builder. */
+LEPTRIS_API size_t leptris_xpath_seq_count(const LeptrisXPathSeq seq);
+
+/** Append an untyped string item (xs:string). */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_string(
+    LeptrisXPathSeq seq, const char* value);
+
+/**
+ * Append a typed atomic item with an XSD type name ("xs:date",
+ * "xs:dateTime", "xs:time", "xs:duration", "xs:decimal",
+ * "xs:integer", "xs:boolean", "xs:QName", "xs:untypedAtomic",
+ * "xs:double", "xs:float", "xs:hexBinary", "xs:base64Binary", the
+ * Gregorian family, ...) and its lexical form. An xs:string-family
+ * name appends an untyped string item.
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_typed_string(
+    LeptrisXPathSeq seq, const char* type_name, const char* lexical);
+
+/** Append an xs:boolean item. */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_boolean(
+    LeptrisXPathSeq seq, int value);
+
+/** Append an xs:integer item. */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_int(
+    LeptrisXPathSeq seq, long long value);
+
+/** Append an xs:double item. */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_number(
+    LeptrisXPathSeq seq, double value);
+
+/**
+ * Append a document node reference (the node must outlive every
+ * evaluation that reads the variable; the sequence builder does not
+ * take ownership).
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_node(
+    LeptrisXPathSeq seq, LeptrisNodeRef node);
+
+/**
+ * Append an item in the engine's raw carrier encoding — the bytes
+ * returned by leptris_xpath_result_item_raw (maps, arrays, function
+ * items, typed atoms, or a pointer carrier "\x03P<16 hex>" for a
+ * node). A plain untyped string is also accepted.
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_seq_add_raw(
+    LeptrisXPathSeq seq, const char* raw);
+
+/**
+ * Bind the built sequence to `name` in `set` as an external variable
+ * (replacing any previous binding of that name). The sequence is
+ * copied; the builder may be freed afterwards.
+ *
+ * @param set Variable set
+ * @param name Variable name
+ * @param seq Sequence builder
+ * @return LEPTRIS_OK or an error status
+ */
+LEPTRIS_API LeptrisStatus leptris_xpath_variable_set_sequence(
+    LeptrisXPathVariableSet set, const char* name,
+    const LeptrisXPathSeq seq);
+
 /**
  * Evaluate XPath expression with variables
  *
