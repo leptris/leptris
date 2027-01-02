@@ -3153,10 +3153,50 @@ static int xq_bind(XPathContext* ctx, const char* name,
                 XPathTextNode* tn = xpath_synth_text(bm, 3);
                 if (tn) xpath_nodeset_add(one, tn);
             } else {
-                char* s = xpath_to_string(v);
+                /* Typed atomic strings (map:get returns the stored
+                 * integer/boolean/QName/duration as a STRING result
+                 * with atomic_type) keep their type mark through the
+                 * binding: map{$val: …} keys and node-name()
+                 * predicates see the atomic type (#2612 slice 30). */
+                char mark = 0;
+                if (v->type == XPATH_RESULT_STRING && v->atomic_type) {
+                    if (strcmp(v->atomic_type, "xs:QName") == 0) mark = 'Z';
+                    else if (strcmp(v->atomic_type, "xs:string") != 0 &&
+                             strcmp(v->atomic_type, "xs:anyURI") != 0)
+                        mark = xpath_atomic_mark_for_type(v->atomic_type);
+                }
+                char* carried = NULL;
+                if (mark == 'Z' && v->decimal_lex) {
+                    const char* lex = v->value.string_value
+                                          ? v->value.string_value : "";
+                    const char* canon = v->decimal_lex;
+                    size_t ll = strlen(lex), cl = strlen(canon);
+                    carried = (char*)malloc(ll + cl + 4);
+                    if (carried) {
+                        carried[0] = '\x03';
+                        carried[1] = 'Z';
+                        memcpy(carried + 2, lex, ll);
+                        carried[2 + ll] = '\x1A';
+                        memcpy(carried + 3 + ll, canon, cl + 1);
+                    }
+                } else if (mark) {
+                    char* s = xpath_to_string(v);
+                    size_t sl = s ? strlen(s) : 0;
+                    carried = (char*)malloc(sl + 3);
+                    if (carried) {
+                        carried[0] = '\x03';
+                        carried[1] = mark;
+                        if (sl) memcpy(carried + 2, s, sl);
+                        carried[2 + sl] = 0;
+                    }
+                    free(s);
+                } else {
+                    carried = xpath_to_string(v);
+                }
                 XPathTextNode* tn =
-                    xpath_synth_text(s ? s : "", s ? strlen(s) : 0);
-                free(s);
+                    xpath_synth_text(carried ? carried : "",
+                                     carried ? strlen(carried) : 0);
+                free(carried);
                 if (tn) xpath_nodeset_add(one, tn);
             }
         }

@@ -72,11 +72,19 @@ int xp40_dt_field_coerce(const char* field, const char* raw,
  * copy and NULL type. */
 char* xpath_map_value_decode_atom(const char* raw,
                                   const char** atype_out);
-/* Same-key comparison for map entry keys (#2612 slice 27): raw bytes
- * equal, or equal after stripping one 2-byte atomic mark (map:build
- * stores typed keys marked; constructors and lookups use plain
- * lexicals). */
+/* Same-key comparison for map entry keys (#2612 slice 27/30): typed
+ * keys carry a 2-byte atomic mark; same-key normalizes the string
+ * class (xs:string / xs:anyURI / xs:untypedAtomic / NCName), numeric
+ * family, duration family, QName expanded names and 4.0 hexBinary /
+ * base64Binary octet values. */
 int xpath_map_key_equal(const char* a, size_t al, const char* b, size_t bl);
+/* Map key carrier spelling for a result value (#2612 slice 30). */
+char* xpath_map_key_from_result(struct leptris_xpath_result* r);
+/* Canonical xs:decimal lexical (drops negative zero / trailing
+ * fraction zeros; #2612 slice 30 scalar carriers). */
+char* xpath_decimal_canonical(const char* s, size_t len);
+/* Structural equality of map/array carriers (maps order-insensitive). */
+int xpath_carrier_deep_equal(const char* a, const char* b);
 /* Typed map lookup: the entry value with any atomic mark decoded
  * into *atype_out (NULL for plain / carrier values). */
 char* xpath_map_lookup_typed(struct leptris_xpath_result* r,

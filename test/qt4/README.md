@@ -75,6 +75,12 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `map/keys.xml` | 16 | `map:keys` (F&O 4.0 entry order, duplicate-key error) |
 | `map/remove.xml` | 20 | `map:remove` (F&O 4.0 multi-key `$keys as xs:anyAtomicType*`) |
 | `map/size.xml` | 18 | `map:size` (duplicate-key error, numeric key precision) |
+| `map/contains.xml` | 28 | `map:contains` (F&O 4.0 §17.4.3; typed same-key lookup, argument checks) |
+| `map/entry.xml` | 9 | `map:entry` (F&O 4.0 §17.4.4; typed keys, sequence values) |
+| `map/for-each.xml` | 27 | `map:for-each` (F&O 4.0 §17.4.5; arity coercion, callbacks) |
+| `map/get.xml` | 43 | `map:get` (F&O 4.0 §17.4.6; 3-argument default, typed keys) |
+| `map/merge.xml` | 51 | `map:merge` (F&O 4.0 §17.4.12; insertion order, duplicates options) |
+| `map/put.xml` | 28 | `map:put` (F&O 4.0 §17.4.14; typed key replacement) |
 | `prod/DecimalFormatDecl.xml` | 47 | `declare [default] decimal-format` declarations (XQuery `fn:format-number` decimal formats) |
 | `fn/parse-csv/*.csv` | — | `csv-doc()` fixtures (`bom-*.csv`, `csv-doc-*.csv`) |
 | `fn/csv-to-xml/schema-for-csv.xsd` | — | specimen-schema environment fixture (schema cases env-skipped) |
@@ -198,7 +204,7 @@ widening the adopted set.
 | `FnGenerate` (`fn/generate`) | 16 | 14 | 2 | — |
 | `ForClause.member` | 48 | 43 | 5 | — |
 | `ForClause.map` | 65 | 63 | 0 | 2 |
-| `element-to-map` (`fn/element-to-map`) | 233 | 168 | 16 | 49 (37 specimen schema env + 12 assert-wrap) |
+| `element-to-map` (`fn/element-to-map`) | 233 | 175 | 11 | 47 (37 specimen schema env + 10 assert-wrap) |
 | `substring-before-last` | 29 | 29 | 0 | — |
 | `substring-after-last` | 29 | 29 | 0 | — |
 | `drop-while` | 18 | 18 | 0 | — |
@@ -225,11 +231,17 @@ widening the adopted set.
 | `map/keys` | 16 | 14 | 2 | — |
 | `map/remove` | 20 | 18 | 2 | — |
 | `map/find` | 12 | 10 | 0 | 2 (env `json-files`) |
+| `map/contains` | 28 | 28 | 0 | — |
+| `map/entry` | 9 | 9 | 0 | — |
+| `map/for-each` | 27 | 26 | 1 | — |
+| `map/get` | 43 | 42 | 0 | 1 (spec-gated XP31/XQ31) |
+| `map/merge` | 51 | 48 | 0 | 3 (spec-gated XP31/XQ31) |
+| `map/put` | 28 | 25 | 0 | 3 (spec-gated XP31/XQ31) |
 | `DecimalFormatDecl` | 47 | 45 | 1 | 1 |
 | `LetClause` | 189 | 158 | 14 | 17 |
-| **total** | **2967** | **2709** | **173** | **85** |
+| **total** | **3153** | **2894** | **169** | **90** |
 
-The 2967 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 3153 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -239,18 +251,21 @@ parse through the let `as` parser — three adopt, six are named
 excluded — leaving 4 assert-wrap + 5 assert-type over user-defined-type
 names as other-skipped), the two ForClause.map schema/dependency cases,
 37 element-to-map
-cases carrying the `specimen` schema environment, 12 element-to-map
+cases carrying the `specimen` schema environment, 10 element-to-map
 `<assert>` cases whose wrapped query needs `jvalue($x)` / `$result//'@nr'`
 deep lookup (unknown to the parser), the two `map/find` `json-files`
 environment cases (`map-find-101`/`-102`, an HTTP-URI `json-doc`
 resource), the two `csv-to-xml` specimen-schema cases
 (`csv-to-xml-202`/`-203`), the dependency-gated `decimal-format-911err`
-(`XQ30 XQ31`), and 17 LetClause cases (15 dependency-gated to
+(`XQ30 XQ31`), seven spec-gated cases in the new map sets
+(`map-get-406a`, three `map-merge` and three `map-put` cases covered
+only by XPath/XQuery 3.1), and 17 LetClause cases (15 dependency-gated to
 exact-version `XP..`/`XQ10 XQ30 XQ31` tests, `letexprwith-30`'s
 unsupported `assert-type`, and `K2-LetExprWithout-19`'s absent-context
 `empty` environment). The four 500,000-entry map cases
 (`map-items-014`, `map-entries-014`, `map-keys-014`, `map-remove-012`)
-are named-excluded along with the record-function-coercion case
+and `map-for-each-014` are named-excluded along with the
+record-function-coercion case
 `map-keys-402`, the typed-boolean comparison `map-remove-021`, and
 `decimal-format-21` (an `import module` query for the decimal-format
 declaration's module scoping; XQuery module imports are not supported).
@@ -547,8 +562,9 @@ clause parser captures the `as SequenceType` text; at binding time
 (kind-8 synthetic text, including array/map carriers) binding with
 XPTY0004 (`for-map-key-019`, `for-map-value-019` adopt). Every other
 annotation stays advisory (array members keep an untyped lexical:
-`for-member-029`/`-030` remain excluded with the element-to-map-507
-carrier limitation).
+`for-member-029`/`-030` remain excluded; the element-to-map-507
+instance-of case noted here was resolved by slice 30's typed map
+values).
 
 Slice 21 additions (totals 2040 vendored / 1825 adopted / 143
 named-excluded / 72 other-skipped / 0 red; `test_qt4` 54/54,
@@ -793,11 +809,11 @@ engine.
 entry-list carrier is quadratic to build), `map-keys-402` (function
 coercion to a record type reorders keys) and `map-remove-021` (the
 final `map:get(...) eq true()` compares a stored boolean lexical with a
-typed `true()` — value-model P3). Remaining map/ sets
-(`contains`/`entry`/`for-each`/`get`/`merge`/`put`) are unvendored for a
-later slice; their gaps are key-type normalization (untypedAtomic vs
-numeric, duration/QName, exact decimal), `map:get`'s 3-argument default,
-`map:for-each`'s 3-argument position callback and arity validation, and
+typed `true()` — value-model P3). The remaining map/ sets
+(`contains`/`entry`/`for-each`/`get`/`merge`/`put`) were vendored in
+slice 30 (below), closing the key-type normalization (untypedAtomic
+vs numeric, duration/QName, exact decimal), `map:get`'s 3-argument
+default, `map:for-each`'s position callback/arity validation, and
 map-as-function type assertions.
 
 Slice 28 additions (totals 2778 vendored / 2549 adopted / 153
@@ -909,6 +925,71 @@ xquery40keywords1 (keywords as unprefixed function names),
 let-map-016 (map-constructor conditional entry syntax), let-map-027
 (`record(*)` map-pattern suite-metadata semantics) and let-map-029
 (`declare record` declarations).
+
+Slice 30 additions (totals 3153 vendored / 2894 adopted / 169
+named-excluded / 90 other-skipped / 0 red; `test_qt4` 82/82,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 245/245): **`map/contains`,
+`map/entry`, `map/for-each`, `map/get`, `map/merge`, `map/put`** —
+the six remaining map/ sets, 186 cases: 178 adopt, 7 spec-gated to
+XP31/XQ31 (`map-get-406a`, three `map-merge` and three `map-put`
+cases), and `map-for-each-014` named-excluded (500,000-entry map,
+the same quadratic carrier-build scale as the other 500k exclusions).
+(1) **Same-key map model** — map keys now carry their atomic type in
+the key slice (`xpath_map_key_from_result`): string-class atoms
+(xs:string/anyURI/untypedAtomic and atomized nodes) stay plain and
+compare lexically, while numeric family keys (integer/decimal/double/
+float) compare exactly (exact decimal lexicals, NaN = NaN), duration
+keys compare in the value space across xs:duration/yearMonthDuration/
+dayTimeDuration (`P1Y` = `P12M`), boolean keys compare by value,
+QNames compare by canonical `{uri}local` expanded name and
+hexBinary/base64Binary by octet value in 4.0. `map:contains`/`get`/
+`put`/`entry` share the typed key path and strict XPTY0004 argument
+checks; `map:get` gains the 3-argument default (`$default evaluated
+only when the key is absent`), and a missing lookup (`?k`) returns
+the empty sequence. The map constructor keeps insertion order
+(F&O 4.0 PR1609) instead of sorting entries; deep-equal and the
+subsequence comparators compare maps order-insensitively.
+`map:merge` supports `use-first`/`use-last`/`combine`/`use-any`/
+`reject` with duplicate-key detection over typed keys and recursive
+combine; `map:put` replaces an existing same-key entry in place.
+(2) **`map:for-each` and function-item maps** — callback arity 0..3
+is coerced with (key, value, 1-based position) argument prefixes and
+a 4+-arity callback raises XPTY0004; sequence-valued entries are
+decoded and passed as a sequence argument; callback results keep
+their raw carriers so attribute constructors hoist into an enclosing
+element; a map/array used as a function item performs a key/index
+lookup and a map-as-function assert-type matches
+`function(xs:anyAtomicType) as …`. `map:find` uses the typed key path.
+(3) **Type propagation through scalar carriers** — typed atomic
+marks (numeric N/D/O/F, boolean B, untypedAtomic U, duration/
+calendar/binary/QName families) now survive path-step function
+mapping, sequence construction and FLWOR/FOR bindings; a QName rides
+a dual `\x03Z<lexical>\x1A<canonical>` carrier so display shows the
+lexical name while equality/dedup/map keys use the expanded name
+(`node-name()` and `function-name()` QNames included). `instance of`
+recognises typed scalar map lookups (integer/boolean) as well as
+untypedAtomic values, and the boolean carrier payload is unified on
+the short `\x03Bt`/`\x03Bf` spelling across map values, sequences and
+bindings; `fn:distinct-values` keeps untypedAtomic pairs distinct from
+typed durations (`cbcl-distinct-values-002`) and decimal scalar
+carriers spell negative zero/trailing zeros canonically
+(`orderBy62/64/65`).
+(4) **Parser** — `get` is a keyword signature; a `type-op` tail accepts
+`or`/`and` after `instance of`/`castable as`; `?(KeyExpr)` dynamic
+lookup keys evaluate to typed atomic keys (numerics/booleans retain
+their mark, array positional keys stay plain); static numeric lookup
+keys carry their numeric mark.
+(5) **element-to-map typed values** — cast results store their 14.6.9
+atomic type mark (integer/decimal/double/boolean, untyped content
+`U`), and `instance of` handles typed scalar lookups; the map
+carrier's previous limitation is gone, so 507/568/571/741/742 (and
+the newly-runnable 573/574) adopt (175/233; named exclusions now 11,
+remaining 559..565, 594/712/726 and 743).
+(6) **Supporting fixes** — `xq_bind` preserves typed atomic
+strings through variable bindings; sequence scalar carriers mark
+untypedAtomic with `U`; decimal scalar spelling canonicalizes through
+`xpath_decimal_canonical`.
 
 ### P4 (XQuery 4.0) scoping note
 
