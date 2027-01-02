@@ -1752,6 +1752,10 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"duration-to-seconds", 1, {"value", NULL, NULL, NULL}, 0},
     {"days-in-month", 1, {"value", NULL, NULL, NULL}, 0},
     {"collation-available", 1, {"collation", NULL, NULL, NULL}, 0},
+    {"contains-token", 3, {"input", "token", "collation", NULL}, 0},
+    {"contains", 3, {"input", "substring", "collation", NULL}, 0},
+    {"starts-with", 3, {"input", "substring", "collation", NULL}, 0},
+    {"ends-with", 3, {"input", "substring", "collation", NULL}, 0},
 };
 
 /* A keyword-signature parameter entry may list aliases separated by

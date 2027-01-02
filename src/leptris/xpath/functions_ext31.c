@@ -2763,10 +2763,53 @@ static struct leptris_xpath_result* fn_format_integer(XPathContext* ctx,
     return out;
 }
 
+static int fn40_ascii_ci_equal(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char x = (unsigned char)a[i];
+        unsigned char y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
 static struct leptris_xpath_result* fn_contains_token(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     char* in = re_str_arg(ctx, args, 0);
     char* tok = re_str_arg(ctx, args, 1);
+    int ascii_ci = 0;
+    if (n >= 3) {
+        struct leptris_xpath_result* cr = xpath_evaluate(ctx, args[2]);
+        if (!cr) { free(in); free(tok); return NULL; }
+        int empty_coll = cr->type == XPATH_RESULT_NODESET &&
+                         (!cr->value.nodeset_value ||
+                          cr->value.nodeset_value->count == 0);
+        if (!empty_coll) {
+            char* curi = xpath_to_string(cr);
+            if (curi &&
+                strcmp(curi,
+                       "http://www.w3.org/2005/xpath-functions/"
+                       "collation/html-ascii-case-insensitive") == 0) {
+                ascii_ci = 1;
+            } else if (curi &&
+                       strcmp(curi,
+                              "http://www.w3.org/2005/xpath-functions/"
+                              "collation/codepoint") != 0) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "FOCH0002");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "contains-token(): unknown collation");
+                free(curi);
+                xpath_result_free(cr);
+                free(in);
+                free(tok);
+                return NULL;
+            }
+            free(curi);
+        }
+        xpath_result_free(cr);
+    }
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_BOOLEAN);
     if (!out || !in || !tok) {
         if (out) out->value.boolean_value = 0;
@@ -2790,13 +2833,15 @@ static struct leptris_xpath_result* fn_contains_token(XPathContext* ctx,
         const char* st = p;
         while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
             p++;
-        if ((size_t)(p - st) == tl && strncmp(st, tp, tl) == 0) {
+        if ((size_t)(p - st) == tl &&
+            (ascii_ci
+                 ? fn40_ascii_ci_equal(st, tp, tl)
+                 : strncmp(st, tp, tl) == 0)) {
             out->value.boolean_value = 1;
             break;
         }
     }
     free(in); free(tok);
-    (void)n;
     return out;
 }
 
@@ -2909,8 +2954,51 @@ static int uri_escape(char* dst, const char* s, int mode) {
     return (int)o;
 }
 
+/* F&O 4.0 strict string argument (encode-for-uri / escape-html-uri /
+ * codepoint-equal reject numeric and boolean atomics with XPTY0004
+ * instead of coercing them; enabled in the XPath 4.0 evaluation mode
+ * so legacy XPath 1.0 coercions keep their behaviour). */
+static int fn40_string_arg_ok(XPathContext* ctx, XPathASTNode* arg,
+                              const char* fname) {
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, arg);
+    if (!r) return 0;
+    int ok = 1;
+    if (r->type == XPATH_RESULT_NUMBER || r->type == XPATH_RESULT_BOOLEAN) {
+        ok = 0;
+    } else if (r->type == XPATH_RESULT_STRING && r->atomic_type &&
+               strcmp(r->atomic_type, "xs:string") != 0 &&
+               strcmp(r->atomic_type, "xs:anyURI") != 0 &&
+               strcmp(r->atomic_type, "xs:untypedAtomic") != 0) {
+        ok = 0;
+    } else if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        for (size_t i = 0; i < ns->count && ok; i++) {
+            void* nd = ns->nodes[i];
+            if ((int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT) {
+                const char* mc = ((XPathTextNode*)nd)->content;
+                if (mc && mc[0] == '\x03' && mc[1] &&
+                    strchr("NDOFB", mc[1]) &&
+                    !(mc[1] == 'F' &&
+                      (mc[2] == 'R' ||
+                       (mc[2] == 'N' && mc[3] == '\x02'))))
+                    ok = 0;
+            }
+        }
+    }
+    leptris_xpath_result_free(r);
+    if (!ok) {
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "%s: argument must be a string", fname);
+    }
+    return ok;
+}
+
 static struct leptris_xpath_result* fn_uri_escape(XPathContext* ctx,
         XPathASTNode** args, size_t n, int keep) {
+    if (ctx->xpath40 && !fn40_string_arg_ok(ctx, args[0],
+                                            "uri escape function"))
+        return NULL;
     char* in = re_str_arg(ctx, args, 0);
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(in); return NULL; }
@@ -3519,51 +3607,93 @@ static struct leptris_xpath_result* fn_date_field(XPathContext* ctx,
     char* in = re_str_arg(ctx, args, 0);
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_NUMBER);
     if (!out) { free(in); return NULL; }
-    long v = 0;
-    double se = 0, dsec = 0;
-    if (in) {
-        int y = 0, mo = 0, d = 0, h = 0, mi = 0;
-        const char* t = strstr(in, "T");
-        long dd = 0, dh = 0, dm = 0;
-        if (in[0] == 'P' || (in[0] == '-' && in[1] == 'P')) {
-            /* ISO 8601 duration P[nY][nM][nD][T[nH][nM][nS]]: 'M'
-             * means months before T, minutes after. */
-            const char* q = in + (in[0] == '-' ? 1 : 0) + 1;
-            int in_time = 0;
-            while (*q) {
-                if (*q == 'T') { in_time = 1; q++; continue; }
-                char* end = NULL;
-                double num = strtod(q, &end);
-                if (end == q) break;
-                char unit = *end;
-                if (!in_time) {
-                    if (unit == 'D') dd = (long)num;
-                } else {
-                    if (unit == 'H') dh = (long)num;
-                    else if (unit == 'M') dm = (long)num;
-                    else if (unit == 'S') dsec = num;
-                }
-                q = end + 1;
+    if (!in) return out;
+    if (in[0] == 'P' || (in[0] == '-' && in[1] == 'P')) {
+        /* ISO 8601 duration P[nY][nM][nD][T[nH][nM][nS]]: components
+         * normalize to their own units (carry from hours to days,
+         * minutes to hours, months to years); the seconds field keeps
+         * its fraction (F&O seconds-from-duration returns decimal). */
+        int neg = in[0] == '-';
+        const char* q = in + (neg ? 2 : 1);
+        int in_time = 0;
+        double dd = 0, dh = 0, dmin = 0, dsec = 0, dy = 0, dmo = 0;
+        while (*q) {
+            if (*q == 'T') { in_time = 1; q++; continue; }
+            char* end = NULL;
+            double num = strtod(q, &end);
+            if (end == q) break;
+            char unit = *end;
+            if (in_time) {
+                if (unit == 'H') dh = num;
+                else if (unit == 'M') dmin = num;
+                else if (unit == 'S') dsec = num;
+            } else {
+                if (unit == 'Y') dy = num;
+                else if (unit == 'M') dmo = num;
+                else if (unit == 'D') dd = num;
             }
-            v = (which == 7) ? dd : (which == 8) ? dh
-              : (which == 9) ? dm : (which == 10) ? (long)dsec : 0;
-            if (in[0] == '-') v = -v;
-        } else if (sscanf(in, "%d-%d-%d", &y, &mo, &d) == 3) {
-            if (t) sscanf(t, "T%d:%d:%lf", &h, &mi, &se);
-            else sscanf(in, "%*d-%*d-%*dT%d:%d:%lf", &h, &mi, &se);
-            v = (which == 1) ? y : (which == 2) ? mo : (which == 3) ? d
-              : (which == 4) ? h : (which == 5) ? mi : (which == 6)
-              ? (long)se : 0;
-        } else if (sscanf(in, "%d:%d:%lf", &h, &mi, &se) == 3) {
-            v = (which == 4) ? h : (which == 5) ? mi
-              : (which == 6) ? (long)se : 0;
+            q = end + 1;
         }
+        double whole = dd * 86400.0 + dh * 3600.0 + dmin * 60.0 +
+                       floor(dsec);
+        double total = dy * 12.0 + dmo;
+        double res = 0;
+        if (which == 7) res = floor(whole / 86400.0);
+        else if (which == 8)
+            res = floor(whole / 3600.0) -
+                  24.0 * floor(whole / 86400.0);
+        else if (which == 9)
+            res = floor(whole / 60.0) - 60.0 * floor(whole / 3600.0);
+        else if (which == 10) res = fmod(dsec, 60.0);
+        else if (which == 11) res = fmod(total, 12.0);
+        else if (which == 12) res = floor(total / 12.0);
+        if (neg && res != 0) res = -res;
+        out->value.number_value = res;
+        free(in);
+        return out;
     }
-    /* seconds fields keep their fraction (F&O: seconds-from-*
-     * returns xs:decimal — 12.43 stays 12.43, not 12). */
-    out->value.number_value = (which == 6) ? se
-                            : (which == 10) ? dsec
-                            : (double)v;
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+    double se = 0;
+    int fy = 0, fmo = 0, fd = 0;
+    const char* t = strstr(in, "T");
+    if (sscanf(in, "%d-%d-%d", &y, &mo, &d) == 3) {
+        fy = fmo = fd = 1;
+        if (t) sscanf(t, "T%d:%d:%lf", &h, &mi, &se);
+    } else if (sscanf(in, "%d:%d:%lf", &h, &mi, &se) == 3) {
+        /* time-only: no date components */
+    } else if (strncmp(in, "---", 3) == 0 &&
+               sscanf(in + 3, "%d", &d) == 1) {
+        fd = 1;
+    } else if (strncmp(in, "--", 2) == 0 &&
+               sscanf(in + 2, "%d-%d", &mo, &d) == 2) {
+        fmo = fd = 1;
+    } else if (strncmp(in, "--", 2) == 0 &&
+               sscanf(in + 2, "%d", &mo) == 1) {
+        fmo = 1;
+    } else if (sscanf(in, "%d-%d", &y, &mo) == 2) {
+        fy = fmo = 1;
+    } else if (sscanf(in, "%d", &y) == 1) {
+        fy = 1;
+    }
+    if (which >= 1 && which <= 3) {
+        int found = (which == 1) ? fy : (which == 2) ? fmo : fd;
+        if (!found) {
+            xpath_result_free(out);
+            free(in);
+            return seq_new();
+        }
+        out->value.number_value = (which == 1) ? (double)y
+                                : (which == 2) ? (double)mo
+                                               : (double)d;
+    } else if (which == 4) {
+        out->value.number_value = (double)h;
+    } else if (which == 5) {
+        out->value.number_value = (double)mi;
+    } else if (which == 6) {
+        out->value.number_value = se;
+    } else {
+        out->value.number_value = 0;
+    }
     free(in);
     (void)n;
     return out;
@@ -3774,6 +3904,8 @@ DATE_FIELD(days_from_dur, 7)
 DATE_FIELD(hours_from_dur, 8)
 DATE_FIELD(minutes_from_dur, 9)
 DATE_FIELD(seconds_from_dur, 10)
+DATE_FIELD(months_from_dur, 11)
+DATE_FIELD(years_from_dur, 12)
 
 /* timezone-from-{date,dateTime,time}: the lexical tail offset as a
  * dayTimeDuration string ("+05:00" -> "PT5H", "Z" -> "PT0S");
@@ -4130,6 +4262,26 @@ int leptris_dt_epoch_seconds(const char* ds, double* out) {
     return 1;
 }
 
+/* Epoch-style seconds for a time-only lexical (HH:MM:SS[.f][Z|±HH:MM])
+ * normalized by its timezone offset. Returns 0 when `ts` is not a
+ * time lexical. */
+int leptris_time_epoch_seconds(const char* ts, double* out) {
+    if (!ts || !out) return 0;
+    if (!isdigit((unsigned char)ts[0]) || !strchr(ts, ':') ||
+        strchr(ts, 'T'))
+        return 0;
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+    double se = 0;
+    long off = 0;
+    int has_off = 0;
+    if (!h_dt_parse(ts, &y, &mo, &d, &h, &mi, &se, &off, &has_off))
+        return 0;
+    double secs = (double)h * 3600.0 + (double)mi * 60.0 + se;
+    if (has_off) secs -= (double)off * 60.0;
+    *out = secs;
+    return 1;
+}
+
 /* Canonical yearMonthDuration: PnYnM (zero -> P0M). */
 void leptris_dur_format_months(double months, char* buf, size_t cap) {
     int neg = months < 0;
@@ -4218,17 +4370,25 @@ static struct leptris_xpath_result* fn_time_ctor(
         xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(in); return NULL; }
     out->atomic_type = "xs:time";
-    if (in && in[0] == '2' && in[1] == '4' && in[2] == ':') {
-        char* norm = (char*)malloc(strlen(in) + 3);
+    /* xs:time(xs:dateTime): take the time part (and its timezone) */
+    char* base = in;
+    if (in) {
+        char* tp = strchr(in, 'T');
+        if (tp) base = tp + 1;
+    }
+    if (base && base[0] == '2' && base[1] == '4' && base[2] == ':') {
+        char* norm = (char*)malloc(strlen(base) + 3);
         if (norm) {
-            snprintf(norm, strlen(in) + 3, "00%s", in + 2);
+            snprintf(norm, strlen(base) + 3, "00%s", base + 2);
             out->value.string_value = norm;
         } else {
             out->value.string_value = leptris_strdup("");
         }
         free(in);
     } else {
-        out->value.string_value = in ? in : leptris_strdup("");
+        out->value.string_value = base ? leptris_strdup(base)
+                                       : leptris_strdup("");
+        free(in);
     }
     (void)n;
     return out;
@@ -4572,7 +4732,36 @@ static struct leptris_xpath_result* fn_xs_float(XPathContext* ctx,
 static struct leptris_xpath_result* fn_xs_date_t(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* out = fn_passthrough_ctor(ctx, args, n);
-    if (out) out->atomic_type = "xs:date";
+    if (out && out->value.string_value) {
+        /* xs:date(xs:dateTime): keep the date part and timezone */
+        char* t = strchr(out->value.string_value, 'T');
+        if (t) {
+            size_t dl = (size_t)(t - out->value.string_value);
+            const char* rest = t + 1;
+            const char* zone = "";
+            size_t zl = 0;
+            size_t rl = strlen(rest);
+            if (rl >= 1 && rest[rl - 1] == 'Z') {
+                zone = rest + rl - 1;
+                zl = 1;
+            } else if (rl >= 6) {
+                const char* p = rest + rl - 6;
+                if ((p[0] == '+' || p[0] == '-') && p[3] == ':') {
+                    zone = p;
+                    zl = 6;
+                }
+            }
+            char* nv = (char*)malloc(dl + zl + 1);
+            if (nv) {
+                memcpy(nv, out->value.string_value, dl);
+                memcpy(nv + dl, zone, zl);
+                nv[dl + zl] = 0;
+                free(out->value.string_value);
+                out->value.string_value = nv;
+            }
+        }
+        out->atomic_type = "xs:date";
+    }
     return out;
 }
 
@@ -11829,6 +12018,10 @@ static int str_eq_coll(const char* a, const char* b,
 
 static struct leptris_xpath_result* fn_codepoint_equal(XPathContext* ctx,
 XPathASTNode** args, size_t n) {
+if (ctx->xpath40 &&
+    (!fn40_string_arg_ok(ctx, args[0], "codepoint-equal") ||
+     !fn40_string_arg_ok(ctx, args[1], "codepoint-equal")))
+return NULL;
 char* a = re_str_arg_opt(ctx, args, 0);
 char* b = re_str_arg_opt(ctx, args, 1);
 struct leptris_xpath_result* out = NULL;
@@ -24326,7 +24519,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "round-half-to-even", fn_round_half_even, 1, 2);
 
     xpath_function_registry_register(registry, "format-integer", fn_format_integer, 2, 3);
-    xpath_function_registry_register(registry, "contains-token", fn_contains_token, 2, 2);
+    xpath_function_registry_register(registry, "contains-token", fn_contains_token, 2, 3);
     xpath_function_registry_register(registry, "default-collation", fn_default_collation, 0, 0);
     xpath_function_registry_register(registry, "collation-available", fn_collation_available, 1, 1);
     xpath_function_registry_register(registry, "seconds", fn_seconds, 1, 1);
@@ -24411,6 +24604,8 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "minutes-from-dateTime", fn_minutes_from_t, 1, 1);
     xpath_function_registry_register(registry, "seconds-from-dateTime", fn_seconds_from_t, 1, 1);
     xpath_function_registry_register(registry, "minutes-from-duration", fn_minutes_from_dur, 1, 1);
+    xpath_function_registry_register(registry, "months-from-duration", fn_months_from_dur, 1, 1);
+    xpath_function_registry_register(registry, "years-from-duration", fn_years_from_dur, 1, 1);
     xpath_function_registry_register(registry, "seconds-from-duration", fn_seconds_from_dur, 1, 1);
     xpath_function_registry_register(registry, "timezone-from-dateTime", fn_timezone_from, 1, 1);
     xpath_function_registry_register(registry, "timezone-from-date", fn_timezone_from, 1, 1);

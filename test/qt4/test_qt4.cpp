@@ -2782,3 +2782,87 @@ TEST(Qt4Subset, FnTail) {
 TEST(Qt4Subset, FnTrue) {
     run_test_set("fn/true.xml", kCtxEnvs, kParamEnvs, 24);
 }
+
+/* Core F&O function sets batch (slice 37). */
+TEST(Qt4Subset, FnDefaultLanguage) {
+    run_test_set("fn/default-language.xml", kCtxEnvs, kParamEnvs, 4);
+}
+TEST(Qt4Subset, FnDayFromDate) {
+    run_test_set("fn/day-from-date.xml", kCtxEnvs, kParamEnvs, 27);
+}
+TEST(Qt4Subset, FnDayFromDateTime) {
+    run_test_set("fn/day-from-dateTime.xml", kCtxEnvs, kParamEnvs, 34);
+}
+TEST(Qt4Subset, FnMonthFromDate) {
+    run_test_set("fn/month-from-date.xml", kCtxEnvs, kParamEnvs, 27);
+}
+TEST(Qt4Subset, FnMonthFromDateTime) {
+    run_test_set("fn/month-from-dateTime.xml", kCtxEnvs, kParamEnvs, 34);
+}
+TEST(Qt4Subset, FnYearFromDate) {
+    run_test_set("fn/year-from-date.xml", kCtxEnvs, kParamEnvs, 29);
+}
+TEST(Qt4Subset, FnYearFromDateTime) {
+    run_test_set("fn/year-from-dateTime.xml", kCtxEnvs, kParamEnvs, 35);
+}
+TEST(Qt4Subset, FnHoursFromTime) {
+    run_test_set("fn/hours-from-time.xml", kCtxEnvs, kParamEnvs, 27);
+}
+TEST(Qt4Subset, FnMinutesFromTime) {
+    run_test_set("fn/minutes-from-time.xml", kCtxEnvs, kParamEnvs, 27);
+}
+TEST(Qt4Subset, FnSecondsFromTime) {
+    run_test_set("fn/seconds-from-time.xml", kCtxEnvs, kParamEnvs, 28);
+}
+TEST(Qt4Subset, FnTimezoneFromTime) {
+    run_test_set("fn/timezone-from-time.xml", kCtxEnvs, kParamEnvs, 27);
+}
+TEST(Qt4Subset, FnHoursFromDuration) {
+    run_test_set("fn/hours-from-duration.xml", kCtxEnvs, kParamEnvs, 33);
+}
+TEST(Qt4Subset, FnDaysFromDuration) {
+    run_test_set("fn/days-from-duration.xml", kCtxEnvs, kParamEnvs, 33);
+}
+TEST(Qt4Subset, FnMonthsFromDuration) {
+    run_test_set("fn/months-from-duration.xml", kCtxEnvs, kParamEnvs, 33);
+}
+TEST(Qt4Subset, FnYearsFromDuration) {
+    run_test_set("fn/years-from-duration.xml", kCtxEnvs, kParamEnvs, 33);
+}
+TEST(Qt4Subset, FnSecondsFromDuration) {
+    run_test_set("fn/seconds-from-duration.xml", kCtxEnvs, kParamEnvs, 33);
+}
+TEST(Qt4Subset, FnMinutesFromDuration) {
+    run_test_set("fn/minutes-from-duration.xml", kCtxEnvs, kParamEnvs, 33);
+}
+TEST(Qt4Subset, FnLowerCase) {
+    run_test_set("fn/lower-case.xml", kCtxEnvs, kParamEnvs, 28);
+}
+TEST(Qt4Subset, FnEncodeForUri) {
+    run_test_set("fn/encode-for-uri.xml", kCtxEnvs, kParamEnvs, 29);
+}
+TEST(Qt4Subset, FnEscapeHtmlUri) {
+    run_test_set("fn/escape-html-uri.xml", kCtxEnvs, kParamEnvs, 34);
+}
+TEST(Qt4Subset, FnCodepointEqual) {
+    run_test_set("fn/codepoint-equal.xml", kCtxEnvs, kParamEnvs, 36);
+}
+TEST(Qt4Subset, FnCurrentDate) {
+    run_test_set("fn/current-date.xml", kCtxEnvs, kParamEnvs, 25);
+}
+TEST(Qt4Subset, FnCurrentTime) {
+    run_test_set("fn/current-time.xml", kCtxEnvs, kParamEnvs, 23);
+}
+TEST(Qt4Subset, FnCurrentDateTime) {
+    run_test_set("fn/current-dateTime.xml", kCtxEnvs, kParamEnvs, 26);
+}
+TEST(Qt4Subset, FnContainsToken) {
+    run_test_set("fn/contains-token.xml", kCtxEnvs, kParamEnvs, 43, {},
+                 {"fn-contains-token-22"});
+}
+TEST(Qt4Subset, FnEndsWith) {
+    run_test_set("fn/ends-with.xml", kCtxEnvs, kParamEnvs, 60);
+}
+TEST(Qt4Subset, FnStringJoin) {
+    run_test_set("fn/string-join.xml", kCtxEnvs, kParamEnvs, 45);
+}

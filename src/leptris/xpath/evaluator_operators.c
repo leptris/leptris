@@ -9444,14 +9444,22 @@ grp_cleanup:
                     }
                 }
             }
-            /* op-date family: dateTime/date - dateTime/date -> a
-             * dayTimeDuration (seconds difference of the UTC instants). */
+            /* op-date family: dateTime/date/time - dateTime/date/time
+             * -> a dayTimeDuration (seconds difference of the UTC
+             * instants). */
             if (op == XPATH_OP_MINUS && ls && rs) {
-                double le = 0, re = 0;
+                double le = 0, ree = 0;
+                int have = 0;
                 if (leptris_dt_epoch_seconds(ls, &le) &&
-                    leptris_dt_epoch_seconds(rs, &re)) {
+                    leptris_dt_epoch_seconds(rs, &ree)) {
+                    have = 1;
+                } else if (leptris_time_epoch_seconds(ls, &le) &&
+                           leptris_time_epoch_seconds(rs, &ree)) {
+                    have = 1;
+                }
+                if (have) {
                     char dbuf[64];
-                    leptris_dur_format_precise(le - re, dbuf,
+                    leptris_dur_format_precise(le - ree, dbuf,
                                                sizeof dbuf);
                     result = xpath_result_new_ctx(ctx,
                         XPATH_RESULT_STRING);

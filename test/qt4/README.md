@@ -310,9 +310,36 @@ widening the adopted set.
 | `seconds` | 24 | 24 | 0 | — |
 | `tail` | 6 | 6 | 0 | — |
 | `true` | 25 | 24 | 0 | 1 (`assert-type` in `all-of`) |
-| **total** | **4044** | **3779** | **171** | **94** |
+| `default-language` | 6 | 4 | 0 | 2 (`assert-type`) |
+| `day-from-date` | 27 | 27 | 0 | — |
+| `day-from-dateTime` | 34 | 34 | 0 | — |
+| `month-from-date` | 27 | 27 | 0 | — |
+| `month-from-dateTime` | 34 | 34 | 0 | — |
+| `year-from-date` | 29 | 29 | 0 | — |
+| `year-from-dateTime` | 35 | 35 | 0 | — |
+| `hours-from-time` | 27 | 27 | 0 | — |
+| `minutes-from-time` | 27 | 27 | 0 | — |
+| `seconds-from-time` | 28 | 28 | 0 | — |
+| `timezone-from-time` | 27 | 27 | 0 | — |
+| `hours-from-duration` | 33 | 33 | 0 | — |
+| `days-from-duration` | 33 | 33 | 0 | — |
+| `months-from-duration` | 33 | 33 | 0 | — |
+| `years-from-duration` | 33 | 33 | 0 | — |
+| `seconds-from-duration` | 33 | 33 | 0 | — |
+| `minutes-from-duration` | 33 | 33 | 0 | — |
+| `lower-case` | 28 | 28 | 0 | — |
+| `encode-for-uri` | 29 | 29 | 0 | — |
+| `escape-html-uri` | 34 | 34 | 0 | — |
+| `codepoint-equal` | 36 | 36 | 0 | — |
+| `current-date` | 26 | 25 | 0 | 1 (`assert-type`) |
+| `current-time` | 24 | 23 | 0 | 1 (`assert-type`) |
+| `current-dateTime` | 27 | 26 | 0 | 1 (`assert-type`) |
+| `contains-token` | 51 | 43 | 1 | 7 (env `dyn`) |
+| `ends-with` | 70 | 60 | 0 | 10 (env `dyn`) |
+| `string-join` | 48 | 45 | 0 | 3 (spec-gated) |
+| **total** | **4916** | **4625** | **172** | **119** |
 
-The 4044 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 4916 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1206,6 +1233,44 @@ identity for `is` and path steps); dateTime/date subtraction yields a
 `(input, collation?, key?)` argument order alongside the legacy order
 and sorts typed numeric keys by value; typed `function() as R` tests
 parse and check function arity in `instance of`.
+
+Slice 37 additions (totals 4916 vendored / 4625 adopted / 172
+named-excluded / 119 other-skipped / 0 red; `test_qt4` 150/150,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): core F&O function sets batch —
+**`fn/default-language`** (4/4 run), **`fn/day-from-date`** (27/27),
+**`fn/day-from-dateTime`** (34/34), **`fn/month-from-date`** (27/27),
+**`fn/month-from-dateTime`** (34/34), **`fn/year-from-date`**
+(29/29), **`fn/year-from-dateTime`** (35/35),
+**`fn/hours-from-time`** (27/27), **`fn/minutes-from-time`**
+(27/27), **`fn/seconds-from-time`** (28/28),
+**`fn/timezone-from-time`** (27/27), **`fn/hours-from-duration`**
+(33/33), **`fn/days-from-duration`** (33/33),
+**`fn/months-from-duration`** (33/33), **`fn/years-from-duration`**
+(33/33), **`fn/seconds-from-duration`** (33/33),
+**`fn/minutes-from-duration`** (33/33), **`fn/lower-case`** (28/28),
+**`fn/encode-for-uri`** (29/29), **`fn/escape-html-uri`** (34/34),
+**`fn/codepoint-equal`** (36/36), **`fn/current-date`** (25/25 run),
+**`fn/current-time`** (23/23 run), **`fn/current-dateTime`**
+(26/26 run), **`fn/contains-token`** (43/43 run; `fn-contains-token-22`
+named-excluded for tuple `!` invocation, 7 `dyn` env skips),
+**`fn/ends-with`** (60/60 run; 10 `dyn` env skips), and
+**`fn/string-join`** (45/45 run; 3 spec-gated skips). Engine changes:
+`fn_date_field` normalizes duration components (`days`/`hours`/
+`minutes`/`seconds`/`months`/`years-from-duration` carry rules, exact
+fractional seconds; `months-from-duration`/`years-from-duration`
+registered) and extracts F&O 4.0 component-empty calendar forms
+(`gYear`/`gYearMonth`/`gMonth`/`gMonthDay`/`gDay` and time-only
+returning the empty sequence for absent date parts); `xs:date` and
+`xs:time` constructors take the date/time part (and timezone) of a
+`xs:dateTime`; `time - time` yields a `dayTimeDuration`
+(`leptris_time_epoch_seconds`); strict XPath 4.0 string-argument
+checks for `encode-for-uri`/`escape-html-uri`/`codepoint-equal`;
+`lower-case` applies the Unicode SpecialCasing U+0130 → `i` + U+0307;
+empty collation arguments denote the default collation in
+`collation_mode_c`; `contains-token` accepts the 3-argument collation
+form (HTML ASCII case-insensitive) and keyword signature;
+`contains`/`starts-with`/`ends-with` keyword signatures added.
 
 ### P4 (XQuery 4.0) scoping note
 

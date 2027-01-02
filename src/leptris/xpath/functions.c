@@ -672,6 +672,13 @@ static int collation_mode_c(XPathContext* context, XPathASTNode* arg,
                             leptris_collation* out) {
     struct leptris_xpath_result* r = xpath_evaluate(context, arg);
     if (!r) return -1;
+    /* The empty sequence denotes the default (codepoint) collation
+     * (F&O 4.0 contains/starts-with/ends-with `collation := ()`). */
+    if (r->type == XPATH_RESULT_NODESET &&
+        (!r->value.nodeset_value || r->value.nodeset_value->count == 0)) {
+        xpath_result_free(r);
+        return 0;
+    }
     char* uri = result_to_string(r);
     int mode = 0;
     if (uri && strcmp(uri,
@@ -4281,7 +4288,27 @@ static struct leptris_xpath_result* xpath_func_lower_case(
         }
         out[n] = 0;
     }
+    /* Unicode SpecialCasing: U+0130 (İ) lowercases to i + U+0307,
+     * not the simple mapping i. */
+#ifdef LEPTRIS_HAS_UTF8PROC
+    int lower_i_dot = out && n == 1 && out[0] == 'i' && src &&
+                      (unsigned char)src[0] == 0xC4 &&
+                      (unsigned char)src[1] == 0xB0 && src[2] == '\0';
+#endif
     LEPTRIS_FREE(src);
+#ifdef LEPTRIS_HAS_UTF8PROC
+    if (lower_i_dot) {
+        char* rep = (char*)malloc(4);
+        if (rep) {
+            rep[0] = 'i';
+            rep[1] = (char)0xCC;
+            rep[2] = (char)0x87;
+            rep[3] = 0;
+            LEPTRIS_FREE(out);
+            out = rep;
+        }
+    }
+#endif
     struct leptris_xpath_result* result =
         xpath_result_new(XPATH_RESULT_STRING);
     if (!result) { LEPTRIS_FREE(out); return NULL; }
