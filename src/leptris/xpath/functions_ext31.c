@@ -1813,6 +1813,44 @@ static struct leptris_xpath_result* fn_abs(XPathContext* ctx,
     return out;
 }
 
+static struct leptris_xpath_result* fn_rhe_out(double val, int fl,
+                                                const char* in_type, int xq) {
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_NUMBER);
+    if (!out) return NULL;
+    out->value.number_value = val;
+    if (in_type && strncmp(in_type, "xs:", 3) == 0)
+        out->atomic_type = in_type;
+    else if (fl)
+        out->atomic_type = "xs:float";
+    out->xq_spelling = xq;
+    return out;
+}
+
+/* A string/boolean argument is not convertible to a numeric type by
+ * the F&O function conversion rules (XPTY0004). xpath40 strictness:
+ * untypedAtomic atomization still converts. */
+static int fn_rhe_numeric_arg_ok(const struct leptris_xpath_result* r) {
+    if (r->type == XPATH_RESULT_BOOLEAN) return 0;
+    if (r->type == XPATH_RESULT_STRING) {
+        const char* at = r->atomic_type;
+        if (!at) return 0;   /* untyped literal string is xs:string */
+        if (strcmp(at, "xs:untypedAtomic") == 0) return 1;
+        if (strncmp(at, "xs:", 3) == 0) {
+            const char* n = at + 3;
+            if (strcmp(n, "integer") == 0 || strcmp(n, "decimal") == 0 ||
+                strcmp(n, "double") == 0 || strcmp(n, "float") == 0 ||
+                strcmp(n, "int") == 0 || strcmp(n, "long") == 0 ||
+                strcmp(n, "short") == 0 || strcmp(n, "byte") == 0 ||
+                strncmp(n, "unsigned", 8) == 0 ||
+                strstr(n, "Integer") != NULL)
+                return 1;
+        }
+        return 0;
+    }
+    return 1;
+}
+
 static struct leptris_xpath_result* fn_round_half_even(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
@@ -1826,13 +1864,48 @@ static struct leptris_xpath_result* fn_round_half_even(XPathContext* ctx,
         leptris_xpath_result_free(r);
         return xpath_result_new(XPATH_RESULT_NODESET);
     }
+    if (ctx->xpath40 && !fn_rhe_numeric_arg_ok(r)) {
+        leptris_xpath_result_free(r);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "round-half-to-even: argument is not numeric");
+        return NULL;
+    }
     double v = leptris_xpath_result_number(r);
     int fl = xpath_result_is_float(r);
     int xq = r->xq_spelling;
+    const char* in_type = r->atomic_type;   /* static literal */
+    /* A variable-bound numeric rides a typed sequence carrier
+     * ("\x03D"/"\x03O"/"\x03N"/"\x03F" + lexical); recover the
+     * argument's numeric subtype so the result preserves it
+     * (fn-round-half-to-even-1/2: xs:decimal / xs:double). */
+    if (!in_type && r->type == XPATH_RESULT_NODESET &&
+        r->value.nodeset_value &&
+        r->value.nodeset_value->count == 1) {
+        void* nd = r->value.nodeset_value->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && c[0] == '\x03') {
+                if (c[1] == 'D') in_type = "xs:decimal";
+                else if (c[1] == 'O') in_type = "xs:double";
+                else if (c[1] == 'N') in_type = "xs:integer";
+                else if (c[1] == 'F') in_type = "xs:float";
+            }
+        }
+    }
     leptris_xpath_result_free(r);
     double prec = 0;
     if (n >= 2) {
         struct leptris_xpath_result* p = xpath_evaluate(ctx, args[1]);
+        /* F&O signature: $precision as xs:integer. A string or
+         * boolean precision argument is an XPTY0004. */
+        if (ctx->xpath40 && p && !fn_rhe_numeric_arg_ok(p)) {
+            leptris_xpath_result_free(p);
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "round-half-to-even: precision is not an integer");
+            return NULL;
+        }
         /* The scale can exceed int range (cbcl-round-half-to-even:
          * 4294967296) — keep it in double throughout; an (int) cast
          * is UB past INT_MAX. */
@@ -1846,16 +1919,8 @@ static struct leptris_xpath_result* fn_round_half_even(XPathContext* ctx,
          * unchanged (pow overflows to INF — cbcl-round-half-to-even
          * rounds at scale 2^32). */
         double scale = pow(10.0, prec);
-        if (!(scale < INFINITY)) {
-            struct leptris_xpath_result* out =
-                xpath_result_new(XPATH_RESULT_NUMBER);
-            if (out) {
-                out->value.number_value = v;
-                if (fl) out->atomic_type = "xs:float";
-                out->xq_spelling = xq;
-            }
-            return out;
-        }
+        if (!(scale < INFINITY))
+            return fn_rhe_out(v, fl, in_type, xq);
         double x = v * scale;
         double f = floor(x);
         double diff = x - f;
@@ -1864,19 +1929,16 @@ static struct leptris_xpath_result* fn_round_half_even(XPathContext* ctx,
             rounded = (fmod(f, 2.0) == 0) ? f : f + 1;
         else
             rounded = floor(x + 0.5);
-        struct leptris_xpath_result* out =
-            xpath_result_new(XPATH_RESULT_NUMBER);
-        if (out) {
-            out->value.number_value = rounded / scale;
-            if (fl) out->atomic_type = "xs:float";
-            out->xq_spelling = xq;
-        }
-        return out;
+        return fn_rhe_out(rounded / scale, fl, in_type, xq);
     }
     if (prec < 0) {
         /* Negative scale: round to a multiple of 10^-prec, ties to
-         * even on the quotient. */
+         * even on the quotient. A scale beyond double range rounds
+         * every finite value to 0 (never 0*INF -> NaN;
+         * fn-round-half-to-even-504). */
         double scale = pow(10.0, -prec);
+        if (!(scale < INFINITY))
+            return fn_rhe_out(0.0, fl, in_type, xq);
         double x = v / scale;
         double f = floor(x);
         double diff = x - f;
@@ -1885,14 +1947,7 @@ static struct leptris_xpath_result* fn_round_half_even(XPathContext* ctx,
             rounded = (fmod(f, 2.0) == 0) ? f : f + 1;
         else
             rounded = floor(x + 0.5);
-        struct leptris_xpath_result* out =
-            xpath_result_new(XPATH_RESULT_NUMBER);
-        if (out) {
-            out->value.number_value = rounded * scale;
-            if (fl) out->atomic_type = "xs:float";
-            out->xq_spelling = xq;
-        }
-        return out;
+        return fn_rhe_out(rounded * scale, fl, in_type, xq);
     }
     /* prec == 0: plain round-half-to-even. */
     double x = v;
@@ -1903,13 +1958,7 @@ static struct leptris_xpath_result* fn_round_half_even(XPathContext* ctx,
         rounded = (fmod(f, 2.0) == 0) ? f : f + 1;   /* tie -> even */
     else
         rounded = floor(x + 0.5);
-    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_NUMBER);
-    if (out) {
-        out->value.number_value = rounded;
-        if (fl) out->atomic_type = "xs:float";
-        out->xq_spelling = xq;
-    }
-    return out;
+    return fn_rhe_out(rounded, fl, in_type, xq);
 }
 
 /* ---- regex trio ---- */
@@ -9090,8 +9139,14 @@ static struct leptris_xpath_result* fn_function_lookup(
         XPathFunctionDef* def = ctx->function_registry
             ? xpath_function_registry_get(ctx->function_registry, bare)
             : NULL;
-        if (def && arity >= (double)def->min_args &&
-            (def->max_args < 0 || arity <= (double)def->max_args)) {
+        /* fn:error is dispatched specially on call paths and is not
+         * in the registry; expose its arity-0..3 function items here
+         * (fn-error-40-003: function-lookup(xs:QName('fn:error'), 1)). */
+        int known_error = strcmp(bare, "error") == 0 &&
+                          arity >= 0 && arity <= 3;
+        if (known_error ||
+            (def && arity >= (double)def->min_args &&
+             (def->max_args < 0 || arity <= (double)def->max_args))) {
             char ref[192];
             snprintf(ref, sizeof(ref), "\x03" "FR%s#%ld", bare,
                      arity < 0 ? 0 : (long)arity);

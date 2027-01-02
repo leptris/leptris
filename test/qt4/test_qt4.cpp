@@ -3042,3 +3042,27 @@ TEST(Qt4Subset, FnSum) {
     run_test_set("fn/sum.xml", kCtxEnvs, kParamEnvs, 228, {},
                  {"fn-sum-19"});
 }
+
+/* Core sequence/aggregate/boolean function sets (slice 43). */
+TEST(Qt4Subset, FnRoundHalfToEven) {
+    run_test_set("fn/round-half-to-even.xml", kCtxEnvs, kParamEnvs, 145);
+}
+/* K-ErrorFunc-4 is dependency-gated to XQuery 1.0/XPath 2.0 (skipped);
+ * the five fn-error-40 cases cover typed function tests (`fn(...) as
+ * xs:error`, non-empty signatures, function-lookup). */
+TEST(Qt4Subset, FnError) {
+    run_test_set("fn/error.xml", kCtxEnvs, kParamEnvs, 103);
+}
+TEST(Qt4Subset, FnCount) {
+    run_test_set("fn/count.xml", kCtxEnvs, kParamEnvs, 316);
+}
+/* Named excludes (XPath 4.0 JNodes / jtree — map/array-as-node path
+ * lookup is not modelled by the engine):
+ *   boolean-020 — jtree(), `[]/.`, `{ 'a': () }/a`
+ *   boolean-021 — `{ 'a': false() }/a`, array path lookup
+ *   boolean-023 — `{ 'a': 1 }/a` JNode result inside `(1, …)`
+ */
+TEST(Qt4Subset, FnBoolean) {
+    run_test_set("fn/boolean.xml", kCtxEnvs, kParamEnvs, 144, {},
+                 {"boolean-020", "boolean-021", "boolean-023"});
+}

@@ -8741,15 +8741,35 @@ grp_cleanup:
                          * matches the declared parameter count. */
                         m = mc && xpath_carrier_is_fn(mc);
                         if (m) {
-                            const char* close = strchr(base + 9, ')');
-                            size_t arity = 0;
-                            if (close && close > base + 9) {
-                                arity = 1;
-                                for (const char* q = base + 9; q < close;
-                                     q++)
-                                    if (*q == ',') arity++;
+                            int pdepth = 0;
+                            const char* close = NULL;
+                            for (const char* q = base + 9; *q; q++) {
+                                if (*q == '(') pdepth++;
+                                else if (*q == ')') {
+                                    if (pdepth == 0) { close = q; break; }
+                                    pdepth--;
+                                }
                             }
-                            if (xpath_fn_carrier_arity(mc) != arity)
+                            size_t arity = 0;
+                            int any = 0;
+                            int d = 0;
+                            if (close) {
+                                for (const char* q = base + 9;
+                                     q < close; q++) {
+                                    if (*q == '(') d++;
+                                    else if (*q == ')') d--;
+                                    else if (*q == ',' && d == 0) {
+                                        arity++;
+                                        any = 1;
+                                    } else if (d == 0 &&
+                                               !isspace((unsigned char)*q)) {
+                                        any = 1;
+                                    }
+                                }
+                            }
+                            if (any) arity++;
+                            if (!close ||
+                                xpath_fn_carrier_arity(mc) != arity)
                                 m = 0;
                         }
                     } else if (strcmp(base, "array(*)") == 0 ||
