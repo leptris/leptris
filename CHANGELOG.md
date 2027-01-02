@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+## [1.10.46] - 2027-01-02
+
+### Added
+
+- **QT4 slices 32–41 (#2612).** Ten slices widen the vendored qt4tests XPath 4.0 / F&O 4.0 subset to 178 sets / 5761 vendored cases / 5405 adopted / 192 named-excluded / 164 other-skipped / 0 red (`test_qt4` 178/178; full ctest 4209/4209).
+  - **Slice 32 — F&O 4.0 array utility family (#2772).** 25 `array/` sets (`append`, `build`, `empty`, `filter`, `flatten`, `fold-left`, `fold-right`, `foot`, `for-each`, `for-each-pair`, `get`, `head`, `index-of`, `index-where`, `insert-before`, `items`, `join`, `put`, `remove`, `reverse`, `size`, `split`, `subarray`, `tail`, `trunk`) with pointer-carrier node identity, callback arity/sequence handling, array lookup bounds (`FOAY0001`/`XPTY0004`), FLWOR carrier preservation, XQuery `union` keyword and strict string-argument checks.
+  - **Slice 33 — plan/group-by batch (#2773).** `fn:element-to-map-plan` (23/23), `fn:every`/`fn:some`/`fn:expanded-QName`, nested `group by` FLWOR, closure/function-item document-pointer and self-contained attribute carriers, `castable as xs:numeric` lexical validation, and synthetic-attribute `node-name()`.
+  - **Slice 34 — every/some (#2774).** `fn/every` and `fn/some` (33/33 each); `name()`/`local-name()`/`namespace-uri()` `node()?` argument type enforcement; internal `LEPTRIS_NODE_TEXT` carrier preservation in nested `group by`.
+  - **Slice 35 — array:slice (#2775).** `array:slice` (§15.2.24, 91/91) with shared `fn:slice` bounds resolution and single-member-array integer coercion.
+  - **Slice 36 — small F&O 4.0 fn sets (#2776).** `collation-available`, `days-in-month`, `default-collation`, `duration-to-seconds`, `expanded-QName`, `false`, `head`, `identity`, `seconds`, `tail`, `true`; typed-argument evaluation, dateTime/date subtraction, F&O 4.0 `fn:sort` argument order + typed numeric keys, raw-item `fn:head` node identity, and `function() as R` arity tests.
+  - **Slice 37 — core F&O function sets (#2777).** Component date/time/duration extractor family (27 sets: `date`/`gYearMonth`/`gMonth`/`gMonthDay`/`gDay` forms, duration normalization, `minutes`/`months`/`years-from-duration`), `fn/lower-case` (U+0130 SpecialCasing), `encode-for-uri`, `escape-html-uri`, `codepoint-equal`, `current-date`/`time`/`dateTime`, `contains-token` 3-arg collation, `ends-with`, `string-join`; strict XPath 4.0 string arguments.
+  - **Slice 38 — small op/prod sets (#2778).** `anyURI`/`string` comparisons, `prod/KeywordArguments`, `prod/LambdaExpr`, `prod/ParenthesizedExpr`.
+  - **Slice 39 — fn:type-of (#2779).** F&O 4.0 `fn:type-of` inferred item/sequence type strings (node kinds, `map(*)`/`array(*)`/`fn(*)`, atomic types from typed results/carriers, `T+` / `(T1|T2)+`), `xs:long` atomic stamps, `namespace-uri()` `xs:anyURI`, and `data()` untypedAtomic marking in XPath 4.0 mode.
+  - **Slice 40 — QName/function sets (#2780).** `fn:parse-QName`; strict `fn:QName`/`xs:QName` validation; `local-name`/`prefix`/`namespace-uri-from-QName` rewritten to evaluate their argument against the expanded-name carrier; `fn:function-arity` validation/overflow guard (`FOAR0002`); fixed-arity named function reference checks (`XPST0017`) and EQName reference canonicalization; inline `<namespace>`/`<static-base-uri>` environment prolog support in the harness.
+  - **Slice 41 — core F&O function sets (#2781).** Full Unicode SpecialCasing uppercase table (`fn:upper-case`: 29/29); `op/QName-equal` (XPath 4.0 QName comparability `XPTY0004`); XQuery `declare option` prolog parsing; `fn/empty`, `fn/exists`, `fn/zero-or-one`, `fn/one-or-more`, `fn/exactly-one`; `fn/insert-before` raw typed carriers + double-space position clamp; `fn/translate` strict XQuery string arguments; `fn/starts-with` with Final_Sigma-aware unicode-case-insensitive collation (combining-mark folding: `İ` ≡ `i`); `fn:boolean` FORG0006 for multi-item atomic sequences; `seq_push_item` node-identity preservation in `reverse`/`unordered`.
+
+### Fixed
+
+- **XPath 1.0 version gate rejected wildcard predicates (#2785).** `leptris_xpath_eval_versioned(..., LEPTRIS_XPATH_10, ...)` no longer mis-flags `*[...]` predicates (`//*[@id]`, `*[1]`, `//*[last()]`) as XPath 3.1 square-array constructors. Fixes the wildcard-predicate evaluation errors in the libxml2 differential oracle corpus; `test_xpath_versions` 8/8.
+- **Windows test/CLI build (#2783).** `test/xslt/test_xslt_base_uri.cpp` now uses `_mkdir`/`_rmdir` and the `TEMP` directory on `_WIN32`, fixing the MSVC C2660 compile failure.
+- **Ruby 4.1 differential lane (#2782).** The engine differential workflow runs on Ruby 4.1 (matching leptris-ruby#872's release/benchmark Ruby 4.1 workflows).
+
 ## [1.10.45] - 2027-01-02
 
 ### Added
