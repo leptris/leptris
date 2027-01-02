@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [1.10.43] - 2027-01-02
+
+### Fixed
+
+- **Scoped XSLT RTF fragment ownership (#2758).** Local variable/param/with-param frames now own their captured result-tree-fragment documents and release them when the frame scope ends instead of retaining every `xslt_capture_content()` fragment in `ex->rtf_chain` until transform teardown. Globals/top-level params stay exec-lifetime; `xsl:function`/EXSLT bodies, host extension-function node arguments, tunnel params and `xsl:iterate` params pin/transfer as needed; per-document generated-id/key/accumulator/type caches are purged on free. Synthetic 50k-invocation template with a content-valued variable: peak RSS 1.97 GB → 13.98 MB (0.54s → 0.02s), outputs byte-identical. Fixes the S-4/SRL FO flow memory blowup (6.2 GB for a 13 MB document). New regression `test_xslt_rtf_memory`.
+
 ## [1.10.42] - 2027-01-02
 
 ### Added
