@@ -4232,68 +4232,108 @@ FORMAT_DATE_FN(format_dttz, 1)
 FORMAT_DATE_FN(format_dtetz, 2)
 FORMAT_DATE_FN(format_ttz, 3)
 
-/* current-* : UTC wall clock, Saxon lexical forms. */
-/* UTC wall clock, portable (MSVC has no gmtime_r). */
-static struct tm h_utc_now(void) {
+/* current-* : UTC wall clock, Saxon lexical forms. F&O stability: one
+ * instant per evaluation (ctx-stamped). The injected clock
+ * (leptris_xpath_eval_with_options) overrides the system clock and
+ * supplies the implicit timezone offset. */
+static long long h_ctx_clock(XPathContext* ctx, int* tz_min, int* has_tz) {
+    *tz_min = 0;
+    *has_tz = 1;   /* default: UTC, rendered "Z" */
+    if (ctx && ctx->clock_injected) {
+        if (ctx->clock_has_tz) *tz_min = ctx->clock_tz_min;
+        return ctx->clock_sec;
+    }
+    if (ctx && ctx->now_cached) return (long long)ctx->now_sec;
     time_t now = time(NULL);
+    if (ctx) {
+        ctx->now_sec = (long)now;
+        ctx->now_cached = 1;
+    }
+    return (long long)now;
+}
+
+static void h_tz_suffix(int tz_min, int has_tz, char* out, size_t cap) {
+    if (!has_tz || tz_min == 0) {
+        snprintf(out, cap, "Z");
+        return;
+    }
+    int a = tz_min < 0 ? -tz_min : tz_min;
+    snprintf(out, cap, "%c%02d:%02d", tz_min < 0 ? '-' : '+',
+             a / 60, a % 60);
+}
+
+static struct leptris_xpath_result* h_current_value(XPathContext* ctx,
+                                                    const char* form,
+                                                    const char* atype) {
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) return NULL;
+    int tz_min = 0, has_tz = 1;
+    long long sec = h_ctx_clock(ctx, &tz_min, &has_tz);
+    time_t local = (time_t)(sec + (long long)tz_min * 60);
     struct tm tmv;
 #ifdef _WIN32
-    gmtime_s(&tmv, &now);
+    gmtime_s(&tmv, &local);
 #else
-    gmtime_r(&now, &tmv);
+    gmtime_r(&local, &tmv);
 #endif
-    return tmv;
+    char buf[48];
+    strftime(buf, sizeof buf, form, &tmv);
+    size_t bl = strlen(buf);
+    char suf[16];
+    h_tz_suffix(tz_min, has_tz, suf, sizeof suf);
+    snprintf(buf + bl, sizeof buf - bl, "%s", suf);
+    out->value.string_value = leptris_strdup(buf);
+    /* the F&O return type rides the result so relational comparisons
+     * classify the value (the assertion-facet $value channel compares
+     * against these temporally, #2154) */
+    out->atomic_type = atype;
+    return out;
 }
 
-/* F&O stability: one instant per evaluation (ctx-stamped). */
-static struct tm h_ctx_now(XPathContext* ctx) {
-    if (ctx) {
-        if (!ctx->now_cached) {
-            ctx->now_sec = (long)time(NULL);
-            ctx->now_cached = 1;
-        }
-        time_t t = (time_t)ctx->now_sec;
-        struct tm tmv;
-#ifdef _WIN32
-        gmtime_s(&tmv, &t);
-#else
-        gmtime_r(&t, &tmv);
-#endif
-        return tmv;
-    }
-    return h_utc_now();
+static struct leptris_xpath_result* fn_current_dt(
+        XPathContext* ctx, XPathASTNode** a, size_t n) {
+    (void)a; (void)n;
+    return h_current_value(ctx, "%Y-%m-%dT%H:%M:%S", "xs:dateTime");
 }
 
-#define CURRENT_FN(NAME, FORM, ATYPE)                                \
-    static struct leptris_xpath_result* fn_##NAME(                   \
-            XPathContext* ctx, XPathASTNode** a, size_t n) {         \
-        struct leptris_xpath_result* out =                            \
-            xpath_result_new(XPATH_RESULT_STRING);                   \
-        if (!out) return NULL;                                       \
-        struct tm tmv = h_ctx_now(ctx);                                 \
-        char buf[40];                                                \
-        strftime(buf, sizeof buf, FORM, &tmv);                       \
-        out->value.string_value = leptris_strdup(buf);               \
-        /* the F&O return type rides the result so relational
-         * comparisons classify the value (the assertion-facet
-         * $value channel compares against these temporally,
-         * #2154) */                                                  \
-        out->atomic_type = ATYPE;                                    \
-        (void)ctx; (void)a; (void)n;                                 \
-        return out;                                                  \
-    }
+static struct leptris_xpath_result* fn_current_date(
+        XPathContext* ctx, XPathASTNode** a, size_t n) {
+    (void)a; (void)n;
+    return h_current_value(ctx, "%Y-%m-%d", "xs:date");
+}
 
-CURRENT_FN(current_dt, "%Y-%m-%dT%H:%M:%SZ", "xs:dateTime")
-CURRENT_FN(current_date, "%Y-%m-%dZ", "xs:date")
-CURRENT_FN(current_time, "%H:%M:%SZ", "xs:time")
+static struct leptris_xpath_result* fn_current_time(
+        XPathContext* ctx, XPathASTNode** a, size_t n) {
+    (void)a; (void)n;
+    return h_current_value(ctx, "%H:%M:%S", "xs:time");
+}
 
 static struct leptris_xpath_result* fn_implicit_tz(
         XPathContext* ctx, XPathASTNode** a, size_t n) {
     struct leptris_xpath_result* out =
         xpath_result_new(XPATH_RESULT_STRING);
     if (!out) return NULL;
-    out->value.string_value = leptris_strdup("PT0S");
-    (void)ctx; (void)a; (void)n;
+    int tz_min = 0;
+    if (ctx && ctx->clock_injected && ctx->clock_has_tz)
+        tz_min = ctx->clock_tz_min;
+    char buf[32];
+    if (tz_min == 0) {
+        snprintf(buf, sizeof buf, "PT0S");
+    } else {
+        int am = tz_min < 0 ? -tz_min : tz_min;
+        int hh = am / 60, mm = am % 60;
+        char body[24];
+        if (mm && hh)
+            snprintf(body, sizeof body, "PT%dH%dM", hh, mm);
+        else if (hh)
+            snprintf(body, sizeof body, "PT%dH", hh);
+        else
+            snprintf(body, sizeof body, "PT%dM", mm);
+        snprintf(buf, sizeof buf, "%s%s", tz_min < 0 ? "-" : "", body);
+    }
+    out->value.string_value = leptris_strdup(buf);
+    (void)a; (void)n;
     return out;
 }
 

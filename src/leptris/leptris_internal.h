@@ -1116,6 +1116,14 @@ typedef struct xpath_context {
     int now_cached;
     long now_sec;   /* time_t as long (keeps the header self-contained) */
 
+    /* Injected evaluation clock (leptris_xpath_eval_with_options):
+     * when clock_injected is set the current-* functions and
+     * fn:implicit-timezone read these instead of the system clock. */
+    int clock_injected;
+    long long clock_sec;   /* Unix seconds UTC */
+    int clock_tz_min;      /* tz offset from UTC in minutes */
+    int clock_has_tz;      /* 1 = clock_tz_min applies */
+
     /* XSD 1.1 §3.13.4.1/§3.16.4 assertion data model (#2154):
      * comments and processing instructions are NOT part of the tree
      * assertions see — matches_node_test drops them for the whole
