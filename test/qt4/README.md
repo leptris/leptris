@@ -272,7 +272,7 @@ widening the adopted set.
 | `map/put` | 28 | 25 | 0 | 3 (spec-gated XP31/XQ31) |
 | `map-to-element` | 233 | 233 | 0 | — |
 | `DecimalFormatDecl` | 47 | 45 | 1 | 1 |
-| `LetClause` | 189 | 158 | 14 | 17 |
+| `LetClause` | 189 | 159 | 14 | 16 |
 | `array/append` | 8 | 8 | 0 | — |
 | `array/build` | 11 | 11 | 0 | — |
 | `array/empty` | 6 | 6 | 0 | — |
@@ -377,9 +377,15 @@ widening the adopted set.
 | `error` | 104 | 103 | 0 | 1 (spec-gated) |
 | `count` | 316 | 316 | 0 | — |
 | `boolean` | 147 | 144 | 3 | — |
-| **total** | **6971** | **6609** | **197** | **165** |
+| `adjust-date-to-timezone` | 41 | 40 | 1 | — |
+| `adjust-time-to-timezone` | 42 | 42 | 0 | — |
+| `implicit-timezone` | 27 | 25 | 0 | 2 (`assert-type`) |
+| `name` | 36 | 36 | 0 | — |
+| `resolve-QName` | 32 | 32 | 0 | — |
+| `unordered` | 43 | 40 | 0 | 3 (`assert-permutation`) |
+| **total** | **7192** | **6825** | **198** | **169** |
 
-The 6971 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 7192 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -401,7 +407,9 @@ resource), the two `csv-to-xml` specimen-schema cases
 only by XPath/XQuery 3.1), 17 LetClause cases (15 dependency-gated to
 exact-version `XP..`/`XQ10 XQ30 XQ31` tests, `letexprwith-30`'s
 unsupported `assert-type`, and `K2-LetExprWithout-19`'s absent-context
-`empty` environment), three array spec-gated cases
+`empty` environment; the `empty` environment is now evaluated with
+the absent-focus flag, so only 16 other-skipped remain and adopted
+rose to 159), three array spec-gated cases
 (`array-filter-013`, `array-for-each-006`, `array-for-each-pair-308`)
 and the named-excluded `array-for-each-pair-420` (the cross-operator
 default-collation / op-item matrix), plus the `fn/false` and `fn/true`
@@ -416,6 +424,10 @@ The other-skipped total also carries `K-ErrorFunc-4` (`fn/error`), which
 is dependency-gated to XPath 2.0/XQuery 1.0; the three `fn/boolean`
 named excludes (`boolean-020`, `boolean-021`, `boolean-023`) cover the
 XPath 4.0 JNodes / `jtree()` map-and-array-as-node path lookup.
+`cbcl-adjust-date-to-timezone-004` is named-excluded (date values with
+different timezones compare lexically rather than by normalized
+instant); the two `fn/implicit-timezone` `assert-type` cases and three
+`fn/unordered` `assert-permutation` cases are other-skipped.
 
 XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
 `fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
@@ -1459,6 +1471,26 @@ infinite-scale negative-precision result; `fn:error` function-lookup
 entry; typed function tests in `parse_sequence_type` and nested-arity
 counting in `instance of`; lone absolute-path `/` terminators
 `TOK_COMMA`/`TOK_RBRACE`.
+
+Slice 44 additions (totals 7192 vendored / 6825 adopted / 198
+named-excluded / 169 other-skipped / 0 red; `test_qt4` 196/196):
+**`fn/adjust-date-to-timezone`** (40/41 run; `cbcl-adjust-date-to-timezone-004`
+named-excluded), **`fn/adjust-time-to-timezone`** (42/42),
+**`fn/implicit-timezone`** (25/25; 2 `assert-type` skipped),
+**`fn/name`** (36/36), **`fn/resolve-QName`** (32/32), and
+**`fn/unordered`** (40/40 run; 3 `assert-permutation` skipped). The
+harness's catalog `empty` environment now evaluates with
+`LEPTRIS_XQUERY_ASSERT_ABSENT_FOCUS`, which also adopts one additional
+`prod/LetClause` case (159/189). Engine changes: `adjust-*-to-timezone`
+returns the empty sequence for an empty argument, attaches an explicit
+timezone to naive values without shifting, strips the timezone without
+shifting when the timezone argument is empty, and raises `FODT0001`
+for out-of-range years; `name()` reports a processing-instruction
+node's target and raises `XPDY0002` when the context item is absent
+(XPath 2.0+); `fn:resolve-QName` returns the empty sequence for an
+empty `$qname`, validates the lexical QName (`FOCA0002`) and raises
+`FONS0004` for an unbound prefix; `fn:fold-left`/`fn:fold-right`
+support arity-0 callbacks.
 
 ### P4 (XQuery 4.0) scoping note
 

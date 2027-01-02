@@ -4199,6 +4199,10 @@ static struct leptris_xpath_result* xpath_func_name(
                     } else if (tag == LEPTRIS_NODE_NAMESPACE) {
                         const char* n = ((LeptrisNamespaceNode*)node)->prefix;
                         synth_name = n ? leptris_strdup(n) : NULL;
+                    } else if (tag == LEPTRIS_NODE_TYPE_PI) {
+                        const char* t =
+                            leptris_pi_get_target((LeptrisPINode*)node);
+                        synth_name = t ? leptris_strdup(t) : NULL;
                     }
                 }
             }
@@ -4218,6 +4222,18 @@ static struct leptris_xpath_result* xpath_func_name(
     }
 
     if (!node) {
+        /* XPath 2.0+: name() with no argument and an absent context
+         * item raises XPDY0002 (fn-name-7). An empty-sequence
+         * argument still yields the zero-length name. */
+        if (arg_count == 0 && !context->context_value &&
+            context->context_size == 0 &&
+            (context->xpath40 || context->xquery_spelling)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPDY0002");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "context item is absent");
+            return NULL;
+        }
         /* Return empty string for empty nodeset or no node */
         struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_STRING);
         if (!result) return NULL;
