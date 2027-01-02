@@ -2926,9 +2926,19 @@ static struct leptris_xpath_result* fn_default_language(
     return out;
 }
 
+/* F&O 4.0 strict string argument predicate (defined below). */
+static int fn40_string_arg_ok(XPathContext* ctx, XPathASTNode* arg,
+                              const char* fname);
+
 /* Minimal UTF-8 decode/encode (codepoints are UCS). */
 static struct leptris_xpath_result* fn_string_to_codepoints(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
+    /* fn:string-to-codepoints($arg as xs:string?) — numeric/boolean
+     * atomics and multi-item sequences raise XPTY0004
+     * (fn-string-to-codepoints1args-7). */
+    if (ctx->xpath40 &&
+        !fn40_string_arg_ok(ctx, args[0], "string-to-codepoints"))
+        return NULL;
     char* in = re_str_arg(ctx, args, 0);
     struct leptris_xpath_result* out = seq_new();
     if (!out || !in) { free(in); return out; }
@@ -3041,6 +3051,7 @@ static int fn40_string_arg_ok(XPathContext* ctx, XPathASTNode* arg,
         ok = 0;
     } else if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
         XPathNodeSet* ns = r->value.nodeset_value;
+        if (xpath_nodeset_count(ns) > 1) ok = 0;  /* XPTY0004 cardinality */
         for (size_t i = 0; i < ns->count && ok; i++) {
             void* nd = ns->nodes[i];
             if ((int)XPATH_NODE_TYPE(nd) == LEPTRIS_NODE_TEXT) {
@@ -3829,13 +3840,14 @@ static struct leptris_xpath_result* fn_date_field(XPathContext* ctx,
     }
     int y = 0, mo = 0, d = 0, h = 0, mi = 0;
     double se = 0;
-    int fy = 0, fmo = 0, fd = 0;
+    int fy = 0, fmo = 0, fd = 0, ftime = 0;
     const char* t = strstr(in, "T");
     if (sscanf(in, "%d-%d-%d", &y, &mo, &d) == 3) {
         fy = fmo = fd = 1;
-        if (t) sscanf(t, "T%d:%d:%lf", &h, &mi, &se);
+        if (t) { sscanf(t, "T%d:%d:%lf", &h, &mi, &se); ftime = 1; }
     } else if (sscanf(in, "%d:%d:%lf", &h, &mi, &se) == 3) {
         /* time-only: no date components */
+        ftime = 1;
     } else if (strncmp(in, "---", 3) == 0 &&
                sscanf(in + 3, "%d", &d) == 1) {
         fd = 1;
@@ -3860,12 +3872,17 @@ static struct leptris_xpath_result* fn_date_field(XPathContext* ctx,
         out->value.number_value = (which == 1) ? (double)y
                                 : (which == 2) ? (double)mo
                                                : (double)d;
-    } else if (which == 4) {
-        out->value.number_value = (double)h;
-    } else if (which == 5) {
-        out->value.number_value = (double)mi;
-    } else if (which == 6) {
-        out->value.number_value = se;
+    } else if (which == 4 || which == 5 || which == 6) {
+        /* F&O 4.0: time components of a type without a time part
+         * (xs:date, gYear, gYearMonth, gMonth, gMonthDay, gDay) are
+         * the empty sequence (fn-hours-from-dateTime-40-01/03..07). */
+        if (!ftime) {
+            xpath_result_free(out);
+            free(in);
+            return seq_new();
+        }
+        out->value.number_value = (which == 4) ? (double)h
+                                : (which == 5) ? (double)mi : se;
     } else {
         out->value.number_value = 0;
     }
@@ -4087,21 +4104,54 @@ DATE_FIELD(years_from_dur, 12)
  * naive values (no tail) -> empty sequence. */
 static struct leptris_xpath_result* fn_timezone_from(
         XPathContext* ctx, XPathASTNode** a, size_t n) {
-    if (il_arg_empty(ctx, a[0])) return seq_new();
-    char* in = re_str_arg(ctx, a, 0);
+    struct leptris_xpath_result* ar = xpath_evaluate(ctx, a[0]);
+    if (!ar) return NULL;   /* propagate an evaluation error */
+    if (ar->type == XPATH_RESULT_NODESET &&
+        (!ar->value.nodeset_value || ar->value.nodeset_value->count == 0)) {
+        xpath_result_free(ar);
+        return seq_new();
+    }
+    char* in = (ar->type == XPATH_RESULT_NODESET)
+                   ? leptris_xpath_result_string(ar)
+                   : scalar_str(ar);
+    xpath_result_free(ar);
+    if (!in) in = leptris_strdup("");
     struct leptris_xpath_result* out =
         xpath_result_new(XPATH_RESULT_STRING);
     if (!out) { free(in); return NULL; }
     out->value.string_value = leptris_strdup("");
-    if (!in) return out;
+    if (!in[0]) { free(in); return out; }
     int y, mo, d, h, mi; double se; long off; int has_off;
-    if (h_dt_parse(in, &y, &mo, &d, &h, &mi, &se, &off, &has_off)) {
-        if (!has_off) {
-            /* naive value: the timezone is the empty sequence */
-            leptris_xpath_result_free(out);
-            free(in);
-            return seq_new();
+    int parsed = h_dt_parse(in, &y, &mo, &d, &h, &mi, &se, &off, &has_off);
+    if (!parsed || !has_off) {
+        /* Tail-anchored timezone suffix on types h_dt_parse does not
+         * parse (F&O 4.0 component forms xs:gYear('2024Z'),
+         * xs:gMonthDay('--10-08+05:00'), …). */
+        long soff = 0;
+        int shas = 0;
+        size_t len = strlen(in);
+        if (len >= 1 && in[len - 1] == 'Z') {
+            shas = 1;
+        } else if (len >= 6) {
+            const char* p = in + len - 6;
+            if ((p[0] == '+' || p[0] == '-') && p[3] == ':' &&
+                isdigit((unsigned char)p[1]) &&
+                isdigit((unsigned char)p[2]) &&
+                isdigit((unsigned char)p[4]) &&
+                isdigit((unsigned char)p[5])) {
+                int oh = (p[1] - '0') * 10 + (p[2] - '0');
+                int om = (p[4] - '0') * 10 + (p[5] - '0');
+                soff = (p[0] == '-') ? -(oh * 60 + om)
+                                     : (oh * 60 + om);
+                shas = 1;
+            }
         }
+        if (shas) {
+            has_off = 1;
+            off = soff;
+        }
+    }
+    if (has_off) {
         char buf[24];
         long oh = off / 60, om = off % 60;
         if (off == 0) snprintf(buf, sizeof buf, "PT0S");
@@ -4113,6 +4163,11 @@ static struct leptris_xpath_result* fn_timezone_from(
                      off < 0 ? "-" : "", labs(oh), labs(om));
         free(out->value.string_value);
         out->value.string_value = leptris_strdup(buf);
+    } else {
+        /* naive value: the timezone is the empty sequence */
+        xpath_result_free(out);
+        free(in);
+        return seq_new();
     }
     free(in);
     (void)n;
@@ -4261,7 +4316,20 @@ static long h_tz_duration_min(const char* in) {
             } else {                                                 \
                 target = h_tz_duration_min(tzs);                     \
                 free(tzs);                                           \
-                if (target == LONG_MIN) { free(in); return out; }    \
+                if (target == LONG_MIN) {                            \
+                    free(in);                                        \
+                    if (ctx->xpath40) {                              \
+                        xpath_result_free(out);                      \
+                        snprintf(ctx->error_code,                    \
+                                 sizeof(ctx->error_code),            \
+                                 "FODT0003");                        \
+                        snprintf(ctx->error_msg,                     \
+                                 sizeof(ctx->error_msg),             \
+                                 "timezone out of range");           \
+                        return NULL;                                 \
+                    }                                                \
+                    return out;                                      \
+                }                                                    \
             }                                                        \
         }                                                            \
         char buf[64];                                                \
@@ -4299,9 +4367,17 @@ static long h_tz_duration_min(const char* in) {
             if (rem < 0) { rem += 86400; nd--; }                      \
             int ny, nm, ndd;                                          \
             h_civil_from_days(nd, &ny, &nm, &ndd);                    \
-            if (WHICH == 2 && !strstr(in, "T"))                       \
-                snprintf(buf, sizeof buf, "%04d-%02d-%02d%s",         \
-                         ny, nm, ndd, remove ? "" : "Z");             \
+            if (WHICH == 2 && !strstr(in, "T")) {                     \
+                if (remove)                                          \
+                    snprintf(buf, sizeof buf, "%04d-%02d-%02d",       \
+                             ny, nm, ndd);                            \
+                else {                                               \
+                    char dob[8];                                     \
+                    h_off_str(target, dob, sizeof dob);              \
+                    snprintf(buf, sizeof buf, "%04d-%02d-%02d%s",     \
+                             ny, nm, ndd, dob);                       \
+                }                                                    \
+            }                                                        \
             else if (remove)                                          \
                 snprintf(buf, sizeof buf,                             \
                          "%04d-%02d-%02dT%02d:%02d:%02d",            \
