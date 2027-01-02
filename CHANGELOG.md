@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+## [1.10.44] - 2027-01-02
+
+### Added
+
+- injected evaluation clock and implicit timezone options (#136) (#2764) (xpath)
+- public typed result view and function-item introspection (#136) (#2763) (xpath)
+- xsl:result-document AVT href, output properties and virtual capture (#2691) (#2760) (xslt)
+
+### Fixed
+
+- resolve relative xsl:include/import and document() hrefs against the stylesheet base URI (#2762) (xslt)
+- ignore xsl:attribute added after child content (XSLT 1.0 §7.1.3) (#2761) (xslt)
+
+
+
 ## [1.10.43] - 2027-01-02
 
 ### Fixed
