@@ -5479,8 +5479,34 @@ static struct leptris_xpath_result* fn_xs_boolean(XPathContext* ctx,
     struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
     if (!r) return NULL;
     int b = 0;
-    if (r->type == XPATH_RESULT_NODESET)
-        b = r->value.nodeset_value && r->value.nodeset_value->count > 0;
+    if (r->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        int handled = 0;
+        /* A single synthetic typed carrier casts by its VALUE: the
+         * \x03B boolean mark (t/f), the numeric marks (0/NaN ->
+         * false), and \x03U untypedAtomic lexicals — predicate
+         * contexts like (true(), false(), true())[xs:boolean(.)]
+         * (internalcontextitem-7/8/16/17) present each item as one
+         * carrier node. */
+        if (ns && ns->count == 1 && ns->nodes[0] &&
+            (int)XPATH_NODE_TYPE(ns->nodes[0]) == (int)LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)ns->nodes[0])->content;
+            if (c && c[0] == '\x03' && c[1] == 'B') {
+                b = (c[2] == 't' || c[2] == 'T' || c[2] == '1');
+                handled = 1;
+            } else if (c && c[0] == '\x03' &&
+                       (c[1] == 'N' || c[1] == 'D' || c[1] == 'O' ||
+                        (c[1] == 'F' && c[2] != 'R' &&
+                         !(c[2] == 'N' && c[3] == '\x02')))) {
+                const char* t = c + 2;
+                if (*t == '\x02') t++;
+                double d = strtod(t, NULL);
+                b = (d == d) && d != 0;
+                handled = 1;
+            }
+        }
+        if (!handled) b = ns && ns->count > 0;
+    }
     else if (r->type == XPATH_RESULT_STRING) {
         /* XSD lexical mapping (#739): only true/1/false/0 (with
          * optional whitespace) cast from a string. */

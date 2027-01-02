@@ -42,7 +42,7 @@ extern XPathNodeSet* xpath_nodeset_deep_copy(const XPathNodeSet* src);
 
 typedef enum { XQ_DECL_VAR, XQ_DECL_NS, XQ_DECL_FN, XQ_DECL_DEFAULT_NS,
                  XQ_DECL_BASE_URI, XQ_DECL_DEFAULT_COLLATION,
-                 XQ_DECL_DECIMAL_FORMAT,
+                 XQ_DECL_DECIMAL_FORMAT, XQ_DECL_ORDERING,
                  XQ_DECL_SKIP } XqDeclKind;
 
 typedef struct {
@@ -1474,7 +1474,12 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
         /* `declare ordering ordered;|unordered;` (XQ10+ prolog):
          * accepted as a no-op — evaluation is order-preserving over
          * the document-order model either way (fn/reverse
-         * K2-SeqReverseFunc-6). */
+         * K2-SeqReverseFunc-6). A second ordering-mode declaration
+         * in the same prolog is a static error (XQST0065:
+         * orderDecl-1 / K-DefaultOrderingProlog-3) — rejected at
+         * parse time. */
+        for (size_t di = 0; di < q->ndecls; di++)
+            if (q->decls[di].kind == XQ_DECL_ORDERING) return 0;
         scan_ws(s);
         wl = scan_word(s, &w);
         s->p = w + wl;
@@ -1483,7 +1488,7 @@ static int parse_decl(struct LeptrisXQueryInternal* q, Scan* s,
             return 0;
         scan_ws(s);
         if (s->p < s->end && *s->p == ';') s->p++;
-        out->kind = XQ_DECL_SKIP;
+        out->kind = XQ_DECL_ORDERING;
         return 1;
     }
     if (word_is(w, wl, "namespace")) {
