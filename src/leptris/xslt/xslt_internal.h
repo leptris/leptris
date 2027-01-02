@@ -852,6 +852,13 @@ char* xslt_apply_charmaps_named(const XsltStylesheet* sheet,
  * encoding is UTF-8 or unconvertible (caller keeps the input). */
 char* xslt_transcode_output(const char* enc, const char* s);
 
+/* Resolve a URI reference (document() href, xsl:include/import href,
+ * output target) against a base URI: a file:// prefix is stripped,
+ * absolute paths pass through, and a relative reference joins the
+ * base's directory. `base` may be NULL/empty (returns the reference
+ * minus any file:// prefix). Returns a fresh string or NULL. */
+char* xslt_resolve_uri(const char* base, const char* href);
+
 /* ---- Execution state ---- */
 
 /* RTF fragment ownership entry (defined in xslt_exec.c): one

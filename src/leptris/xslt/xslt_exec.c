@@ -2383,12 +2383,7 @@ static void mkpath_for_file(const char* file) {
     free(dup);
 }
 
-/* Resolve an output target path for xsl:result-document and
- * redirect:write: `file://` is stripped; absolute paths pass
- * through; a relative path joins the directory of the source
- * document URI (Xalan Redirect's first base) or the stylesheet base
- * URI. Plain relative paths with no base stay relative (CWD). */
-static char* resolve_output_path(const XsltExec* ex, const char* href) {
+char* xslt_resolve_uri(const char* base, const char* href) {
     if (!href) return NULL;
     const char* p = href;
     if (strncmp(p, "file://", 7) == 0) p += 7;
@@ -2397,15 +2392,7 @@ static char* resolve_output_path(const XsltExec* ex, const char* href) {
     if (!absolute && p[0] && p[1] == ':') absolute = 1;
 #endif
     if (absolute) return leptris_strdup(p);
-    const char* base = NULL;
-    if (ex && ex->source) {
-        const char* src = leptris_document_uri(ex->source);
-        if (src && src[0]) base = src;
-    }
-    if (!base && ex && ex->sheet && ex->sheet->base_uri &&
-        ex->sheet->base_uri[0])
-        base = ex->sheet->base_uri;
-    if (!base) return leptris_strdup(p);
+    if (!base || !base[0]) return leptris_strdup(p);
     const char* b = base;
     if (strncmp(b, "file://", 7) == 0) b += 7;
     const char* slash = strrchr(b, '/');
@@ -2417,6 +2404,24 @@ static char* resolve_output_path(const XsltExec* ex, const char* href) {
     memcpy(out, b, dl);
     memcpy(out + dl, p, hl + 1);
     return out;
+}
+
+/* Resolve an output target path for xsl:result-document and
+ * redirect:write: `file://` is stripped; absolute paths pass
+ * through; a relative path joins the directory of the source
+ * document URI (Xalan Redirect's first base) or the stylesheet base
+ * URI. Plain relative paths with no base stay relative (CWD). */
+static char* resolve_output_path(const XsltExec* ex, const char* href) {
+    if (!href) return NULL;
+    const char* base = NULL;
+    if (ex && ex->source) {
+        const char* src = leptris_document_uri(ex->source);
+        if (src && src[0]) base = src;
+    }
+    if (!base && ex && ex->sheet && ex->sheet->base_uri &&
+        ex->sheet->base_uri[0])
+        base = ex->sheet->base_uri;
+    return xslt_resolve_uri(base, href);
 }
 
 /* ---- §11.8 xsl:result-document output pipeline ----
