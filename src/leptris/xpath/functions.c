@@ -3505,6 +3505,24 @@ static void find_elements_by_id(struct leptris_document* doc,
  * Node-Set Functions (local-name, namespace-uri, name, id)
  * ============================================================================ */
 
+/* name()/local-name()/namespace-uri() take node()?: a nodeset made of
+ * a SINGLE synthetic sequence member carries an atomic item (numbers /
+ * strings / booleans bound through closure parameters) — not a node,
+ * so function conversion raises XPTY0004. */
+static int xpath_name_arg_synthetic_atomic(struct leptris_xpath_result* r) {
+    if (!r || r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value)
+        return 0;
+    XPathNodeSet* ns = r->value.nodeset_value;
+    if (!ns->owns_synthetic_text || xpath_nodeset_count(ns) != 1)
+        return 0;
+    void* nd = xpath_nodeset_get(ns, 0);
+    if (!nd || (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_TEXT)
+        return 0;
+    const char* c = ((XPathTextNode*)nd)->content;
+    if (c && c[0] == '\x03' && c[1] == 'P') return 0;
+    return 1;
+}
+
 /**
  * Get local name of a node (without namespace prefix)
  * XPath: local-name(nodeset?)
@@ -3554,6 +3572,14 @@ static struct leptris_xpath_result* xpath_func_local_name(
         struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
         if (!arg_result) return NULL;
 
+        if (xpath_name_arg_synthetic_atomic(arg_result)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "node-name function argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
+        }
         if (arg_result->type == XPATH_RESULT_NODESET) {
             XPathNodeSet* nodeset = arg_result->value.nodeset_value;
             if (nodeset && xpath_nodeset_count(nodeset) > 0) {
@@ -3573,6 +3599,13 @@ static struct leptris_xpath_result* xpath_func_local_name(
                     }
                 }
             }
+        } else if (arg_result->type != XPATH_RESULT_NODESET) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "local-name() argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
         }
         xpath_result_free(arg_result);
     } else {
@@ -3693,6 +3726,14 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
         struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
         if (!arg_result) return NULL;
 
+        if (xpath_name_arg_synthetic_atomic(arg_result)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "node-name function argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
+        }
         if (arg_result->type == XPATH_RESULT_NODESET) {
             XPathNodeSet* nodeset = arg_result->value.nodeset_value;
             if (nodeset && xpath_nodeset_count(nodeset) > 0) {
@@ -3713,6 +3754,13 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
                     }
                 }
             }
+        } else if (arg_result->type != XPATH_RESULT_NODESET) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "namespace-uri() argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
         }
         xpath_result_free(arg_result);
     } else {
@@ -3796,6 +3844,14 @@ static struct leptris_xpath_result* xpath_func_name(
         struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
         if (!arg_result) return NULL;
 
+        if (xpath_name_arg_synthetic_atomic(arg_result)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "node-name function argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
+        }
         if (arg_result->type == XPATH_RESULT_NODESET) {
             XPathNodeSet* nodeset = arg_result->value.nodeset_value;
             if (nodeset && xpath_nodeset_count(nodeset) > 0) {
@@ -3815,6 +3871,13 @@ static struct leptris_xpath_result* xpath_func_name(
                     }
                 }
             }
+        } else if (arg_result->type != XPATH_RESULT_NODESET) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPTY0004");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "name() argument must be a node");
+            xpath_result_free(arg_result);
+            return NULL;
         }
         xpath_result_free(arg_result);
     } else {

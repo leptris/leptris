@@ -83,6 +83,8 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `map/put.xml` | 28 | `map:put` (F&O 4.0 §17.4.14; typed key replacement) |
 | `fn/map-to-element.xml` | 233 | `fn:map-to-element` (F&O 4.0 §14.6.15; inverse of element-to-map: layout selection, plan, escaping, nilled markers) |
 | `fn/element-to-map-plan.xml` | 23 | `fn:element-to-map-plan` (F&O 4.0 §14.6.13; plan-only map: layout/child/type records per element and `@` attribute type records) |
+| `fn/every.xml` | 33 | `fn:every` (F&O 4.0 §2.5.4; #1 EBV over items, #2 predicate callbacks arity 0–2) |
+| `fn/some.xml` | 33 | `fn:some` (F&O 4.0 §2.5.17; #1 EBV over items, #2 predicate callbacks arity 0–2) |
 | `array/append.xml` | 8 | `array:append` (F&O 3.1/4.0) |
 | `array/build.xml` | 11 | `array:build` (F&O 4.0 §15.2.2; callback arity/coercion) |
 | `array/empty.xml` | 6 | `array:empty` (F&O 4.0) |
@@ -233,6 +235,8 @@ widening the adopted set.
 | `ForClause.map` | 65 | 63 | 0 | 2 |
 | `element-to-map` (`fn/element-to-map`) | 233 | 175 | 11 | 47 (37 specimen schema env + 10 assert-wrap) |
 | `element-to-map-plan` (`fn/element-to-map-plan`) | 23 | 23 | 0 | — |
+| `every` (`fn/every`) | 33 | 33 | 0 | — |
+| `some` (`fn/some`) | 33 | 33 | 0 | — |
 | `substring-before-last` | 29 | 29 | 0 | — |
 | `substring-after-last` | 29 | 29 | 0 | — |
 | `drop-while` | 18 | 18 | 0 | — |
@@ -293,9 +297,9 @@ widening the adopted set.
 | `array/subarray` | 24 | 24 | 0 | — |
 | `array/tail` | 6 | 6 | 0 | — |
 | `array/trunk` | 6 | 6 | 0 | — |
-| **total** | **3734** | **3471** | **171** | **92** |
+| **total** | **3800** | **3537** | **171** | **92** |
 
-The 3734 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 3800 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1142,6 +1146,18 @@ and attribute callbacks keep `local-name`/`name`/`node-name`/
 validates numeric lexicals instead of returning true for every string;
 `node-name()` reads synthetic `LeptrisAttributeNode` fields instead of
 casting to document `LeptrisAttribute` records (attribute crash).
+
+Slice 34 additions (totals 3800 vendored / 3537 adopted / 171
+named-excluded / 92 other-skipped / 0 red; `test_qt4` 111/111,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): **`fn/every` and `fn:some`**
+(F&O 4.0 §2.5.4 / §2.5.17) — 33/33 each adopted. Supporting fixes:
+`name()`/`local-name()`/`namespace-uri()` enforce the `node()?`
+argument type: a non-nodeset atomic argument (including a single
+synthetic sequence member bound through a closure parameter) raises
+`XPTY0004` instead of returning the empty string; nested `group by`
+return-collection preserves synthetic text carrier members using the
+internal `LEPTRIS_NODE_TEXT` tag.
 
 ### P4 (XQuery 4.0) scoping note
 
