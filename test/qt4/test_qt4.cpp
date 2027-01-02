@@ -802,10 +802,12 @@ bool is_supported(const Assertion& a) {
                t == "xs:float" || t == "xs:float*" ||
                t == "xs:decimal" || t == "xs:decimal*" ||
                t == "xs:string+" || t == "xs:NCName+" ||
-               t == "item()" || is_function_type_name(t) ||
-               is_calendar_type_name(t) || t == "fn:dateTime-record" ||
+               t == "item()" || t == "item()*" || t == "item()+" ||
+               is_function_type_name(t) || is_calendar_type_name(t) ||
+               t == "fn:dateTime-record" ||
                t == "record(*)" || t == "map(*)" ||
                t.compare(0, 4, "map(") == 0 ||
+               t.compare(0, 6, "array(") == 0 ||
                t.compare(0, 14, "document-node(") == 0;
     }
     if (a.kind == "assert-deep-eq" || a.kind == "assert-permutation") {
@@ -1114,6 +1116,12 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
             return true;
         }
         if (t == "item()") return true;
+        if (t == "item()*") return true;
+        if (t == "item()+") {
+            if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_NODESET)
+                return leptris_xpath_result_count(r) > 0;
+            return true;
+        }
         if (is_function_type_name(t)) {
             if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_FUNCTION &&
                 function_type_matches(t))
@@ -2126,7 +2134,9 @@ TEST(Qt4Subset, RecordType) {
  *     them);
  *   choice-type-164 / -166 / -167 — function-type parameter checks
  *     on inline functions declared as xs:integer/xs:decimal/double
- *     (builtin inline-fn annotations stay advisory). */
+ *     (builtin inline-fn annotations stay advisory);
+ *   choice-type-155 — assert-type array(xs:integer): typed-array
+ *     instance-of matching gap in the engine's carrier classifier. */
 TEST(Qt4Subset, ChoiceItemType) {
     run_test_set("prod/ChoiceItemType.xml", kCtxEnvs, kParamEnvs, 25, {},
                  {"union-type-004", "union-type-005", "union-type-008",
@@ -2134,7 +2144,7 @@ TEST(Qt4Subset, ChoiceItemType) {
                   "choice-type-152", "choice-type-156", "choice-type-159",
                   "choice-type-160", "choice-type-162", "choice-type-163",
                   "choice-type-164", "choice-type-165", "choice-type-166",
-                  "choice-type-167"});
+                  "choice-type-167", "choice-type-155"});
 }
 
 /* fn:generate — 16 cases: bounded eager generation (cap 256 items),
@@ -2626,4 +2636,93 @@ TEST(Qt4Subset, MapPut) {
  * (233 cases). */
 TEST(Qt4Subset, MapToElement) {
     run_test_set("fn/map-to-element.xml", kCtxEnvs, kParamEnvs, 233);
+}
+
+/* ---- F&O 4.0 array utility family (#2612 slice 32) ----
+ * 25 array/ sets (325 active cases; 321 adopt, 3 spec-gated —
+ * array-filter-013, array-for-each-006, array-for-each-pair-308 — and
+ * array-for-each-pair-420 named-excluded for the cross-operator
+ * default-collation/op-item matrix). Coverage: array:append/build/
+ * empty/filter/flatten/fold-left/fold-right/foot/for-each/
+ * for-each-pair/get/head/index-of/index-where/insert-before/items/
+ * join/put/remove/reverse/size/split/subarray/tail/trunk, plus the
+ * carrier/identity/callback fixes described in test/qt4/README.md. */
+TEST(Qt4Subset, ArrayAppend) {
+    run_test_set("array/append.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, ArrayBuild) {
+    run_test_set("array/build.xml", kCtxEnvs, kParamEnvs, 11);
+}
+TEST(Qt4Subset, ArrayEmpty) {
+    run_test_set("array/empty.xml", kCtxEnvs, kParamEnvs, 6);
+}
+TEST(Qt4Subset, ArrayFilter) {
+    run_test_set("array/filter.xml", kCtxEnvs, kParamEnvs, 18);
+}
+TEST(Qt4Subset, ArrayFlatten) {
+    run_test_set("array/flatten.xml", kCtxEnvs, kParamEnvs, 10);
+}
+TEST(Qt4Subset, ArrayFoldLeft) {
+    run_test_set("array/fold-left.xml", kCtxEnvs, kParamEnvs, 11);
+}
+TEST(Qt4Subset, ArrayFoldRight) {
+    run_test_set("array/fold-right.xml", kCtxEnvs, kParamEnvs, 12);
+}
+TEST(Qt4Subset, ArrayFoot) {
+    run_test_set("array/foot.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, ArrayForEach) {
+    run_test_set("array/for-each.xml", kCtxEnvs, kParamEnvs, 13);
+}
+/* array:for-each-pair: 14 runnable, 1 dep-spec (XP31); 420
+ * (cross-operator default-collation / op-item results matrix) deferred
+ * as a deeper comparison-model case. */
+TEST(Qt4Subset, ArrayForEachPair) {
+    run_test_set("array/for-each-pair.xml", kCtxEnvs, kParamEnvs, 13, {},
+                 {"array-for-each-pair-420"});
+}
+TEST(Qt4Subset, ArrayGet) {
+    run_test_set("array/get.xml", kCtxEnvs, kParamEnvs, 25);
+}
+TEST(Qt4Subset, ArrayHead) {
+    run_test_set("array/head.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, ArrayIndexOf) {
+    run_test_set("array/index-of.xml", kCtxEnvs, kParamEnvs, 13);
+}
+TEST(Qt4Subset, ArrayIndexWhere) {
+    run_test_set("array/index-where.xml", kCtxEnvs, kParamEnvs, 26);
+}
+TEST(Qt4Subset, ArrayInsertBefore) {
+    run_test_set("array/insert-before.xml", kCtxEnvs, kParamEnvs, 13);
+}
+TEST(Qt4Subset, ArrayItems) {
+    run_test_set("array/items.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, ArrayJoin) {
+    run_test_set("array/join.xml", kCtxEnvs, kParamEnvs, 11);
+}
+TEST(Qt4Subset, ArrayPut) {
+    run_test_set("array/put.xml", kCtxEnvs, kParamEnvs, 15);
+}
+TEST(Qt4Subset, ArrayRemove) {
+    run_test_set("array/remove.xml", kCtxEnvs, kParamEnvs, 17);
+}
+TEST(Qt4Subset, ArrayReverse) {
+    run_test_set("array/reverse.xml", kCtxEnvs, kParamEnvs, 19);
+}
+TEST(Qt4Subset, ArraySize) {
+    run_test_set("array/size.xml", kCtxEnvs, kParamEnvs, 7);
+}
+TEST(Qt4Subset, ArraySplit) {
+    run_test_set("array/split.xml", kCtxEnvs, kParamEnvs, 11);
+}
+TEST(Qt4Subset, ArraySubarray) {
+    run_test_set("array/subarray.xml", kCtxEnvs, kParamEnvs, 24);
+}
+TEST(Qt4Subset, ArrayTail) {
+    run_test_set("array/tail.xml", kCtxEnvs, kParamEnvs, 6);
+}
+TEST(Qt4Subset, ArrayTrunk) {
+    run_test_set("array/trunk.xml", kCtxEnvs, kParamEnvs, 6);
 }

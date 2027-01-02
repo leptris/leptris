@@ -1526,7 +1526,22 @@ static XPathASTNode* parse_union_expr(XPathParser* parser) {
     XPathASTNode* left = parse_intersect_except_expr(parser);
     if (!left) return NULL;
 
-    while (current_token_is(parser, TOK_PIPE)) {
+    while (1) {
+        int is_union_kw = 0;
+        if (current_token_is(parser, TOK_PIPE)) {
+            is_union_kw = 0;
+        } else {
+            XPathToken* t = current_token(parser);
+            if (t && t->type == TOK_NCNAME && t->value_len == 5 &&
+                memcmp(t->value, "union", 5) == 0) {
+                XPathToken* nx =
+                    parser->token_pos + 1 < parser->token_count
+                        ? &parser->tokens[parser->token_pos + 1]
+                        : NULL;
+                if (token_starts_path(nx)) is_union_kw = 1;
+            }
+            if (!is_union_kw) break;
+        }
         advance_token(parser);
         XPathASTNode* right = parse_intersect_except_expr(parser);
         if (!right) {
@@ -1712,6 +1727,8 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"build", 4, {"input", "key|keys", "value", "options"}, 0},
     /* F&O 4.0 map:get($map, $key, $default) (PR289/PR1901). */
     {"get", 3, {"map", "key", "default", NULL}, 0},
+    /* F&O 4.0 array:split($array). */
+    {"split", 1, {"array", NULL, NULL, NULL}, 0},
 };
 
 /* A keyword-signature parameter entry may list aliases separated by
@@ -1822,6 +1839,7 @@ static const XPathKeywordSig* xpath_keyword_sig(const char* fname) {
     if (!fname) return NULL;
     if (strncmp(fname, "fn:", 3) == 0) fname += 3;
     else if (strncmp(fname, "map:", 4) == 0) fname += 4;
+    else if (strncmp(fname, "array:", 6) == 0) fname += 6;
     for (size_t i = 0;
          i < sizeof(k_xpath_keyword_sigs) / sizeof(k_xpath_keyword_sigs[0]);
          i++)
