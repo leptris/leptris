@@ -354,9 +354,20 @@ widening the adopted set.
 | `local-name-from-QName` | 28 | 12 | 0 | 16 (assert-type/dependency) |
 | `namespace-uri-from-QName` | 30 | 12 | 4 | 14 (assert-type) |
 | `prefix-from-QName` | 27 | 25 | 0 | 2 |
-| **total** | **5241** | **4890** | **192** | **159** |
+| `upper-case` | 29 | 29 | 0 | — |
+| `QName-equal` | 42 | 38 | 0 | 4 (spec-gated) |
+| `OptionDecl` | 9 | 8 | 0 | 1 (spec-gated) |
+| `empty` | 54 | 54 | 0 | — |
+| `exists` | 59 | 59 | 0 | — |
+| `zero-or-one` | 51 | 51 | 0 | — |
+| `one-or-more` | 56 | 56 | 0 | — |
+| `exactly-one` | 54 | 54 | 0 | — |
+| `insert-before` | 51 | 51 | 0 | — |
+| `translate` | 44 | 44 | 0 | — |
+| `starts-with` | 71 | 71 | 0 | — |
+| **total** | **5761** | **5405** | **192** | **164** |
 
-The 5241 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 5761 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1353,6 +1364,33 @@ function names; the string-class argument predicate accepts
 `xs:string`-derived types (`xs:NCName` etc.); harness supports inline
 `<namespace>`/`<static-base-uri>` environment declarations as prolog
 setters.
+
+Slice 41 additions (totals 5761 vendored / 5405 adopted / 192
+named-excluded / 164 other-skipped / 0 red; `test_qt4` 178/178,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): core F&O 4.0 function sets
+batch — **`fn/upper-case`** (29/29, full Unicode SpecialCasing
+expansions: `ß` → `SS`, ligatures, Greek with ypogegrammeni),
+**`op/QName-equal`** (38/38 run; 4 spec-gated), **`prod/OptionDecl`**
+(8/8 run; 1 spec-gated), **`fn/empty`** (54/54), **`fn/exists`**
+(59/59), **`fn/zero-or-one`** (51/51), **`fn/one-or-more`** (56/56),
+**`fn/exactly-one`** (54/54), **`fn/insert-before`** (51/51),
+**`fn/translate`** (44/44), **`fn/starts-with`** (71/71). Engine
+changes: `fn:upper-case` uses a full SpecialCasing uppercase table
+(`unicode_upper_special.inc`, two/three-codepoint expansions);
+`fn:translate` validates the XQuery-spelled signature (typed string
+arguments, non-empty map/translation strings → `XPTY0004`);
+`fn:boolean` raises `FORG0006` for a multi-item atomic sequence
+(`cbcl-one-or-more-005`) while a node-first sequence keeps the
+node-existence rule — `fn:reverse`/`fn:unordered` now preserve node
+identity through pointer carriers (`cbcl-boolean-001`,
+`K2-SeqReverseFunc-3`); the unicode-case-insensitive collation key
+uses the Final_Sigma-aware lower-casing + canonical decomposition with
+marks stripped (`PR3108` `U+0130` ≡ `i`); XPath 4.0 `xs:QName`
+comparison against a non-QName raises `XPTY0004` (`K-QNameEQ-5/6`);
+`fn:insert-before` keeps typed item carriers through the splice;
+XQuery `declare option` prolog declaration (prefix declared or
+predeclared, else `XPST0081`).
 
 ### P4 (XQuery 4.0) scoping note
 

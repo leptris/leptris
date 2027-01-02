@@ -88,6 +88,18 @@ char* leptris_unicode_to_lower(const char* str, size_t len, size_t* out_len);
 char* leptris_unicode_casefold(const char* str, size_t len, size_t* out_len);
 
 /**
+ * Collation key for the F&O 4.0 unicode-case-insensitive collation:
+ * lower-case (SpecialCasing Final_Sigma context) then canonical
+ * decomposition with combining marks stripped.
+ *
+ * @param str UTF-8 string
+ * @param len Length of string in bytes
+ * @param out_len Output parameter for result length
+ * @return Key string (must be freed by caller) or NULL on error
+ */
+char* leptris_unicode_ci_key(const char* str, size_t len, size_t* out_len);
+
+/**
  * Case-insensitive comparison of two UTF-8 strings
  *
  * @param str1 First string

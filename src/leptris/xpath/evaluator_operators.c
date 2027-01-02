@@ -627,6 +627,12 @@ static void seq_out_add_text(XPathNodeSet* out, XPathTextNode* tn) {
     out->owns_synthetic_text = 1;
 }
 
+/* xs:QName-typed scalar result (fn:QName / xs:QName constructor). */
+static int op40_is_qname_result(const struct leptris_xpath_result* r) {
+    return r && r->type == XPATH_RESULT_STRING && r->atomic_type &&
+           strcmp(r->atomic_type, "xs:QName") == 0;
+}
+
 /* True when an arithmetic operand is an array/map item (function
  * items, not numbers): `[1,2,3] + 1` is a TYPE ERROR (XPTY0004), not
  * NaN (for-member-010). */
@@ -10035,6 +10041,25 @@ grp_cleanup:
                     }
                     result->value.boolean_value = matches;
                 }
+            }
+            /* XPath 4.0: xs:QName only compares with xs:QName; an
+             * xs:QName against a numeric/anyURI/other-type operand
+             * raises XPTY0004 (K-QNameEQ-5/6).  Two QNames fall
+             * through to the canonical-expanded string comparison
+             * below (QName ordering is defined in 4.0). */
+            else if (ctx->xpath40 &&
+                     (op40_is_qname_result(left) ||
+                      op40_is_qname_result(right)) &&
+                     !(op40_is_qname_result(left) &&
+                       op40_is_qname_result(right))) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "xs:QName is only comparable with xs:QName");
+                xpath_result_free_ctx(ctx, left);
+                xpath_result_free_ctx(ctx, right);
+                if (result) xpath_result_free_ctx(ctx, result);
+                return NULL;
             }
             /* XPath 1.0 §3.4: if at least one scalar operand is a
              * boolean, both operands convert with boolean() and the
