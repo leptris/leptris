@@ -1603,6 +1603,19 @@ struct leptris_xpath_result* evaluate_location_path(XPathContext* ctx,
             return NULL;
         }
         if (head->type != XPATH_RESULT_NODESET) {
+            /* XPath 4.0 PR2627: an axis step whose context item is an
+             * atomic value (not a node) is a type error — `(200)/
+             * following::*`, `1/following-sibling::*` raise XPTY0004
+             * (following-1a, followingsibling-1a, …). */
+            if (ctx->xpath40 && path->child_count > 1) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "axis step applied to a non-node context item");
+                xpath_result_free_ctx(ctx, head);
+                xpath_nodeset_free_ctx(ctx, current);
+                return NULL;
+            }
             /* A non-nodeset head: per XPath 1.0 the path is applied
              * to the head's VALUE as the context (rare; treat as
              * empty — the common forms are nodeset heads). The

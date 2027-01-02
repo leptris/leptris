@@ -421,9 +421,15 @@ widening the adopted set.
 | `IfExpr` | 44 | 43 | 1 | — |
 | `OrderingModeDecl` | 29 | 27 | 2 | — |
 | `CurlyArrayConstructor` | 5 | 5 | 0 | — |
-| **total** | **7905** | **7491** | **207** | **207** |
+| `ReturnClause` | 21 | 21 | 0 | — |
+| `OptionDecl.serialization` | 40 | 32 | 0 | 8 (assertion kinds) |
+| `AxisStep.unabbr` | 26 | 25 | 1 | — |
+| `AxisStep.following` | 27 | 25 | 1 | 1 (dep-spec XQ10 … XP31) |
+| `AxisStep.preceding-sibling` | 29 | 27 | 1 | 1 (dep-spec XQ10 … XP31) |
+| `AxisStep.following-sibling` | 34 | 31 | 2 | 1 (dep-spec XQ10 … XP31) |
+| **total** | **8082** | **7652** | **212** | **218** |
 
-The 7905 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 8082 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1621,6 +1627,34 @@ valid XPath 4.0 syntax) and `K2-DefaultOrderingProlog-1`/`-2`
 (`ordering eq ordering` expects `XPDY0002` from an absent context item;
 the harness runs environment-less queries over the scratch `<e/>`
 document).
+
+Slice 49 additions (totals 8082 vendored / 7652 adopted / 212
+named-excluded / 218 other-skipped / 0 red; `test_qt4` 240/240):
+**`prod/ReturnClause`** (21/21; direct element constructors hoist
+attribute nodes produced by path steps such as `$folder/@name` into
+the start tag instead of serializing them as content), **`prod/OptionDecl.serialization`**
+(32/40 run; serialization options in the `output` namespace are
+checked at parse time — unknown/forbidden parameters including
+`use-character-maps` reject with `XQST0109`, duplicates with
+`XQST0110`, and `output` is a predeclared prefix), **`prod/AxisStep.unabbr`**
+(25/26 run), **`prod/AxisStep.following`** (25/27 run),
+**`prod/AxisStep.preceding-sibling`** (27/29 run) and
+**`prod/AxisStep.following-sibling`** (31/34 run). Engine changes:
+element constructors pre-evaluate every content item once and hoist
+attribute nodes (attribute-axis results as well as attribute
+constructors); an axis step applied to an atomic (non-node) context
+item raises `XPTY0004` under XPath 4.0 (PR2627 — `(200)/following::*`);
+`fn:namespace-uri()` raises `XPDY0002` on an absent 0-arg context and
+`XPTY0004` on a synthetic atomic context item; the harness honours
+`assert-string-value normalize-space="true"`. Named excludes:
+`unabbreviatedSyntax-5` and `K2-following-siblingAxis-6`
+(FLWOR-bound `$result` loses node identity, so the assert-wrapped
+queries over the bound sequence are false), `K2-followingAxis-4`,
+`K2-preceding-siblingAxis-5` and `K2-following-siblingAxis-4`
+(`root($i)//count(...)` — the XPath 4.0 axis-step function-call
+spelling is not yet parsed); 8 `OptionDecl.serialization` cases use
+unsupported serialization assertion kinds and 3 `AxisStep` cases are
+dependency-gated (other-skipped).
 
 ### P4 (XQuery 4.0) scoping note
 

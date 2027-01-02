@@ -4065,6 +4065,20 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
         }
         if (node) {
             node_tag = (int)XPATH_NODE_TYPE(node);
+            if (node_tag == LEPTRIS_NODE_TEXT) {
+                const char* nc = ((XPathTextNode*)node)->content;
+                /* a synthetic typed atom (§ sequence carrier) is not
+                 * a node: fn:namespace-uri() in an atomic predicate
+                 * focus is XPTY0004 (fn-namespace-uri-3) */
+                if (nc && nc[0] == '\x03' && nc[1] != 'P') {
+                    snprintf(context->error_code,
+                             sizeof(context->error_code), "XPTY0004");
+                    snprintf(context->error_msg,
+                             sizeof(context->error_msg),
+                             "namespace-uri() argument must be a node");
+                    return NULL;
+                }
+            }
             if (node_tag == LEPTRIS_NODE_ATTRIBUTE) {
                 const char* u = xpath_attr_node_namespace_uri(
                     (LeptrisAttributeNode*)node);
@@ -4120,6 +4134,18 @@ static struct leptris_xpath_result* xpath_func_namespace_uri(
     }
 
     if (!node) {
+        /* XPath 2.0+: namespace-uri() with no argument and an absent
+         * context item raises XPDY0002 (fn-namespace-uri-1). An
+         * empty-sequence argument still yields the zero-length URI. */
+        if (arg_count == 0 && !context->context_value &&
+            context->context_size == 0 &&
+            (context->xpath40 || context->xquery_spelling)) {
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "XPDY0002");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "context item is absent");
+            return NULL;
+        }
         /* Return empty string for empty nodeset or no node */
         struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_STRING);
         if (!result) return NULL;

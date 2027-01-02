@@ -386,19 +386,9 @@ static void op_emit_lookup_buf(XPathContext* ctx, XPathNodeSet* out,
 
 /* ---- computed attribute constructors (static and dynamic) ---- */
 
-/* Does an AST subtree contain a computed attribute constructor?
- * The element-constructor evaluator pre-evaluates such expressions
- * (for instance `map:entries(...) ! attribute{...}{...}`) so their
- * attribute carriers join the start tag instead of the content. */
-static int ast_contains_attr_ctor(const XPathASTNode* n) {
-    if (!n) return 0;
-    if (n->type == XPATH_AST_OPERATOR &&
-        (XPathOperatorType)n->number_value == XPATH_OP_ATTRIBUTE_CTOR)
-        return 1;
-    for (size_t i = 0; i < n->child_count; i++)
-        if (ast_contains_attr_ctor(n->children[i])) return 1;
-    return 0;
-}
+/* Attribute-carrier helpers: the element-constructor evaluator
+ * pre-evaluates every content item so attribute carriers and
+ * attribute nodes produced by path steps alike join the start tag. */
 
 static void attr_ctor_append(char** out, size_t* len, size_t* cap,
                              const char* s) {
@@ -7609,7 +7599,12 @@ grp_cleanup:
                 free(car);
                 continue;
             }
-            if (ast_contains_attr_ctor(ca)) {
+            /* Evaluate every content item once here so attribute
+             * nodes produced by path expressions (e.g.
+             * $folder/@name) join the start tag instead of leaking
+             * into the content; the result is cached for the content
+             * pass. */
+            if (1) {
                 struct leptris_xpath_result* r = evaluate_expr(ctx, ca);
                 if (!r) {
                     if (ctx->error_code[0]) {
@@ -7631,6 +7626,19 @@ grp_cleanup:
                     for (size_t k = 0; k < rns->count; k++) {
                         void* rnd = rns->nodes[k];
                         if (!rnd) continue;
+                        if ((int)XPATH_NODE_TYPE(rnd) ==
+                            (int)LEPTRIS_NODE_ATTRIBUTE) {
+                            /* real attribute node from an attribute
+                             * axis/path step: hoist into start tag */
+                            LeptrisAttributeNode* an_ =
+                                (LeptrisAttributeNode*)rnd;
+                            if (an_->name)
+                                element_attr_append(&buf, &len, &cap,
+                                                    an_->name,
+                                                    an_->value
+                                                        ? an_->value : "");
+                            continue;
+                        }
                         if ((int)XPATH_NODE_TYPE(rnd) ==
                             (int)LEPTRIS_NODE_TEXT) {
                             const char* rmc =
@@ -7693,6 +7701,10 @@ grp_cleanup:
                 for (size_t m = 0; m < v->value.nodeset_value->count;
                      m++) {
                     void* mnode = v->value.nodeset_value->nodes[m];
+                    if (mnode &&
+                        (int)XPATH_NODE_TYPE(mnode) ==
+                            (int)LEPTRIS_NODE_ATTRIBUTE)
+                        continue;   /* hoisted into the start tag */
                     if (mnode &&
                         (int)XPATH_NODE_TYPE(mnode) ==
                             (int)LEPTRIS_NODE_TEXT) {
