@@ -167,6 +167,13 @@ int matches_node_test(XPathContext* ctx, LeptrisNode* node,
  * schema-aware type map. */
 int xpath_schema_attr_matches(XPathContext* ctx, void* node,
                               XPathASTNode* test);
+/* #2784: attribute Test matcher shared by the synthetic attribute
+ * node test and the attribute axis (name + optional assessed type). */
+int xpath_attr_kind_test_matches(XPathContext* ctx, const void* owner,
+                                 const char* alocal, size_t alocal_len,
+                                 const char* ans,
+                                 const char* afull, size_t afull_len,
+                                 XPathASTNode* test);
 XPathNodeSet* apply_predicates(XPathContext* ctx, XPathNodeSet* nodes,
                                XPathASTNode** predicates, size_t pred_count);
 

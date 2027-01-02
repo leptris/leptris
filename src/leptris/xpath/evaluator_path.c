@@ -154,6 +154,126 @@ int xpath_schema_attr_matches(XPathContext* ctx, void* node,
                                      test->local_name) != NULL;
 }
 
+/* #2784: does the assessed XSD type name satisfy the test's type
+ * QName? Resolves the test prefix through the expression bindings;
+ * xs:/xsd: map to the XML Schema namespace. */
+static int xpath_kind_type_matches(XPathContext* ctx, const char* assessed,
+                                   const char* type_qname) {
+    if (!type_qname || !type_qname[0]) return 1;
+    if (!ctx || !ctx->doc_types || !assessed) return 0;
+    const char* colon = strchr(type_qname, ':');
+    const char* base_local = type_qname;
+    const char* base_uri = NULL;
+    if (colon && colon != type_qname) {
+        size_t pl = (size_t)(colon - type_qname);
+        base_local = colon + 1;
+        if ((pl == 2 && strncmp(type_qname, "xs", 2) == 0) ||
+            (pl == 3 && strncmp(type_qname, "xsd", 3) == 0))
+            base_uri = "http://www.w3.org/2001/XMLSchema";
+        else
+            base_uri = xpath_expr_prefix_uri(ctx, type_qname, pl);
+    }
+    return xslt_type_map_type_matches(ctx->doc_types, assessed,
+                                      base_local, base_uri);
+}
+
+static int xpath_kind_elem_test_matches(XPathContext* ctx,
+                                        LeptrisElement elem,
+                                        XPathASTNode* test) {
+    if (!elem || !test) return 0;
+    if (test->local_name) {
+        const char* nn = leptris_element_get_name(elem);
+        if (!nn || strcmp(nn, test->local_name) != 0) return 0;
+        const char* nuri = leptris_element_get_namespace_uri(elem);
+        if (test->prefix && test->prefix[0]) {
+            if (test->prefix[0] == '\x01') {
+                const char* want = test->prefix + 1;
+                if (!want[0]) return !nuri || !nuri[0];
+                return nuri && strcmp(nuri, want) == 0;
+            }
+            const char* turi = xpath_expr_prefix_uri(
+                ctx, test->prefix, strlen(test->prefix));
+            if (turi) return nuri && strcmp(nuri, turi) == 0;
+            const char* npfx = leptris_element_get_prefix(elem);
+            return npfx && strcmp(npfx, test->prefix) == 0;
+        }
+        if (ctx && ctx->xquery_default_ns && ctx->xquery_default_ns[0])
+            return nuri && strcmp(nuri, ctx->xquery_default_ns) == 0;
+        if (!nuri || !nuri[0]) return 1;
+        /* #2784: schema-aware typed ElementTest with an unprefixed name
+         * and no default element namespace: the imported schema's
+         * element declaration is matched by local name (the type test
+         * below still discriminates the declaration's assessed type). */
+        if (test->number_lex) return 1;
+        return 0;
+    }
+    if (test->number_lex) {
+        const char* assessed = ctx && ctx->doc_types
+            ? xslt_type_map_lookup(ctx->doc_types, elem) : NULL;
+        return xpath_kind_type_matches(ctx, assessed, test->number_lex);
+    }
+    return 1;
+}
+
+int xpath_attr_kind_test_matches(XPathContext* ctx, const void* owner,
+                                 const char* alocal, size_t alocal_len,
+                                 const char* ans,
+                                 const char* afull, size_t afull_len,
+                                 XPathASTNode* test) {
+    if (!test) return 1;
+    if (test->local_name) {
+        size_t tl = strlen(test->local_name);
+        if (!alocal || alocal_len != tl ||
+            memcmp(alocal, test->local_name, tl) != 0)
+            return 0;
+        const char* ns = ans ? ans : "";
+        if (test->prefix && test->prefix[0]) {
+            if (test->prefix[0] == '\x01') {
+                const char* want = test->prefix + 1;
+                if (!want[0]) return !ns[0];
+                return strcmp(ns, want) == 0;
+            }
+            const char* turi = xpath_expr_prefix_uri(
+                ctx, test->prefix, strlen(test->prefix));
+            if (turi) return strcmp(ns, turi) == 0;
+            if (afull && afull_len) {
+                const char* ac = (const char*)memchr(afull, ':', afull_len);
+                size_t pl = strlen(test->prefix);
+                return ac && (size_t)(ac - afull) == pl &&
+                       memcmp(afull, test->prefix, pl) == 0;
+            }
+            return 0;
+        }
+        if (ns[0]) return 0;
+    }
+    if (test->number_lex) {
+        if (!ctx || !ctx->doc_types || !owner || !alocal ||
+            alocal_len == 0 || alocal_len >= 256)
+            return 0;
+        char lbuf[256];
+        memcpy(lbuf, alocal, alocal_len);
+        lbuf[alocal_len] = '\0';
+        const char* assessed = xslt_type_map_lookup_attr(ctx->doc_types,
+                                                         owner, lbuf);
+        return xpath_kind_type_matches(ctx, assessed, test->number_lex);
+    }
+    return 1;
+}
+
+static int xpath_attr_node_kind_matches(XPathContext* ctx, void* node,
+                                        XPathASTNode* test) {
+    if (!node || XPATH_NODE_TYPE(node) != LEPTRIS_NODE_ATTRIBUTE)
+        return 0;
+    LeptrisAttributeNode* an = (LeptrisAttributeNode*)node;
+    if (!an->owner || !an->name) return 0;
+    const char* colon = strchr(an->name, ':');
+    const char* local = colon ? colon + 1 : an->name;
+    const char* ns = an->namespace_uri ? an->namespace_uri : "";
+    return xpath_attr_kind_test_matches(ctx, an->owner, local,
+                                        strlen(local), ns, an->name,
+                                        strlen(an->name), test);
+}
+
 int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* node, XPathASTNode* test) {
     if (!node || !test) return 1;  /* No test means match all */
 
@@ -185,6 +305,8 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
             }
             if (strcmp(test->value, "schema-attribute") == 0)
                 return xpath_schema_attr_matches(ctx, (void*)node, test);
+            if (strcmp(test->value, "attribute") == 0)
+                return xpath_attr_node_kind_matches(ctx, (void*)node, test);
         }
         return 0;
     }
@@ -349,6 +471,8 @@ int LEPTRIS_CACHELINE_ALIGNED matches_node_test(XPathContext* ctx, LeptrisNode* 
         case XPATH_AST_NODE_TEST_TYPE:
             /* Node type tests (node(), text(), comment(), etc.) */
             if (test->value) {
+                if (strcmp(test->value, "element") == 0)
+                    return xpath_kind_elem_test_matches(ctx, elem, test);
                 if (strcmp(test->value, "schema-element") == 0) {
                     /* #2685: schema-element(QName) — the element must
                      * carry an assessed type annotation from the

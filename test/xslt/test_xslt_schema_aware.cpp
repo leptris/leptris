@@ -360,6 +360,99 @@ TEST(XsltSchemaAware, SchemaElementNodeTest) {
     leptris_xslt_free(y);
 }
 
+/* #2784: typed element(name, type) patterns are type-aware. */
+TEST(XsltSchemaAware, TypedElementPattern) {
+    const char* sheet =
+        "<xsl:stylesheet version='3.0' "
+        "xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "
+        "xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+        "xmlns:tns='urn:test' exclude-result-prefixes='xs tns'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema><xs:schema targetNamespace='urn:test' "
+        "xmlns:tns='urn:test' elementFormDefault='qualified'>"
+        "<xs:complexType name='t1'><xs:sequence>"
+        "<xs:element name='a' type='xs:string' minOccurs='0'/>"
+        "</xs:sequence></xs:complexType>"
+        "<xs:complexType name='t2'><xs:sequence>"
+        "<xs:element name='b' type='xs:string' minOccurs='0'/>"
+        "</xs:sequence></xs:complexType>"
+        "<xs:element name='root' type='tns:t1'/>"
+        "</xs:schema></xsl:import-schema>"
+        "<xsl:template match='/'><out><xsl:apply-templates "
+        "select='*'/></out></xsl:template>"
+        "<xsl:template match='element(tns:root, tns:t2)'><wrong/>"
+        "</xsl:template>"
+        "<xsl:template match='element(tns:root, tns:t1)'><right/>"
+        "</xsl:template>"
+        "</xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet, strlen(sheet));
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<root xmlns='urn:test'/>"),
+              "<out><right/></out>");
+    leptris_xslt_free(x);
+}
+
+/* #2784: unprefixed schema declaration name in a typed pattern (the
+ * schema target namespace supplies the declaration namespace). */
+TEST(XsltSchemaAware, TypedElementPatternUnprefixed) {
+    const char* sheet =
+        "<xsl:stylesheet version='3.0' "
+        "xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "
+        "xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+        "xmlns:tns='urn:test' exclude-result-prefixes='xs tns'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema><xs:schema targetNamespace='urn:test' "
+        "xmlns:tns='urn:test' elementFormDefault='qualified'>"
+        "<xs:complexType name='t1'><xs:sequence>"
+        "<xs:element name='a' type='xs:string' minOccurs='0'/>"
+        "</xs:sequence></xs:complexType>"
+        "<xs:complexType name='t2'><xs:sequence>"
+        "<xs:element name='b' type='xs:string' minOccurs='0'/>"
+        "</xs:sequence></xs:complexType>"
+        "<xs:element name='root' type='tns:t1'/>"
+        "</xs:schema></xsl:import-schema>"
+        "<xsl:template match='/'><out><xsl:apply-templates "
+        "select='*'/></out></xsl:template>"
+        "<xsl:template match='element(root, tns:t2)'><wrong/>"
+        "</xsl:template>"
+        "<xsl:template match='element(root, tns:t1)'><right/>"
+        "</xsl:template>"
+        "</xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet, strlen(sheet));
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<root xmlns='urn:test'/>"),
+              "<out><right/></out>");
+    leptris_xslt_free(x);
+}
+
+/* #2784: typed attribute(name, type) patterns are type-aware. */
+TEST(XsltSchemaAware, TypedAttributePattern) {
+    const char* sheet =
+        "<xsl:stylesheet version='3.0' "
+        "xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "
+        "xmlns:xs='http://www.w3.org/2001/XMLSchema' "
+        "exclude-result-prefixes='xs'>"
+        "<xsl:output omit-xml-declaration='yes'/>"
+        "<xsl:import-schema><xs:schema>"
+        "<xs:element name='doc'><xs:complexType>"
+        "<xs:attribute name='a' type='xs:integer'/>"
+        "<xs:attribute name='b' type='xs:string'/>"
+        "</xs:complexType></xs:element>"
+        "</xs:schema></xsl:import-schema>"
+        "<xsl:template match='/'><out><xsl:apply-templates "
+        "select='/doc/@a | /doc/@b'/></out></xsl:template>"
+        "<xsl:template match='@attribute(a, xs:integer)'><ia/></xsl:template>"
+        "<xsl:template match='@attribute(b, xs:integer)'><wrong/>"
+        "</xsl:template>"
+        "<xsl:template match='@attribute(b, xs:string)'><sb/></xsl:template>"
+        "</xsl:stylesheet>";
+    LeptrisXslt x = leptris_xslt_parse(sheet, strlen(sheet));
+    ASSERT_NE(x, nullptr) << leptris_last_error();
+    EXPECT_EQ(apply_sheet(x, "<doc a='7' b='s'/>"),
+              "<out><ia/><sb/></out>");
+    leptris_xslt_free(x);
+}
+
 TEST(XsltSchemaAware, SchemaElementPattern) {
     std::string sheet =
         "<xsl:stylesheet xmlns:xsl='http://www.w3.org/1999/XSL/Transform' "

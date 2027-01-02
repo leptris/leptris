@@ -717,6 +717,23 @@ static XPathNodeSet* axis_attribute(XPathContext* ctx, LeptrisElement node,
                         matches = 1;
                 }
             }
+        } else if (test && test->type == XPATH_AST_NODE_TEST_TYPE &&
+                   test->value &&
+                   strcmp(test->value, "attribute") == 0) {
+            /* #2784: typed attribute(name, type) kind test. */
+            if (!leptris_sv_is_empty(&attr->name_view) &&
+                attr->name_view.data) {
+                const char* a = attr->name_view.data;
+                size_t al = attr->name_view.length;
+                const char* ac = (const char*)memchr(a, ':', al);
+                const char* alocal = ac ? ac + 1 : a;
+                size_t all = ac ? al - (size_t)(ac - a) - 1 : al;
+                const char* ans =
+                    leptris_attribute_namespace_uri((LeptrisAttribute)attr);
+                matches = xpath_attr_kind_test_matches(
+                    ctx, (const void*)node, alocal, all,
+                    ans ? ans : "", a, al, test);
+            }
         } else if (!test) {
             /* No test means match all */
             matches = 1;
