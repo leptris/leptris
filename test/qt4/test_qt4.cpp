@@ -2866,3 +2866,32 @@ TEST(Qt4Subset, FnEndsWith) {
 TEST(Qt4Subset, FnStringJoin) {
     run_test_set("fn/string-join.xml", kCtxEnvs, kParamEnvs, 45);
 }
+
+/* Small op/ and prod/ sets batch (slice 38). */
+TEST(Qt4Subset, OpAnyUriEqual) {
+    run_test_set("op/anyURI-equal.xml", kCtxEnvs, kParamEnvs, 22);
+}
+TEST(Qt4Subset, OpAnyUriGreaterThan) {
+    run_test_set("op/anyURI-greater-than.xml", kCtxEnvs, kParamEnvs, 10);
+}
+TEST(Qt4Subset, OpAnyUriLessThan) {
+    run_test_set("op/anyURI-less-than.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, OpStringEqual) {
+    run_test_set("op/string-equal.xml", kCtxEnvs, kParamEnvs, 15);
+}
+TEST(Qt4Subset, OpStringGreaterThan) {
+    run_test_set("op/string-greater-than.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, OpStringLessThan) {
+    run_test_set("op/string-less-than.xml", kCtxEnvs, kParamEnvs, 10);
+}
+TEST(Qt4Subset, ProdKeywordArguments) {
+    run_test_set("prod/KeywordArguments.xml", kCtxEnvs, kParamEnvs, 1);
+}
+TEST(Qt4Subset, ProdLambdaExpr) {
+    run_test_set("prod/LambdaExpr.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, ProdParenthesizedExpr) {
+    run_test_set("prod/ParenthesizedExpr.xml", kCtxEnvs, kParamEnvs, 16);
+}
