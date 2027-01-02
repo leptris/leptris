@@ -299,9 +299,20 @@ widening the adopted set.
 | `array/subarray` | 24 | 24 | 0 | — |
 | `array/tail` | 6 | 6 | 0 | — |
 | `array/trunk` | 6 | 6 | 0 | — |
-| **total** | **3891** | **3628** | **171** | **92** |
+| `collation-available` | 8 | 8 | 0 | — |
+| `days-in-month` | 18 | 18 | 0 | — |
+| `default-collation` | 7 | 7 | 0 | — |
+| `duration-to-seconds` | 18 | 18 | 0 | — |
+| `expanded-QName` | 9 | 9 | 0 | — |
+| `false` | 25 | 24 | 0 | 1 (`assert-type` in `all-of`) |
+| `head` | 8 | 8 | 0 | — |
+| `identity` | 5 | 5 | 0 | — |
+| `seconds` | 24 | 24 | 0 | — |
+| `tail` | 6 | 6 | 0 | — |
+| `true` | 25 | 24 | 0 | 1 (`assert-type` in `all-of`) |
+| **total** | **4044** | **3779** | **171** | **94** |
 
-The 3891 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 4044 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -326,7 +337,8 @@ unsupported `assert-type`, and `K2-LetExprWithout-19`'s absent-context
 `empty` environment), three array spec-gated cases
 (`array-filter-013`, `array-for-each-006`, `array-for-each-pair-308`)
 and the named-excluded `array-for-each-pair-420` (the cross-operator
-default-collation / op-item matrix). The four 500,000-entry map cases
+default-collation / op-item matrix), plus the `fn/false` and `fn/true`
+first cases (`assert-type` alongside an assert inside `all-of`). The four 500,000-entry map cases
 (`map-items-014`, `map-entries-014`, `map-keys-014`, `map-remove-012`)
 and `map-for-each-014` are named-excluded along with the
 record-function-coercion case
@@ -1171,6 +1183,29 @@ direction inference, clamping, no out-of-bounds errors) over array
 members, preserving member encodings; integer arguments accept a
 single-member array wrapper (array-slice-168..170). `fn:slice` now
 shares the extracted bounds resolver.
+
+Slice 36 additions (totals 4044 vendored / 3779 adopted / 171
+named-excluded / 94 other-skipped / 0 red; `test_qt4` 123/123,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): small F&O 4.0 fn sets batch —
+**`fn/collation-available`** (8/8), **`fn/days-in-month`** (18/18),
+**`fn/default-collation`** (7/7), **`fn/duration-to-seconds`** (18/18),
+**`fn/expanded-QName`** (9/9), **`fn/false`** (24/24 run; one
+`assert-type` case skipped), **`fn/head`** (8/8), **`fn/identity`**
+(5/5), **`fn/seconds`** (24/24), **`fn/tail`** (6/6), and
+**`fn/true`** (24/24 run; one `assert-type` case skipped). Added
+`fn:seconds` (exact decimal lexical → canonical `xs:dayTimeDuration`,
+`FOCA0002` on NaN/INF), `fn:duration-to-seconds` (exact decimal
+seconds, month-bearing durations rejected `XPTY0004`),
+`fn:days-in-month`, and `fn:collation-available` (routed through the
+engine's collation URI parser), plus keyword signatures for all four.
+Supporting fixes: `fn:head` preserves raw node items (element
+identity for `is` and path steps); dateTime/date subtraction yields a
+`dayTimeDuration` (`leptris_dt_epoch_seconds` +
+`leptris_dur_format_precise`); `fn:sort` accepts the F&O 4.0
+`(input, collation?, key?)` argument order alongside the legacy order
+and sorts typed numeric keys by value; typed `function() as R` tests
+parse and check function arity in `instance of`.
 
 ### P4 (XQuery 4.0) scoping note
 

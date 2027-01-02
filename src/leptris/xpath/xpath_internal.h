@@ -165,3 +165,10 @@ int leptris_dt_shift(const char* ds, double delta, char* buf, size_t cap);
 void leptris_dur_format_months(double months, char* buf, size_t cap);
 int leptris_dt_shift_months(const char* ds, double delta_months, char* buf, size_t cap);
 void leptris_dur_format(double secs, char* buf, size_t cap);
+/* F&O 4.0 slice 36: full-precision dayTimeDuration lexical from a
+ * seconds value (round-trip safe for fractional seconds). */
+void leptris_dur_format_precise(double secs, char* buf, size_t cap);
+/* Epoch seconds for a lexical date/dateTime (UTC-normalised; naive
+ * values use the implicit UTC zone). Returns 0 when `ds` is not a
+ * date/dateTime lexical. */
+int leptris_dt_epoch_seconds(const char* ds, double* out);
