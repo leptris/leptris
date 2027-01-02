@@ -1688,15 +1688,32 @@ MATH1(tan, tan(x))
 MATH1(asin, asin(x))
 MATH1(acos, acos(x))
 MATH1(atan, atan(x))
+MATH1(sinh, sinh(x))
+MATH1(cosh, cosh(x))
+MATH1(tanh, tanh(x))
 
 static struct leptris_xpath_result* fn_pow(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* a = xpath_evaluate(ctx, args[0]);
     struct leptris_xpath_result* b = xpath_evaluate(ctx, args[1]);
+    /* math:pow((), $y) / math:pow($x, ()) is the empty sequence on the
+     * XQuery surface (the arguments are xs:double?) — math-pow-001. */
+    int empty_arg = 0;
+    if (ctx->xquery_spelling) {
+        if (a && a->type == XPATH_RESULT_NODESET &&
+            (!a->value.nodeset_value ||
+             a->value.nodeset_value->count == 0))
+            empty_arg = 1;
+        if (b && b->type == XPATH_RESULT_NODESET &&
+            (!b->value.nodeset_value ||
+             b->value.nodeset_value->count == 0))
+            empty_arg = 1;
+    }
     double x = a ? leptris_xpath_result_number(a) : 0;
     double y = b ? leptris_xpath_result_number(b) : 0;
     if (a) leptris_xpath_result_free(a);
     if (b) leptris_xpath_result_free(b);
+    if (empty_arg) return xpath_result_new(XPATH_RESULT_NODESET);
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_NUMBER);
     if (out && n) out->value.number_value = pow(x, y);
     return out;
@@ -3673,6 +3690,14 @@ static const char* xq_qname_prefix_uri(XPathContext* ctx,
         if (strlen(k_pre[i].p) == pl && strncmp(k_pre[i].p, pfx, pl) == 0)
             return k_pre[i].u;
     return NULL;
+}
+
+/* Public within the XPath TUs: evaluator_operators.c resolves the
+ * prefix of an XPath 4.0 QName literal (#math:e) through the same
+ * mapping as xs:QName(). */
+const char* xpath_qname_prefix_uri(XPathContext* ctx, const char* pfx,
+                                   size_t pl) {
+    return xq_qname_prefix_uri(ctx, pfx, pl);
 }
 
 static char* xq_qname_canonical(const char* lexical, const char* uri) {
@@ -9138,6 +9163,7 @@ static struct leptris_xpath_result* fn_function_lookup(
     }
 
     const char* bare = name;
+    char math_bare[192];
     int known_ns = 1;
     if (strncmp(bare, "fn:", 3) == 0) {
         bare += 3;
@@ -9145,16 +9171,26 @@ static struct leptris_xpath_result* fn_function_lookup(
         /* xs:QName('fn:abs') carries the canonical Clark form
          * {uri}local since the XSD CTA QName work (4b3919b8); the
          * function-lookup argument is an xs:QName, so resolve the
-         * braced URI: only the fn namespace names the default
-         * function registry. */
+         * braced URI: the fn namespace names the default function
+         * registry and the math namespace its "math:" family keys. */
         const char* close = strchr(bare + 1, '}');
         if (close) {
             static const char k_fn_ns[] =
                 "http://www.w3.org/2005/xpath-functions";
+            static const char k_math_ns[] =
+                "http://www.w3.org/2005/xpath-functions/math";
             size_t ul = (size_t)(close - (bare + 1));
-            known_ns = ul == sizeof(k_fn_ns) - 1 &&
-                       strncmp(bare + 1, k_fn_ns, ul) == 0;
-            bare = close + 1;
+            if (ul == sizeof(k_fn_ns) - 1 &&
+                strncmp(bare + 1, k_fn_ns, ul) == 0) {
+                bare = close + 1;
+            } else if (ul == sizeof(k_math_ns) - 1 &&
+                       strncmp(bare + 1, k_math_ns, ul) == 0) {
+                snprintf(math_bare, sizeof(math_bare), "math:%s",
+                         close + 1);
+                bare = math_bare;
+            } else {
+                known_ns = 0;
+            }
         }
     }
 
@@ -25221,6 +25257,9 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "math:acos", fn_acos, 1, 1);
     xpath_function_registry_register(registry, "math:atan", fn_atan, 1, 1);
     xpath_function_registry_register(registry, "math:atan2", fn_atan2, 2, 2);
+    xpath_function_registry_register(registry, "math:sinh", fn_sinh, 1, 1);
+    xpath_function_registry_register(registry, "math:cosh", fn_cosh, 1, 1);
+    xpath_function_registry_register(registry, "math:tanh", fn_tanh, 1, 1);
     xpath_function_registry_register(registry, "math:pi", fn_pi, 0, 0);
     xpath_function_registry_register(registry, "math:e", fn_e, 0, 0);
     xpath_function_registry_register(registry, "abs", fn_abs, 1, 1);

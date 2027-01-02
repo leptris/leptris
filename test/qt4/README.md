@@ -391,9 +391,29 @@ widening the adopted set.
 | `UnorderedExpr` | 31 | 16 | 1 | 14 (env `partlist`/dependency) |
 | `environment-variable` | 12 | 10 | 2 | — |
 | `available-environment-variables` | 11 | 11 | 0 | — |
-| **total** | **7365** | **6978** | **204** | **183** |
+| `math/acos` | 9 | 9 | 0 | — |
+| `math/asin` | 9 | 9 | 0 | — |
+| `math/atan` | 9 | 9 | 0 | — |
+| `math/atan2` | 10 | 10 | 0 | — |
+| `math/cos` | 9 | 9 | 0 | — |
+| `math/cosh` | 9 | 9 | 0 | — |
+| `math/e` | 5 | 5 | 0 | — |
+| `math/exp` | 9 | 9 | 0 | — |
+| `math/exp10` | 8 | 8 | 0 | — |
+| `math/log` | 9 | 9 | 0 | — |
+| `math/log10` | 9 | 9 | 0 | — |
+| `math/pi` | 5 | 5 | 0 | — |
+| `math/pow` | 34 | 34 | 0 | — |
+| `math/sin` | 9 | 9 | 0 | — |
+| `math/sinh` | 9 | 9 | 0 | — |
+| `math/sqrt` | 9 | 9 | 0 | — |
+| `math/tan` | 11 | 11 | 0 | — |
+| `math/tanh` | 9 | 9 | 0 | — |
+| `xs/anyAtomicType` | 2 | 2 | 0 | — |
+| `xs/notation` | 2 | 2 | 0 | — |
+| **total** | **7550** | **7163** | **204** | **183** |
 
-The 7365 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 7550 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1531,6 +1551,25 @@ division by zero raises `FOAR0001`; duration minus date/dateTime raises
 (`count(/ ! works)`); `fn:environment-variable` validates its string
 argument (`XPTY0004`) and yields the empty sequence for an unset
 variable.
+
+Slice 46 additions (totals 7550 vendored / 7163 adopted / 204
+named-excluded / 183 other-skipped / 0 red; `test_qt4` 224/224): the
+F&O 4.0 math function family — **`math/acos`** (9/9),
+**`math/asin`** (9/9), **`math/atan`** (9/9), **`math/atan2`**
+(10/10), **`math/cos`** (9/9), **`math/cosh`** (9/9), **`math/e`**
+(5/5), **`math/exp`** (9/9), **`math/exp10`** (8/8), **`math/log`**
+(9/9), **`math/log10`** (9/9), **`math/pi`** (5/5), **`math/pow`**
+(34/34), **`math/sin`** (9/9), **`math/sinh`** (9/9), **`math/sqrt`**
+(9/9), **`math/tan`** (11/11), **`math/tanh`** (9/9) — and the xs
+type-kind sets **`xs/anyAtomicType`** (2/2), **`xs/notation`**
+(2/2). Engine changes: `math:sinh`/`math:cosh`/`math:tanh` registered;
+`math:pow` returns the empty sequence when either argument is the
+empty sequence (XQuery surface); `fn:function-lookup` resolves the
+math namespace URI (`{http://www.w3.org/2005/xpath-functions/math}local`
+names the `math:` registry family); XPath 4.0 QName literals (`#local`,
+`#prefix:local`, `#Q{uri}local`) parsed as a zero-child operator and
+evaluated to an `xs:QName` carrying the canonical `{uri}local`
+expanded name (`#math:e`).
 
 ### P4 (XQuery 4.0) scoping note
 
