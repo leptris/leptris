@@ -959,8 +959,9 @@ static struct leptris_xpath_result* xpath_func_ends_with(XPathContext* context,
  * for strings/booleans; kind mismatches are false (not errors). */
 
 /* Unordered attribute-set comparison: every attribute of A must
- * exist in B with the same value (lookup by NUL-terminated name
- * snapshot — attribute counts match before we get here). */
+ * exist in B with the same expanded name (namespace URI + local name;
+ * prefixes are not significant to deep-equality) and value. Attribute
+ * counts match before we get here. */
 static int de_attrs_equal(LeptrisElement a, LeptrisElement b) {
     size_t ca = leptris_element_attribute_count(a);
     if (ca != leptris_element_attribute_count(b)) return 0;
@@ -968,19 +969,38 @@ static int de_attrs_equal(LeptrisElement a, LeptrisElement b) {
         struct leptris_attribute* aa =
             leptris_element_get_attribute_by_index(a, i);
         if (!aa) return 0;
-        LeptrisStringView nv = leptris_attribute_name_view(aa);
-        char nbuf[256];
-        size_t nl = nv.length < sizeof(nbuf) - 1
-                        ? nv.length : sizeof(nbuf) - 1;
-        memcpy(nbuf, nv.data, nl);
-        nbuf[nl] = 0;
-        const char* bval = leptris_element_attribute(b, nbuf);
-        if (!bval) return 0;
-        LeptrisStringView av = leptris_attribute_value_view(aa);
-        size_t bl = strlen(bval);
-        if (bl != av.length ||
-            memcmp(av.data, bval, av.length) != 0)
-            return 0;
+        const char* an = leptris_attribute_get_name((LeptrisAttribute)aa);
+        if (!an) return 0;
+        const char* ac = strchr(an, ':');
+        const char* alocal = ac ? ac + 1 : an;
+        const char* auri =
+            leptris_attribute_namespace_uri((LeptrisAttribute)aa);
+        const char* au = auri ? auri : "";
+        const char* aval = leptris_attribute_get_value(
+            a, (LeptrisAttribute)aa);
+        const char* av = aval ? aval : "";
+        size_t avl = strlen(av);
+        int found = 0;
+        for (size_t j = 0; j < ca && !found; j++) {
+            struct leptris_attribute* ba =
+                leptris_element_get_attribute_by_index(b, j);
+            if (!ba) continue;
+            const char* bn = leptris_attribute_get_name((LeptrisAttribute)ba);
+            if (!bn) continue;
+            const char* bc = strchr(bn, ':');
+            const char* blocal = bc ? bc + 1 : bn;
+            if (strcmp(alocal, blocal) != 0) continue;
+            const char* buri =
+                leptris_attribute_namespace_uri((LeptrisAttribute)ba);
+            const char* bu = buri ? buri : "";
+            if (strcmp(au, bu) != 0) continue;
+            const char* bval = leptris_attribute_get_value(
+                b, (LeptrisAttribute)ba);
+            const char* bv = bval ? bval : "";
+            if (strlen(bv) == avl && (avl == 0 || memcmp(av, bv, avl) == 0))
+                found = 1;
+        }
+        if (!found) return 0;
     }
     return 1;
 }
@@ -996,6 +1016,11 @@ static int de_node_equal(LeptrisNodeRef a, LeptrisNodeRef b) {
             const char* na = leptris_element_get_name((LeptrisElement)a);
             const char* nb = leptris_element_get_name((LeptrisElement)b);
             if (!na || !nb || strcmp(na, nb) != 0) return 0;
+            const char* ua =
+                leptris_element_get_namespace_uri((LeptrisElement)a);
+            const char* ub =
+                leptris_element_get_namespace_uri((LeptrisElement)b);
+            if (strcmp(ua ? ua : "", ub ? ub : "") != 0) return 0;
             if (!de_attrs_equal((LeptrisElement)a, (LeptrisElement)b))
                 return 0;
             break;

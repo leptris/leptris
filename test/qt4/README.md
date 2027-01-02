@@ -81,6 +81,7 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `map/get.xml` | 43 | `map:get` (F&O 4.0 §17.4.6; 3-argument default, typed keys) |
 | `map/merge.xml` | 51 | `map:merge` (F&O 4.0 §17.4.12; insertion order, duplicates options) |
 | `map/put.xml` | 28 | `map:put` (F&O 4.0 §17.4.14; typed key replacement) |
+| `fn/map-to-element.xml` | 233 | `fn:map-to-element` (F&O 4.0 §14.6.15; inverse of element-to-map: layout selection, plan, escaping, nilled markers) |
 | `prod/DecimalFormatDecl.xml` | 47 | `declare [default] decimal-format` declarations (XQuery `fn:format-number` decimal formats) |
 | `fn/parse-csv/*.csv` | — | `csv-doc()` fixtures (`bom-*.csv`, `csv-doc-*.csv`) |
 | `fn/csv-to-xml/schema-for-csv.xsd` | — | specimen-schema environment fixture (schema cases env-skipped) |
@@ -237,11 +238,12 @@ widening the adopted set.
 | `map/get` | 43 | 42 | 0 | 1 (spec-gated XP31/XQ31) |
 | `map/merge` | 51 | 48 | 0 | 3 (spec-gated XP31/XQ31) |
 | `map/put` | 28 | 25 | 0 | 3 (spec-gated XP31/XQ31) |
+| `map-to-element` | 233 | 233 | 0 | — |
 | `DecimalFormatDecl` | 47 | 45 | 1 | 1 |
 | `LetClause` | 189 | 158 | 14 | 17 |
-| **total** | **3153** | **2894** | **169** | **90** |
+| **total** | **3386** | **3127** | **169** | **90** |
 
-The 3153 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 3386 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -990,6 +992,31 @@ remaining 559..565, 594/712/726 and 743).
 strings through variable bindings; sequence scalar carriers mark
 untypedAtomic with `U`; decimal scalar spelling canonicalizes through
 `xpath_decimal_canonical`.
+
+Slice 31 additions (totals 3386 vendored / 3127 adopted / 169
+named-excluded / 90 other-skipped / 0 red; `test_qt4` 83/83,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_qt3` 62/62,
+`test_xslt` 246/246): **`fn/map-to-element`** — the F&O 4.0 §14.6.15
+inverse of `fn:element-to-map`, all 233 cases adopted. The engine
+now reconstructs standalone element trees from single-entry maps with
+the full 14.6.12 rules: plan / `*` fallback / default candidate
+layout selection (empty, simple, record, empty-plus, simple-plus,
+list, list-plus, mixed, sequence, xml; `deep-skip`/`error` ignored),
+record array expansion, nested map/array carriers, sequence-valued
+entries, `#comment` / `#processing-instruction` array members,
+`#fn:null` nilled markers (`xsi:nil="true"`), `name-format`
+(default/lexical/local/eqname), `escape-names` encoding, static
+namespace prefix resolution, synthesized attribute prefixes,
+`Q{uri}local` names, `attribute-marker` / `content-key` conflict
+rules, and `xml` layout parsing. Supporting fixes: QName map values
+keep their `\x03Z<lexical>\x1A<canonical>` dual carrier so
+`xs:QName('fn:null')` is recognised as the nilled marker; `fn:serialize`
+now emits XML markup for real DOM nodes (element/comment/PI/text/
+document) instead of their string value; `fn:deep-equal` compares
+attributes and elements by expanded name (namespace URI + local) so
+prefix differences no longer break equality; `fn:parse-json` maps JSON
+`null` to the empty sequence (F&O default); `fn:array:build` added
+(F&O 4.0 §15.2.2).
 
 ### P4 (XQuery 4.0) scoping note
 

@@ -5158,6 +5158,25 @@ char* xpath_map_encode_value(struct leptris_xpath_result* vr) {
     if (vr->type == XPATH_RESULT_BOOLEAN)
         return leptris_strdup(vr->value.boolean_value ? "\x03" "Bt"
                                                       : "\x03" "Bf");
+    if (vr->type == XPATH_RESULT_STRING && vr->atomic_type &&
+        strcmp(vr->atomic_type, "xs:QName") == 0) {
+        /* QName map values keep their type as a dual carrier
+         * "\x03Z<lexical>\x1A<canonical>" (the sequence/scalar carrier
+         * form): map-to-element recognises the #fn:null nilled marker
+         * and string consumers still see the lexical name. */
+        const char* lex = vr->value.string_value ? vr->value.string_value
+                                                  : "";
+        const char* canon = vr->decimal_lex ? vr->decimal_lex : lex;
+        size_t ll = strlen(lex), cl = strlen(canon);
+        char* out = (char*)malloc(ll + cl + 4);
+        if (!out) return NULL;
+        out[0] = '\x03';
+        out[1] = 'Z';
+        memcpy(out + 2, lex, ll);
+        out[2 + ll] = '\x1A';
+        memcpy(out + 3 + ll, canon, cl + 1);
+        return out;
+    }
     return xpath_to_string(vr);
 }
 
@@ -7379,6 +7398,11 @@ static void json_value(JsonScan* s, void* b, const char* key) {
         s->p++;
     if (s->p == st) { s->ok = 0; return; }
     size_t n = (size_t)(s->p - st);
+    if (n == 4 && memcmp(st, "null", 4) == 0) {
+        /* F&O default null option: the empty sequence. */
+        if (b && key) xpath_map_builder_add(b, key, "\x05");
+        return;
+    }
     char* v = LEPTRIS_ALLOC_N(char, n + 1);
     if (v) {
         memcpy(v, st, n);
@@ -7441,6 +7465,13 @@ static struct leptris_xpath_result* json_root(JsonScan* s) {
            *s->p != ']' && *s->p != ',')
         s->p++;
     if (s->p == st) { s->ok = 0; return NULL; }
+    if ((size_t)(s->p - st) == 4 && memcmp(st, "null", 4) == 0) {
+        /* F&O default null option: the empty sequence. */
+        struct leptris_xpath_result* empty =
+            xpath_result_new(XPATH_RESULT_NODESET);
+        if (empty) empty->value.nodeset_value = xpath_nodeset_new();
+        return empty;
+    }
     struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
     if (out) {
         out->value.string_value = LEPTRIS_ALLOC_N(
@@ -7932,6 +7963,23 @@ static int json_ser_value(char** buf, size_t* len, size_t* cap,
     return 1;
 }
 
+static int fn40_ser_put(char** buf, size_t* len, size_t* cap,
+                        const char* s, size_t n) {
+    if (!s || !n) return 1;
+    if (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap : 64;
+        while (nc < *len + n + 1) nc *= 2;
+        char* g = (char*)realloc(*buf, nc);
+        if (!g) return 0;
+        *buf = g;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return 1;
+}
+
 static struct leptris_xpath_result* fn_serialize(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* item = xpath_evaluate(ctx, args[0]);
@@ -7948,8 +7996,57 @@ static struct leptris_xpath_result* fn_serialize(XPathContext* ctx,
         free(m);
     }
     if (!json) {
-        /* v1: non-json methods take the string value. */
-        char* sv = leptris_xpath_result_string(item);
+        /* XML output method: real DOM nodes serialize as their markup
+         * (element subtree / comment / PI / text / document children);
+         * atomic and synthetic-carrier values keep their string value. */
+        char* sv = NULL;
+        if (item->type == XPATH_RESULT_NODESET &&
+            item->value.nodeset_value) {
+            XPathNodeSet* ns = item->value.nodeset_value;
+            int any_real = 0;
+            for (size_t i = 0; i < ns->count; i++) {
+                int ty = (int)XPATH_NODE_TYPE(ns->nodes[i]);
+                if (ty != (int)LEPTRIS_NODE_TEXT) {
+                    any_real = 1;
+                    break;
+                }
+            }
+            if (any_real) {
+                char* b = NULL;
+                size_t bl = 0, bc = 0;
+                int ok = 1;
+                for (size_t i = 0; i < ns->count && ok; i++) {
+                    void* nd = ns->nodes[i];
+                    int ty = (int)XPATH_NODE_TYPE(nd);
+                    if (ty == (int)LEPTRIS_NODE_TYPE_DOCUMENT) {
+                        for (LeptrisNodeRef c =
+                                 leptris_node_first_child((LeptrisNodeRef)nd);
+                             c && ok; c = leptris_node_next_sibling(c)) {
+                            char* part = json_node_xml(c);
+                            ok = part &&
+                                 fn40_ser_put(&b, &bl, &bc, part,
+                                              strlen(part));
+                            free(part);
+                        }
+                    } else if (ty == (int)LEPTRIS_NODE_TEXT) {
+                        char* part = get_node_text(nd);
+                        ok = part &&
+                             fn40_ser_put(&b, &bl, &bc, part,
+                                          strlen(part));
+                        free(part);
+                    } else {
+                        char* part = json_node_xml(nd);
+                        ok = part &&
+                             fn40_ser_put(&b, &bl, &bc, part,
+                                          strlen(part));
+                        free(part);
+                    }
+                }
+                if (ok) sv = b ? b : leptris_strdup("");
+                else free(b);
+            }
+        }
+        if (!sv) sv = leptris_xpath_result_string(item);
         leptris_xpath_result_free(item);
         struct leptris_xpath_result* out =
             xpath_result_new(XPATH_RESULT_STRING);
@@ -12535,6 +12632,7 @@ typedef struct {
     EtmPlanEntry* plan;
     size_t plan_n, plan_cap;
     int has_fallback;
+    int reject_unknown;   /* map-to-element: unknown option keys error */
 } EtmOpts;
 
 static int etm_fail(XPathContext* ctx, const char* code, const char* msg) {
@@ -14461,6 +14559,9 @@ static int etm_read_options(EtmOpts* o, XPathContext* ctx, XPathASTNode* arg) {
             o->content_key = leptris_strdup(v);
         } else if (strcmp(k, "plan") == 0) {
             rc = etm_read_plan(o, ctx, v);
+        } else if (o->reject_unknown) {
+            rc = etm_fail(ctx, "XPTY0004",
+                          "map-to-element: unknown option");
         }
         free(k);
         free(v);
@@ -14940,6 +15041,1671 @@ static struct leptris_xpath_result* fn_element_to_map(XPathContext* ctx,
     etm_map_free(&top);
     if (!carrier) return NULL;
     return etm_result_from_carrier(carrier);
+}
+
+/* ---- fn:array:build (F&O 4.0 §15.2.2) ----
+ * One array member per item of the input sequence (default action:
+ * the item itself; optional action function applied per item). */
+static struct leptris_xpath_result* fn_array_build(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    size_t cnt = 0;
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
+    if (!items) return NULL;
+    char* cc = NULL;
+    if (n >= 2) {
+        cc = fn_item_content(ctx, args, 1);
+        if (!cc) {
+            free_items(items, cnt);
+            return NULL;
+        }
+    }
+    void* b = xpath_array_builder_new();
+    if (!b) {
+        free(cc);
+        free_items(items, cnt);
+        return NULL;
+    }
+    int ok = 1;
+    for (size_t k = 0; k < cnt && ok; k++) {
+        char* val = NULL;
+        if (cc) {
+            struct leptris_xpath_result* r =
+                xpath_call_function_item(ctx, cc, &items[k], 1);
+            if (!r) {
+                ok = 0;
+                break;
+            }
+            val = xpath_map_encode_value(r);
+            xpath_result_free(r);
+        } else {
+            const char* raw = items[k] ? items[k] : "";
+            if (xpath_agg_needs_escape(raw)) {
+                size_t rl = strlen(raw);
+                val = (char*)malloc(2 * rl + 1);
+                if (val) {
+                    size_t w = 0;
+                    for (size_t i = 0; i < rl; i++) {
+                        unsigned char c = (unsigned char)raw[i];
+                        if (xpath_agg_is_special(c)) {
+                            val[w++] = XPATH_AGG_ESC;
+                            val[w++] = xpath_agg_esc_code(c);
+                        } else {
+                            val[w++] = (char)c;
+                        }
+                    }
+                    val[w] = '\0';
+                }
+            } else {
+                val = leptris_strdup(raw);
+            }
+        }
+        if (!val) {
+            ok = 0;
+            break;
+        }
+        char key[24];
+        snprintf(key, sizeof(key), "%zu", k + 1);
+        xpath_array_builder_add(b, key, val);
+        free(val);
+    }
+    struct leptris_xpath_result* out = xpath_array_builder_finish(b);
+    free(cc);
+    free_items(items, cnt);
+    if (!ok) {
+        if (out) xpath_result_free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* ---- fn:map-to-element (F&O 4.0 §14.6.15) ----
+ * The inverse of element-to-map (14.6.12): reconstructs a standalone
+ * element node from a single-entry map. Layout selection follows
+ * 14.6.12.1 (plan entry for the name, then the "*" fallback, or the
+ * default simple / simple-plus / record / mixed candidates); each
+ * layout match rule and reconstruction rule follows 14.6.12.2. */
+#define ETM_NS_XMLNS "http://www.w3.org/2000/xmlns/"
+
+enum { M2E_R_CONTENT = 0, M2E_R_ATTR, M2E_R_ELEMENT };
+
+typedef enum {
+    M2V_ATOMIC = 0, M2V_MAP, M2V_ARRAY, M2V_EMPTY, M2V_SEQ, M2V_FUNC, M2V_OTHER
+} M2eValKind;
+
+typedef struct {
+    M2eValKind kind;
+    char* lexical;      /* ATOMIC: decoded lexical (owned) */
+    const char* atype;  /* ATOMIC: static type name or NULL */
+    int is_nil;         /* ATOMIC: the #fn:null QName marker */
+    char* carrier;      /* MAP/ARRAY: raw unescaped carrier (owned) */
+    char** seq_items;   /* SEQ: items (owned) */
+    size_t n_seq;
+} M2eVal;
+
+typedef struct {
+    char* local;    /* owned */
+    char* uri;      /* owned; "" when no namespace */
+    char* prefix;   /* owned; NULL when none retained */
+} M2eName;
+
+typedef struct {
+    XPathContext* ctx;
+    EtmOpts* o;
+    LeptrisDocument doc;
+} M2eState;
+
+typedef struct {
+    char** uris;
+    char** locals;
+    size_t n, cap;
+} M2eAttrSeen;
+
+static void m2e_val_clear(M2eVal* v) {
+    if (!v) return;
+    free(v->lexical);
+    free(v->carrier);
+    if (v->seq_items) {
+        for (size_t i = 0; i < v->n_seq; i++) free(v->seq_items[i]);
+        free(v->seq_items);
+    }
+    memset(v, 0, sizeof(*v));
+}
+
+static void m2e_name_clear(M2eName* nm) {
+    if (!nm) return;
+    free(nm->local);
+    free(nm->uri);
+    free(nm->prefix);
+    memset(nm, 0, sizeof(*nm));
+}
+
+static void m2e_free_entries(char** keys, char** vals, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (keys) free(keys[i]);
+        if (vals) free(vals[i]);
+    }
+    free(keys);
+    free(vals);
+}
+
+static int m2e_qname_is_nil(const char* lexical, const char* canon) {
+    static const char* const k_fn_null =
+        "{http://www.w3.org/2005/xpath-functions}null";
+    if (canon && strcmp(canon, k_fn_null) == 0) return 1;
+    if (!canon && lexical && strcmp(lexical, "fn:null") == 0) return 1;
+    return 0;
+}
+
+static void m2e_normalize(const char* raw, M2eVal* out) {
+    memset(out, 0, sizeof(*out));
+    if (!raw) raw = "";
+    if (raw[0] == '\x05') {
+        char** items = NULL;
+        size_t n = 0;
+        if (xpath_map_seq_items(raw, &items, &n)) {
+            if (n == 0) {
+                out->kind = M2V_EMPTY;
+                out->atype = "xs:string";
+                out->lexical = leptris_strdup("");
+                return;
+            }
+            if (n == 1) {
+                m2e_normalize(items[0], out);
+                free(items[0]);
+                free(items);
+                return;
+            }
+            out->kind = M2V_SEQ;
+            out->seq_items = items;
+            out->n_seq = n;
+            return;
+        }
+    }
+    if (raw[0] == '\x03' && raw[1]) {
+        if (raw[1] == 'E' && (raw[2] == '\0' || raw[2] == '\x01' ||
+                              raw[2] == '\x02')) {
+            out->kind = M2V_EMPTY;
+            out->atype = "xs:string";
+            out->lexical = leptris_strdup("");
+            return;
+        }
+        if (xpath_carrier_is_agg(raw) || xpath_carrier_is_fn(raw) ||
+            strncmp(raw, "\x03MAP", 4) == 0 ||
+            strncmp(raw, "\x03LST", 4) == 0) {
+            char* buf = leptris_strdup(raw);
+            if (buf) {
+                xpath_agg_unescape_inplace(buf);
+                if (xpath_carrier_is_map(buf)) {
+                    out->kind = M2V_MAP;
+                    out->carrier = buf;
+                    return;
+                }
+                if (xpath_carrier_is_array(buf)) {
+                    out->kind = M2V_ARRAY;
+                    out->carrier = buf;
+                    return;
+                }
+                if (xpath_carrier_is_fn(buf)) {
+                    out->kind = M2V_FUNC;
+                    free(buf);
+                    return;
+                }
+                free(buf);
+            }
+        }
+        if (raw[1] == 'Z') {
+            const char* sep = strchr(raw + 2, '\x1A');
+            out->kind = M2V_ATOMIC;
+            out->atype = "xs:QName";
+            if (sep) {
+                size_t ll = (size_t)(sep - (raw + 2));
+                char* lex = (char*)malloc(ll + 1);
+                if (lex) {
+                    memcpy(lex, raw + 2, ll);
+                    lex[ll] = '\0';
+                }
+                out->lexical = lex ? lex : leptris_strdup("");
+                out->is_nil = m2e_qname_is_nil(out->lexical, sep + 1);
+            } else {
+                out->lexical = leptris_strdup(raw + 2);
+                out->is_nil = m2e_qname_is_nil(out->lexical, NULL);
+            }
+            return;
+        }
+        if (raw[1] == 'B') {
+            out->kind = M2V_ATOMIC;
+            out->atype = "xs:boolean";
+            out->lexical = leptris_strdup(
+                (raw[2] == 't' || raw[2] == 'T' || raw[2] == '1') ? "true"
+                                                                  : "false");
+            return;
+        }
+        const char* at = map_atom_type_for_mark(raw[1]);
+        if (at) {
+            out->kind = M2V_ATOMIC;
+            out->atype = at;
+            out->lexical = leptris_strdup(raw + 2);
+            return;
+        }
+        if (raw[1] == 'A') {
+            const char* sep = strchr(raw, '\x01');
+            out->kind = M2V_ATOMIC;
+            out->atype = "xs:string";
+            out->lexical = leptris_strdup(sep ? sep + 1 : "");
+            return;
+        }
+        out->kind = M2V_OTHER;
+        return;
+    }
+    out->kind = M2V_ATOMIC;
+    out->atype = "xs:string";
+    out->lexical = leptris_strdup(raw);
+}
+
+static int m2e_valid_ncname(const char* s) {
+    if (!s || !*s) return 0;
+    size_t n = strlen(s), i = 0, idx = 0;
+    while (i < n) {
+        unsigned cp = 0;
+        size_t adv = etm_utf8_at(s, n, i, &cp);
+        if (adv == 1 && cp == ':') return 0;
+        if (!(idx == 0 ? etm_ncname_start_cp(cp) : etm_ncname_char_cp(cp)))
+            return 0;
+        i += adv;
+        idx++;
+    }
+    return 1;
+}
+
+static int m2e_stringish(const char* at) {
+    if (!at) return 1;
+    return strcmp(at, "xs:string") == 0 ||
+           strcmp(at, "xs:untypedAtomic") == 0 ||
+           strcmp(at, "xs:anyURI") == 0;
+}
+
+/* Decode one key into a name (14.6.12 rules, before prefix synthesis).
+ * parent_uri NULL means top-level (no ancestor element). */
+static int m2e_decode_name(XPathContext* ctx, EtmOpts* o, const char* key,
+                           int is_attr, const char* parent_uri,
+                           M2eName* out) {
+    memset(out, 0, sizeof(*out));
+    const char* k = key ? key : "";
+    const char* uri_in = NULL;
+    size_t uri_len = 0;
+    int explicit_ns = 0;
+    char* pfx = NULL;
+    char* local = NULL;
+
+    if (o->escape_names) {
+        if (k[0] == 'Q' && k[1] == '{') {
+            const char* close = strchr(k + 2, '}');
+            if (!close) goto bad;
+            uri_in = k + 2;
+            uri_len = (size_t)(close - (k + 2));
+            explicit_ns = 1;
+            local = etm_encode_local(close + 1);
+        } else if (strncmp(k, "xml:", 4) == 0) {
+            pfx = leptris_strdup("xml");
+            uri_in = ETM_NS_XML;
+            uri_len = strlen(uri_in);
+            explicit_ns = 1;
+            local = etm_encode_local(k + 4);
+        } else if (o->name_format == ETM_FMT_LEXICAL) {
+            const char* colon = strchr(k, ':');
+            if (colon && colon != k) {
+                size_t pl = (size_t)(colon - k);
+                char* pfx0 = (char*)malloc(pl + 1);
+                if (!pfx0) goto oom;
+                memcpy(pfx0, k, pl);
+                pfx0[pl] = '\0';
+                if (m2e_valid_ncname(pfx0)) {
+                    const char* u = xq_qname_prefix_uri(ctx, pfx0, pl);
+                    if (!u) {
+                        free(pfx0);
+                        goto bad;
+                    }
+                    pfx = pfx0;
+                    uri_in = u;
+                    uri_len = strlen(u);
+                    explicit_ns = 1;
+                    local = etm_encode_local(colon + 1);
+                } else {
+                    free(pfx0);
+                    local = etm_encode_local(k);
+                }
+            } else {
+                local = etm_encode_local(k);
+            }
+        } else {
+            local = etm_encode_local(k);
+        }
+        if (!local) goto oom;
+        if (!is_attr && !explicit_ns && !pfx &&
+            o->name_format == ETM_FMT_DEFAULT && parent_uri &&
+            parent_uri[0]) {
+            uri_in = parent_uri;
+            uri_len = strlen(parent_uri);
+            explicit_ns = 1;
+        }
+    } else {
+        if (k[0] == 'Q' && k[1] == '{') {
+            const char* close = strchr(k + 2, '}');
+            if (!close) goto bad;
+            uri_in = k + 2;
+            uri_len = (size_t)(close - (k + 2));
+            explicit_ns = 1;
+            const char* l = close + 1;
+            if (!m2e_valid_ncname(l)) goto bad;
+            local = leptris_strdup(l);
+        } else {
+            const char* colon = strchr(k, ':');
+            if (colon) {
+                size_t pl = (size_t)(colon - k);
+                if (pl == 0) goto bad;
+                const char* l = colon + 1;
+                if (strchr(l, ':')) goto bad;
+                if (!m2e_valid_ncname(l)) goto bad;
+                char* pfx0 = (char*)malloc(pl + 1);
+                if (!pfx0) goto oom;
+                memcpy(pfx0, k, pl);
+                pfx0[pl] = '\0';
+                if (!m2e_valid_ncname(pfx0)) {
+                    free(pfx0);
+                    goto bad;
+                }
+                if (strcmp(pfx0, "xml") == 0) {
+                    pfx = pfx0;
+                    uri_in = ETM_NS_XML;
+                    uri_len = strlen(uri_in);
+                } else {
+                    const char* u = xq_qname_prefix_uri(ctx, pfx0, pl);
+                    if (!u) {
+                        free(pfx0);
+                        goto bad;
+                    }
+                    pfx = pfx0;
+                    uri_in = u;
+                    uri_len = strlen(u);
+                }
+                explicit_ns = 1;
+                local = leptris_strdup(l);
+            } else {
+                if (!m2e_valid_ncname(k)) goto bad;
+                local = leptris_strdup(k);
+                if (!is_attr && o->name_format == ETM_FMT_DEFAULT &&
+                    parent_uri && parent_uri[0]) {
+                    uri_in = parent_uri;
+                    uri_len = strlen(parent_uri);
+                    explicit_ns = 1;
+                }
+            }
+        }
+        if (!local) goto oom;
+    }
+    if (explicit_ns && uri_len && uri_in &&
+        uri_len == strlen(ETM_NS_XMLNS) &&
+        strncmp(uri_in, ETM_NS_XMLNS, uri_len) == 0)
+        goto bad;
+    if (is_attr) {
+        if (!pfx && strcmp(local, "xmlns") == 0) goto bad;
+        if (pfx && strcmp(pfx, "xmlns") == 0) goto bad;
+    }
+    out->local = local;
+    local = NULL;
+    out->prefix = pfx;
+    pfx = NULL;
+    if (explicit_ns && uri_len) {
+        out->uri = (char*)malloc(uri_len + 1);
+        if (!out->uri) goto oom2;
+        memcpy(out->uri, uri_in, uri_len);
+        out->uri[uri_len] = '\0';
+    } else {
+        out->uri = leptris_strdup("");
+        if (!out->uri) goto oom2;
+    }
+    return 1;
+oom2:
+    m2e_name_clear(out);
+    etm_fail(ctx, "FOJS0009", "map-to-element: out of memory");
+    return 0;
+bad:
+    free(local);
+    free(pfx);
+    etm_fail(ctx, "FOJS0009", "map-to-element: invalid name");
+    return 0;
+oom:
+    free(local);
+    free(pfx);
+    etm_fail(ctx, "FOJS0009", "map-to-element: out of memory");
+    return 0;
+}
+
+/* Decode a plan child name: literal NCName or Q{uri}local (plan names
+ * are already in escaped form and are not escaped again). */
+static int m2e_decode_plan_name(XPathContext* ctx, const char* plan,
+                                M2eName* out) {
+    memset(out, 0, sizeof(*out));
+    if (!plan) {
+        etm_fail(ctx, "FOJS0009",
+                 "map-to-element: missing list child name");
+        return 0;
+    }
+    const char* local = plan;
+    const char* uri = NULL;
+    size_t ul = 0;
+    if (plan[0] == 'Q' && plan[1] == '{') {
+        const char* close = strchr(plan + 2, '}');
+        if (!close) {
+            etm_fail(ctx, "FOJS0009",
+                     "map-to-element: invalid plan child name");
+            return 0;
+        }
+        uri = plan + 2;
+        ul = (size_t)(close - (plan + 2));
+        local = close + 1;
+    }
+    if (!*local) {
+        etm_fail(ctx, "FOJS0009",
+                 "map-to-element: invalid plan child name");
+        return 0;
+    }
+    out->local = leptris_strdup(local);
+    if (!out->local) return 0;
+    if (ul) {
+        out->uri = (char*)malloc(ul + 1);
+        if (!out->uri) {
+            free(out->local);
+            out->local = NULL;
+            return 0;
+        }
+        memcpy(out->uri, uri, ul);
+        out->uri[ul] = '\0';
+    } else {
+        out->uri = leptris_strdup("");
+    }
+    return 1;
+}
+
+static int m2e_names_equal(const M2eName* a, const M2eName* b) {
+    return strcmp(a->local ? a->local : "", b->local ? b->local : "") == 0 &&
+           strcmp(a->uri ? a->uri : "", b->uri ? b->uri : "") == 0;
+}
+
+typedef struct {
+    int layout;
+    const char* child;   /* plan child name (borrowed from EtmOpts) */
+} M2eCand;
+
+static int m2e_candidates(const EtmOpts* o, const M2eName* nm,
+                          M2eCand out[4]) {
+    char* raw;
+    if (nm->uri && nm->uri[0]) {
+        size_t ul = strlen(nm->uri), ll = strlen(nm->local);
+        raw = (char*)malloc(ul + ll + 4);
+        if (!raw) return 0;
+        raw[0] = 'Q';
+        raw[1] = '{';
+        memcpy(raw + 2, nm->uri, ul);
+        raw[2 + ul] = '}';
+        memcpy(raw + 3 + ul, nm->local, ll + 1);
+    } else {
+        raw = leptris_strdup(nm->local ? nm->local : "");
+    }
+    if (!raw) return 0;
+    const EtmPlanEntry* pe = etm_plan_find(o, raw);
+    free(raw);
+    const EtmPlanEntry* fb =
+        o->has_fallback ? etm_plan_find(o, "*") : NULL;
+    if (pe && (pe->layout == ETM_L_ERROR || pe->layout == ETM_L_DEEPSKIP))
+        pe = NULL;
+    if (fb && (fb->layout == ETM_L_ERROR || fb->layout == ETM_L_DEEPSKIP))
+        fb = NULL;
+    int n = 0;
+    if (pe) {
+        out[n].layout = pe->layout;
+        out[n].child = pe->child;
+        n++;
+    }
+    if (fb) {
+        out[n].layout = fb->layout;
+        out[n].child = fb->child;
+        n++;
+    }
+    if (n == 0) {
+        out[0].layout = ETM_L_SIMPLE;
+        out[0].child = NULL;
+        out[1].layout = ETM_L_SIMPLE_PLUS;
+        out[1].child = NULL;
+        out[2].layout = ETM_L_RECORD;
+        out[2].child = NULL;
+        out[3].layout = ETM_L_MIXED;
+        out[3].child = NULL;
+        n = 4;
+    }
+    return n;
+}
+
+static int m2e_content_index(const EtmOpts* o, char** keys, size_t n,
+                             int is_array) {
+    const char* ck = o->content_key ? o->content_key : "#content";
+    size_t cl = strlen(ck);
+    int best = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char* k = keys[i] ? keys[i] : "";
+        size_t kl = strlen(k);
+        if (kl < cl) continue;
+        if (strcmp(k + kl - cl, ck) != 0) continue;
+        if (is_array) {
+            if (kl == cl) return (int)i;
+            continue;
+        }
+        int ok = 1;
+        for (size_t j = 0; j < kl - cl; j++)
+            if (k[j] != '#') { ok = 0; break; }
+        if (ok && kl > best_len) {
+            best = (int)i;
+            best_len = kl;
+        }
+    }
+    return best;
+}
+
+static const char* m2e_eff_marker(const EtmOpts* o, char** keys, size_t n,
+                                  int cidx) {
+    const char* base = o->attr_marker ? o->attr_marker : "@";
+    if (base[0] != '@') {
+        for (size_t i = 0; i < n; i++) {
+            if ((int)i == cidx) continue;
+            const char* k = keys[i] ? keys[i] : "";
+            if (k[0] == '@') return "@";
+        }
+    }
+    return base;
+}
+
+static int m2e_array_members(const M2eVal* v, M2eVal** out, size_t* n_out) {
+    *out = NULL;
+    *n_out = 0;
+    char** keys = NULL;
+    char** vals = NULL;
+    size_t n = 0;
+    if (!xpath_agg_entries_raw(v->carrier, &keys, &vals, &n)) return 0;
+    M2eVal* arr = NULL;
+    if (n) {
+        arr = (M2eVal*)calloc(n, sizeof(*arr));
+        if (!arr) {
+            m2e_free_entries(keys, vals, n);
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < n; i++)
+        m2e_normalize(vals[i] ? vals[i] : "", &arr[i]);
+    m2e_free_entries(keys, vals, n);
+    *out = arr;
+    *n_out = n;
+    return 1;
+}
+
+static void m2e_members_free(M2eVal* arr, size_t n) {
+    if (!arr) return;
+    for (size_t i = 0; i < n; i++) m2e_val_clear(&arr[i]);
+    free(arr);
+}
+
+static int m2e_value_matches_name(XPathContext* ctx, EtmOpts* o,
+                                  const M2eName* nm, const M2eVal* v);
+
+static int m2e_layout_matches(XPathContext* ctx, EtmOpts* o,
+                              const M2eName* nm, int layout,
+                              const char* child_plan, const M2eVal* v) {
+    if (v->is_nil) return 1;
+    switch (layout) {
+        case ETM_L_EMPTY:
+            if (v->kind == M2V_EMPTY) return 1;
+            return v->kind == M2V_ATOMIC && v->lexical &&
+                   v->lexical[0] == '\0';
+        case ETM_L_SIMPLE:
+        case ETM_L_XML:
+            return v->kind == M2V_ATOMIC || v->kind == M2V_EMPTY;
+        case ETM_L_RECORD:
+        case ETM_L_EMPTY_PLUS:
+        case ETM_L_SIMPLE_PLUS:
+        case ETM_L_LIST_PLUS: {
+            if (v->kind != M2V_MAP) return 0;
+            char** keys = NULL;
+            char** vals = NULL;
+            size_t n = 0;
+            if (!xpath_agg_entries_raw(v->carrier, &keys, &vals, &n))
+                return 0;
+            int cidx = m2e_content_index(o, keys, n, 0);
+            const char* marker = m2e_eff_marker(o, keys, n, cidx);
+            size_t ml = strlen(marker);
+            int has_elem = 0, n_elem = 0, elem_idx = -1;
+            for (size_t i = 0; i < n; i++) {
+                const char* k = keys[i] ? keys[i] : "";
+                if ((int)i == cidx) continue;
+                if (strncmp(k, marker, ml) == 0) continue;
+                has_elem = 1;
+                n_elem++;
+                elem_idx = (int)i;
+            }
+            int res = 0;
+            if (layout == ETM_L_RECORD) {
+                res = 1;
+            } else if (layout == ETM_L_EMPTY_PLUS) {
+                res = !has_elem;
+            } else if (layout == ETM_L_SIMPLE_PLUS) {
+                res = (cidx >= 0) && !has_elem;
+            } else if (!has_elem) {
+                res = 1;
+            } else if (n_elem == 1) {
+                M2eName pnm;
+                if (!m2e_decode_plan_name(ctx, child_plan, &pnm)) {
+                    res = -1;
+                } else {
+                    M2eName enm;
+                    if (!m2e_decode_name(ctx, o, keys[elem_idx], 0,
+                                         nm->uri, &enm)) {
+                        res = -1;
+                    } else {
+                        M2eVal ev;
+                        m2e_normalize(vals[elem_idx] ? vals[elem_idx] : "",
+                                      &ev);
+                        res = (ev.kind == M2V_ARRAY &&
+                               m2e_names_equal(&enm, &pnm))
+                                  ? 1 : 0;
+                        m2e_val_clear(&ev);
+                        m2e_name_clear(&enm);
+                    }
+                    m2e_name_clear(&pnm);
+                }
+            }
+            m2e_free_entries(keys, vals, n);
+            return res;
+        }
+        case ETM_L_LIST: {
+            if (v->kind != M2V_ARRAY) return 0;
+            M2eName pnm;
+            if (!m2e_decode_plan_name(ctx, child_plan, &pnm)) return -1;
+            M2eVal* members = NULL;
+            size_t nmem = 0;
+            if (!m2e_array_members(v, &members, &nmem)) {
+                m2e_name_clear(&pnm);
+                return 0;
+            }
+            int res = 1;
+            for (size_t i = 0; i < nmem && res == 1; i++) {
+                int m = m2e_value_matches_name(ctx, o, &pnm, &members[i]);
+                if (m <= 0) res = m;
+            }
+            m2e_members_free(members, nmem);
+            m2e_name_clear(&pnm);
+            return res;
+        }
+        case ETM_L_MIXED:
+        case ETM_L_SEQUENCE: {
+            if (v->kind != M2V_ARRAY) return 0;
+            M2eVal* members = NULL;
+            size_t nmem = 0;
+            if (!m2e_array_members(v, &members, &nmem)) return 0;
+            int ok = 1;
+            for (size_t i = 0; i < nmem && ok; i++) {
+                M2eVal* mv = &members[i];
+                if (mv->kind == M2V_EMPTY) continue;
+                if (layout == ETM_L_MIXED && mv->kind == M2V_ATOMIC &&
+                    m2e_stringish(mv->atype))
+                    continue;
+                if (mv->kind == M2V_MAP) {
+                    char** ks = NULL;
+                    char** vs = NULL;
+                    size_t kn = 0;
+                    if (xpath_agg_entries_raw(mv->carrier, &ks, &vs, &kn)) {
+                        int single = (kn == 1);
+                        m2e_free_entries(ks, vs, kn);
+                        if (single) continue;
+                    }
+                }
+                ok = 0;
+            }
+            m2e_members_free(members, nmem);
+            return ok;
+        }
+        default:
+            return 0;
+    }
+}
+
+static int m2e_value_matches_name(XPathContext* ctx, EtmOpts* o,
+                                  const M2eName* nm, const M2eVal* v) {
+    if (v->is_nil) return 1;
+    M2eCand cand[4];
+    int nc = m2e_candidates(o, nm, cand);
+    for (int i = 0; i < nc; i++) {
+        int m = m2e_layout_matches(ctx, o, nm, cand[i].layout,
+                                   cand[i].child, v);
+        if (m) return m;
+    }
+    return 0;
+}
+
+static int m2e_select_layout(XPathContext* ctx, EtmOpts* o,
+                             const M2eName* nm, const M2eVal* v,
+                             int* layout_out, char** child_out) {
+    *layout_out = 0;
+    *child_out = NULL;
+    M2eCand cand[4];
+    int nc = m2e_candidates(o, nm, cand);
+    for (int i = 0; i < nc; i++) {
+        int m = m2e_layout_matches(ctx, o, nm, cand[i].layout,
+                                   cand[i].child, v);
+        if (m < 0) return 0;
+        if (m) {
+            *layout_out = cand[i].layout;
+            *child_out = cand[i].child ? leptris_strdup(cand[i].child)
+                                       : NULL;
+            if (cand[i].child && !*child_out) return 0;
+            return 1;
+        }
+    }
+    etm_fail(ctx, "FOJS0009",
+             "map-to-element: value matches no layout");
+    return 0;
+}
+
+static void m2e_attrs_free(M2eAttrSeen* s) {
+    if (!s) return;
+    for (size_t i = 0; i < s->n; i++) {
+        free(s->uris[i]);
+        free(s->locals[i]);
+    }
+    free(s->uris);
+    free(s->locals);
+    memset(s, 0, sizeof(*s));
+}
+
+static int m2e_attr_seen_add(M2eState* st, M2eAttrSeen* s, const char* uri,
+                             const char* local) {
+    const char* u = uri ? uri : "";
+    for (size_t i = 0; i < s->n; i++) {
+        if (strcmp(s->uris[i], u) == 0 &&
+            strcmp(s->locals[i], local) == 0) {
+            etm_fail(st->ctx, "FOJS0009",
+                     "map-to-element: duplicate attribute name");
+            return 0;
+        }
+    }
+    if (s->n == s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 4;
+        char** nu = (char**)realloc(s->uris, nc * sizeof(char*));
+        if (!nu) return 0;
+        s->uris = nu;
+        char** nl = (char**)realloc(s->locals, nc * sizeof(char*));
+        if (!nl) return 0;
+        s->locals = nl;
+        s->cap = nc;
+    }
+    s->uris[s->n] = leptris_strdup(u);
+    s->locals[s->n] = leptris_strdup(local);
+    if (!s->uris[s->n] || !s->locals[s->n]) return 0;
+    s->n++;
+    return 1;
+}
+
+static int m2e_elem_decls(M2eState* st, LeptrisElement elem,
+                          const M2eName* nm, LeptrisElement parent) {
+    const char* uri = nm->uri ? nm->uri : "";
+    if (nm->prefix && nm->prefix[0]) {
+        if (strcmp(nm->prefix, "xml") == 0) return 1;
+        const char* cur =
+            parent ? leptris_element_lookup_namespace(parent, nm->prefix)
+                   : NULL;
+        if (!(cur && strcmp(cur, uri) == 0)) {
+            if (leptris_element_add_namespace_definition(
+                    elem, nm->prefix, uri) != LEPTRIS_OK) {
+                etm_fail(st->ctx, "FOJS0009",
+                         "map-to-element: namespace declaration failed");
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if (uri[0]) {
+        const char* cur =
+            parent ? leptris_element_lookup_namespace(parent, NULL) : NULL;
+        if (!(cur && strcmp(cur, uri) == 0)) {
+            if (leptris_element_add_namespace_definition(elem, NULL, uri) !=
+                LEPTRIS_OK) {
+                etm_fail(st->ctx, "FOJS0009",
+                         "map-to-element: namespace declaration failed");
+                return 0;
+            }
+        }
+    } else {
+        const char* cur =
+            parent ? leptris_element_lookup_namespace(parent, NULL) : NULL;
+        if (cur && cur[0]) {
+            if (leptris_element_add_namespace_definition(elem, NULL, "") !=
+                LEPTRIS_OK) {
+                etm_fail(st->ctx, "FOJS0009",
+                         "map-to-element: namespace declaration failed");
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static LeptrisElement m2e_create_elem(M2eState* st, const M2eName* nm,
+                                      LeptrisElement parent) {
+    char* qname;
+    if (nm->prefix && nm->prefix[0]) {
+        size_t pl = strlen(nm->prefix), ll = strlen(nm->local);
+        qname = (char*)malloc(pl + ll + 2);
+        if (!qname) return NULL;
+        memcpy(qname, nm->prefix, pl);
+        qname[pl] = ':';
+        memcpy(qname + pl + 1, nm->local, ll + 1);
+    } else {
+        qname = leptris_strdup(nm->local ? nm->local : "");
+        if (!qname) return NULL;
+    }
+    LeptrisElement elem = leptris_element_create(st->doc, qname);
+    free(qname);
+    if (!elem) return NULL;
+    if (nm->uri && nm->uri[0])
+        leptris_element_set_namespace_uri(elem, nm->uri);
+    if (!m2e_elem_decls(st, elem, nm, parent)) return NULL;
+    if (parent) {
+        if (leptris_element_append_child(parent, elem) != LEPTRIS_OK) {
+            etm_fail(st->ctx, "FOJS0009",
+                     "map-to-element: append child failed");
+            return NULL;
+        }
+    }
+    return elem;
+}
+
+static int m2e_add_attr(M2eState* st, LeptrisElement elem,
+                        M2eAttrSeen* seen, const M2eName* nm,
+                        const char* lexical) {
+    if (!m2e_attr_seen_add(st, seen, nm->uri, nm->local)) return 0;
+    const char* uri = nm->uri ? nm->uri : "";
+    char* qname = NULL;
+    char synth[32];
+    const char* pfx = nm->prefix;
+    if (uri[0]) {
+        if (!pfx || !pfx[0]) {
+            if (strcmp(uri, ETM_NS_XML) == 0) {
+                pfx = "xml";
+            } else {
+                pfx = NULL;
+                for (int i = 0; i < 1000; i++) {
+                    snprintf(synth, sizeof(synth), "ns%d", i);
+                    const char* cur =
+                        leptris_element_lookup_namespace(elem, synth);
+                    if (!cur || strcmp(cur, uri) == 0) {
+                        pfx = synth;
+                        break;
+                    }
+                }
+                if (!pfx) {
+                    etm_fail(st->ctx, "FOJS0009",
+                             "map-to-element: cannot bind attribute prefix");
+                    return 0;
+                }
+            }
+        }
+        if (strcmp(pfx, "xml") != 0) {
+            const char* cur = leptris_element_lookup_namespace(elem, pfx);
+            if (!(cur && strcmp(cur, uri) == 0)) {
+                if (leptris_element_add_namespace_definition(elem, pfx,
+                                                             uri) !=
+                    LEPTRIS_OK) {
+                    etm_fail(st->ctx, "FOJS0009",
+                             "map-to-element: namespace declaration failed");
+                    return 0;
+                }
+            }
+        }
+        size_t pl = strlen(pfx), ll = strlen(nm->local);
+        qname = (char*)malloc(pl + ll + 2);
+        if (!qname) return 0;
+        memcpy(qname, pfx, pl);
+        qname[pl] = ':';
+        memcpy(qname + pl + 1, nm->local, ll + 1);
+    } else {
+        qname = leptris_strdup(nm->local);
+        if (!qname) return 0;
+    }
+    LeptrisStatus rc = leptris_element_set_attribute(
+        elem, qname, lexical ? lexical : "");
+    free(qname);
+    if (rc != LEPTRIS_OK) {
+        etm_fail(st->ctx, "FOJS0009",
+                 "map-to-element: attribute set failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int m2e_add_nil(M2eState* st, LeptrisElement elem,
+                       M2eAttrSeen* seen) {
+    if (!m2e_attr_seen_add(st, seen, ETM_NS_XSI, "nil")) return 0;
+    const char* cur = leptris_element_lookup_namespace(elem, "xsi");
+    if (!(cur && strcmp(cur, ETM_NS_XSI) == 0)) {
+        if (leptris_element_add_namespace_definition(elem, "xsi",
+                                                     ETM_NS_XSI) !=
+            LEPTRIS_OK) {
+            etm_fail(st->ctx, "FOJS0009",
+                     "map-to-element: namespace declaration failed");
+            return 0;
+        }
+    }
+    if (leptris_element_set_attribute(elem, "xsi:nil", "true") !=
+        LEPTRIS_OK) {
+        etm_fail(st->ctx, "FOJS0009",
+                 "map-to-element: attribute set failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int m2e_append_text(M2eState* st, LeptrisElement parent,
+                           const char* s) {
+    if (!s || !*s) return 1;
+    LeptrisNodeRef tn = leptris_text_node_create(st->doc, s);
+    if (!tn) return 0;
+    return leptris_element_append_child(parent, (LeptrisElement)tn) ==
+           LEPTRIS_OK;
+}
+
+static int m2e_parse_xml_element(M2eState* st, const char* text,
+                                 LeptrisDocument* doc_out,
+                                 LeptrisElement* root_out) {
+    *doc_out = NULL;
+    *root_out = NULL;
+    LeptrisDocument pdoc = leptris_parse_string(text, strlen(text), NULL);
+    if (!pdoc) {
+        etm_fail(st->ctx, "FOJS0009",
+                 "map-to-element: xml layout parse failed");
+        return 0;
+    }
+    LeptrisNodeRef dn = leptris_document_node(pdoc);
+    int n_el = 0, n_other = 0;
+    LeptrisElement root = NULL;
+    for (LeptrisNodeRef c = dn ? leptris_node_first_child(dn) : NULL; c;
+         c = leptris_node_next_sibling(c)) {
+        int ty = (int)leptris_node_get_type(c);
+        if (ty == (int)LEPTRIS_NODE_TYPE_ELEMENT) {
+            root = (LeptrisElement)c;
+            n_el++;
+        } else {
+            n_other++;
+        }
+    }
+    if (n_el != 1 || n_other != 0) {
+        leptris_document_free(pdoc);
+        etm_fail(st->ctx, "FOJS0009",
+                 "map-to-element: xml layout requires a single element");
+        return 0;
+    }
+    *doc_out = pdoc;
+    *root_out = root;
+    return 1;
+}
+
+static int m2e_build_element(M2eState* st, const M2eName* nm,
+                             const M2eVal* v, LeptrisElement parent,
+                             int top_level, LeptrisElement* out_elem);
+
+static int m2e_fill_mixed_layout(M2eState* st, LeptrisElement elem,
+                                 const M2eName* nm, const M2eVal* v,
+                                 M2eAttrSeen* seen) {
+    XPathContext* ctx = st->ctx;
+    EtmOpts* o = st->o;
+    M2eVal* members = NULL;
+    size_t nmem = 0;
+    if (!m2e_array_members(v, &members, &nmem)) {
+        etm_fail(ctx, "FOJS0009", "map-to-element: invalid array");
+        return 0;
+    }
+    int ok = 1;
+    int has_prev = 0, prev_attr = 0, prev_string = 0;
+    const char* base_marker = o->attr_marker ? o->attr_marker : "@";
+    const char* ckey = o->content_key ? o->content_key : "#content";
+    for (size_t i = 0; i < nmem && ok; i++) {
+        M2eVal* mv = &members[i];
+        if (mv->kind == M2V_EMPTY ||
+            (mv->kind == M2V_ATOMIC && m2e_stringish(mv->atype))) {
+            if (prev_string) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: adjacent strings in mixed content");
+                ok = 0;
+                break;
+            }
+            if (!m2e_append_text(st, elem,
+                                 mv->lexical ? mv->lexical : "")) {
+                ok = 0;
+                break;
+            }
+            prev_string = 1;
+            prev_attr = 0;
+            has_prev = 1;
+            continue;
+        }
+        if (mv->kind != M2V_MAP) {
+            etm_fail(ctx, "FOJS0009",
+                     "map-to-element: invalid mixed content member");
+            ok = 0;
+            break;
+        }
+        char** keys = NULL;
+        char** vals = NULL;
+        size_t n = 0;
+        if (!xpath_agg_entries_raw(mv->carrier, &keys, &vals, &n)) {
+            ok = 0;
+            break;
+        }
+        if (n != 1) {
+            m2e_free_entries(keys, vals, n);
+            etm_fail(ctx, "FOJS0009",
+                     "map-to-element: array member map must be "
+                     "single-entry");
+            ok = 0;
+            break;
+        }
+        const char* key = keys[0] ? keys[0] : "";
+        const char* rawval = vals[0] ? vals[0] : "";
+        int is_content = (strcmp(key, ckey) == 0);
+        int is_comment = !is_content && strcmp(key, "#comment") == 0;
+        int is_pi = !is_content && !is_comment &&
+                    strcmp(key, "#processing-instruction") == 0;
+        const char* marker = base_marker;
+        if (!is_content && !is_comment && !is_pi && marker[0] != '@' &&
+            key[0] == '@')
+            marker = "@";
+        size_t ml = strlen(marker);
+        int is_attr = !is_content && !is_comment && !is_pi &&
+                      strncmp(key, marker, ml) == 0;
+        if (is_content) {
+            M2eVal cv;
+            m2e_normalize(rawval, &cv);
+            if (!(cv.kind == M2V_ATOMIC && cv.is_nil)) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: content key in array must be "
+                         "#fn:null");
+                ok = 0;
+            } else if (has_prev && !prev_attr) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: nilled marker after "
+                         "non-attribute");
+                ok = 0;
+            } else if (!m2e_add_nil(st, elem, seen)) {
+                ok = 0;
+            }
+            m2e_val_clear(&cv);
+            if (ok) {
+                prev_attr = 0;
+                prev_string = 0;
+                has_prev = 1;
+            }
+        } else if (is_comment) {
+            M2eVal cv;
+            m2e_normalize(rawval, &cv);
+            if (!(cv.kind == M2V_ATOMIC && !cv.is_nil)) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: comment value must be a string");
+                ok = 0;
+            } else {
+                const char* data = cv.lexical ? cv.lexical : "";
+                size_t dl = strlen(data);
+                if (strstr(data, "--") || (dl && data[dl - 1] == '-')) {
+                    etm_fail(ctx, "FOJS0009",
+                             "map-to-element: invalid comment content");
+                    ok = 0;
+                } else {
+                    LeptrisNodeRef cn =
+                        leptris_comment_node_create(st->doc, data);
+                    if (!cn ||
+                        leptris_element_append_child(
+                            elem, (LeptrisElement)cn) != LEPTRIS_OK) {
+                        etm_fail(ctx, "FOJS0009",
+                                 "map-to-element: comment creation failed");
+                        ok = 0;
+                    }
+                }
+            }
+            m2e_val_clear(&cv);
+            if (ok) {
+                prev_attr = 0;
+                prev_string = 0;
+                has_prev = 1;
+            }
+        } else if (is_pi) {
+            M2eVal pv;
+            m2e_normalize(rawval, &pv);
+            int bad = 1;
+            if (pv.kind == M2V_MAP) {
+                char** pks = NULL;
+                char** pvs = NULL;
+                size_t pn = 0;
+                if (xpath_agg_entries_raw(pv.carrier, &pks, &pvs, &pn)) {
+                    char* tgt = NULL;
+                    char* dat = NULL;
+                    int tseen = 0, dseen = 0;
+                    int okv = (pn == 2);
+                    for (size_t j = 0; j < pn && okv; j++) {
+                        const char* pk = pks[j] ? pks[j] : "";
+                        M2eVal fv;
+                        m2e_normalize(pvs[j] ? pvs[j] : "", &fv);
+                        if (fv.kind != M2V_ATOMIC || fv.is_nil ||
+                            !m2e_stringish(fv.atype)) {
+                            okv = 0;
+                        } else if (strcmp(pk, "#target") == 0 && !tseen) {
+                            tgt = fv.lexical;
+                            fv.lexical = NULL;
+                            tseen = 1;
+                        } else if (strcmp(pk, "#data") == 0 && !dseen) {
+                            dat = fv.lexical;
+                            fv.lexical = NULL;
+                            dseen = 1;
+                        } else {
+                            okv = 0;
+                        }
+                        m2e_val_clear(&fv);
+                    }
+                    if (okv && tseen && dseen && tgt && dat &&
+                        m2e_valid_ncname(tgt) &&
+                        strcasecmp(tgt, "xml") != 0 &&
+                        !strstr(dat, "?>")) {
+                        LeptrisNodeRef pin =
+                            leptris_pi_node_create(st->doc, tgt, dat);
+                        if (pin &&
+                            leptris_element_append_child(
+                                elem, (LeptrisElement)pin) == LEPTRIS_OK)
+                            bad = 0;
+                    }
+                    free(tgt);
+                    free(dat);
+                    m2e_free_entries(pks, pvs, pn);
+                }
+            }
+            m2e_val_clear(&pv);
+            if (bad) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: invalid processing instruction");
+                ok = 0;
+            } else {
+                prev_attr = 0;
+                prev_string = 0;
+                has_prev = 1;
+            }
+        } else if (is_attr) {
+            if (has_prev && !prev_attr) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: attribute after non-attribute");
+                ok = 0;
+            } else {
+                M2eName anm;
+                if (!m2e_decode_name(ctx, o, key + ml, 1, NULL, &anm)) {
+                    ok = 0;
+                } else {
+                    M2eVal av;
+                    m2e_normalize(rawval, &av);
+                    const char* lex = NULL;
+                    if (av.kind == M2V_EMPTY) lex = "";
+                    else if (av.kind == M2V_ATOMIC && !av.is_nil)
+                        lex = av.lexical ? av.lexical : "";
+                    if (!lex) {
+                        etm_fail(ctx, "FOJS0009",
+                                 "map-to-element: attribute value must be "
+                                 "atomic");
+                        ok = 0;
+                    } else if (!m2e_add_attr(st, elem, seen, &anm, lex)) {
+                        ok = 0;
+                    }
+                    m2e_val_clear(&av);
+                    m2e_name_clear(&anm);
+                }
+            }
+            if (ok) {
+                prev_attr = 1;
+                prev_string = 0;
+                has_prev = 1;
+            }
+        } else {
+            M2eName cnm;
+            if (!m2e_decode_name(ctx, o, key, 0, nm->uri, &cnm)) {
+                ok = 0;
+            } else {
+                M2eVal ev;
+                m2e_normalize(rawval, &ev);
+                LeptrisElement ch = NULL;
+                if (!m2e_build_element(st, &cnm, &ev, elem, 0, &ch))
+                    ok = 0;
+                m2e_val_clear(&ev);
+                m2e_name_clear(&cnm);
+            }
+            if (ok) {
+                prev_attr = 0;
+                prev_string = 0;
+                has_prev = 1;
+            }
+        }
+        m2e_free_entries(keys, vals, n);
+    }
+    m2e_members_free(members, nmem);
+    return ok;
+}
+
+static int m2e_fill_list_layout(M2eState* st, LeptrisElement elem,
+                                const char* child_plan, const M2eVal* v) {
+    XPathContext* ctx = st->ctx;
+    M2eName pnm;
+    if (!m2e_decode_plan_name(ctx, child_plan, &pnm)) return 0;
+    M2eVal* members = NULL;
+    size_t nmem = 0;
+    if (!m2e_array_members(v, &members, &nmem)) {
+        m2e_name_clear(&pnm);
+        etm_fail(ctx, "FOJS0009", "map-to-element: invalid list array");
+        return 0;
+    }
+    int ok = 1;
+    for (size_t i = 0; i < nmem && ok; i++) {
+        LeptrisElement ch = NULL;
+        ok = m2e_build_element(st, &pnm, &members[i], elem, 0, &ch);
+    }
+    m2e_members_free(members, nmem);
+    m2e_name_clear(&pnm);
+    return ok;
+}
+
+static int m2e_fill_map_layout(M2eState* st, LeptrisElement elem,
+                               const M2eName* nm, int layout,
+                               const char* child_plan, const M2eVal* v,
+                               M2eAttrSeen* seen) {
+    XPathContext* ctx = st->ctx;
+    EtmOpts* o = st->o;
+    char** keys = NULL;
+    char** vals = NULL;
+    size_t n = 0;
+    if (!xpath_agg_entries_raw(v->carrier, &keys, &vals, &n)) {
+        etm_fail(ctx, "FOJS0009", "map-to-element: invalid map");
+        return 0;
+    }
+    int cidx = m2e_content_index(o, keys, n, 0);
+    const char* marker = m2e_eff_marker(o, keys, n, cidx);
+    size_t ml = strlen(marker);
+    int ok = 1;
+    for (size_t i = 0; i < n && ok; i++) {
+        const char* key = keys[i] ? keys[i] : "";
+        const char* rawval = vals[i] ? vals[i] : "";
+        int role;
+        if ((int)i == cidx) role = M2E_R_CONTENT;
+        else if (strncmp(key, marker, ml) == 0) role = M2E_R_ATTR;
+        else role = M2E_R_ELEMENT;
+        if (role == M2E_R_CONTENT) {
+            M2eVal cv;
+            m2e_normalize(rawval, &cv);
+            if (layout == ETM_L_SIMPLE_PLUS) {
+                if (cv.kind == M2V_EMPTY) {
+                    /* zero-length string content */
+                } else if (cv.kind == M2V_ATOMIC && !cv.is_nil) {
+                    if (!m2e_append_text(st, elem,
+                                         cv.lexical ? cv.lexical : ""))
+                        ok = 0;
+                } else if (cv.kind == M2V_ATOMIC && cv.is_nil) {
+                    ok = m2e_add_nil(st, elem, seen);
+                } else {
+                    etm_fail(ctx, "FOJS0009",
+                             "map-to-element: content value must be atomic");
+                    ok = 0;
+                }
+            } else {
+                if (cv.kind == M2V_ATOMIC && cv.is_nil) {
+                    ok = m2e_add_nil(st, elem, seen);
+                } else {
+                    etm_fail(ctx, "FOJS0009",
+                             "map-to-element: content key requires "
+                             "#fn:null");
+                    ok = 0;
+                }
+            }
+            m2e_val_clear(&cv);
+        } else if (role == M2E_R_ATTR) {
+            M2eName anm;
+            if (!m2e_decode_name(ctx, o, key + ml, 1, NULL, &anm)) {
+                ok = 0;
+                break;
+            }
+            M2eVal av;
+            m2e_normalize(rawval, &av);
+            const char* lex = NULL;
+            if (av.kind == M2V_EMPTY) lex = "";
+            else if (av.kind == M2V_ATOMIC && !av.is_nil)
+                lex = av.lexical ? av.lexical : "";
+            if (!lex) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: attribute value must be atomic");
+                ok = 0;
+            } else {
+                ok = m2e_add_attr(st, elem, seen, &anm, lex);
+            }
+            m2e_val_clear(&av);
+            m2e_name_clear(&anm);
+        } else if (layout == ETM_L_LIST_PLUS) {
+            M2eName pnm;
+            if (!m2e_decode_plan_name(ctx, child_plan, &pnm)) {
+                ok = 0;
+                break;
+            }
+            M2eVal ev;
+            m2e_normalize(rawval, &ev);
+            if (ev.kind != M2V_ARRAY) {
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: list-plus child must be an array");
+                ok = 0;
+            } else {
+                M2eVal* members = NULL;
+                size_t nmem = 0;
+                if (!m2e_array_members(&ev, &members, &nmem)) {
+                    ok = 0;
+                } else {
+                    for (size_t j = 0; j < nmem && ok; j++) {
+                        LeptrisElement ch = NULL;
+                        ok = m2e_build_element(st, &pnm, &members[j], elem,
+                                               0, &ch);
+                    }
+                    m2e_members_free(members, nmem);
+                }
+            }
+            m2e_val_clear(&ev);
+            m2e_name_clear(&pnm);
+        } else {
+            M2eName cnm;
+            if (!m2e_decode_name(ctx, o, key, 0, nm->uri, &cnm)) {
+                ok = 0;
+                break;
+            }
+            M2eVal ev;
+            m2e_normalize(rawval, &ev);
+            if (ev.kind == M2V_ATOMIC && ev.is_nil) {
+                LeptrisElement ch = NULL;
+                ok = m2e_build_element(st, &cnm, &ev, elem, 0, &ch);
+            } else if (ev.kind == M2V_ARRAY) {
+                M2eVal* members = NULL;
+                size_t nmem = 0;
+                if (!m2e_array_members(&ev, &members, &nmem)) {
+                    etm_fail(ctx, "FOJS0009",
+                             "map-to-element: invalid child array");
+                    ok = 0;
+                } else {
+                    int all_match = nmem > 0;
+                    for (size_t j = 0; j < nmem && all_match; j++) {
+                        int mm = m2e_value_matches_name(ctx, o, &cnm,
+                                                        &members[j]);
+                        if (mm <= 0) {
+                            all_match = 0;
+                            if (mm < 0) ok = 0;
+                        }
+                    }
+                    if (ok && all_match) {
+                        for (size_t j = 0; j < nmem && ok; j++) {
+                            LeptrisElement ch = NULL;
+                            ok = m2e_build_element(st, &cnm, &members[j],
+                                                   elem, 0, &ch);
+                        }
+                    } else if (ok) {
+                        LeptrisElement ch = NULL;
+                        ok = m2e_build_element(st, &cnm, &ev, elem, 0, &ch);
+                    }
+                    m2e_members_free(members, nmem);
+                }
+            } else {
+                LeptrisElement ch = NULL;
+                ok = m2e_build_element(st, &cnm, &ev, elem, 0, &ch);
+            }
+            m2e_val_clear(&ev);
+            m2e_name_clear(&cnm);
+        }
+    }
+    m2e_free_entries(keys, vals, n);
+    return ok;
+}
+
+static int m2e_fill_layout(M2eState* st, LeptrisElement elem,
+                           const M2eName* nm, int layout,
+                           const char* child_plan, const M2eVal* v,
+                           M2eAttrSeen* seen) {
+    switch (layout) {
+        case ETM_L_EMPTY:
+            return 1;
+        case ETM_L_SIMPLE:
+            if (!m2e_append_text(st, elem, v->lexical ? v->lexical : "")) {
+                etm_fail(st->ctx, "FOJS0009",
+                         "map-to-element: text creation failed");
+                return 0;
+            }
+            return 1;
+        case ETM_L_RECORD:
+        case ETM_L_EMPTY_PLUS:
+        case ETM_L_SIMPLE_PLUS:
+        case ETM_L_LIST_PLUS:
+            return m2e_fill_map_layout(st, elem, nm, layout, child_plan, v,
+                                       seen);
+        case ETM_L_LIST:
+            return m2e_fill_list_layout(st, elem, child_plan, v);
+        case ETM_L_MIXED:
+        case ETM_L_SEQUENCE:
+            return m2e_fill_mixed_layout(st, elem, nm, v, seen);
+        default:
+            etm_fail(st->ctx, "FOJS0009",
+                     "map-to-element: unsupported layout");
+            return 0;
+    }
+}
+
+static int m2e_build_element(M2eState* st, const M2eName* nm,
+                             const M2eVal* v, LeptrisElement parent,
+                             int top_level, LeptrisElement* out_elem) {
+    XPathContext* ctx = st->ctx;
+    *out_elem = NULL;
+    if (v->is_nil) {
+        LeptrisElement e = m2e_create_elem(st, nm, parent);
+        if (!e) return 0;
+        M2eAttrSeen seen = {0};
+        int ok = m2e_add_nil(st, e, &seen);
+        m2e_attrs_free(&seen);
+        if (!ok) return 0;
+        *out_elem = e;
+        return 1;
+    }
+    int layout = 0;
+    char* child_plan = NULL;
+    if (!m2e_select_layout(ctx, st->o, nm, v, &layout, &child_plan))
+        return 0;
+    if (layout == ETM_L_XML) {
+        const char* text = v->lexical ? v->lexical : "";
+        LeptrisDocument pdoc = NULL;
+        LeptrisElement root = NULL;
+        if (!m2e_parse_xml_element(st, text, &pdoc, &root)) {
+            free(child_plan);
+            return 0;
+        }
+        free(child_plan);
+        if (top_level) {
+            if (st->doc) {
+                leptris_document_free(st->doc);
+                st->doc = NULL;
+            }
+            if (xq_anchor_on_source(ctx, pdoc) != 0) {
+                leptris_document_free(pdoc);
+                etm_fail(ctx, "FOJS0009",
+                         "map-to-element: cannot anchor result");
+                return 0;
+            }
+            *out_elem = root;
+            return 1;
+        }
+        LeptrisElement copy =
+            parent ? leptris_element_append_copy(parent, root) : NULL;
+        leptris_document_free(pdoc);
+        if (!copy) {
+            etm_fail(ctx, "FOJS0009",
+                     "map-to-element: xml element append failed");
+            return 0;
+        }
+        *out_elem = copy;
+        return 1;
+    }
+    LeptrisElement e = m2e_create_elem(st, nm, parent);
+    if (!e) {
+        free(child_plan);
+        etm_fail(ctx, "FOJS0009",
+                 "map-to-element: element creation failed");
+        return 0;
+    }
+    M2eAttrSeen seen = {0};
+    int ok = m2e_fill_layout(st, e, nm, layout, child_plan, v, &seen);
+    m2e_attrs_free(&seen);
+    free(child_plan);
+    if (!ok) return 0;
+    *out_elem = e;
+    return 1;
+}
+
+static struct leptris_xpath_result* fn_map_to_element(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    if (n < 1) return NULL;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    if (r->type != XPATH_RESULT_NODESET || !r->value.nodeset_value) {
+        leptris_xpath_result_free(r);
+        etm_fail(ctx, "XPTY0004",
+                 "map-to-element: $map must be a map");
+        return NULL;
+    }
+    XPathNodeSet* ns = r->value.nodeset_value;
+    char* carrier = NULL;
+    int empty_input = 0;
+    if (ns->count == 0) {
+        empty_input = 1;
+    } else if (ns->count == 1) {
+        void* nd = ns->nodes[0];
+        if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && xpath_carrier_is_map(c))
+                carrier = leptris_strdup(c);
+        }
+        if (!carrier) {
+            leptris_xpath_result_free(r);
+            etm_fail(ctx, "XPTY0004",
+                     "map-to-element: $map must be a map");
+            return NULL;
+        }
+    } else {
+        leptris_xpath_result_free(r);
+        etm_fail(ctx, "XPTY0004",
+                 "map-to-element: $map must be a single map");
+        return NULL;
+    }
+    leptris_xpath_result_free(r);
+
+    EtmOpts o;
+    memset(&o, 0, sizeof(o));
+    o.name_format = ETM_FMT_DEFAULT;
+    o.attr_marker = leptris_strdup("@");
+    o.content_key = leptris_strdup("#content");
+    o.reject_unknown = 1;
+    if (n >= 2) {
+        if (!etm_read_options(&o, ctx, args[1])) {
+            free(carrier);
+            etm_opts_free(&o);
+            return NULL;
+        }
+    }
+    if (empty_input) {
+        free(carrier);
+        etm_opts_free(&o);
+        return seq_new();
+    }
+    char** keys = NULL;
+    char** vals = NULL;
+    size_t nent = 0;
+    if (!carrier ||
+        !xpath_agg_entries_raw(carrier, &keys, &vals, &nent)) {
+        free(carrier);
+        etm_opts_free(&o);
+        etm_fail(ctx, "FOJS0009", "map-to-element: out of memory");
+        return NULL;
+    }
+    free(carrier);
+    if (nent != 1) {
+        m2e_free_entries(keys, vals, nent);
+        etm_opts_free(&o);
+        etm_fail(ctx, "FOJS0009",
+                 "map-to-element: $map must be a single-entry map");
+        return NULL;
+    }
+    const char* key = keys[0] ? keys[0] : "";
+    const char* rawval = vals[0] ? vals[0] : "";
+    if (key[0] == '\x03') {
+        m2e_free_entries(keys, vals, nent);
+        etm_opts_free(&o);
+        etm_fail(ctx, "FOJS0009",
+                 "map-to-element: the map key must be a string");
+        return NULL;
+    }
+    M2eName root_name;
+    if (!m2e_decode_name(ctx, &o, key, 0, NULL, &root_name)) {
+        m2e_free_entries(keys, vals, nent);
+        etm_opts_free(&o);
+        return NULL;
+    }
+    M2eVal root_val;
+    m2e_normalize(rawval, &root_val);
+    m2e_free_entries(keys, vals, nent);
+    M2eState st;
+    memset(&st, 0, sizeof(st));
+    st.ctx = ctx;
+    st.o = &o;
+    st.doc = leptris_document_create();
+    if (!st.doc) {
+        m2e_name_clear(&root_name);
+        m2e_val_clear(&root_val);
+        etm_opts_free(&o);
+        return NULL;
+    }
+    LeptrisElement root = NULL;
+    int ok = m2e_build_element(&st, &root_name, &root_val, NULL, 1, &root);
+    m2e_name_clear(&root_name);
+    m2e_val_clear(&root_val);
+    etm_opts_free(&o);
+    if (!ok) {
+        if (st.doc) leptris_document_free(st.doc);
+        return NULL;
+    }
+    if (st.doc) {
+        if (xq_anchor_on_source(ctx, st.doc) != 0) {
+            leptris_document_free(st.doc);
+            etm_fail(ctx, "FOJS0009",
+                     "map-to-element: cannot anchor result");
+            return NULL;
+        }
+    }
+    XPathNodeSet* out = xpath_nodeset_new();
+    if (!out) return NULL;
+    xpath_nodeset_add(out, root);
+    struct leptris_xpath_result* res =
+        xpath_result_new(XPATH_RESULT_NODESET);
+    if (!res) {
+        xpath_nodeset_free(out);
+        return NULL;
+    }
+    res->value.nodeset_value = out;
+    return res;
 }
 
 /* ---- integer lexing helpers ---- */
@@ -20536,6 +22302,8 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "map:find", fn_map_find, 2, 2);
     /* Arrays (08C) — canonical array: prefix, over the map repr. */
     xpath_function_registry_register(registry, "array:size", fn_map_size, 1, 1);
+    xpath_function_registry_register(registry, "array:build",
+                                     fn_array_build, 1, 2);
     xpath_function_registry_register(registry, "array:get", fn_array_get, 2, 2);
     xpath_function_registry_register(registry, "array:append", fn_array_append, 2, 2);
     xpath_function_registry_register(registry, "array:put", fn_array_put, 3, 3);
@@ -20561,6 +22329,8 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
                                      fn_element_to_map, 1, 2);
     xpath_function_registry_register(registry, "element-to-map-plan",
                                      fn_element_to_map_plan, 1, 1);
+    xpath_function_registry_register(registry, "map-to-element",
+                                     fn_map_to_element, 1, 2);
     xpath_function_registry_register(registry, "partial-apply",
                                      fn_partial_apply, 2, 2);
     xpath_function_registry_register(registry, "parse-integer",

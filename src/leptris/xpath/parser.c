@@ -1705,6 +1705,7 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"pad-string", 3, {"value", "length", "options", NULL}, 0},
     {"element-to-map", 2, {"element", "options", NULL, NULL}, 0},
     {"element-to-map-plan", 1, {"input", NULL, NULL, NULL}, 0},
+    {"map-to-element", 2, {"map", "options", NULL, NULL}, 0},
     /* F&O 4.0 map:build: the second parameter is spelled `key` in
      * the map/build tests and `keys` in the 4.0 draft; both names
      * resolve to the same position (see keyword_param_matches). */

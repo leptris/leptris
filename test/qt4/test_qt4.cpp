@@ -2621,3 +2621,9 @@ TEST(Qt4Subset, MapMerge) {
 TEST(Qt4Subset, MapPut) {
     run_test_set("map/put.xml", kCtxEnvs, kParamEnvs, 25);
 }
+
+/* fn/map-to-element — F&O 4.0 §14.6.15: reverse of element-to-map
+ * (233 cases). */
+TEST(Qt4Subset, MapToElement) {
+    run_test_set("fn/map-to-element.xml", kCtxEnvs, kParamEnvs, 233);
+}
