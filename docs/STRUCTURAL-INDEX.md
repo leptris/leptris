@@ -1824,3 +1824,117 @@ so the gate was kept).
   rather than mmap'ing it; the `bigquery` mmap rows are the 5.1 GB
   performance numbers. The CLI over the 5.1 GB sparse file remains
   functionally verified.
+
+---
+
+## Phase 13 — x86_64 AVX2 attribute/long-value fast paths
+
+### Diagnosis
+
+Phase 12's exact 16-byte row path is gated `#if defined(IDX_SIMD_NEON)`
+and the existing AVX2 blocks in `idx_find_lt` / `idx_scan_quoted` need
+`__AVX2__` on the whole translation unit, so a default x86_64 build ran
+the SWAR short/long attribute steps only. The x86_64 lane therefore had
+no SIMD analogue of the NEON exact-row path for rows, short attributes
+or long values.
+
+### Levers shipped
+
+All in `src/leptris/index/index.c`; no CMake or public-API changes.
+
+- **AVX2 target kernels in the baseline TU** (`IDX_HAS_AVX2_ATTR`,
+  x86_64 GCC/Clang): `__attribute__((target("avx2")))` functions compile
+  the AVX2 code into `index.c`, so a plain x86_64 build gets it. Dispatch
+  is the load-time cached `leptris_cpu_detect() >= LEPTRIS_CPU_AVX2`
+  verdict; `common/cpu.c`'s SIGILL execute-canary still guards Rosetta 2
+  / QEMU CPUID masks. Non-x86_64 targets, MSVC proper (non-clang), and
+  builds defining `LEPTRIS_INDEX_DISABLE_AVX2` compile the kernels out and
+  keep the SWAR/SSE2/NEON paths.
+- **`idx_fast_attr_run_avx2`** (per starting tag, mirroring
+  `idx_fast_attr_run`): runs consecutive ` name="value"` attributes with
+  - `idx_fast_attr_short_avx2` — 16-byte window (guarded by
+    `len - p >= 17`). The exact row `aN="<10 bytes>"` is recognised by an
+    exact quote mask (`qm == 0x4008`, quotes only at bytes 3 and 14) and
+    fills the record with constant `value_len = 10`; other short
+    attributes derive `=` / opening quote / closing quote from exact
+    `vpcmpeqb` masks (no SWAR borrow artifacts, so the phase-9
+    `'#'`-after-quote case disappears by construction). Names validate
+    against `idx_name_class256`; suspect lanes are `'&' | (byte < 0x20)`
+    via unsigned `vpminub` (bytes >= 0x80 never suspect); only flagged
+    value spans run `idx_attr_flags_span`, so `HAS_ENTITY`/`HAS_WS` stay
+    exact.
+  - `idx_fast_attr_long_avx2` — 32-byte window (guarded by
+    `len - p >= 33`) for names 7..14 or 1..6-char names whose value closes
+    past the 16-byte window. A closing quote in the window fills the
+    record directly; when none is present, the value prefix bytes
+    `vs..31` are flag-classified and `idx_scan_quoted_avx2` continues
+    from `as + 32` instead of re-parsing the name in the generic loop.
+- **`idx_scan_quoted_avx2`** — 32-byte quoted-value loop (flag mask
+  `'&' | (byte < 0x20)`, scalar tail, never reads past `buf + len`),
+  called from `idx_fast_attr_long_avx2`'s beyond-window continuation and
+  from `idx_scan_quoted` after the SWAR 16-byte prefix when 32+ bytes
+  remain (so generic-loop long values — single-quoted, whitespace around
+  `=` — also use AVX2).
+- **Differential test hooks**: `LEPTRIS_INDEX_NO_AVX2` (read at load) and
+  internal `leptris_index_avx2_for_tests(mode)` (`0` forces generic, `1`
+  restores the runtime verdict) let `test_index` compare AVX2 and generic
+  tables in the same binary/host.
+
+### Correctness verification
+
+- **arm64 (macOS, NEON/SWAR untouched)**: `test_index` **43/43**.
+  The arm64 object contains no AVX2 symbols; the NEON exact-row branch
+  and SWAR steps are unchanged (the only preprocessor edit wraps the
+  existing `idx_scan_quoted` SIMD branches in `#else`).
+- **x86_64 emulated (Docker `--platform linux/amd64`, Ubuntu 24.04,
+  GCC, VirtualApple)**: `leptris_cpu_detect()` reports `avx2` and the
+  hook reports active (`1`); `test_index` **43/43** (Release LTO-off,
+  Release+thin-LTO and `LEPTRIS_AMALGAMATED=ON` builds; the LTO probe
+  also reports active `1`). The same binary with
+  `LEPTRIS_INDEX_NO_AVX2=1` (generic SWAR/SSE2) is **43/43**, and a
+  `-DLEPTRIS_INDEX_DISABLE_AVX2` build (kernels compiled out) is
+  **43/43**.
+- **ASAN / UBSan x86_64** (AVX2 active): all 39 non-sparse specs
+  (including the 13 attribute/fast-path/parallel specs) pass under both
+  sanitizers with no out-of-bounds, UB, or leak reports.
+- **Differential**: `Avx2AttributePathMatchesGeneric` parses a >64 KiB
+  mixed corpus with AVX2 and generic and asserts every table
+  byte-identical (`expect_same_index`), plus single vs parallel 2/4.
+  A standalone probe hashed all tables on tiger_69kb, patent 1 MB/10 MB,
+  attrheavy 1/10 MB and textheavy 1 MB: hashes are identical for x86
+  AVX2, x86 generic, and arm64 NEON, and on 120 generated random
+  attribute-heavy documents (quotes, `#`, `=`, controls, UTF-8, names
+  1..20, values 0..100, whitespace around `=`) plus 200 byte-mutated
+  documents (51 still valid with matching hashes, 149 rejected by both
+  paths).
+- **Red check**: weakening the exact-row quote condition to require only
+  bits 3 and 14 (`qm & 0x4008 == 0x4008`, accepting embedded quotes and
+  misreading later attributes' quotes inside the 16-byte window) made
+  `Avx2ShortAttrAndExactRowBoundaries` fail on the x86 AVX2 build; the
+  exact `qm == 0x4008` condition restores green.
+- **Warnings**: `index.c` added lines warning-clean under GCC x86_64
+  (default, `-mavx2`, `-DLEPTRIS_INDEX_DISABLE_AVX2`) and Apple clang
+  arm64 / x86_64 / x86_64 `-mavx2`. (GCC 13 still emits its pre-existing
+  `-Wmaybe-uninitialized` on `idx_merge_worker_run`'s `ws[]`, unrelated
+  to this change.)
+- **Tests added** (`test/index/test_index.cpp`, 40 → 43):
+  `Avx2ShortAttrAndExactRowBoundaries`,
+  `Avx2LongValueBoundaries`, `Avx2AttributePathMatchesGeneric`.
+
+### Timings — none claimed
+
+The x86_64 executor on this arm64 host is emulated (VirtualApple /
+Rosetta-class); its absolute and relative timings are not meaningful.
+The implementation is correctness-verified only; native AVX2 hardware
+timing remains open. The public API, 16-byte tag record and table
+footprint are unchanged (`LeptrisIndexTag` 16 bytes).
+
+### Remaining toward #2611
+
+- **Native x86_64 AVX2 hardware timing** for the attribute rows/short
+  and long-value rows (this slice closes the functional AVX2 gap only).
+- **MSVC x86_64** keeps the SWAR paths (no `target` attribute in this
+  TU; `cpu.c` reports SSE4.2 for MSVC).
+- Unchanged from phase 12: real 5.1 GB DBLP dump, medium-input parallel
+  transient memory, CLI mmap timing row, native idle-host parallel
+  wall-clock verification.

@@ -10,6 +10,9 @@
 extern "C" {
 #include "leptris.h"
 #include "leptris/index/index.h"
+/* Phase 13 internal test hook (index.c): 0 forces the generic attribute
+ * path, 1 restores the runtime verdict; returns the effective state. */
+int leptris_index_avx2_for_tests(int mode);
 }
 #include <cstdio>
 #include <cstring>
@@ -1510,6 +1513,487 @@ TEST(StructuralIndex, ExactSixteenByteRowAttributes) {
     expect_parse_error("<r a0=\"1234\"567890\"/>");
     expect_parse_error("<r a0=\"\"\"/>");
     expect_parse_error("<r a0=\"1234567890\"\"/>");
+}
+
+/* Phase 13 (x86_64 AVX2 attribute/long-value fast paths) helpers. */
+struct WantAttr {
+    std::string name;
+    std::string value;
+    uint32_t flags;
+};
+
+WantAttr want_attr(const std::string& name, const std::string& value) {
+    WantAttr w;
+    w.name = name;
+    w.value = value;
+    w.flags = expected_attr_flags(value);
+    return w;
+}
+
+std::string attr_frag(const std::string& name, const std::string& value,
+                      char quote = '"') {
+    std::string s = " ";
+    s += name;
+    s += "=";
+    s += quote;
+    s += value;
+    s += quote;
+    return s;
+}
+
+void expect_root_attrs(const LeptrisIndex* ix,
+                       const std::vector<WantAttr>& want) {
+    size_t na = 0;
+    const LeptrisIndexAttr* a = leptris_index_element_attrs(ix, 0, &na);
+    ASSERT_EQ(na, want.size());
+    for (size_t i = 0; i < na; i++) {
+        EXPECT_EQ(view(ix, a[i].name_off, a[i].name_len), want[i].name)
+            << "attr " << i;
+        EXPECT_EQ(view(ix, a[i].value_off, a[i].value_len), want[i].value)
+            << "attr " << i;
+        EXPECT_EQ(a[i].flags, want[i].flags) << "attr " << i;
+        EXPECT_EQ(a[i].owner, 0u) << "attr " << i;
+    }
+}
+
+struct Avx2ModeGuard {
+    int active;
+    explicit Avx2ModeGuard(int mode)
+        : active(leptris_index_avx2_for_tests(mode)) {}
+    ~Avx2ModeGuard() { (void)leptris_index_avx2_for_tests(1); }
+    Avx2ModeGuard(const Avx2ModeGuard&) = delete;
+    Avx2ModeGuard& operator=(const Avx2ModeGuard&) = delete;
+};
+
+/* Exact 16-byte rows (` aN="<10 bytes>"`), the short 16-byte window
+ * (names 1..6, closing quote at every offset 4..15, suspects at every
+ * value byte), buffer-boundary tags, and malformed row/short shapes.
+ * On x86_64 with AVX2 these exercise idx_fast_attr_run_avx2; on other
+ * targets the NEON/SWAR paths, with identical expected records. */
+TEST(StructuralIndex, Avx2ShortAttrAndExactRowBoundaries) {
+    std::string xml = "<r";
+    std::vector<WantAttr> want;
+    auto add = [&](const std::string& name, const std::string& value) {
+        xml += attr_frag(name, value);
+        want.push_back(want_attr(name, value));
+    };
+    auto ten = [](char c, size_t pos) {
+        std::string s = "0123456789";
+        s[pos] = c;
+        return s;
+    };
+    std::vector<std::string> rows;
+    rows.push_back("0123456789");
+    rows.push_back(ten('&', 0));
+    rows.push_back(ten('&', 4));
+    rows.push_back(ten('&', 9));
+    rows.push_back(ten('\t', 4));
+    rows.push_back(ten('\n', 9));
+    rows.push_back(ten('\r', 0));
+    rows.push_back(ten('\x01', 4));
+    rows.push_back(ten('\x1f', 5));
+    rows.push_back(ten('\x0b', 2));
+    rows.push_back(ten('\x7f', 7));
+    rows.push_back(ten('#', 0));
+    rows.push_back(ten('\'', 4));
+    rows.push_back(ten('=', 4));
+    rows.push_back(ten('>', 4));
+    rows.push_back(ten(' ', 4));
+    rows.push_back("\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9");
+    {
+        std::string hi(10, 'x');
+        for (int i = 0; i < 10; i++) hi[(size_t)i] = (char)(0x80 + i);
+        rows.push_back(hi);
+    }
+    for (size_t i = 0; i < rows.size(); i++) {
+        std::string name;
+        name += (char)('a' + (int)((i / 10) % 26));
+        name += (char)('0' + (int)(i % 10));
+        add(name, rows[i]);
+    }
+    /* Non-row short attributes and the first long-window values in the
+     * same attribute run. */
+    const struct { const char* name; const char* value; } extras[] = {
+        {"\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9", "u2"}, /* 12-byte UTF-8 name */
+        {"\xc3\xa9\xc3\xa9", "u1"},       /* 4-byte UTF-8 name, short */
+        {"x", "v"},                       /* 1-char name */
+        {"ya", "v"},                      /* 2-char name */
+        {"zab", "0123456789"},            /* rel = 3 + 2 + 10 = 15 */
+        {"wabc", "012345678"},            /* rel = 4 + 2 + 9 = 15 */
+        {"vabcd", "01234567"},            /* rel = 5 + 2 + 8 = 15 */
+        {"uabcde", "1234567"},            /* rel = 6 + 2 + 7 = 15 */
+        {"t1", ""},                       /* empty value */
+        {"t2", "a&amp;b"},                /* entity flag */
+        {"t3", "x\ty"},                   /* whitespace flag */
+        {"e1", "0123456789ab"},           /* rel = 16: long window */
+        {"e2", "0123456789abcdefghij"},   /* rel = 24 */
+        {"e3", "0123456789abcdefghijklmnop"},     /* rel = 30 */
+        {"e4", "0123456789abcdefghijklmnopq"},    /* rel = 31 */
+        {"e5", "0123456789abcdefghijklmnopqr"},   /* rel = 32: beyond */
+    };
+    for (const auto& ex : extras) add(ex.name, ex.value);
+    xml += "/>";
+    LeptrisIndex* ix = parse_ok(xml);
+    ASSERT_NE(ix, nullptr);
+    ASSERT_NO_FATAL_FAILURE(expect_root_attrs(ix, want));
+    leptris_index_free(ix);
+
+    /* Short-window sweep: name lengths 1..6, closing quote at every
+     * offset 4..15, then a suspect byte ('&', whitespace, controls) at
+     * every value position of the longest short value. */
+    std::string sweep = "<r>";
+    std::vector<WantAttr> swant;
+    for (size_t nlen = 1; nlen <= 6; nlen++) {
+        std::string name(nlen, 'm');
+        for (size_t vlen = 0; nlen + 2 + vlen <= 15; vlen++) {
+            std::string v(vlen, 'a');
+            for (size_t k = 0; k < vlen; k++)
+                v[k] = (char)('0' + (int)(k % 10));
+            sweep += "<e" + attr_frag(name, v) + "/>";
+            swant.push_back(want_attr(name, v));
+        }
+    }
+    const char suspects[] = {'&', '\t', '\n', '\r', '\x01', '\x1f'};
+    for (size_t nlen = 1; nlen <= 6; nlen++) {
+        std::string name(nlen, 'q');
+        size_t vlen = 15 - nlen - 2;
+        for (size_t pos = 0; pos < vlen; pos++) {
+            for (char sc : suspects) {
+                std::string v(vlen, 'b');
+                v[pos] = sc;
+                sweep += "<e" + attr_frag(name, v) + "/>";
+                swant.push_back(want_attr(name, v));
+            }
+        }
+    }
+    sweep += "</r>";
+    LeptrisIndex* six = parse_ok(sweep);
+    ASSERT_NE(six, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(six), swant.size() + 1u);
+    {
+        size_t na = 0;
+        const LeptrisIndexAttr* a = leptris_index_attrs(six, &na);
+        ASSERT_EQ(na, swant.size());
+        for (size_t i = 0; i < na; i++) {
+            EXPECT_EQ(view(six, a[i].name_off, a[i].name_len), swant[i].name)
+                << "sweep " << i;
+            EXPECT_EQ(view(six, a[i].value_off, a[i].value_len),
+                      swant[i].value)
+                << "sweep " << i;
+            EXPECT_EQ(a[i].flags, swant[i].flags) << "sweep " << i;
+            EXPECT_EQ(a[i].owner, (uint32_t)(i + 1)) << "sweep " << i;
+        }
+    }
+    leptris_index_free(six);
+
+    /* Buffer-boundary shapes: the last attribute sits within the short
+     * (len - p ~ 17), long (len - p ~ 33) and beyond-window guards. */
+    const struct { const char* xml; const char* name; const char* value; } edges[] = {
+        {"<r a=\"1\"/>", "a", "1"},
+        {"<r a=\"\"/>", "a", ""},
+        {"<r a0=\"0123456789\"/>", "a0", "0123456789"},
+        {"<r a0=\"012345678\"/>", "a0", "012345678"},
+        {"<r a0=\"0123456789a\"/>", "a0", "0123456789a"},
+        {"<r a0=\"0123456789ab\"/>", "a0", "0123456789ab"},
+        {"<r abcdef=\"1234567\"/>", "abcdef", "1234567"},
+        {"<r abcdef=\"12345678\"/>", "abcdef", "12345678"},
+        {"<r key=\"0123456789012345678901234567890123\"/>", "key",
+         "0123456789012345678901234567890123"},
+        {"<r a0=\"1234567890\" x=\"y\"/>", "a0", "1234567890"},
+        {"<r x=\"y\" a0=\"1234567890\"/>", "a0", "1234567890"},
+        {"<r longattribute=\"0123456789012345678901234567890123456789\"/>",
+         "longattribute", "0123456789012345678901234567890123456789"},
+    };
+    for (const auto& e : edges) {
+        LeptrisIndex* ex = parse_ok(e.xml);
+        ASSERT_NE(ex, nullptr) << e.xml;
+        size_t ena = 0;
+        const LeptrisIndexAttr* ea = leptris_index_element_attrs(ex, 0, &ena);
+        bool found = false;
+        for (size_t k = 0; k < ena; k++) {
+            if (view(ex, ea[k].name_off, ea[k].name_len) == e.name) {
+                EXPECT_EQ(view(ex, ea[k].value_off, ea[k].value_len),
+                          e.value) << e.xml;
+                EXPECT_EQ(ea[k].flags, expected_attr_flags(e.value)) << e.xml;
+                found = true;
+            }
+        }
+        EXPECT_TRUE(found) << e.xml;
+        leptris_index_free(ex);
+    }
+
+    /* Malformed exact-row / short-attribute shapes. */
+    expect_parse_error("<r a0=\"12\"4567890\"/>");
+    expect_parse_error("<r a0=\"1234\"567890\"/>");
+    expect_parse_error("<r a0=\"\"\"/>");
+    expect_parse_error("<r a0=\"1234567890\"\"/>");
+    expect_parse_error("<r a0=\"1234567890'/>");
+    expect_parse_error("<r a0='1234567890\"/>");
+    expect_parse_error("<r a0=\"1234567890");
+    expect_parse_error("<r ab$=\"1\"/>");
+    expect_parse_error("<r abcdef$=\"1234567\"/>");
+    expect_parse_error("<r a\"b=\"1\"/>");
+    expect_parse_error("<r =\"1\"/>");
+    expect_parse_error("<r a b=\"1\"/>");
+    expect_parse_error("<r abc=\"1\"=\"2\"/>");
+}
+
+/* Long values: closing quote at every boundary around the 16-byte short
+ * window and the 32-byte long window, suspects at boundary positions
+ * across the AVX2 chunks, single-quoted and whitespace-around-'=' forms
+ * (generic quoted scan), buffer-boundary tags, and malformed long
+ * attributes. */
+TEST(StructuralIndex, Avx2LongValueBoundaries) {
+    std::string doc = "<r>";
+    std::vector<WantAttr> want;
+    const std::string pat = "0123456789abcdef'=ghij";
+    auto mkval = [&](size_t n, size_t off = 0) {
+        std::string s;
+        s.reserve(n);
+        for (size_t i = 0; i < n; i++)
+            s += pat[(i + off) % pat.size()];
+        return s;
+    };
+    const std::string pat2 = "0123456789abcdef";
+    auto mkval2 = [&](size_t n) {
+        std::string s;
+        s.reserve(n);
+        for (size_t i = 0; i < n; i++) s += pat2[i % pat2.size()];
+        return s;
+    };
+    auto add_child = [&](const std::string& name, const std::string& value,
+                         char q = '"') {
+        doc += "<e" + attr_frag(name, value, q) + "/>";
+        want.push_back(want_attr(name, value));
+    };
+    const size_t lens[] = {0, 1, 2, 13, 14, 15, 16, 17, 18, 24, 25, 26, 27,
+                           28, 29, 30, 31, 32, 33, 34, 47, 48, 49, 62, 63,
+                           64, 65, 66, 95, 96, 97, 127, 128};
+    for (size_t nlen : {1u, 2u, 6u, 7u, 8u, 14u, 15u, 16u, 20u}) {
+        std::string name(nlen, 'a');
+        for (size_t L : lens) add_child(name, mkval(L));
+    }
+    /* Suspects across the short/long windows and the 32/64-byte AVX2
+     * loop boundaries (controls, whitespace, '&', DEL, a UTF-8 byte). */
+    const size_t flens[] = {17, 31, 32, 33, 48, 63, 64, 65, 96};
+    const char fchars[] = {'&', '\t', '\n', '\r', '\x01', '\x1f', '\x7f',
+                           (char)0xc3};
+    const size_t fpos[] = {0, 1, 13, 14, 15, 16, 17, 28, 29, 30, 31, 32,
+                           33, 47, 48, 62, 63, 64, 65, 95};
+    for (size_t nlen : {1u, 2u, 7u, 14u}) {
+        std::string name(nlen, 'b');
+        for (size_t L : flens) {
+            for (size_t pos : fpos) {
+                if (pos >= L) continue;
+                for (size_t ci = 0;
+                     ci < sizeof(fchars) / sizeof(fchars[0]); ci++) {
+                    std::string v(L, 'x');
+                    v[pos] = fchars[ci];
+                    add_child(name, v);
+                }
+            }
+        }
+    }
+    {
+        std::string v(97, 'a');
+        v[0] = '&';
+        v[31] = '\t';
+        v[32] = '\r';
+        v[63] = '\n';
+        v[64] = '&';
+        v[96] = '&';
+        add_child("multi", v);
+    }
+    for (size_t L : {32u, 33u, 64u, 65u, 100u}) {
+        std::string v(L, 'a');
+        v[0] = '&';
+        v[L / 2] = '\t';
+        v[L - 1] = '\r';
+        add_child("multi", v);
+    }
+    /* Single-quoted long values and whitespace around '=' take the
+     * generic loop's quoted-value scan (which also dispatches AVX2). */
+    for (size_t nlen : {1u, 7u}) {
+        std::string name(nlen, 'c');
+        for (size_t L : {0u, 1u, 15u, 16u, 17u, 31u, 32u, 33u, 47u, 48u,
+                         49u, 63u, 64u, 65u, 80u, 100u}) {
+            add_child(name, mkval2(L), '\'');
+        }
+    }
+    for (size_t L : {17u, 32u, 33u, 64u, 65u}) {
+        std::string v = mkval2(L);
+        v[0] = '&';
+        v[L / 2] = '"';
+        v[L - 1] = '\t';
+        add_child("sqflag", v, '\'');
+    }
+    for (size_t L : {0u, 17u, 32u, 33u, 65u}) {
+        doc += "<e name = \"" + mkval2(L) + "\"/>";
+        want.push_back(want_attr("name", mkval2(L)));
+        doc += "<e name= \"" + mkval2(L) + "\"/>";
+        want.push_back(want_attr("name", mkval2(L)));
+        doc += "<e name =\"" + mkval2(L) + "\"/>";
+        want.push_back(want_attr("name", mkval2(L)));
+    }
+    doc += "</r>";
+    LeptrisIndex* ix = parse_ok(doc);
+    ASSERT_NE(ix, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(ix), want.size() + 1u);
+    {
+        size_t na = 0;
+        const LeptrisIndexAttr* a = leptris_index_attrs(ix, &na);
+        ASSERT_EQ(na, want.size());
+        for (size_t i = 0; i < na; i++) {
+            EXPECT_EQ(view(ix, a[i].name_off, a[i].name_len), want[i].name)
+                << i;
+            EXPECT_EQ(view(ix, a[i].value_off, a[i].value_len), want[i].value)
+                << i;
+            EXPECT_EQ(a[i].flags, want[i].flags) << i;
+            EXPECT_EQ(a[i].owner, (uint32_t)(i + 1)) << i;
+        }
+    }
+    leptris_index_free(ix);
+
+    /* Minimal-buffer long shapes: the long step's `len - p < 33` guard
+     * hands these to the generic loop, and whichever path runs must
+     * record the exact value/flags without reading past the tag. */
+    struct LongEdge { std::string name; std::string value; };
+    std::vector<LongEdge> ledges;
+    for (size_t nlen : {1u, 2u, 6u, 7u, 14u}) {
+        std::string name(nlen, 'd');
+        for (size_t L : {0u, 13u, 14u, 15u, 16u, 17u, 26u, 27u, 28u, 29u,
+                         30u, 31u, 32u, 33u, 40u}) {
+            ledges.push_back({name, mkval2(L)});
+        }
+    }
+    for (size_t L : {17u, 31u, 32u, 33u, 40u}) {
+        for (size_t pos : {(size_t)0, L - 1}) {
+            std::string v(L, 'e');
+            v[pos] = '&';
+            ledges.push_back({"ef", v});
+        }
+    }
+    for (const auto& le : ledges) {
+        std::string sx = "<r";
+        sx += attr_frag(le.name, le.value);
+        sx += "/>";
+        LeptrisIndex* lex = parse_ok(sx);
+        ASSERT_NE(lex, nullptr) << sx;
+        ASSERT_NO_FATAL_FAILURE(expect_root_attrs(
+            lex, {want_attr(le.name, le.value)})) << sx;
+        leptris_index_free(lex);
+    }
+
+    /* Malformed long-attribute shapes. */
+    expect_parse_error("<r a=\"123456789012345678901234567890/>");
+    expect_parse_error(
+        "<r a=\"1234567890123456789012345678901234567890/>");
+    expect_parse_error(
+        "<r abcdefg=\"123456789012345678901234567890/>");
+    expect_parse_error(
+        "<r abcdefg='123456789012345678901234567890\"/>");
+    expect_parse_error("<r abcdefg=/>");
+    expect_parse_error("<r abcdefg/>");
+    expect_parse_error("<r abcdefg \"v\"/>");
+    expect_parse_error(
+        "<r abcdefg$=\"123456789012345678901234567890\"/>");
+    expect_parse_error(
+        "<r abcdef$=\"123456789012345678901234567890\"/>");
+    expect_parse_error(
+        "<r abc=def=\"123456789012345678901234567890\"/>");
+    expect_parse_error(
+        "<r \"longname\"=\"123456789012345678901234567890\"/>");
+    expect_parse_error(
+        "<r abcdefghijklm$n=\"123456789012345678901234567890\"/>");
+}
+
+/* Differential: on an x86_64 host with AVX2, parse a >64 KiB corpus of
+ * mixed exact-row/short/long/suspect attributes with the AVX2 path and
+ * with the generic SWAR path, assert every table byte-identical, and
+ * assert the active path's single/parallel tables agree. On other
+ * targets the generic/NEON paths are checked against the same expected
+ * attributes. */
+TEST(StructuralIndex, Avx2AttributePathMatchesGeneric) {
+    Avx2ModeGuard guard(1);
+    const int active = guard.active;
+    const std::string pat = "0123456789abcdef'=ghij";
+    const std::string pat2 = "0123456789abcdef";
+    auto mk = [&](const std::string& p, size_t n, size_t off) {
+        std::string s;
+        s.reserve(n);
+        for (size_t i = 0; i < n; i++) s += p[(i + off) % p.size()];
+        return s;
+    };
+    std::string corpus = "<data>\n";
+    std::vector<WantAttr> all;
+    all.reserve(420u * 7u);
+    for (int i = 0; i < 420; i++) {
+        std::string rec = "  <record";
+        auto put = [&](const std::string& n, const std::string& v) {
+            rec += attr_frag(n, v);
+            all.push_back(want_attr(n, v));
+        };
+        put("id", std::to_string(i));
+        {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "v%09d", i);
+            put("a0", buf);                       /* exact 16-byte row */
+            std::string rowv = buf;
+            if (i % 5 == 0) rowv[4] = '&';
+            put("a1", rowv);                      /* exact row + flag */
+        }
+        {
+            std::string v = mk(pat, 17u + (size_t)(i % 40), (size_t)i);
+            if (i % 3 == 0) v[v.size() / 2] = '\t';
+            put("longattribute", v);
+        }
+        {
+            std::string v = mk(pat2, 1u + (size_t)(i % 70), (size_t)(i * 3));
+            put("sq", v);
+            rec += attr_frag("sq1", v, '\'');
+            all.push_back(want_attr("sq1", v));
+        }
+        put("utf8", std::string("\xc3\xa9") + mk(pat2, (size_t)(i % 23), 0));
+        corpus += rec + "/>\n";
+    }
+    corpus += "</data>\n";
+    ASSERT_GT(corpus.size(), 65536u);
+
+    LeptrisIndex* ix = parse_ok(corpus);
+    ASSERT_NE(ix, nullptr);
+    ASSERT_EQ(leptris_index_tag_count(ix), 421u);
+    {
+        size_t na = 0;
+        const LeptrisIndexAttr* a = leptris_index_attrs(ix, &na);
+        ASSERT_EQ(na, all.size());
+        for (size_t i = 0; i < na; i++) {
+            EXPECT_EQ(view(ix, a[i].name_off, a[i].name_len), all[i].name)
+                << i;
+            EXPECT_EQ(view(ix, a[i].value_off, a[i].value_len), all[i].value)
+                << i;
+            EXPECT_EQ(a[i].flags, all[i].flags) << i;
+            EXPECT_EQ(a[i].owner, (uint32_t)(i / 7u + 1u)) << i;
+        }
+    }
+    for (unsigned threads : {2u, 4u}) {
+        LeptrisIndex* par = nullptr;
+        ASSERT_EQ(leptris_index_parse_parallel(corpus.data(), corpus.size(),
+                                               0, threads, &par),
+                  LEPTRIS_OK)
+            << threads;
+        ASSERT_NE(par, nullptr);
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(ix, par)) << threads;
+        leptris_index_free(par);
+    }
+    if (active) {
+        ASSERT_EQ(leptris_index_avx2_for_tests(0), 0);
+        LeptrisIndex* gen = parse_ok(corpus);
+        ASSERT_NE(gen, nullptr);
+        EXPECT_EQ(leptris_index_avx2_for_tests(1), active);
+        EXPECT_NO_FATAL_FAILURE(expect_same_index(ix, gen));
+        leptris_index_free(gen);
+    }
+    leptris_index_free(ix);
 }
 
 /* Phase 12: table arrays above the big-allocation threshold are
