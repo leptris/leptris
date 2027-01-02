@@ -4335,10 +4335,21 @@ static long h_tz_duration_min(const char* in) {
     return neg ? -total : total;
 }
 
+static int dt_arg_empty_result(struct leptris_xpath_result* r);
+
 #define ADJUST_TZ(NAME, WHICH)                                       \
     static struct leptris_xpath_result* fn_##NAME(                   \
             XPathContext* ctx, XPathASTNode** a, size_t n) {         \
-        char* in = re_str_arg(ctx, a, 0);                            \
+        struct leptris_xpath_result* inr = xpath_evaluate(ctx, a[0]); \
+        if (!inr) return NULL; \
+        if (dt_arg_empty_result(inr)) { \
+            leptris_xpath_result_free(inr); \
+            return seq_new(); \
+        } \
+        char* in = (inr->type == XPATH_RESULT_NODESET) \
+                       ? leptris_xpath_result_string(inr) \
+                       : scalar_str(inr); \
+        leptris_xpath_result_free(inr); \
         struct leptris_xpath_result* out =                            \
             xpath_result_new(XPATH_RESULT_STRING);                   \
         if (!out) { free(in); return NULL; }                         \
@@ -4349,7 +4360,14 @@ static long h_tz_duration_min(const char* in) {
         long off;                                                     \
         int has_off;                                                  \
         if (!h_dt_parse(in, &y, &mo, &d, &h, &mi, &se, &off,         \
-                        &has_off)) { free(in); return out; }         \
+                        &has_off)) { free(in); return out; } \
+        if (ctx->xpath40 && (y > 999999999 || y < -999999999)) { \
+            free(in); \
+            xpath_result_free(out); \
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "FODT0001"); \
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg), "date/time overflow"); \
+            return NULL; \
+        }         \
         long target = 0;                                              \
         int remove = 0;                                               \
         if (!has_off && n < 2) {                                      \
@@ -4382,10 +4400,16 @@ static long h_tz_duration_min(const char* in) {
             }                                                        \
         }                                                            \
         char buf[64];                                                \
+        long delta_min = 0; \
+        if (has_off) { \
+            if (!remove) delta_min = target - off; \
+        } else { \
+            has_off = 1; \
+        } \
         if (WHICH == 3) {                                             \
             /* time: shift modulo the day */                          \
             long tot = h * 3600L + mi * 60L + (long)se;              \
-            long shifted = tot + (target - off) * 60;                     \
+            long shifted = tot + delta_min * 60;                     \
             long day = shifted / 86400;                              \
             shifted %= 86400;                                        \
             if (shifted < 0) { shifted += 86400; day--; }            \
@@ -4409,8 +4433,8 @@ static long h_tz_duration_min(const char* in) {
                             ? h_days_from_civil(y, mo, d)             \
                             : h_days_from_civil(y, mo, d);            \
             long base = days * 86400L + h * 3600L + mi * 60L +       \
-                        (long)se - off * 60;                         \
-            base += target * 60;                                     \
+                        (long)se + delta_min * 60L;                         \
+            /* delta applied above */                                     \
             long nd = base / 86400;                                  \
             long rem = base % 86400;                                 \
             if (rem < 0) { rem += 86400; nd--; }                      \
@@ -10053,6 +10077,7 @@ static struct leptris_xpath_result* fn_fold_left(XPathContext* ctx,
     char** items = collect_items_raw(ctx, args, 1, 0, &cnt);
     if (!items) return NULL;
     char* cc = fn_item_content(ctx, args, 2);
+    size_t arity = cc ? xpath_fn_carrier_arity(cc) : 2;
     struct leptris_xpath_result* zr = xpath_evaluate(ctx, args[1]);
     char* acc = fn_item_arg_string(zr);
     if (zr) xpath_result_free(zr);
@@ -10061,7 +10086,8 @@ static struct leptris_xpath_result* fn_fold_left(XPathContext* ctx,
         for (size_t k = 0; k < cnt; k++) {
             char* argv[2] = { acc, items[k] };
             struct leptris_xpath_result* r =
-                xpath_call_function_item(ctx, cc, argv, 2);
+                xpath_call_function_item(ctx, cc, argv,
+                                         arity == 0 ? 0 : 2);
             char* ns = fn_item_arg_string(r);
             if (r) xpath_result_free(r);
             free(acc);
@@ -10082,6 +10108,7 @@ static struct leptris_xpath_result* fn_fold_right(XPathContext* ctx,
     char** items = collect_items_raw(ctx, args, 1, 0, &cnt);
     if (!items) return NULL;
     char* cc = fn_item_content(ctx, args, 2);
+    size_t arity = cc ? xpath_fn_carrier_arity(cc) : 2;
     struct leptris_xpath_result* zr = xpath_evaluate(ctx, args[1]);
     char* acc = fn_item_arg_string(zr);
     if (zr) xpath_result_free(zr);
@@ -10090,7 +10117,8 @@ static struct leptris_xpath_result* fn_fold_right(XPathContext* ctx,
         for (size_t k = cnt; k > 0; k--) {
             char* argv[2] = { items[k - 1], acc };
             struct leptris_xpath_result* r =
-                xpath_call_function_item(ctx, cc, argv, 2);
+                xpath_call_function_item(ctx, cc, argv,
+                                         arity == 0 ? 0 : 2);
             char* ns = fn_item_arg_string(r);
             if (r) xpath_result_free(r);
             free(acc);
@@ -12542,47 +12570,68 @@ static struct leptris_xpath_result* fn_in_scope_prefixes(
 
 static struct leptris_xpath_result* fn_resolve_qname(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
-    char* qn = re_str_arg(ctx, args, 0);
-    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
-    if (!out) { free(qn); return NULL; }
-    out->value.string_value = leptris_strdup(qn ? qn : "");
+    struct leptris_xpath_result* qr = xpath_evaluate(ctx, args[0]);
+    if (!qr) return NULL;
+    /* F&O: an empty $qname yields the empty sequence. */
+    if (qr->type == XPATH_RESULT_NODESET &&
+        (!qr->value.nodeset_value ||
+         xpath_nodeset_count(qr->value.nodeset_value) == 0)) {
+        leptris_xpath_result_free(qr);
+        return seq_new();
+    }
+    char* qn = xpath_to_string(qr);
+    leptris_xpath_result_free(qr);
+    if (!qn) return NULL;
+    int prefixed = 0;
+    size_t plen = 0;
+    if (!fn40_qname_lexical_ok(qn, &prefixed, &plen)) {
+        free(qn);
+        return fn40_err(ctx, "FOCA0002",
+                        "resolve-QName: invalid lexical QName");
+    }
     LeptrisElement e = NULL;
     if (n >= 2) {
         struct leptris_xpath_result* r = xpath_evaluate(ctx, args[1]);
-        if (r && r->type == XPATH_RESULT_NODESET &&
-            r->value.nodeset_value && r->value.nodeset_value->count) {
+        if (!r) { free(qn); return NULL; }
+        if (r->type == XPATH_RESULT_NODESET &&
+            r->value.nodeset_value &&
+            xpath_nodeset_count(r->value.nodeset_value)) {
             void* nd = r->value.nodeset_value->nodes[0];
-            if (leptris_node_get_type(nd) == LEPTRIS_NODE_TYPE_ELEMENT)
+            if (nd && leptris_node_get_type(nd) == LEPTRIS_NODE_TYPE_ELEMENT)
                 e = (LeptrisElement)nd;
         }
         leptris_xpath_result_free(r);
     }
-    if (qn) {
-        const char* colon = strchr(qn, ':');
+    const char* uri = NULL;
+    const char* colon = prefixed ? strchr(qn, ':') : NULL;
+    if (prefixed) {
         char prefix[128];
-        const char* uri = NULL;
-        if (colon) {
-            size_t pl = (size_t)(colon - qn);
-            if (pl < sizeof(prefix)) {
-                memcpy(prefix, qn, pl);
-                prefix[pl] = 0;
-                uri = e ? leptris_element_namespace_for_prefix(e, prefix)
-                        : NULL;
-            }
-        } else {
-            uri = e ? leptris_element_namespace_for_prefix(e, NULL) : NULL;
+        if (plen >= sizeof(prefix)) {
+            free(qn);
+            return fn40_err(ctx, "FOCA0002",
+                            "resolve-QName: prefix too long");
         }
-        snprintf(last_qname_uri, sizeof(last_qname_uri), "%s",
-                 uri ? uri : "");
-        /* string_value stays the lexical QName (the F&O string value);
-         * the resolved expanded name rides decimal_lex for eq. An
-         * unprefixed name resolves in the default namespace (empty
-         * when none) and also canonicalises; a prefixed name with no
-         * in-scope binding does not. */
-        if (!colon || (uri && uri[0]))
-            out->decimal_lex = xq_qname_canonical(qn, uri ? uri : "");
-        out->atomic_type = "xs:QName";
+        memcpy(prefix, qn, plen);
+        prefix[plen] = 0;
+        uri = e ? leptris_element_namespace_for_prefix(e, prefix) : NULL;
+        if (!e || !uri || !uri[0]) {
+            free(qn);
+            return fn40_err(ctx, "FONS0004",
+                            "resolve-QName: prefix has not been declared");
+        }
+    } else {
+        uri = e ? leptris_element_namespace_for_prefix(e, NULL) : NULL;
     }
+    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) { free(qn); return NULL; }
+    out->value.string_value = leptris_strdup(qn);
+    snprintf(last_qname_uri, sizeof(last_qname_uri), "%s",
+             uri ? uri : "");
+    /* string_value stays the lexical QName (the F&O string value);
+     * the resolved expanded name rides decimal_lex for eq. */
+    out->decimal_lex = xq_qname_canonical(qn, uri ? uri : "");
+    out->atomic_type = "xs:QName";
+    (void)colon;
     free(qn);
     return out;
 }

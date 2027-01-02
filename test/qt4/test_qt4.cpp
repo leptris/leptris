@@ -123,6 +123,13 @@ static LeptrisXPathResult qt4_eval(LeptrisXQuery xq, LeptrisDocument doc) {
         xq, doc, (LeptrisElement)leptris_document_node(doc), NULL, NULL, 0,
         kQt4EvalFlags);
 }
+/* Catalog `empty` environment: the context item is absent. */
+static LeptrisXPathResult qt4_eval_absent(LeptrisXQuery xq,
+                                          LeptrisDocument doc) {
+    return leptris_xquery_eval_params_ex(
+        xq, doc, (LeptrisElement)leptris_document_node(doc), NULL, NULL, 0,
+        kQt4EvalFlags | (unsigned)LEPTRIS_XQUERY_ASSERT_ABSENT_FOCUS);
+}
 static LeptrisXPathResult qt4_eval_params(LeptrisXQuery xq,
                                           LeptrisDocument doc,
                                           const char* const* names,
@@ -1428,6 +1435,7 @@ static void run_test_set(
 
         /* environment */
         LeptrisDocument doc = scratch;
+        bool absent_focus = false;
         std::vector<std::pair<std::string, std::string>> inline_params;
         std::vector<std::pair<std::string, std::string>>* params = nullptr;
         std::vector<std::pair<std::string, std::string>> inline_ns;
@@ -1455,6 +1463,7 @@ static void run_test_set(
                 }
             }
             if (ref) {
+                if (strcmp(ref, "empty") == 0) absent_focus = true;
                 for (const auto& e : envs)
                     if (e.first == ref) {
                         doc = e.second;
@@ -1481,10 +1490,13 @@ static void run_test_set(
                 }
                 /* Namespace-only catalog environments (array / map /
                  * math / array-and-map bind prefixes the engine already
-                 * resolves) carry no context document. */
+                 * resolves) and the context-free `empty` environment
+                 * carry no context document; the scratch <e/> stands
+                 * in for queries that never touch the context item. */
                 bool ns_only = strcmp(ref, "array") == 0 ||
                                strcmp(ref, "map") == 0 ||
                                strcmp(ref, "math") == 0 ||
+                               strcmp(ref, "empty") == 0 ||
                                strcmp(ref, "array-and-map") == 0;
                 bool known = (doc != scratch) || params != nullptr || ns_only;
                 if (!known) {
@@ -1540,7 +1552,8 @@ static void run_test_set(
             r = qt4_eval_params(xq, doc, pnames.data(), pselects.data(),
                                 pnames.size());
         } else if (xq) {
-            r = qt4_eval(xq, doc);
+            r = absent_focus ? qt4_eval_absent(xq, doc)
+                             : qt4_eval(xq, doc);
         }
         std::string got = r ? result_string(r)
                             : std::string("(no result)");
@@ -2591,7 +2604,7 @@ TEST(Qt4Subset, ProdDecimalFormatDecl) {
  *   let-map-027 — `record(*)` map-pattern suite-metadata semantics;
  *   let-map-029 — `declare record` declarations (deferred slice). */
 TEST(Qt4Subset, ProdLetClause) {
-    run_test_set("prod/LetClause.xml", kCtxEnvs, kParamEnvs, 158, {},
+    run_test_set("prod/LetClause.xml", kCtxEnvs, kParamEnvs, 159, {},
                  {"LetExpr002", "LetExpr003", "LetExpr005", "LetExpr006",
                   "LetExpr010", "LetExpr014", "LetExpr015", "LetExpr018",
                   "K2-LetExprWithout-1", "K2-LetExprWithout-20",
@@ -3065,4 +3078,33 @@ TEST(Qt4Subset, FnCount) {
 TEST(Qt4Subset, FnBoolean) {
     run_test_set("fn/boolean.xml", kCtxEnvs, kParamEnvs, 144, {},
                  {"boolean-020", "boolean-021", "boolean-023"});
+}
+
+/* Timezone adjustment, implicit timezone, name, resolve-QName and
+ * unordered function sets (slice 44). */
+/* Named exclude:
+ *   cbcl-adjust-date-to-timezone-004 — date values with different
+ *     timezones compare by lexical form rather than normalized instant
+ *     (xq_temporal_lex_cmp only timezone-normalizes time-shaped values).
+ */
+TEST(Qt4Subset, FnAdjustDateToTimezone) {
+    run_test_set("fn/adjust-date-to-timezone.xml", kCtxEnvs, kParamEnvs,
+                 40, {}, {"cbcl-adjust-date-to-timezone-004"});
+}
+TEST(Qt4Subset, FnAdjustTimeToTimezone) {
+    run_test_set("fn/adjust-time-to-timezone.xml", kCtxEnvs, kParamEnvs, 42);
+}
+/* Two cases use assert-type (skipped). */
+TEST(Qt4Subset, FnImplicitTimezone) {
+    run_test_set("fn/implicit-timezone.xml", kCtxEnvs, kParamEnvs, 25);
+}
+TEST(Qt4Subset, FnName) {
+    run_test_set("fn/name.xml", kCtxEnvs, kParamEnvs, 36);
+}
+TEST(Qt4Subset, FnResolveQName) {
+    run_test_set("fn/resolve-QName.xml", kCtxEnvs, kParamEnvs, 32);
+}
+/* Three cases use assert-permutation (skipped). */
+TEST(Qt4Subset, FnUnordered) {
+    run_test_set("fn/unordered.xml", kCtxEnvs, kParamEnvs, 40);
 }
