@@ -1570,7 +1570,9 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                 op == XPATH_OP_METHOD_CALL ||
                 /* 4.0 ternary conditional `?? !!`: lazy branches —
                  * AST interpreter. */
-                op == XPATH_OP_TERNARY) {
+                op == XPATH_OP_TERNARY ||
+                /* XQuery 3.0 nested group-by FLWOR: AST interpreter. */
+                op == XPATH_OP_GROUP) {
                 emit_op_u16(st, XPATH_BC_FALLBACK_EVAL,
                             add_const_ast(st, node));
                 break;

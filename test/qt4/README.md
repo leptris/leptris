@@ -82,6 +82,7 @@ Vendored sets (each a `<test-set>` of `<test-case>` elements with
 | `map/merge.xml` | 51 | `map:merge` (F&O 4.0 §17.4.12; insertion order, duplicates options) |
 | `map/put.xml` | 28 | `map:put` (F&O 4.0 §17.4.14; typed key replacement) |
 | `fn/map-to-element.xml` | 233 | `fn:map-to-element` (F&O 4.0 §14.6.15; inverse of element-to-map: layout selection, plan, escaping, nilled markers) |
+| `fn/element-to-map-plan.xml` | 23 | `fn:element-to-map-plan` (F&O 4.0 §14.6.13; plan-only map: layout/child/type records per element and `@` attribute type records) |
 | `array/append.xml` | 8 | `array:append` (F&O 3.1/4.0) |
 | `array/build.xml` | 11 | `array:build` (F&O 4.0 §15.2.2; callback arity/coercion) |
 | `array/empty.xml` | 6 | `array:empty` (F&O 4.0) |
@@ -231,6 +232,7 @@ widening the adopted set.
 | `ForClause.member` | 48 | 43 | 5 | — |
 | `ForClause.map` | 65 | 63 | 0 | 2 |
 | `element-to-map` (`fn/element-to-map`) | 233 | 175 | 11 | 47 (37 specimen schema env + 10 assert-wrap) |
+| `element-to-map-plan` (`fn/element-to-map-plan`) | 23 | 23 | 0 | — |
 | `substring-before-last` | 29 | 29 | 0 | — |
 | `substring-after-last` | 29 | 29 | 0 | — |
 | `drop-while` | 18 | 18 | 0 | — |
@@ -291,9 +293,9 @@ widening the adopted set.
 | `array/subarray` | 24 | 24 | 0 | — |
 | `array/tail` | 6 | 6 | 0 | — |
 | `array/trunk` | 6 | 6 | 0 | — |
-| **total** | **3711** | **3448** | **171** | **92** |
+| **total** | **3734** | **3471** | **171** | **92** |
 
-The 3711 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 3734 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1113,6 +1115,33 @@ expressions; `idiv` by zero always raises FOAR0001; `contains`/
 `upper-case`/`lower-case` reject non-string atomic arguments in XQuery
 spelling; the harness accepts `assert-type array(...)`, `item()*` and
 `item()+` probes.
+
+Slice 33 additions (totals 3734 vendored / 3471 adopted / 171
+named-excluded / 92 other-skipped / 0 red; `test_qt4` 109/109,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): **`fn/element-to-map-plan`**
+(F&O 4.0 §14.6.13) — 23/23 adopted (001–020, 700, 030/031). Engine
+work: (1) **plan records** always carry `child` and `type` keys
+(absent values are the empty sequence `\x05` carrier) and non-node
+arguments raise XPTY0004. (2) **F&O 4.0 functions** — `fn:every` and
+`fn:some` (#1 effective-boolean-value over items; #2 predicate
+callbacks with arity 0–2, empty-sequence result = false, strict
+boolean conversion) and `fn:expanded-QName` (§10.2.4, `Q{uri}local`
+including `Q{}local`). (3) **Nested `group by` FLWOR** — a new
+`XPATH_OP_GROUP` operator parses and evaluates `for $v in D group by
+$k := K, ... return R` inside parenthesized/function-body expressions
+(where-before-group supported, loop variable rebinds to the group's
+item sequence, typed scalar keys, multi-key grouping, shadow
+save/restore). (4) **Supporting fixes** — closure/function-item
+argument carriers preserve document nodes via `\x03P` pointers and
+synthetic attribute nodes via a self-contained `\x03@` carrier
+(decoded into owned synthetic attribute nodes by DYN_CALL, closure,
+focus-function and sequence bindings), so `$f($doc)` sees the document
+and attribute callbacks keep `local-name`/`name`/`node-name`/
+`namespace-uri`/`instance of attribute()`; `castable as xs:numeric`
+validates numeric lexicals instead of returning true for every string;
+`node-name()` reads synthetic `LeptrisAttributeNode` fields instead of
+casting to document `LeptrisAttribute` records (attribute crash).
 
 ### P4 (XQuery 4.0) scoping note
 

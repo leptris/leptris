@@ -2726,3 +2726,9 @@ TEST(Qt4Subset, ArrayTail) {
 TEST(Qt4Subset, ArrayTrunk) {
     run_test_set("array/trunk.xml", kCtxEnvs, kParamEnvs, 6);
 }
+
+/* fn/element-to-map-plan — F&O 4.0 §14.6.13 plan-only output
+ * (23 cases). */
+TEST(Qt4Subset, FnElementToMapPlan) {
+    run_test_set("fn/element-to-map-plan.xml", kCtxEnvs, kParamEnvs, 23);
+}

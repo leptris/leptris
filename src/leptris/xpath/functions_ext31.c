@@ -3043,6 +3043,79 @@ static struct leptris_xpath_result* fn_prefix_from_qname(XPathContext* c,
 static struct leptris_xpath_result* fn_ns_from_qname(XPathContext* c,
         XPathASTNode** a, size_t n) { return fn_qname_part(c, a, n, 3); }
 
+/* fn:expanded-QName($value as xs:QName?) as xs:string? (F&O 4.0
+ * §10.2.4): string representation Q{uri}local of an xs:QName. */
+static struct leptris_xpath_result* fn_expanded_qname(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    int empty = 0;
+    char* canonical = NULL;
+    if (r->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (!ns || ns->count == 0) {
+            empty = 1;
+        } else if (ns->count > 1) {
+            xpath_result_free(r);
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "expanded-QName: expected a single xs:QName");
+            return NULL;
+        } else {
+            void* nd = ns->nodes[0];
+            if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+                const char* c = ((XPathTextNode*)nd)->content;
+                if (c && c[0] == '\x03' && c[1] == 'Z') {
+                    const char* body = c + 2;
+                    const char* us = strchr(body, '\x1A');
+                    canonical = leptris_strdup(us ? us + 1 : body);
+                }
+            }
+        }
+    } else if (r->type == XPATH_RESULT_STRING && r->atomic_type &&
+               strcmp(r->atomic_type, "xs:QName") == 0) {
+        if (r->decimal_lex && r->decimal_lex[0] == '{') {
+            canonical = leptris_strdup(r->decimal_lex);
+        } else {
+            const char* lex =
+                r->value.string_value ? r->value.string_value : "";
+            const char* colon = strchr(lex, ':');
+            const char* local = colon ? colon + 1 : lex;
+            const char* uri = colon ? last_qname_uri : "";
+            size_t need = strlen(uri) + strlen(local) + 4;
+            canonical = (char*)malloc(need);
+            if (canonical)
+                snprintf(canonical, need, "{%s}%s", uri, local);
+        }
+    }
+    if (empty) {
+        xpath_result_free(r);
+        return seq_new();
+    }
+    if (!canonical) {
+        xpath_result_free(r);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "expanded-QName: expected an xs:QName");
+        return NULL;
+    }
+    size_t cl = strlen(canonical);
+    char* out = (char*)malloc(cl + 2);
+    if (out) {
+        out[0] = 'Q';
+        memcpy(out + 1, canonical, cl + 1);
+    }
+    free(canonical);
+    xpath_result_free(r);
+    if (!out) return NULL;
+    struct leptris_xpath_result* res =
+        xpath_result_new(XPATH_RESULT_STRING);
+    if (!res) { free(out); return NULL; }
+    res->value.string_value = out;
+    return res;
+}
+
 static struct leptris_xpath_result* fn_node_name(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
     struct leptris_xpath_result* r = NULL;
@@ -3073,8 +3146,14 @@ static struct leptris_xpath_result* fn_node_name(XPathContext* ctx,
             nm = leptris_element_get_name((LeptrisElement)nd);
             uri = leptris_element_get_namespace_uri((LeptrisElement)nd);
         } else if (tag == (int)LEPTRIS_NODE_ATTRIBUTE) {
-            nm = leptris_attribute_get_name((LeptrisAttribute)nd);
-            uri = leptris_attribute_namespace_uri((LeptrisAttribute)nd);
+            /* Attribute-axis members are the synthetic
+             * LeptrisAttributeNode structs (same layout local-name/
+             * namespace-uri read) — NOT document LeptrisAttribute
+             * records; casting to the latter read garbage and
+             * segfaulted on node-name(@attr). */
+            LeptrisAttributeNode* an = (LeptrisAttributeNode*)nd;
+            nm = an->name;
+            uri = an->namespace_uri;
         }
         if (nm && nm[0]) {
             out->value.string_value = leptris_strdup(nm);
@@ -8969,6 +9048,205 @@ static struct leptris_xpath_result* fn_filter(XPathContext* ctx,
     return out;
 }
 
+/* ---- fn:every / fn:some (F&O 4.0 §2.5.4 / §2.5.17) ----
+ * #1 returns true/false by the effective boolean value of each input
+ * item; #2 applies a predicate function (arity 0, 1, or 2 with a
+ * 1-based position) whose result must be xs:boolean?, with
+ * xs:untypedAtomic/node results cast by boolean lexical. */
+static int fn_every_lex_bool(const char* s, int* out) {
+    const char* p = s ? s : "";
+    while (isspace((unsigned char)*p)) p++;
+    const char* e = p + strlen(p);
+    while (e > p && isspace((unsigned char)e[-1])) e--;
+    size_t n = (size_t)(e - p);
+    if ((n == 4 && memcmp(p, "true", 4) == 0) ||
+        (n == 1 && p[0] == '1')) {
+        *out = 1;
+        return 1;
+    }
+    if ((n == 5 && memcmp(p, "false", 5) == 0) ||
+        (n == 1 && p[0] == '0')) {
+        *out = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int fn_every_item_ebv(XPathContext* ctx, const char* item, int* out) {
+    const char* s = item ? item : "";
+    if (s[0] == '\x03') {
+        if (xpath_carrier_is_agg(s) || xpath_carrier_is_fn(s)) {
+            fn40_err(ctx, "FORG0006",
+                     "every/some: item has no effective boolean value");
+            return 0;
+        }
+        char mk = s[1];
+        if (mk == 'B') { *out = s[2] == 't'; return 1; }
+        if (mk == 'P') {
+            void* nd = xpath_carrier_node_of(s);
+            *out = nd != NULL;
+            return 1;
+        }
+        if (mk == 'N' || mk == 'D' || mk == 'O' || mk == 'F') {
+            double d = strtod(s + 2, NULL);
+            *out = (d != 0.0 && !isnan(d));
+            return 1;
+        }
+        if (mk == 'E') { *out = 0; return 1; }
+        fn40_err(ctx, "FORG0006",
+                 "every/some: item has no effective boolean value");
+        return 0;
+    }
+    if (s[0] == '<') { *out = 1; return 1; }
+    *out = s[0] != '\0';
+    return 1;
+}
+
+static int fn_every_pred_truth(XPathContext* ctx,
+                               struct leptris_xpath_result* r, int* out) {
+    if (!r) return 0;
+    if (r->type == XPATH_RESULT_BOOLEAN) {
+        *out = r->value.boolean_value ? 1 : 0;
+        return 1;
+    }
+    if (r->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (!ns || ns->count == 0) { *out = 0; return 1; }
+        if (ns->count > 1) {
+            fn40_err(ctx, "XPTY0004",
+                     "every/some: predicate must return a single boolean");
+            return 0;
+        }
+        void* nd = ns->nodes[0];
+        int mt = nd ? (int)XPATH_NODE_TYPE(nd) : -1;
+        if (mt == (int)LEPTRIS_NODE_TEXT) {
+            const char* c = ((XPathTextNode*)nd)->content;
+            if (c && c[0] == '\x03') {
+                if (c[1] == 'B') { *out = c[2] == 't'; return 1; }
+                if (c[1] == 'E') { *out = 0; return 1; }
+                if (c[1] == 'P') {
+                    void* cn = xpath_carrier_node_of(c);
+                    if (!cn) { *out = 0; return 1; }
+                    char* sv = get_node_text(cn);
+                    int okc = fn_every_lex_bool(sv, out);
+                    free(sv);
+                    if (!okc) {
+                        fn40_err(ctx, "XPTY0004",
+                                 "every/some: predicate result not boolean");
+                        return 0;
+                    }
+                    return 1;
+                }
+                fn40_err(ctx, "XPTY0004",
+                         "every/some: predicate result not boolean");
+                return 0;
+            }
+            if (!fn_every_lex_bool(c, out)) {
+                fn40_err(ctx, "XPTY0004",
+                         "every/some: predicate result not boolean");
+                return 0;
+            }
+            return 1;
+        }
+        if (nd) {
+            char* sv = get_node_text(nd);
+            int okc = fn_every_lex_bool(sv, out);
+            free(sv);
+            if (!okc) {
+                fn40_err(ctx, "XPTY0004",
+                         "every/some: predicate result not boolean");
+                return 0;
+            }
+            return 1;
+        }
+        *out = 0;
+        return 1;
+    }
+    if (r->type == XPATH_RESULT_STRING) {
+        if (!fn_every_lex_bool(
+                r->value.string_value ? r->value.string_value : "", out)) {
+            fn40_err(ctx, "XPTY0004",
+                     "every/some: predicate result not boolean");
+            return 0;
+        }
+        return 1;
+    }
+    fn40_err(ctx, "XPTY0004",
+             "every/some: predicate result not boolean");
+    return 0;
+}
+
+static struct leptris_xpath_result* fn_every_some(XPathContext* ctx,
+        XPathASTNode** args, size_t n, int is_every) {
+    if (n < 1) return NULL;
+    size_t cnt = 0;
+    char** items = collect_items_raw(ctx, args, n, 0, &cnt);
+    if (!items) return NULL;
+    char* cc = NULL;
+    int is_default = 1;
+    if (n >= 2) {
+        if (!map_cb_arg(ctx, args[1], &cc, &is_default)) {
+            free(cc);
+            free_items(items, cnt);
+            return NULL;
+        }
+    }
+    int arity = 0;
+    if (!is_default) {
+        arity = map_cb_arity(cc);
+        if (arity < 0 || arity > 2) {
+            free(cc);
+            free_items(items, cnt);
+            return fn40_err(ctx, "XPTY0004",
+                            "every/some: predicate arity not supported");
+        }
+    }
+    int outcome = is_every ? 1 : 0;
+    int ok = 1;
+    for (size_t k = 0; k < cnt && ok; k++) {
+        int b = 0;
+        if (is_default) {
+            if (!fn_every_item_ebv(ctx, items[k], &b)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            char posbuf[32];
+            snprintf(posbuf, sizeof(posbuf), "\x03N%zu", k + 1);
+            char* argv[2] = { items[k], posbuf };
+            struct leptris_xpath_result* pr =
+                xpath_call_function_item(ctx, cc, argv, (size_t)arity);
+            if (!pr) { ok = 0; break; }
+            if (!fn_every_pred_truth(ctx, pr, &b)) {
+                xpath_result_free(pr);
+                ok = 0;
+                break;
+            }
+            xpath_result_free(pr);
+        }
+        if (is_every && !b) { outcome = 0; break; }
+        if (!is_every && b) { outcome = 1; break; }
+    }
+    free(cc);
+    free_items(items, cnt);
+    if (!ok) return NULL;
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_BOOLEAN);
+    if (!out) return NULL;
+    out->value.boolean_value = outcome ? 1 : 0;
+    return out;
+}
+
+static struct leptris_xpath_result* fn_every(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    return fn_every_some(ctx, args, n, 1);
+}
+
+static struct leptris_xpath_result* fn_some(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    return fn_every_some(ctx, args, n, 0);
+}
+
 /* Decode a fold accumulator carrier into the final result:
  * \x03B boolean, \x03E empty sequence, \x03P node pointer,
  * \x03M member sequence, scalar marks stripped for the string
@@ -9109,6 +9387,29 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr);
 /* Public alias: closure-callback argument stringification (the
  * DYN_CALL evaluator shares this carrier discipline). */
 char* xpath_item_arg_string(struct leptris_xpath_result* r);
+
+/* Synthetic attribute nodes are heap-owned by the nodeset that made
+ * them (their pointer dangles/park-disposes with it), so the argument
+ * channel carries a self-contained copy of the fields and the binding
+ * side rebuilds an equivalent synthetic attribute node. Format:
+ * "\x03@" name "\x1F" ns "\x1F" value "\x1F" owner-hex. XML 1.0
+ * forbids U+001F in text, so the separator cannot collide. */
+static char* xp_attr_carrier_encode(void* nd) {
+    if (!nd || (int)XPATH_NODE_TYPE(nd) != (int)LEPTRIS_NODE_ATTRIBUTE)
+        return NULL;
+    LeptrisAttributeNode* a = (LeptrisAttributeNode*)nd;
+    const char* nm = a->name ? a->name : "";
+    const char* ns = a->namespace_uri ? a->namespace_uri : "";
+    const char* val = a->value ? a->value : "";
+    size_t need = 2 + strlen(nm) + 1 + strlen(ns) + 1 + strlen(val) + 1 +
+                  16 + 1;
+    char* out = (char*)malloc(need);
+    if (!out) return NULL;
+    snprintf(out, need, "\x03@%s\x1F%s\x1F%s\x1F%016llx", nm, ns, val,
+             (unsigned long long)(uintptr_t)a->owner);
+    return out;
+}
+
 static char* fn_item_arg_string(struct leptris_xpath_result* r) {
     if (r && r->type == XPATH_RESULT_BOOLEAN) {
         char* m = (char*)malloc(4);
@@ -9146,12 +9447,18 @@ static char* fn_item_arg_string(struct leptris_xpath_result* r) {
             const char* mc = ((XPathTextNode*)nd)->content;
             if (mc && mc[0] == '\x03') return leptris_strdup(mc);
         }
-        /* carrier-by-pointer: a lone ELEMENT rides its pointer —
-         * the string-value fallback collapses every element to its
-         * text and node identity dies (fold-left-016's context
-         * arg). seq_carrier_of only covers count >= 2. */
+        if ((int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_ATTRIBUTE) {
+            char* ac = xp_attr_carrier_encode(nd);
+            if (ac) return ac;
+        }
+        /* carrier-by-pointer: a lone ELEMENT or DOCUMENT node rides its
+         * pointer — the string-value fallback collapses every node to
+         * its text and node identity/children die (fold-left-016's
+         * context arg; element-to-map-plan's $equivalent($doc)). */
         if ((int)XPATH_NODE_TYPE(nd) ==
-            (int)LEPTRIS_NODE_TYPE_ELEMENT) {
+                (int)LEPTRIS_NODE_TYPE_ELEMENT ||
+            (int)XPATH_NODE_TYPE(nd) ==
+                (int)LEPTRIS_NODE_TYPE_DOCUMENT) {
             char pc[24];
             snprintf(pc, sizeof(pc), "\x03P%016llx",
                      (unsigned long long)(uintptr_t)nd);
@@ -9472,6 +9779,17 @@ char* xpath_seq_carrier_of(struct leptris_xpath_result* vr) {
                 }
             } else {
                 mc = leptris_strdup(raw_mc);
+            }
+        } else if (mtype == (int)LEPTRIS_NODE_ATTRIBUTE) {
+            /* attribute members: self-contained attribute carrier
+             * (owner nodeset may be disposed before the callback
+             * binds the parameter). */
+            mc = xp_attr_carrier_encode(mns->nodes[j]);
+            if (!mc) {
+                struct leptris_xpath_result* rel =
+                    xpath_map_builder_finish(b);
+                if (rel) xpath_result_free(rel);
+                return NULL;
             }
         } else if (mtype == (int)LEPTRIS_NODE_TYPE_ELEMENT) {
             /* carrier-by-pointer (fold-left-009/016): element
@@ -15741,7 +16059,11 @@ static struct leptris_xpath_result* fn_element_to_map_plan(XPathContext* ctx,
     EtmAttrVals* av = NULL;
     size_t nav = 0, capav = 0;
     int ok = 1;
-    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+    if (r->type != XPATH_RESULT_NODESET) {
+        ok = 0;
+        etm_fail(ctx, "XPTY0004",
+                 "element-to-map-plan: $input must be document or element nodes");
+    } else if (r->value.nodeset_value) {
         XPathNodeSet* ns = r->value.nodeset_value;
         for (size_t i = 0; i < ns->count && ok; i++) {
             void* nd = ns->nodes[i];
@@ -15889,9 +16211,13 @@ static struct leptris_xpath_result* fn_element_to_map_plan(XPathContext* ctx,
         free(child_name);
         EtmMap rec = {0};
         ok = etm_map_add(&rec, "layout", etm_layout_name(layout));
-        if (ok && list_child) ok = etm_map_add(&rec, "child", list_child);
-        if (ok && type != ETM_T_NONE)
-            ok = etm_map_add(&rec, "type", etm_type_name(type));
+        /* The plan record always carries the child and type keys; an
+         * absent value is the empty sequence ("\x05" carrier). */
+        if (ok) ok = etm_map_add(&rec, "child", list_child ? list_child : "\x05");
+        if (ok)
+            ok = etm_map_add(&rec, "type",
+                             type != ETM_T_NONE ? etm_type_name(type)
+                                                : "\x05");
         free(list_child);
         char* rv = ok ? etm_map_encode(&rec, 1) : NULL;
         etm_map_free(&rec);
@@ -23108,6 +23434,8 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "function-arity", fn_function_arity, 1, 1);
     xpath_function_registry_register(registry, "for-each", fn_for_each, 2, 2);
     xpath_function_registry_register(registry, "filter", fn_filter, 2, 2);
+    xpath_function_registry_register(registry, "every", fn_every, 1, 2);
+    xpath_function_registry_register(registry, "some", fn_some, 1, 2);
     xpath_function_registry_register(registry, "fold-left", fn_fold_left, 3, 3);
     xpath_function_registry_register(registry, "fold-right", fn_fold_right, 3, 3);
     xpath_function_registry_register(registry, "for-each-pair", fn_for_each_pair, 3, 3);
@@ -23190,6 +23518,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "local-name-from-QName", fn_local_from_qname, 1, 1);
     xpath_function_registry_register(registry, "prefix-from-QName", fn_prefix_from_qname, 1, 1);
     xpath_function_registry_register(registry, "namespace-uri-from-QName", fn_ns_from_qname, 1, 1);
+    xpath_function_registry_register(registry, "expanded-QName", fn_expanded_qname, 1, 1);
     xpath_function_registry_register(registry, "node-name", fn_node_name, 0, 1);
     /* Dates & durations (05, first slice) — canonical xs: prefix. */
     xpath_function_registry_register(registry, "xs:date", fn_xs_date_t, 1, 1);
