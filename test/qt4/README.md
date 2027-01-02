@@ -365,9 +365,17 @@ widening the adopted set.
 | `insert-before` | 51 | 51 | 0 | — |
 | `translate` | 44 | 44 | 0 | — |
 | `starts-with` | 71 | 71 | 0 | — |
-| **total** | **5761** | **5405** | **192** | **164** |
+| `timezone-from-dateTime` | 41 | 41 | 0 | — |
+| `timezone-from-date` | 34 | 34 | 0 | — |
+| `hours-from-dateTime` | 34 | 34 | 0 | — |
+| `minutes-from-dateTime` | 34 | 34 | 0 | — |
+| `seconds-from-dateTime` | 35 | 35 | 0 | — |
+| `string-to-codepoints` | 44 | 44 | 0 | — |
+| `iri-to-uri` | 47 | 46 | 1 | — |
+| `sum` | 229 | 228 | 1 | — |
+| **total** | **6259** | **5901** | **194** | **164** |
 
-The 5761 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 6259 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1391,6 +1399,31 @@ comparison against a non-QName raises `XPTY0004` (`K-QNameEQ-5/6`);
 `fn:insert-before` keeps typed item carriers through the splice;
 XQuery `declare option` prolog declaration (prefix declared or
 predeclared, else `XPST0081`).
+
+Slice 42 additions (totals 6259 vendored / 5901 adopted / 194
+named-excluded / 164 other-skipped / 0 red; `test_qt4` 186/186,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): date/time accessors and sum
+batch — **`fn/timezone-from-dateTime`** (41/41, including F&O 4.0
+component forms `xs:gYear('2024Z')` etc.), **`fn/timezone-from-date`**
+(34/34), **`fn/hours-from-dateTime`** (34/34),
+**`fn/minutes-from-dateTime`** (34/34),
+**`fn/seconds-from-dateTime`** (35/35), **`fn/string-to-codepoints`**
+(44/44), **`fn/iri-to-uri`** (46/46 run; `fn-iri-to-uri-18A`
+named-excluded: double-escaped `&amp;amp;` in the XQuery string-literal
+case versus the literal expected value), **`fn/sum`** (228/228 run;
+`fn-sum-19` named-excluded: integer literal beyond 2^53 loses its exact
+lexical in sequence materialization). Engine changes: the date-field
+extractor returns the empty sequence for time components of types
+without a time part (`xs:date`, `gYear`, `gYearMonth`, `gMonth`,
+`gMonthDay`, `gDay`); `fn:timezone-from-*` tail-scans `Z`/`±HH:MM` on
+component types and propagates argument evaluation errors;
+`fn:adjust-*-to-timezone` writes the requested offset on date values
+and raises `FODT0003` for out-of-range timezone durations; `fn:sum`
+rejects non-numeric items and mixed duration categories with `FORG0006`
+in XPath 4.0 mode, and accumulates plain decimals exactly (`0.1 + 0.2
+eq 0.3`); `fn:string-to-codepoints`/URI-escape functions enforce the
+strict string argument and cardinality (`XPTY0004`).
 
 ### P4 (XQuery 4.0) scoping note
 

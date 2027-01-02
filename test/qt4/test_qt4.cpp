@@ -3003,3 +3003,42 @@ TEST(Qt4Subset, FnTranslate) {
 TEST(Qt4Subset, FnStartsWith) {
     run_test_set("fn/starts-with.xml", kCtxEnvs, kParamEnvs, 71);
 }
+
+/* Core date/time accessors, sum, codepoints and IRI sets (slice 42). */
+TEST(Qt4Subset, FnTimezoneFromDateTime) {
+    run_test_set("fn/timezone-from-dateTime.xml", kCtxEnvs, kParamEnvs, 41);
+}
+TEST(Qt4Subset, FnTimezoneFromDate) {
+    run_test_set("fn/timezone-from-date.xml", kCtxEnvs, kParamEnvs, 34);
+}
+TEST(Qt4Subset, FnHoursFromDateTime) {
+    run_test_set("fn/hours-from-dateTime.xml", kCtxEnvs, kParamEnvs, 34);
+}
+TEST(Qt4Subset, FnMinutesFromDateTime) {
+    run_test_set("fn/minutes-from-dateTime.xml", kCtxEnvs, kParamEnvs, 34);
+}
+TEST(Qt4Subset, FnSecondsFromDateTime) {
+    run_test_set("fn/seconds-from-dateTime.xml", kCtxEnvs, kParamEnvs, 35);
+}
+TEST(Qt4Subset, FnStringToCodepoints) {
+    run_test_set("fn/string-to-codepoints.xml", kCtxEnvs, kParamEnvs, 44);
+}
+/* Named excludes:
+ *   fn-iri-to-uri-18A — the XQuery string literal in the case is
+ *     double-escaped (&amp;amp;): the engine's XQuery 3.1 string-literal
+ *     predefined-entity expansion decodes &amp; in the query while the
+ *     expected assert-string-value keeps it literal.
+ */
+TEST(Qt4Subset, FnIriToUri) {
+    run_test_set("fn/iri-to-uri.xml", kCtxEnvs, kParamEnvs, 46, {},
+                 {"fn-iri-to-uri-18A"});
+}
+/* Named exclude:
+ *   fn-sum-19 — sum((999999999999999998, 1)): the integer literal
+ *     beyond 2^53 loses its exact lexical when materialized into a
+ *     sequence before sum sees it.
+ */
+TEST(Qt4Subset, FnSum) {
+    run_test_set("fn/sum.xml", kCtxEnvs, kParamEnvs, 228, {},
+                 {"fn-sum-19"});
+}

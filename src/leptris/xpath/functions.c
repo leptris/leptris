@@ -3012,11 +3012,129 @@ static struct leptris_xpath_result* xpath_func_number(XPathContext* context,
     return result;
 }
 
+/* Plain-decimal lexical probe for exact fn:sum accumulation: optional
+ * sign, digits, optional decimal point, no exponent/NaN/INF. */
+static int sum_dec_lex(const char* s, const char** out) {
+    if (!s) return 0;
+    if (s[0] == '\x03' && s[1]) {
+        if (s[1] == 'N' || s[1] == 'D') s += 2;
+        else return 0;
+    }
+    while (isspace((unsigned char)*s)) s++;
+    const char* p = s;
+    if (*p == '+' || *p == '-') p++;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') { p++; digits++; }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') { p++; digits++; }
+    }
+    if (!digits || *p != '\0') return 0;
+    *out = s;
+    return 1;
+}
+
+/* Exact decimal string addition (returns a canonical plain decimal). */
+static char* sum_dec_add(const char* a, const char* b) {
+    int sa = 1, sb = 1;
+    const char* pa = a;
+    if (*pa == '+' || *pa == '-') { sa = (*pa == '-') ? -1 : 1; pa++; }
+    const char* pb = b;
+    if (*pb == '+' || *pb == '-') { sb = (*pb == '-') ? -1 : 1; pb++; }
+    const char* da = strchr(pa, '.');
+    const char* db = strchr(pb, '.');
+    size_t ia = da ? (size_t)(da - pa) : strlen(pa);
+    size_t ib = db ? (size_t)(db - pb) : strlen(pb);
+    size_t la = da ? strlen(da + 1) : 0;
+    size_t lb = db ? strlen(db + 1) : 0;
+    size_t frac = la > lb ? la : lb;
+    size_t intw = ia > ib ? ia : ib;
+    if (intw == 0) intw = 1;
+    size_t W = intw + frac + 2;
+    unsigned char* A = (unsigned char*)calloc(1, W);
+    unsigned char* B = (unsigned char*)calloc(1, W);
+    unsigned char* R = (unsigned char*)calloc(1, W);
+    if (!A || !B || !R) { free(A); free(B); free(R); return NULL; }
+    for (size_t k = 0; k < ia; k++)
+        A[1 + (intw - ia) + k] = (unsigned char)(pa[k] - '0');
+    for (size_t k = 0; k < la; k++)
+        A[1 + intw + k] = (unsigned char)(da[1 + k] - '0');
+    for (size_t k = 0; k < ib; k++)
+        B[1 + (intw - ib) + k] = (unsigned char)(pb[k] - '0');
+    for (size_t k = 0; k < lb; k++)
+        B[1 + intw + k] = (unsigned char)(db[1 + k] - '0');
+    int cmp = 0;
+    for (size_t i = 0; i < W; i++)
+        if (A[i] != B[i]) { cmp = A[i] < B[i] ? -1 : 1; break; }
+    int rsign = 1;
+    if (sa == sb) {
+        int carry = 0;
+        for (size_t i = W; i-- > 0; ) {
+            int v = A[i] + B[i] + carry;
+            R[i] = (unsigned char)(v % 10);
+            carry = v / 10;
+        }
+        rsign = sa;
+    } else if (cmp == 0) {
+        rsign = 1;
+    } else {
+        const unsigned char* hi = cmp > 0 ? A : B;
+        const unsigned char* lo = cmp > 0 ? B : A;
+        int borrow = 0;
+        for (size_t i = W; i-- > 0; ) {
+            int v = (int)hi[i] - (int)lo[i] - borrow;
+            if (v < 0) { v += 10; borrow = 1; } else borrow = 0;
+            R[i] = (unsigned char)v;
+        }
+        rsign = (cmp > 0) ? sa : sb;
+    }
+    free(A);
+    free(B);
+    size_t first = 0;
+    while (first < W && R[first] == 0) first++;
+    if (first == W) { free(R); return leptris_strdup("0"); }
+    size_t frac_end = W;
+    while (frac_end > intw + 1 && R[frac_end - 1] == 0) frac_end--;
+    int has_frac = frac_end > intw + 1;
+    char* out = (char*)malloc(W + 4);
+    if (!out) { free(R); return NULL; }
+    size_t o = 0;
+    if (rsign < 0) out[o++] = '-';
+    if (first > intw) {
+        out[o++] = '0';
+    } else {
+        for (size_t i = first; i <= intw; i++)
+            out[o++] = (char)('0' + R[i]);
+    }
+    if (has_frac) {
+        out[o++] = '.';
+        for (size_t i = intw + 1; i < frac_end; i++)
+            out[o++] = (char)('0' + R[i]);
+    }
+    out[o] = '\0';
+    free(R);
+    return out;
+}
+
+/* Accumulate one item into the exact decimal total; any non-plain-
+ * decimal item turns all_dec off. */
+static void sum_dec_acc(const char* s, char** acc, int* all_dec) {
+    if (!*all_dec) return;
+    const char* lex = NULL;
+    if (!sum_dec_lex(s, &lex)) { *all_dec = 0; return; }
+    char* next = sum_dec_add(*acc ? *acc : "0", lex);
+    if (!next) { *all_dec = 0; return; }
+    free(*acc);
+    *acc = next;
+}
+
 /* One item's contribution to fn:sum's accumulators: blank items
  * are skipped, NaN or non-numeric items force the NaN result,
- * exact integer lexicals feed the int64 total in parallel. */
-static void sum_add_item(const char* s, double* sum, int* has_nan,
-                         long long* isum, int* all_int, int* iovf) {
+ * exact integer lexicals feed the int64 total in parallel. Returns 1
+ * when the item parsed numerically (or was blank), 0 when the lexical
+ * is not a number. */
+static int sum_add_item(const char* s, double* sum, int* has_nan,
+                        long long* isum, int* all_int, int* iovf) {
     /* A dense-array member / sequence item may carry a 2-byte atomic
      * type mark ("\x03N11"); the numeric lexical follows it. */
     if (s && s[0] == '\x03' && s[1]) {
@@ -3026,17 +3144,17 @@ static void sum_add_item(const char* s, double* sum, int* has_nan,
             s += 2;
     }
     while (isspace((unsigned char)*s)) s++;
-    if (*s == '\0') return;
+    if (*s == '\0') return 1;
     char* endptr;
     double value = strtod(s, &endptr);
     while (isspace((unsigned char)*endptr)) endptr++;
     if (*endptr != '\0') {
         *has_nan = 1;
-        return;
+        return 0;
     }
     if (isnan(value)) {
         *has_nan = 1;
-        return;
+        return 1;
     }
     *sum += value;
     errno = 0;
@@ -3048,6 +3166,7 @@ static void sum_add_item(const char* s, double* sum, int* has_nan,
         *iovf = 1;
     else
         *isum += iv;
+    return 1;
 }
 
 /* sum(node-set) - Sum the numeric values of all nodes */
@@ -3131,6 +3250,12 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
     /* Float propagation: sum over xs:float spells at float
      * precision. */
     int all_float = 1;
+    /* XPath 4.0: non-numeric items, mixed duration types and exact
+     * decimal totals. */
+    int non_numeric = 0;
+    int duration_seen = 0;
+    int all_dec = 1;
+    char* dec_sum = NULL;
 
     if (arg_result->type == XPATH_RESULT_NODESET) {
         XPathNodeSet* nodeset = arg_result->value.nodeset_value;
@@ -3166,14 +3291,25 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
                     }
                     for (size_t j = 0; j < nv; j++) {
                         double mv, sv;
+                        const char* dl = vals[j];
+                        if (dl && dl[0] == '\x03' && dl[1]) dl += 2;
+                        if (dl) {
+                            const char* dq = dl;
+                            if (*dq == '-') dq++;
+                            if (*dq == 'P') duration_seen = 1;
+                        }
                         if (!leptris_dur_try_months(vals[j], &mv))
                             all_ymd = 0;
-                        else
+                        else {
+                            duration_seen = 1;
                             mtot += mv;
+                        }
                         if (!leptris_dur_try_seconds(vals[j], &sv))
                             all_dtd = 0;
-                        else
+                        else {
+                            duration_seen = 1;
                             stot += sv;
+                        }
                     }
                     if (am) {
                         for (size_t j = 0; j < an; j++) free(am[j]);
@@ -3201,7 +3337,19 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
                     }
                     xpath_result_free(arg_result);
                     LEPTRIS_FREE(zero_lex);
+                    LEPTRIS_FREE(dec_sum);
                     return dr;
+                }
+                if (duration_seen && context->xpath40) {
+                    xpath_result_free(arg_result);
+                    LEPTRIS_FREE(zero_lex);
+                    LEPTRIS_FREE(dec_sum);
+                    snprintf(context->error_code,
+                             sizeof(context->error_code), "FORG0006");
+                    snprintf(context->error_msg,
+                             sizeof(context->error_msg),
+                             "sum(): mixed duration or non-duration items");
+                    return NULL;
                 }
             }
             for (size_t i = 0; i < count; i++) {
@@ -3217,9 +3365,12 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
                     xpath_array_members_of(mc, &am, &an)) {
                     all_float = 0;
                     for (size_t j = 0; j < an; j++)
-                        if (am[j])
-                            sum_add_item(am[j], &sum, &has_nan, &isum,
-                                         &all_int, &iovf);
+                        if (am[j]) {
+                            if (!sum_add_item(am[j], &sum, &has_nan, &isum,
+                                              &all_int, &iovf))
+                                non_numeric = 1;
+                            sum_dec_acc(am[j], &dec_sum, &all_dec);
+                        }
                     for (size_t j = 0; j < an; j++) free(am[j]);
                     free(am);
                     continue;
@@ -3234,8 +3385,10 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
                 }
                 char* str = get_node_text(node);
                 if (str) {
-                    sum_add_item(str, &sum, &has_nan, &isum, &all_int,
-                                 &iovf);
+                    if (!sum_add_item(str, &sum, &has_nan, &isum, &all_int,
+                                      &iovf))
+                        non_numeric = 1;
+                    sum_dec_acc(str, &dec_sum, &all_dec);
                     LEPTRIS_FREE(str);
                 }
             }
@@ -3252,6 +3405,14 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
         } else {
             all_int = 0;
         }
+        if (arg_result->decimal_lex)
+            sum_dec_acc(arg_result->decimal_lex, &dec_sum, &all_dec);
+        else if (!arg_result->is_int)
+            all_dec = 0;
+        if (arg_result->atomic_type &&
+            (strcmp(arg_result->atomic_type, "xs:double") == 0 ||
+             strcmp(arg_result->atomic_type, "xs:float") == 0))
+            all_dec = 0;
         if (!(arg_result->atomic_type &&
               strcmp(arg_result->atomic_type, "xs:float") == 0))
             all_float = 0;
@@ -3268,8 +3429,10 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
                 if (*endptr == '\0') {
                     if (isnan(v)) has_nan = 1;
                     else sum += v;
+                    sum_dec_acc(str, &dec_sum, &all_dec);
                 } else {
                     has_nan = 1;
+                    non_numeric = 1;
                 }
             }
             LEPTRIS_FREE(str);
@@ -3277,16 +3440,27 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
         count = 1;
     }
     xpath_result_free(arg_result);
+    if (non_numeric && context->xpath40) {
+        LEPTRIS_FREE(zero_lex);
+        LEPTRIS_FREE(dec_sum);
+        snprintf(context->error_code, sizeof(context->error_code),
+                 "FORG0006");
+        snprintf(context->error_msg, sizeof(context->error_msg),
+                 "sum(): item is not numeric");
+        return NULL;
+    }
 
     struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_NUMBER);
-    if (!result) { LEPTRIS_FREE(zero_lex); return NULL; }
+    if (!result) { LEPTRIS_FREE(zero_lex); LEPTRIS_FREE(dec_sum); return NULL; }
 
     if (has_nan) {
         LEPTRIS_FREE(zero_lex);
+        LEPTRIS_FREE(dec_sum);
         result->value.number_value = NAN;
     } else if (count == 0 && zero_is_empty) {
         /* sum($s, ()) keeps the empty result empty */
         LEPTRIS_FREE(zero_lex);
+        LEPTRIS_FREE(dec_sum);
         xpath_result_free(result);
         result = xpath_result_new(XPATH_RESULT_NODESET);
         if (result) {
@@ -3305,6 +3479,21 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
         /* eq/boolean compare through the double field even when the
          * int64 channel carries the exact value. */
         result->value.number_value = (double)isum;
+    } else if (context->xpath40 && all_dec && dec_sum && count > 0) {
+        /* XPath 4.0 decimal sum: exact decimal total (sum((0.1,
+         * 0.2)) eq 0.3). */
+        result->value.number_value = strtod(dec_sum, NULL);
+        if (!strchr(dec_sum, '.')) {
+            errno = 0;
+            char* dend = NULL;
+            long long iv = strtoll(dec_sum, &dend, 10);
+            if (errno == 0 && dend && *dend == '\0') {
+                result->is_int = 1;
+                result->int_value = iv;
+            }
+        }
+        result->decimal_lex = dec_sum;
+        dec_sum = NULL;
     } else if (count == 0 && has_zero && all_int && !zero_non_int) {
         result->is_int = 1;
         result->int_value = isum_seed;
@@ -3355,6 +3544,7 @@ static struct leptris_xpath_result* xpath_func_sum(XPathContext* context,
         if (all_float && count > 0) result->atomic_type = "xs:float";
     }
     LEPTRIS_FREE(zero_lex);
+    LEPTRIS_FREE(dec_sum);
     return result;
 }
 
