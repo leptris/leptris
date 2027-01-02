@@ -1756,6 +1756,8 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"contains", 3, {"input", "substring", "collation", NULL}, 0},
     {"starts-with", 3, {"input", "substring", "collation", NULL}, 0},
     {"ends-with", 3, {"input", "substring", "collation", NULL}, 0},
+    {"QName", 2, {"uri", "qname", NULL, NULL}, 0},
+    {"parse-QName", 1, {"value", NULL, NULL, NULL}, 0},
 };
 
 /* A keyword-signature parameter entry may list aliases separated by
@@ -2100,10 +2102,16 @@ static XPathASTNode* parse_arrow_dynamic_callee(XPathParser* parser) {
         if (nx && nx->type == TOK_HASH) {
             /* NamedFunctionRef: name#arity (e.g. `(-3, 3) =!> abs#1()`) */
             char name[128];
-            size_t nl = t->value_len;
-            if (nl >= sizeof(name)) return NULL;
-            memcpy(name, t->value, nl);
-            name[nl] = 0;
+            char* eqn = xpath_eqname_canonical(t->value, t->value_len);
+            if (eqn) {
+                snprintf(name, sizeof name, "%s", eqn);
+                free(eqn);
+            } else {
+                size_t nl0 = t->value_len;
+                if (nl0 >= sizeof(name)) return NULL;
+                memcpy(name, t->value, nl0);
+                name[nl0] = 0;
+            }
             advance_token(parser);   /* name */
             advance_token(parser);   /* # */
             XPathToken* at = current_token(parser);
@@ -2519,10 +2527,18 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
                   current_token(parser)->type == TOK_QNAME) &&
                  next && next->type == TOK_HASH) {
             char name[128];
-            size_t nl = current_token(parser)->value_len;
-            if (nl >= sizeof(name)) return NULL;
-            memcpy(name, current_token(parser)->value, nl);
-            name[nl] = 0;
+            XPathToken* ntk = current_token(parser);
+            char* neqn = xpath_eqname_canonical(ntk->value,
+                                                ntk->value_len);
+            if (neqn) {
+                snprintf(name, sizeof name, "%s", neqn);
+                free(neqn);
+            } else {
+                size_t nl0 = ntk->value_len;
+                if (nl0 >= sizeof(name)) return NULL;
+                memcpy(name, ntk->value, nl0);
+                name[nl0] = 0;
+            }
             advance_token(parser);
             advance_token(parser);
             XPathToken* at = current_token(parser);

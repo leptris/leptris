@@ -1,0 +1,262 @@
+<?xml version="1.0" encoding="us-ascii"?>
+<test-set xmlns="http://www.w3.org/2010/09/qt-fots-catalog" name="fn-parse-QName" covers-40="PR207">
+   <description>Tests for the QName() function</description>
+   <link type="spec" document="http://www.w3.org/TR/xpath-functions-30/"
+         idref="func-parse-QName"/>
+         
+ 
+   <test-case name="parse-qname-001">
+      <description>NCName format</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('banana') eq fn:QName('', 'banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-002">
+      <description>NCName format: keyword arg</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(value:='banana') eq fn:QName(uri:='', qname:='banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-003">
+      <description>Q{}local format</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('Q{}banana') eq fn:QName('', 'banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-004">
+      <description>Q{}local format: keyword arg</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(value:='Q{}banana') eq fn:QName(uri:='', qname:='banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-005">
+      <description>Q{uri}local format</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('Q{http://example.com/ns}banana') eq fn:QName('http://example.com/ns', 'banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-006">
+      <description>Q{uri}local format: keyword arg</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(value:='Q{http://example.com/ns}banana') eq fn:QName(uri:='http://example.com/ns', qname:='banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-007">
+      <description>Q{uri}local format</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('Q{http://example.com/ns}banana') eq fn:QName('http://example.com/ns', 'banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-008">
+      <description>Q{uri}local format: keyword arg</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(value:='Q{http://example.com/ns}banana') eq fn:QName(uri:='http://example.com/ns', qname:='banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-009">
+      <description>prefix:local format</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('fn:parse-QName') eq fn:QName('http://www.w3.org/2005/xpath-functions', 'fn:parse-QName')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-010">
+      <description>prefix:local format: keyword arg</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(value:='fn:parse-QName') eq fn:QName(uri:='http://www.w3.org/2005/xpath-functions', qname:='fn:parse-QName')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-011" covers-40="PR1231">
+      <description>4.0: empty sequence</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <modified by="Christian Gruen" on="2024-09-19" change="PR1231"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(())</test>
+      <result>
+         <assert-empty/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-012">
+      <description>NCName format: whitespace</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(' banana ') eq fn:QName('', 'banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-013">
+      <description>Q{uri}local format: whitespace</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName(' Q{http://example.com/ns}banana ') eq fn:QName('http://example.com/ns', 'banana')</test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-101">
+      <description>Function item parse-QName#1: static context captured in the function item</description>
+      <created by="Michael Kay" on="2026-10-27"/>
+		<dependency type="spec" value="XQ40+"/>
+		<test>
+			declare namespace X = 'urn:x';
+			let $module := load-xquery-module('urn:x', {
+								  'content': 'module namespace x = "urn:x"; declare variable $x:qqq := fn:parse-QName#1;'
+								  })
+         return $module?variables?#X:qqq('x:xxx')
+                    ! (fn:prefix-from-QName(.), fn:namespace-uri-from-QName(.), fn:local-name-from-QName(.))
+      </test>
+   	<result>
+   		<assert-deep-eq>"x", "urn:x", "xxx"</assert-deep-eq>
+   	</result>
+   </test-case>
+   
+   <test-case name="parse-qname-110">
+      <description>Evaluation of parse-QName function.</description>
+      <created by="Christian Gruen" on="2026-11-29"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test>
+         declare default element namespace "urn:d";
+         fn:parse-QName('c') eq fn:QName('', 'c')
+      </test>
+      <result>
+         <assert-true/>
+      </result>
+   </test-case>
+
+   <test-case name="parse-qname-111">
+      <description>Evaluation of parse-QName function.</description>
+      <created by="Christian Gruen" on="2026-11-29"/>
+      <dependency type="spec" value="XQ40+"/>
+      <test><![CDATA[
+         <a xmlns="urn:d" xmlns:p="urn:p">{
+           fn:parse-QName('c') eq fn:QName('', 'c'),
+           fn:parse-QName('p:c') eq fn:QName('urn:p', 'p:c')
+         }</a>/string()
+      ]]></test>
+      <result>
+         <assert-eq>"true true"</assert-eq>
+      </result>
+   </test-case>
+
+   <test-case name="parse-qname-901">
+      <description>prefix:local format: undeclared prefix</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('foo:QName') eq fn:QName('http://www.w3.org/2005/xpath-functions', 'fn:parse-QName')</test>
+      <result>
+         <error code="FONS0004"/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-902">
+      <description>unrecognized format</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('a:b:c:d')</test>
+      <result>
+         <error code="FOCA0002"/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-903">
+      <description>invalid braced-uri-literal</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('Q{example{3}.com}foo')</test>
+      <result>
+         <error code="FOCA0002"/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-904">
+      <description>unterminated braced-uri-literal</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('Q{example.com')</test>
+      <result>
+         <error code="FOCA0002"/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-905">
+      <description>invalid NCName</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('foo*bar')</test>
+      <result>
+         <error code="FOCA0002"/>
+      </result>
+   </test-case>
+   
+   <test-case name="parse-qname-906">
+      <description>invalid NCName</description>
+      <created by="Michael Kay" on="2022-10-13"/>
+      <modified by="Michael Kay" on="2022-10-27" change="renamed function"/>
+      <dependency type="spec" value="XP40+ XQ40+"/>      
+      <test>fn:parse-QName('.foobar')</test>
+      <result>
+         <error code="FOCA0002"/>
+      </result>
+   </test-case>
+</test-set>

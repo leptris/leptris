@@ -347,9 +347,16 @@ widening the adopted set.
 | `LambdaExpr` | 8 | 8 | 0 | — |
 | `ParenthesizedExpr` | 20 | 16 | 0 | 4 |
 | `type-of` | 40 | 29 | 7 | 4 (env `simple`) |
-| **total** | **5059** | **4753** | **179** | **127** |
+| `function-arity` | 23 | 23 | 0 | — |
+| `parse-QName` | 22 | 20 | 2 | — |
+| `static-base-uri` | 18 | 18 | 0 | — |
+| `QName` | 34 | 27 | 7 | — |
+| `local-name-from-QName` | 28 | 12 | 0 | 16 (assert-type/dependency) |
+| `namespace-uri-from-QName` | 30 | 12 | 4 | 14 (assert-type) |
+| `prefix-from-QName` | 27 | 25 | 0 | 2 |
+| **total** | **5241** | **4890** | **192** | **159** |
 
-The 5059 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 5241 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1316,6 +1323,36 @@ Named exclusions: `type-of-008` (`namespace #p {}` constructor),
 `type-of-206`/`-208` (labeled record map types), `type-of-207`
 (`atomic-type-annotation`), `type-of-209` (`declare record`),
 `type-of-220`/`-221` (`jtree`/JNode lookup).
+
+Slice 40 additions (totals 5241 vendored / 4890 adopted / 192
+named-excluded / 159 other-skipped / 0 red; `test_qt4` 167/167,
+`test_xpath40` 99/99, `test_xpath` 121/121, `test_xquery` 77/77,
+`test_qt3` 62/62, `test_xslt` 246/246): F&O QName/function sets batch —
+**`fn/function-arity`** (23/23), **`fn/parse-QName`** (20/20 run;
+`parse-qname-101` `load-xquery-module` and `parse-qname-111` direct-
+constructor namespace scoping named-excluded), **`fn/static-base-uri`**
+(18/18), **`fn/QName`** (27/27 run; 7 computed-element-with-QName-name
+cases named-excluded), **`fn/local-name-from-QName`** (12/12 run),
+**`fn/namespace-uri-from-QName`** (12/12 run; 4 direct-constructor
+namespace-override `K2-...` cases named-excluded), and
+**`fn/prefix-from-QName`** (25/25 run). Engine changes: `fn:parse-QName`
+implemented (trimmed NCName / `prefix:local` static resolution /
+`Q{uri}local`, `FOCA0002`/`FONS0004`, keyword signature); `fn:QName` /
+`xs:QName` validation (strict string arguments, NCName lexical checks,
+empty local rejection, prefixed-with-empty-URI `FOCA0002`, keyword
+signature); `local-name-from-QName`/`prefix-from-QName`/
+`namespace-uri-from-QName` rewritten to evaluate their argument
+strictly (empty sequence → empty, non-QName → `XPTY0004`, multiple
+items → `XPTY0004`, unresolved prefix → `FONS0004`), reading the
+expanded-name canonical carrier instead of the thread-local URI
+channel, and `prefix-from-QName` returning the empty sequence when no
+prefix exists; `fn:function-arity` validates a single function item
+and guards overflow arities (`FOAR0002`), and named function references
+validate fixed-arity builtins (`XPST0017`) and canonicalise EQName
+function names; the string-class argument predicate accepts
+`xs:string`-derived types (`xs:NCName` etc.); harness supports inline
+`<namespace>`/`<static-base-uri>` environment declarations as prolog
+setters.
 
 ### P4 (XQuery 4.0) scoping note
 

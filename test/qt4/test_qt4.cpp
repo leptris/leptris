@@ -1430,8 +1430,30 @@ static void run_test_set(
         LeptrisDocument doc = scratch;
         std::vector<std::pair<std::string, std::string>> inline_params;
         std::vector<std::pair<std::string, std::string>>* params = nullptr;
+        std::vector<std::pair<std::string, std::string>> inline_ns;
+        std::string inline_base_uri;
         if (env) {
             const char* ref = leptris_element_attribute(env, "ref");
+            if (!ref) {
+                /* Inline environment: namespace bindings and a static
+                 * base URI become prolog declarations. */
+                for (LeptrisElement ec = first_child_elem(env); ec;
+                     ec = next_elem(ec)) {
+                    std::string nm =
+                        local_name(leptris_element_name(ec));
+                    if (nm == "namespace") {
+                        const char* px =
+                            leptris_element_attribute(ec, "prefix");
+                        const char* ur =
+                            leptris_element_attribute(ec, "uri");
+                        if (px && ur) inline_ns.emplace_back(px, ur);
+                    } else if (nm == "static-base-uri") {
+                        const char* ur =
+                            leptris_element_attribute(ec, "uri");
+                        if (ur) inline_base_uri = ur;
+                    }
+                }
+            }
             if (ref) {
                 for (const auto& e : envs)
                     if (e.first == ref) {
@@ -1477,6 +1499,13 @@ static void run_test_set(
 
         run++;
         std::string qprefix;
+        for (const auto& ns : inline_ns)
+            qprefix += "declare namespace " + ns.first + " = \"" +
+                       ns.second + "\"; ";
+        if (!inline_base_uri.empty() &&
+            !strstr(q, "declare base-uri"))
+            qprefix += "declare base-uri \"" + inline_base_uri +
+                       "\"; ";
         if (params) {
             for (const auto& pr : *params)
                 if (!strstr(q, ("declare variable $" + pr.first).c_str()))
@@ -2902,4 +2931,40 @@ TEST(Qt4Subset, FnTypeOf) {
                  {"type-of-008", "type-of-206", "type-of-207",
                   "type-of-208", "type-of-209", "type-of-220",
                   "type-of-221"});
+}
+
+/* F&O QName/function family sets batch (slice 40). */
+TEST(Qt4Subset, FnFunctionArity) {
+    run_test_set("fn/function-arity.xml", kCtxEnvs, kParamEnvs, 23);
+}
+TEST(Qt4Subset, FnParseQName) {
+    run_test_set("fn/parse-QName.xml", kCtxEnvs, kParamEnvs, 20, {},
+                 {"parse-qname-101", "parse-qname-111"});
+}
+TEST(Qt4Subset, FnStaticBaseUri) {
+    run_test_set("fn/static-base-uri.xml", kCtxEnvs, kParamEnvs, 18);
+}
+TEST(Qt4Subset, FnQName) {
+    run_test_set("fn/QName.xml", kCtxEnvs, kParamEnvs, 27, {},
+                 {"ExpandedQNameConstructFunc001",
+                  "ExpandedQNameConstructFunc002",
+                  "ExpandedQNameConstructFunc017",
+                  "ExpandedQNameConstructFunc018",
+                  "ExpandedQNameConstructFunc019",
+                  "ExpandedQNameConstructFunc020",
+                  "ExpandedQNameConstructFunc021"});
+}
+TEST(Qt4Subset, FnLocalNameFromQName) {
+    run_test_set("fn/local-name-from-QName.xml", kCtxEnvs, kParamEnvs, 12);
+}
+TEST(Qt4Subset, FnNamespaceUriFromQName) {
+    run_test_set("fn/namespace-uri-from-QName.xml", kCtxEnvs, kParamEnvs, 12,
+                 {},
+                 {"K2-NamespaceURIFromQNameFunc-1",
+                  "K2-NamespaceURIFromQNameFunc-2",
+                  "K2-NamespaceURIFromQNameFunc-3",
+                  "K2-NamespaceURIFromQNameFunc-4"});
+}
+TEST(Qt4Subset, FnPrefixFromQName) {
+    run_test_set("fn/prefix-from-QName.xml", kCtxEnvs, kParamEnvs, 25);
 }

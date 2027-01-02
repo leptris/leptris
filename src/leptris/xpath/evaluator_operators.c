@@ -4442,6 +4442,48 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         size_t rl = ast->value ? strlen(ast->value) : 0;
         char content[192];
         if (rl + 4 >= sizeof(content)) return NULL;
+        /* Validate a named reference against the registry's arity
+         * bounds (fn:function-arity#0 / #2 are XPST0017; variadic
+         * functions such as fn:concat#99 stay legal). */
+        {
+            const char* refv = ast->value ? ast->value : "";
+            const char* hsh = strchr(refv, '#');
+            if (hsh && ctx->function_registry) {
+                size_t nl = (size_t)(hsh - refv);
+                if (nl > 0 && nl < 128) {
+                    char fname[128];
+                    memcpy(fname, refv, nl);
+                    fname[nl] = 0;
+                    const char* lookup = fname;
+                    if (strncmp(lookup, "fn:", 3) == 0) lookup += 3;
+                    XPathFunctionDef* fd = xpath_function_registry_get(
+                        (XPathFunctionRegistry*)ctx->function_registry,
+                        lookup);
+                    if (fd) {
+                        char* endp = NULL;
+                        errno = 0;
+                        unsigned long long av =
+                            strtoull(hsh + 1, &endp, 10);
+                        if (endp && *endp == '\0' && errno != ERANGE) {
+                            int bad =
+                                av < (unsigned long long)fd->min_args ||
+                                (fd->max_args >= 0 &&
+                                 av > (unsigned long long)fd->max_args);
+                            if (bad) {
+                                snprintf(ctx->error_code,
+                                         sizeof(ctx->error_code),
+                                         "XPST0017");
+                                snprintf(ctx->error_msg,
+                                         sizeof(ctx->error_msg),
+                                         "Unknown function arity: %s",
+                                         refv);
+                                return NULL;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         memcpy(content, "\x03" "FR", 3);
         if (rl) memcpy(content + 3, ast->value, rl);
         content[3 + rl] = 0;
