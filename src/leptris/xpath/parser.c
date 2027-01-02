@@ -1136,10 +1136,12 @@ static int type_op_tail_token_op(XPathParser* parser, int level,
             if (t->type == TOK_NOT_EQUALS) { *op = XPATH_OP_NOT_EQUAL; return 1; }
             return 0;
         case TAIL_AND:
+            if (t->type == TOK_AND) { *op = XPATH_OP_AND; return 1; }
             if (t->type == TOK_NCNAME && t->value_len == 3 &&
                 memcmp(t->value, "and", 3) == 0) { *op = XPATH_OP_AND; return 1; }
             return 0;
         default: /* TAIL_OR */
+            if (t->type == TOK_OR) { *op = XPATH_OP_OR; return 1; }
             if (t->type == TOK_NCNAME && t->value_len == 2 &&
                 memcmp(t->value, "or", 2) == 0) { *op = XPATH_OP_OR; return 1; }
             return 0;
@@ -1707,6 +1709,8 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
      * the map/build tests and `keys` in the 4.0 draft; both names
      * resolve to the same position (see keyword_param_matches). */
     {"build", 4, {"input", "key|keys", "value", "options"}, 0},
+    /* F&O 4.0 map:get($map, $key, $default) (PR289/PR1901). */
+    {"get", 3, {"map", "key", "default", NULL}, 0},
 };
 
 /* A keyword-signature parameter entry may list aliases separated by
@@ -2331,26 +2335,52 @@ static XPathASTNode* parse_path_expr(XPathParser* parser) {
      * operator over a context-item expression. */
     if (current_token_is(parser, TOK_QUESTION)) {
         advance_token(parser);
-        XPathToken* kt = current_token(parser);
-        if (!kt || (kt->type != TOK_NCNAME && kt->type != TOK_QNAME &&
-                    kt->type != TOK_NUMBER && kt->type != TOK_STAR))
-            return NULL;
-        char key[96];
-        size_t klen = kt->value_len < sizeof(key) - 1
-                          ? kt->value_len : sizeof(key) - 1;
-        memcpy(key, kt->value, klen);
-        key[klen] = '\0';
-        advance_token(parser);
         XPathASTNode* lk = ast_node_new(XPATH_AST_OPERATOR);
         if (!lk) return NULL;
         lk->number_value = (double)XPATH_OP_LOOKUP;
-        lk->value = leptris_strdup(key);
         XPathASTNode* ci = make_context_item_ast();
         if (!ci) {
             ast_node_free(lk);
             return NULL;
         }
         ast_node_add_child(lk, ci);
+        if (current_token_is(parser, TOK_LPAREN)) {
+            /* XPath 4.0 dynamic unary lookup `?(KeyExpr)`: the key is
+             * an expression evaluated at run time (children[1]);
+             * ast->value == NULL marks the dynamic form. */
+            advance_token(parser);
+            XPathASTNode* keyexpr = parse_expr(parser);
+            if (!keyexpr || !current_token_is(parser, TOK_RPAREN)) {
+                ast_node_free(keyexpr);
+                ast_node_free(lk);
+                return NULL;
+            }
+            advance_token(parser);
+            ast_node_add_child(lk, keyexpr);
+            return parse_postfix_ops(parser, lk);
+        }
+        XPathToken* kt = current_token(parser);
+        if (!kt || (kt->type != TOK_NCNAME && kt->type != TOK_QNAME &&
+                    kt->type != TOK_NUMBER && kt->type != TOK_STAR)) {
+            ast_node_free(lk);
+            return NULL;
+        }
+        char key[96];
+        size_t klen = 0;
+        if (kt->type == TOK_NUMBER) {
+            /* KeySpecifier IntegerLiteral: the numeric key carries its
+             * numeric type mark (`?3` looks up the integer key 3, not
+             * the string "3"). */
+            key[klen++] = '\x03';
+            key[klen++] = 'N';
+        }
+        size_t kl = kt->value_len < sizeof(key) - klen - 1
+                        ? kt->value_len : sizeof(key) - klen - 1;
+        memcpy(key + klen, kt->value, kl);
+        klen += kl;
+        key[klen] = '\0';
+        advance_token(parser);
+        lk->value = leptris_strdup(key);
         return parse_postfix_ops(parser, lk);
     }
 
@@ -3224,6 +3254,29 @@ static XPathASTNode* parse_postfix_ops(XPathParser* parser,
         }
         if (current_token_is(parser, TOK_QUESTION)) {
             advance_token(parser);
+            if (current_token_is(parser, TOK_LPAREN)) {
+                /* XPath 4.0 dynamic lookup `E?(KeyExpr)`: children[1]
+                 * is the key expression; ast->value == NULL marks it. */
+                advance_token(parser);
+                XPathASTNode* keyexpr = parse_expr(parser);
+                if (!keyexpr || !current_token_is(parser, TOK_RPAREN)) {
+                    ast_node_free(keyexpr);
+                    ast_node_free(expr);
+                    return NULL;
+                }
+                advance_token(parser);
+                XPathASTNode* lk = ast_node_new(XPATH_AST_OPERATOR);
+                if (!lk) {
+                    ast_node_free(keyexpr);
+                    ast_node_free(expr);
+                    return NULL;
+                }
+                lk->number_value = (double)XPATH_OP_LOOKUP;
+                ast_node_add_child(lk, expr);
+                ast_node_add_child(lk, keyexpr);
+                expr = lk;
+                continue;
+            }
             XPathToken* kt = current_token(parser);
             if (!kt || (kt->type != TOK_NCNAME && kt->type != TOK_QNAME &&
                         kt->type != TOK_NUMBER && kt->type != TOK_STAR &&
@@ -3241,6 +3294,15 @@ static XPathASTNode* parse_postfix_ops(XPathParser* parser,
                     if (klen >= sizeof(key)) klen = sizeof(key) - 1;
                     memcpy(key, kt->value + 1, klen);
                 }
+            } else if (kt->type == TOK_NUMBER) {
+                /* IntegerLiteral key: numeric key (typed mark). */
+                key[klen++] = '\x03';
+                key[klen++] = 'N';
+                size_t kl = kt->value_len < sizeof(key) - klen - 1
+                                ? kt->value_len
+                                : sizeof(key) - klen - 1;
+                memcpy(key + klen, kt->value, kl);
+                klen += kl;
             } else {
                 klen = kt->value_len < sizeof(key) - 1
                            ? kt->value_len : sizeof(key) - 1;

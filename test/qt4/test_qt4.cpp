@@ -642,6 +642,30 @@ bool function_type_matches(const std::string& t) {
     return n == "function(item()*)asitem()*";
 }
 
+/* A map/array value rides the aggregate carrier in a nodeset item:
+ * "\x03MAP…" for maps, "\x03LST…" for arrays. */
+bool result_is_carrier(LeptrisXPathResult r, char magic) {
+    if (!r || leptris_xpath_result_type(r) != LEPTRIS_XPATH_NODESET ||
+        leptris_xpath_result_count(r) < 1)
+        return false;
+    const char* v = leptris_xpath_result_node_value(r, 0);
+    return v && v[0] == '\x03' && v[1] == magic;
+}
+
+/* Maps are function items with signature
+ * function(xs:anyAtomicType) as item()* (XPath 4.0 PR3100); arrays are
+ * function(xs:integer) as item()*. The *_hof cases assert the map
+ * signature is anyAtomicType, not xs:string/xs:anyURI. */
+bool carrier_function_type_matches(const std::string& t, char magic) {
+    std::string n = squeeze_ws(t);
+    if (n == "function(*)") return true;
+    if (magic == 'M')
+        return n.compare(0, 28, "function(xs:anyAtomicType)as") == 0;
+    if (magic == 'L')
+        return n.compare(0, 23, "function(xs:integer)as") == 0;
+    return false;
+}
+
 /* Calendar-type lexical shapes for assert-type (fn:build-dateTime
  * results are formatted canonically: at least-4-digit year with
  * optional leading '-', optional timezone tail Z|±hh:mm). */
@@ -1090,9 +1114,21 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
             return true;
         }
         if (t == "item()") return true;
-        if (is_function_type_name(t))
-            return leptris_xpath_result_type(r) == LEPTRIS_XPATH_FUNCTION &&
-                   function_type_matches(t);
+        if (is_function_type_name(t)) {
+            if (leptris_xpath_result_type(r) == LEPTRIS_XPATH_FUNCTION &&
+                function_type_matches(t))
+                return true;
+            /* A map / array IS a function item in XDM: the map
+             * carrier asserts as function(xs:anyAtomicType) as …,
+             * the array carrier as function(xs:integer) as … . */
+            if (result_is_carrier(r, 'M') &&
+                carrier_function_type_matches(t, 'M'))
+                return true;
+            if (result_is_carrier(r, 'L') &&
+                carrier_function_type_matches(t, 'L'))
+                return true;
+            return false;
+        }
         if (is_calendar_type_name(t))
             return is_calendar_lexical(t, result_string(r));
         if (t == "fn:dateTime-record" || t == "record(*)" ||
@@ -2165,33 +2201,27 @@ TEST(Qt4Subset, ForClauseMap) {
  * sequence, mixed, xml, error, deep-skip), conversion plans
  * (element-to-map-plan included), attribute-marker / content-key /
  * name-format / escape-names / liberal options and the 14.6.3 type
- * inference. 37 cases carry the specimen schema environment (skipped,
- * env-unsupported); of the 184 run, 168 adopt (element-to-map-101
- * adopts now that the harness <assert> wrapping binds the query
- * result as the context value — slice 26). Named exclusions:
- *   element-to-map-507 — `?a?1?1 instance of xs:integer`: decoded map
- *     values are synthetic text (xs:string) in the scalar carrier —
- *     the XDM type of a map value is not preserved;
+ * inference. 175 run/adopt (47 dependency/env cases skipped); slice
+ * 30 stores the 14.6.9 cast result's atomic type mark (N/D/O/B, and
+ * U for untyped content) in the map carrier, so 507, 568, 571, 741,
+ * 742 and the previously assert-wrap-skipped 573/574 now adopt
+ * (instance-of recognizes typed scalar map lookups). Named exclusions:
  *   element-to-map-559..-565 — assertions use `jvalue($x)` and the
  *     `$result//id` descendant lookup over maps/arrays (neither is
  *     implemented);
- *   element-to-map-568 / -571 / -741 / -742 / -743 — `$result?a
- *     instance of xs:untypedAtomic` / `xs:NCName`: decoded map values
- *     are xs:string synthetic text (type-preserving map values are a
- *     carrier limitation, same as 507);
+ *   element-to-map-743 — `#target instance of xs:NCName`: PI target
+ *     values carry no xs:NCName type mark;
  *   element-to-map-594 / -712 / -726 — round-trip through the
  *     `map-to-element()` inverse function (not implemented). */
 TEST(Qt4Subset, FnElementToMap) {
     run_test_set(
-        "fn/element-to-map.xml", kCtxEnvs, kParamEnvs, 168, {},
-        {"element-to-map-507",
-         "element-to-map-559", "element-to-map-560",
+        "fn/element-to-map.xml", kCtxEnvs, kParamEnvs, 175, {},
+        {"element-to-map-559", "element-to-map-560",
          "element-to-map-561", "element-to-map-562",
          "element-to-map-563", "element-to-map-564",
-         "element-to-map-565", "element-to-map-568",
-         "element-to-map-571", "element-to-map-594",
+         "element-to-map-565",
+         "element-to-map-594",
          "element-to-map-712", "element-to-map-726",
-         "element-to-map-741", "element-to-map-742",
          "element-to-map-743"});
 }
 
@@ -2528,4 +2558,66 @@ TEST(Qt4Subset, ProdLetClause) {
                   "K2-LetExprWithout-1", "K2-LetExprWithout-20",
                   "xquery40keywords1", "let-map-016", "let-map-027",
                   "let-map-029"});
+}
+
+/* map/contains — F&O map:contains (§17.4.3): 28/28 adopt. Exercises
+ * typed same-key comparison: xs:untypedAtomic compares in the string
+ * class (not the numeric key 12), numeric family normalization
+ * (integer/decimal/double/float, NaN = NaN), duration value equality
+ * (xs:duration('P1Y') = xs:yearMonthDuration('P12M')), QName expanded
+ * names (function-name(abs#1) = xs:QName('fn:abs')), and the
+ * XPTY0004 argument checks (non-singleton / non-map / non-atomic
+ * key). */
+TEST(Qt4Subset, MapContains) {
+    run_test_set("map/contains.xml", kCtxEnvs, kParamEnvs, 28);
+}
+
+/* map/entry — F&O map:entry (§17.4.4): 9/9 adopt (typed keys,
+ * sequence values, NaN keys, map-as-function assertion via
+ * function(xs:anyAtomicType) as ...). */
+TEST(Qt4Subset, MapEntry) {
+    run_test_set("map/entry.xml", kCtxEnvs, kParamEnvs, 9);
+}
+
+/* map/for-each — F&O map:for-each (§17.4.5): 26/27 adopt.
+ * F&O 4.0 arity coercion (PR2225): callbacks of arity 0..3 get
+ * (key, value, position) prefixes, a 4+-arity function raises
+ * XPTY0004, maps/arrays are 1-argument callbacks, and sequence-valued
+ * entries arrive as a sequence argument (map-for-each-407/413).
+ * Callback results keep their raw carriers so attribute constructors
+ * hoist into an enclosing element (017/401).
+ * Deferred: map-for-each-014 — 500,000-entry map (quadratic carrier
+ * build, same scale as the map-keys/entries/items 500k exclusions). */
+TEST(Qt4Subset, MapForEach) {
+    run_test_set("map/for-each.xml", kCtxEnvs, kParamEnvs, 26, {},
+                 {"map-for-each-014"});
+}
+
+/* map/get — F&O map:get (§17.4.6): 42/43 run (map-get-406a is
+ * dependency-gated to XP31/XQ31). F&O 4.0 map:get($map, $key, $default)
+ * PR289/PR1901 with the `default :=` keyword argument; strict
+ * XPTY0004 argument checks; typed same-key lookup; dynamic lookup
+ * keys `$result?(3.0)`; hexBinary/base64Binary octet equality in 4.0
+ * (map-get-406b). */
+TEST(Qt4Subset, MapGet) {
+    run_test_set("map/get.xml", kCtxEnvs, kParamEnvs, 42);
+}
+
+/* map/merge — F&O map:merge (§17.4.12): 48/51 run (three cases are
+ * dependency-gated to XP31/XQ31). Covers F&O 4.0 insertion order
+ * (PR1609), numeric/NaN same-key merging, use-first/use-last/combine/
+ * use-any/reject, deep-equal over typed map values, recursive combine
+ * (map-merge-408), QName keys from path-step node-name() mapped over
+ * the auction corpus (012), and map-as-function assertions. */
+TEST(Qt4Subset, MapMerge) {
+    run_test_set("map/merge.xml", kCtxEnvs, kParamEnvs, 48);
+}
+
+/* map/put — F&O map:put (§17.4.14): 25/28 run (three cases are
+ * dependency-gated to XP31/XQ31). Covers typed key replacement
+ * (float/double/decimal same-key), insertion-order keys, QName keys
+ * and map(xs:QName, element()+) assertions over the auction corpus,
+ * and map-as-function assertions. */
+TEST(Qt4Subset, MapPut) {
+    run_test_set("map/put.xml", kCtxEnvs, kParamEnvs, 25);
 }

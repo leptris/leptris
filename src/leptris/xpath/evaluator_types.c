@@ -343,6 +343,19 @@ char* get_node_text(void* node) {
                 }
                 if (c[1] == 'B')
                     return leptris_strdup(c[2] == 't' ? "true" : "false");
+                if (c[1] == 'Z') {
+                    /* dual QName carrier "\x03Z<lexical>\x1A<canonical>":
+                     * the string value is the lexical name. */
+                    const char* sep = strchr(c + 2, '\x1A');
+                    if (sep) {
+                        size_t n = (size_t)(sep - (c + 2));
+                        char* out = (char*)malloc(n + 1);
+                        if (!out) return leptris_strdup("");
+                        memcpy(out, c + 2, n);
+                        out[n] = '\0';
+                        return out;
+                    }
+                }
                 if (c[1] == 'N' || c[1] == 'D' || c[1] == 'O' ||
                     (c[1] == 'F' &&
                      !((c[2] == 'N' && c[3] == '\x02') || c[2] == 'R' ||

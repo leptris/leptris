@@ -436,6 +436,12 @@ LEPTRIS_API const char* leptris_xpath_result_node_value(
             }
             if (text->content[1] == 'B')
                 return text->content[2] == 't' ? "true" : "false";
+            if (text->content[1] == 'Z') {
+                /* QName: a dual carrier embeds "<lexical>\x1A{uri}local";
+                 * the public value is the canonical expanded name. */
+                const char* sep = strchr(text->content + 2, '\x1A');
+                return sep ? sep + 1 : text->content + 2;
+            }
             if (text->content[1] == 'N' || text->content[1] == 'O' ||
                 text->content[1] == 'D' ||
                 (text->content[1] == 'F' &&

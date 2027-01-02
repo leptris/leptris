@@ -1088,7 +1088,7 @@ static void de_atom_unmark(const char** s, size_t* n) {
     const char* c = *s;
     size_t l = *n;
     if (l < 2 || c[0] != '\x03') return;
-    if (c[1] == 'N' || c[1] == 'D' || c[1] == 'O' ||
+    if (c[1] == 'N' || c[1] == 'D' || c[1] == 'O' || c[1] == 'B' ||
         (c[1] == 'F' && !(l >= 3 && c[2] == 'R') &&
          !(l >= 4 && c[2] == 'N' && c[3] == '\x02') &&
          !(l >= 3 && c[2] == 'P')) ||
@@ -1499,11 +1499,42 @@ static size_t de_collect(struct leptris_xpath_result* r, DeItem* out,
     } else if (r->type == XPATH_RESULT_BOOLEAN) {
         out[0].kind = 3;
         out[0].num = r->value.boolean_value ? 1 : 0;
+    } else if (r->type == XPATH_RESULT_STRING && r->atomic_type &&
+               (strcmp(r->atomic_type, "xs:boolean") == 0 ||
+                strcmp(r->atomic_type, "xs:integer") == 0 ||
+                strcmp(r->atomic_type, "xs:decimal") == 0 ||
+                strcmp(r->atomic_type, "xs:double") == 0 ||
+                strcmp(r->atomic_type, "xs:float") == 0)) {
+        /* Map entry values decode their atomic mark into a STRING
+         * result + atomic_type (map:get / `?` lookups): deep-equal
+         * compares by value, so a stored integer/boolean must align
+         * with the numeric/boolean literal (#2612 slice 30:
+         * map-merge-006d/006e, map-merge-408). */
+        char* s = result_to_string(r);
+        if (strcmp(r->atomic_type, "xs:boolean") == 0) {
+            out[0].kind = 3;
+            out[0].num = (s && (strcmp(s, "true") == 0 ||
+                                strcmp(s, "1") == 0)) ? 1 : 0;
+        } else {
+            out[0].kind = 1;
+            out[0].num = s ? strtod(s, NULL) : 0;
+        }
+        LEPTRIS_FREE(s);
     } else {
         out[0].kind = 2;
         out[0].str = result_to_string(r);
     }
     return 1;
+}
+
+/* Structural equality of two map/array carriers, order-insensitive
+ * for maps (#2612 slice 30): shared with the F&O 4.0 subsequence /
+ * high-order key comparators in functions_ext31.c. */
+int xpath_carrier_deep_equal(const char* a, const char* b) {
+    if (!a || !b || a[0] != '\x03' || b[0] != '\x03' || a[1] != b[1])
+        return 0;
+    if (a[1] != 'M' && a[1] != 'L') return 0;
+    return de_map_equal(a, b, NULL);
 }
 
 /* deep-equal(arg1, arg2) - deep structural/value comparison. */
