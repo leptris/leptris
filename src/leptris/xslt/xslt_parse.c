@@ -2429,35 +2429,45 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
         }
         if (node_is_xsl(e, "import")) {
             const char* href = leptris_element_attribute(e, "href");
-            if (href && *href && !chain_has(&sp->chain, href) &&
+            if (href && *href &&
                 sp->chain.len < XSLT_INCLUDE_DEPTH_MAX) {
-                LeptrisDocument d =
-                    leptris_parse_file(href, NULL);
-                if (!d) { sp->errors = 1; continue; }
-                sp->import_rank++;
-                chain_push(&sp->chain, href);
-                LeptrisElement r2 = leptris_document_root(d);
-                if (r2) parse_top_level(sp, r2);
-                chain_pop(&sp->chain);
-                sp->import_rank--;
-                leptris_document_free(d);
+                /* Relative hrefs resolve against the stylesheet base
+                 * URI (the sheet path for parse_file); file:// decodes. */
+                char* rp = xslt_resolve_uri(sp->sheet->base_uri, href);
+                const char* mod = rp ? rp : href;
+                if (!chain_has(&sp->chain, mod)) {
+                    LeptrisDocument d = leptris_parse_file(mod, NULL);
+                    if (!d) { sp->errors = 1; free(rp); continue; }
+                    sp->import_rank++;
+                    chain_push(&sp->chain, mod);
+                    LeptrisElement r2 = leptris_document_root(d);
+                    if (r2) parse_top_level(sp, r2);
+                    chain_pop(&sp->chain);
+                    sp->import_rank--;
+                    leptris_document_free(d);
+                }
+                free(rp);
             }
             continue;
         }
         if (node_is_xsl(e, "include")) {
             const char* href = leptris_element_attribute(e, "href");
-            if (href && *href && !chain_has(&sp->chain, href) &&
+            if (href && *href &&
                 sp->chain.len < XSLT_INCLUDE_DEPTH_MAX) {
-                LeptrisDocument d =
-                    leptris_parse_file(href, NULL);
-                if (!d) { sp->errors = 1; continue; }
-                chain_push(&sp->chain, href);
-                /* Include keeps the same import_rank — declared in
-                 * the including sheet's position. */
-                LeptrisElement r2 = leptris_document_root(d);
-                if (r2) parse_top_level(sp, r2);
-                chain_pop(&sp->chain);
-                leptris_document_free(d);
+                char* rp = xslt_resolve_uri(sp->sheet->base_uri, href);
+                const char* mod = rp ? rp : href;
+                if (!chain_has(&sp->chain, mod)) {
+                    LeptrisDocument d = leptris_parse_file(mod, NULL);
+                    if (!d) { sp->errors = 1; free(rp); continue; }
+                    chain_push(&sp->chain, mod);
+                    /* Include keeps the same import_rank — declared in
+                     * the including sheet's position. */
+                    LeptrisElement r2 = leptris_document_root(d);
+                    if (r2) parse_top_level(sp, r2);
+                    chain_pop(&sp->chain);
+                    leptris_document_free(d);
+                }
+                free(rp);
             }
             continue;
         }

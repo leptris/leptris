@@ -1097,11 +1097,22 @@ static LeptrisDocument xslt_doc_cache_get(XsltExec* ex, const char* href) {
     if (!ex || !href || !*href) return NULL;
     for (XsltDocEntry* e = (XsltDocEntry*)ex->docs; e; e = e->next)
         if (strcmp(e->href, href) == 0) return e->doc;
-    LeptrisDocument d = leptris_parse_file(href, NULL);
-    if (!d) return NULL;
+    /* §12.1: a relative URI resolves against the stylesheet's base
+     * URI; file:// references decode to their path. Without a base
+     * URI the href stays as written (CWD-relative). */
+    char* resolved = xslt_resolve_uri(
+        ex->sheet ? ex->sheet->base_uri : NULL, href);
+    const char* key = resolved ? resolved : href;
+    LeptrisDocument d = leptris_parse_file(key, NULL);
+    if (!d) { free(resolved); return NULL; }
     XsltDocEntry* ent = (XsltDocEntry*)calloc(1, sizeof(*ent));
-    if (!ent) { leptris_document_free(d); return NULL; }
-    ent->href = leptris_strdup(href);
+    if (!ent) {
+        leptris_document_free(d);
+        free(resolved);
+        return NULL;
+    }
+    ent->href = leptris_strdup(key);
+    free(resolved);
     ent->doc = d;
     ent->next = (XsltDocEntry*)ex->docs;
     ex->docs = ent;
