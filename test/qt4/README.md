@@ -373,9 +373,13 @@ widening the adopted set.
 | `string-to-codepoints` | 44 | 44 | 0 | — |
 | `iri-to-uri` | 47 | 46 | 1 | — |
 | `sum` | 229 | 228 | 1 | — |
-| **total** | **6259** | **5901** | **194** | **164** |
+| `round-half-to-even` | 145 | 145 | 0 | — |
+| `error` | 104 | 103 | 0 | 1 (spec-gated) |
+| `count` | 316 | 316 | 0 | — |
+| `boolean` | 147 | 144 | 3 | — |
+| **total** | **6971** | **6609** | **197** | **165** |
 
-The 6259 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 6971 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -408,6 +412,10 @@ record-function-coercion case
 `map-keys-402`, the typed-boolean comparison `map-remove-021`, and
 `decimal-format-21` (an `import module` query for the decimal-format
 declaration's module scoping; XQuery module imports are not supported).
+The other-skipped total also carries `K-ErrorFunc-4` (`fn/error`), which
+is dependency-gated to XPath 2.0/XQuery 1.0; the three `fn/boolean`
+named excludes (`boolean-020`, `boolean-021`, `boolean-023`) cover the
+XPath 4.0 JNodes / `jtree()` map-and-array-as-node path lookup.
 
 XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
 `fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
@@ -1424,6 +1432,33 @@ rejects non-numeric items and mixed duration categories with `FORG0006`
 in XPath 4.0 mode, and accumulates plain decimals exactly (`0.1 + 0.2
 eq 0.3`); `fn:string-to-codepoints`/URI-escape functions enforce the
 strict string argument and cardinality (`XPTY0004`).
+
+Slice 43 additions (totals 6971 vendored / 6609 adopted / 197
+named-excluded / 165 other-skipped / 0 red; `test_qt4` 190/190):
+**`fn/round-half-to-even`** (145/145, strict numeric/precision
+argument typing `XPTY0004`, result numeric-subtype preservation for
+`xs:decimal`/`xs:double`/`xs:float` inputs including variable-bound
+sequence carriers, negative-scale overflow rounding to `0` instead of
+`0·INF`), **`fn/error`** (103 run; `K-ErrorFunc-4` is spec-gated to
+XPath 2.0/XQuery 1.0; `fn(...)` function-test spelling in sequence
+types, non-empty typed function signatures `function(T...) as R`,
+function-item arity counting across nested parameter types, and
+`function-lookup` arity for `fn:error`), **`fn/count`** (316/316;
+lazy arithmetic counting over `a to b` ranges and sequence
+constructors so `count(1 to 10000000)` is exact without
+materializing past the range cap), and **`fn/boolean`** (144 run;
+F&O `FORG0006` for function/map/array items, non-EBV atomic types
+(date/time/duration/QName/binary) and multi-item atomic sequences,
+plus lone `/` before a sequence comma/rbrace delimiter in the path
+parser; `boolean-020`/`-021`/`-023` named-excluded as JNodes/`jtree`
+map-as-node path lookup). Engine changes: `fn:count` lazy
+`count_add_ast` range/sequence walker; `fn:boolean` EBV type
+enforcement; `fn:round-half-to-even` strict args, input-type
+preservation from `\x03D`/`\x03O`/`\x03N`/`\x03F` carriers and
+infinite-scale negative-precision result; `fn:error` function-lookup
+entry; typed function tests in `parse_sequence_type` and nested-arity
+counting in `instance of`; lone absolute-path `/` terminators
+`TOK_COMMA`/`TOK_RBRACE`.
 
 ### P4 (XQuery 4.0) scoping note
 

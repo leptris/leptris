@@ -491,8 +491,17 @@ static char* parse_sequence_type(XPathParser* parser) {
     if (len >= sizeof(buf) - 8) return NULL;
     memcpy(buf, t->value, len);
     buf[len] = '\0';
+    int fn_alias = 0;
     advance_token(parser);
     if (current_token_is(parser, TOK_LPAREN)) {
+        /* XPath 4.0 function test: `fn(...)` is shorthand for
+         * `function(...)` (fn-error-40-00x typed function tests). */
+        if (len == 2 && memcmp(buf, "fn", 2) == 0) {
+            memcpy(buf, "function", 8);
+            len = 8;
+            buf[len] = '\0';
+            fn_alias = 1;
+        }
         /* XPath 4.0 P3 enum item type: enum("a", "b", ...) — at
          * least one string literal (empty `enum()` is XPST0003). */
         if (len == 4 && memcmp(buf, "enum", 4) == 0) {
@@ -637,11 +646,14 @@ static char* parse_sequence_type(XPathParser* parser) {
         buf[len] = '\0';
         (void)args;
     }
-    /* Typed function test `function(T...) as R` (XPath 3.0 §2.5.3):
-     * the return type follows the parameter list. Zero-argument
-     * tests only for now — non-empty typed signatures keep their
-     * established parse behaviour (EnumerationType enum-024). */
-    if (strcmp(buf, "function()") == 0 &&
+    /* Typed function test `function(T...) as R` (XPath 3.0 §2.5.3,
+     * XPath 4.0 `fn(...)` alias): the return type follows the
+     * parameter list. The XPath 4.0 `fn(...)` spelling accepts
+     * non-empty parameter lists (fn-error-40-002/003); plain
+     * `function(T...) as R` keeps the established zero-argument
+     * parse behaviour (EnumerationType enum-024 relies on the parse
+     * rejection to report its expected XPTY0004). */
+    if ((fn_alias || strcmp(buf, "function()") == 0) &&
         ncname_is(current_token(parser), "as", 2)) {
         advance_token(parser);
         char* rty = parse_sequence_type(parser);
@@ -5761,10 +5773,13 @@ static XPathASTNode* parse_location_path(XPathParser* parser) {
         node = ast_node_new(XPATH_AST_ABSOLUTE_PATH);
         if (!node) return NULL;
 
-        /* If followed by a step, parse relative path */
+        /* If followed by a step, parse relative path. A lone `/` may
+         * be a complete operand ahead of a sequence comma
+         * (`(/, 93.7)`). */
         if (!current_token_is(parser, TOK_EOF) &&
             !current_token_is(parser, TOK_RPAREN) &&
             !current_token_is(parser, TOK_RBRACKET) &&
+            !current_token_is(parser, TOK_COMMA) &&
             !current_token_is(parser, TOK_PIPE)) {
 
             XPathASTNode* rel = parse_relative_location_path(parser);

@@ -2837,6 +2837,45 @@ static struct leptris_xpath_result* xpath_func_translate(XPathContext* context,
  * XPath Boolean Functions
  * ============================================================================ */
 
+/* Atomic types whose effective boolean value is undefined (F&O
+ * §21.2: date/time, duration, QName, NOTATION, binary). */
+static int fn_ebv_forbidden_type(const char* at) {
+    if (!at || strncmp(at, "xs:", 3) != 0) return 0;
+    const char* n = at + 3;
+    static const char* const bad[] = {
+        "date", "time", "dateTime", "dateTimeStamp",
+        "duration", "yearMonthDuration", "dayTimeDuration",
+        "gYear", "gYearMonth", "gMonth", "gMonthDay", "gDay",
+        "QName", "NOTATION", "hexBinary", "base64Binary", "error",
+        NULL
+    };
+    for (size_t i = 0; bad[i]; i++)
+        if (strcmp(n, bad[i]) == 0) return 1;
+    return 0;
+}
+
+/* Typed sequence-member marker (the \x03<mark> carrier) for the
+ * same F&O non-EBV atomic types. */
+static int fn_ebv_forbidden_mark(char m) {
+    switch (m) {
+        case 'T':   /* xs:dateTime */
+        case 'E':   /* xs:date */
+        case 't':   /* xs:time */
+        case 'Y':   /* xs:gYear */
+        case 'J':   /* xs:gYearMonth */
+        case 'K':   /* xs:gMonthDay */
+        case 'Q':   /* xs:gDay */
+        case 'H':   /* xs:gMonth */
+        case 'X':   /* xs:hexBinary */
+        case 'W':   /* xs:base64Binary */
+        case 'Z':   /* xs:QName */
+        case 'd':   /* xs:duration */
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 /* boolean(object) - Convert any object to boolean */
 static struct leptris_xpath_result* xpath_func_boolean(XPathContext* context,
     XPathASTNode** args,
@@ -2852,30 +2891,47 @@ static struct leptris_xpath_result* xpath_func_boolean(XPathContext* context,
     struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
     if (!arg_result) return NULL;
 
-    /* Effective boolean value of a sequence whose first item is atomic:
-     * more than one item raises FORG0006 (cbcl-one-or-more-005:
-     * boolean(one-or-more(sequence))).  A node first item — including a
-     * \x03P pointer carrier — keeps the node-existence rule. */
-    if (context->xquery_spelling &&
-        arg_result->type == XPATH_RESULT_NODESET &&
-        arg_result->value.nodeset_value &&
-        arg_result->value.nodeset_value->is_sequence) {
-        XPathNodeSet* bns = arg_result->value.nodeset_value;
-        if (xpath_nodeset_count(bns) > 1 && bns->nodes[0]) {
-            void* first = bns->nodes[0];
-            int first_is_node = 1;
-            if ((int)XPATH_NODE_TYPE(first) == LEPTRIS_NODE_TEXT) {
+    /* F&O effective boolean value:
+     *  - a function item (function, map, array) always raises FORG0006;
+     *  - a singleton atomic value of a date/time/duration/QName/binary
+     *    type raises FORG0006;
+     *  - a sequence with more than one item whose first item is atomic
+     *    raises FORG0006 (a node first item keeps the node-existence
+     *    rule, including \x03P pointer carriers). */
+    if (context->xpath40 || context->xquery_spelling) {
+        int bad_ebv = 0;
+        if (arg_result->type == XPATH_RESULT_STRING) {
+            if (fn_ebv_forbidden_type(arg_result->atomic_type))
+                bad_ebv = 1;
+        } else if (arg_result->type == XPATH_RESULT_NODESET &&
+                   arg_result->value.nodeset_value) {
+            XPathNodeSet* bns = arg_result->value.nodeset_value;
+            size_t bcnt = xpath_nodeset_count(bns);
+            if (bcnt > 0 && bns->nodes[0] &&
+                (int)XPATH_NODE_TYPE(bns->nodes[0]) == LEPTRIS_NODE_TEXT) {
+                void* first = bns->nodes[0];
                 const char* fc = ((XPathTextNode*)first)->content;
-                first_is_node = (fc && fc[0] == '\x03' && fc[1] == 'P');
+                int first_is_node = 0;
+                if (fc && fc[0] == '\x03') {
+                    if (xpath_carrier_is_fn(fc) ||
+                        xpath_carrier_is_agg(fc))
+                        bad_ebv = 1;
+                    else if (fc[1] == 'P')
+                        first_is_node = 1;
+                    else if (fn_ebv_forbidden_mark(fc[1]))
+                        bad_ebv = 1;
+                }
+                if (!bad_ebv && !first_is_node && bcnt > 1)
+                    bad_ebv = 1;
             }
-            if (!first_is_node) {
-                xpath_result_free(arg_result);
-                snprintf(context->error_code, sizeof(context->error_code),
-                         "FORG0006");
-                snprintf(context->error_msg, sizeof(context->error_msg),
-                         "effective boolean value undefined for an atomic sequence");
-                return NULL;
-            }
+        }
+        if (bad_ebv) {
+            xpath_result_free(arg_result);
+            snprintf(context->error_code, sizeof(context->error_code),
+                     "FORG0006");
+            snprintf(context->error_msg, sizeof(context->error_msg),
+                     "effective boolean value undefined for this item");
+            return NULL;
         }
     }
 
@@ -4274,6 +4330,56 @@ static struct leptris_xpath_result* xpath_func_id(
     return result;
 }
 
+/* Lazy item counting for fn:count over sequence constructors and
+ * `a to b` ranges: a range is counted arithmetically instead of
+ * materializing every item, so count(1 to 10000000) is exact even
+ * though the evaluator caps range materialization (cbcl-count-001/002). */
+static int count_add_ast(XPathContext* context, XPathASTNode* node,
+                         double* total) {
+    if (!node) return 1;
+    if (node->type == XPATH_AST_OPERATOR) {
+        XPathOperatorType op = (XPathOperatorType)node->number_value;
+        if (op == XPATH_OP_SEQUENCE) {
+            for (size_t i = 0; i < node->child_count; i++)
+                if (!count_add_ast(context, node->children[i], total))
+                    return 0;
+            return 1;
+        }
+        if (op == XPATH_OP_RANGE && node->child_count >= 2) {
+            struct leptris_xpath_result* lo_r =
+                xpath_evaluate(context, node->children[0]);
+            if (!lo_r) return 0;
+            struct leptris_xpath_result* hi_r =
+                xpath_evaluate(context, node->children[1]);
+            if (!hi_r) { xpath_result_free(lo_r); return 0; }
+            double lod = xpath_to_number(lo_r);
+            double hid = xpath_to_number(hi_r);
+            xpath_result_free(lo_r);
+            xpath_result_free(hi_r);
+            if (!isnan(lod) && !isnan(hid)) {
+                long lo = lod > 9.0e18 ? LONG_MAX
+                        : lod < -9.0e18 ? LONG_MIN : (long)lod;
+                long hi = hid > 9.0e18 ? LONG_MAX
+                        : hid < -9.0e18 ? LONG_MIN : (long)hid;
+                if (lo <= hi)
+                    *total += (double)hi - (double)lo + 1.0;
+            }
+            return 1;
+        }
+    }
+    struct leptris_xpath_result* arg_result =
+        xpath_evaluate(context, node);
+    if (!arg_result) return 0;
+    if (arg_result->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* nodeset = arg_result->value.nodeset_value;
+        *total += nodeset ? (double)xpath_nodeset_count(nodeset) : 0.0;
+    } else {
+        *total += 1.0;
+    }
+    xpath_result_free(arg_result);
+    return 1;
+}
+
 /* count(node-set) - Returns the number of nodes */
 static struct leptris_xpath_result* xpath_func_count(XPathContext* context,
     XPathASTNode** args,
@@ -4285,22 +4391,31 @@ static struct leptris_xpath_result* xpath_func_count(XPathContext* context,
         return NULL;
     }
 
-    struct leptris_xpath_result* arg_result = xpath_evaluate(context, args[0]);
-    if (!arg_result) return NULL;
+    double count = 0.0;
+    int top_op = -1;
+    if (args[0] && args[0]->type == XPATH_AST_OPERATOR)
+        top_op = (int)(XPathOperatorType)args[0]->number_value;
+    if (args[0] && args[0]->type == XPATH_AST_OPERATOR &&
+        (top_op == XPATH_OP_SEQUENCE || top_op == XPATH_OP_RANGE)) {
+        if (!count_add_ast(context, args[0], &count)) return NULL;
+    } else {
+        struct leptris_xpath_result* arg_result =
+            xpath_evaluate(context, args[0]);
+        if (!arg_result) return NULL;
 
-    /* XQuery 1.0+: count() accepts any sequence — an atomic
-     * value is one item (QT3: count(fn:substring("",0)) = 1).
-     * Empty sequences arrive as NULL results higher up. */
-    size_t count = 1;
-    if (arg_result->type == XPATH_RESULT_NODESET) {
-        XPathNodeSet* nodeset = arg_result->value.nodeset_value;
-        count = nodeset ? xpath_nodeset_count(nodeset) : 0;
+        /* XQuery 1.0+: count() accepts any sequence — an atomic
+         * value is one item (QT3: count(fn:substring("",0)) = 1). */
+        count = 1.0;
+        if (arg_result->type == XPATH_RESULT_NODESET) {
+            XPathNodeSet* nodeset = arg_result->value.nodeset_value;
+            count = nodeset ? (double)xpath_nodeset_count(nodeset) : 0.0;
+        }
+        xpath_result_free(arg_result);
     }
-    xpath_result_free(arg_result);
 
     struct leptris_xpath_result* result = xpath_result_new(XPATH_RESULT_NUMBER);
     if (!result) return NULL;
-    result->value.number_value = (double)count;
+    result->value.number_value = count;
     return result;
 }
 
