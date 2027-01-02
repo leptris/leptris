@@ -2747,3 +2747,38 @@ TEST(Qt4Subset, FnSome) {
 TEST(Qt4Subset, ArraySlice) {
     run_test_set("array/slice.xml", kCtxEnvs, kParamEnvs, 91);
 }
+
+/* Small F&O 4.0 fn sets batch (slice 36). */
+TEST(Qt4Subset, FnCollationAvailable) {
+    run_test_set("fn/collation-available.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, FnDaysInMonth) {
+    run_test_set("fn/days-in-month.xml", kCtxEnvs, kParamEnvs, 18);
+}
+TEST(Qt4Subset, FnDefaultCollation) {
+    run_test_set("fn/default-collation.xml", kCtxEnvs, kParamEnvs, 7);
+}
+TEST(Qt4Subset, FnDurationToSeconds) {
+    run_test_set("fn/duration-to-seconds.xml", kCtxEnvs, kParamEnvs, 18);
+}
+TEST(Qt4Subset, FnExpandedQName) {
+    run_test_set("fn/expanded-QName.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, FnFalse) {
+    run_test_set("fn/false.xml", kCtxEnvs, kParamEnvs, 24);
+}
+TEST(Qt4Subset, FnHead) {
+    run_test_set("fn/head.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, FnIdentity) {
+    run_test_set("fn/identity.xml", kCtxEnvs, kParamEnvs, 5);
+}
+TEST(Qt4Subset, FnSeconds) {
+    run_test_set("fn/seconds.xml", kCtxEnvs, kParamEnvs, 24);
+}
+TEST(Qt4Subset, FnTail) {
+    run_test_set("fn/tail.xml", kCtxEnvs, kParamEnvs, 6);
+}
+TEST(Qt4Subset, FnTrue) {
+    run_test_set("fn/true.xml", kCtxEnvs, kParamEnvs, 24);
+}

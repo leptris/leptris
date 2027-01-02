@@ -637,6 +637,24 @@ static char* parse_sequence_type(XPathParser* parser) {
         buf[len] = '\0';
         (void)args;
     }
+    /* Typed function test `function(T...) as R` (XPath 3.0 §2.5.3):
+     * the return type follows the parameter list. Zero-argument
+     * tests only for now — non-empty typed signatures keep their
+     * established parse behaviour (EnumerationType enum-024). */
+    if (strcmp(buf, "function()") == 0 &&
+        ncname_is(current_token(parser), "as", 2)) {
+        advance_token(parser);
+        char* rty = parse_sequence_type(parser);
+        if (!rty) return NULL;
+        size_t rl = strlen(rty);
+        if (len + rl + 8 >= sizeof(buf)) { free(rty); return NULL; }
+        memcpy(buf + len, " as ", 4);
+        len += 4;
+        memcpy(buf + len, rty, rl);
+        len += rl;
+        buf[len] = '\0';
+        free(rty);
+    }
     return sequence_type_tail(parser, buf, len, sizeof(buf));
 }
 
@@ -1729,6 +1747,11 @@ static const XPathKeywordSig k_xpath_keyword_sigs[] = {
     {"get", 3, {"map", "key", "default", NULL}, 0},
     /* F&O 4.0 array:split($array). */
     {"split", 1, {"array", NULL, NULL, NULL}, 0},
+    /* F&O 4.0 short function sets (slice 36). */
+    {"seconds", 1, {"value", NULL, NULL, NULL}, 0},
+    {"duration-to-seconds", 1, {"value", NULL, NULL, NULL}, 0},
+    {"days-in-month", 1, {"value", NULL, NULL, NULL}, 0},
+    {"collation-available", 1, {"collation", NULL, NULL, NULL}, 0},
 };
 
 /* A keyword-signature parameter entry may list aliases separated by

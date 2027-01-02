@@ -158,6 +158,37 @@ void leptris_dur_format(double secs, char* buf, size_t cap) {
         snprintf(buf, cap, "%sPT%s", neg ? "-" : "", t);
 }
 
+/* Full-precision variant: the seconds field prints with %.17g so a
+ * fractional value round-trips through strtod (the legacy formatter
+ * above keeps %.9f for its QT3 lexical pins). */
+void leptris_dur_format_precise(double secs, char* buf, size_t cap) {
+    if (!isfinite(secs) || fabs(secs) > 8.0e22) secs = 0;
+    int neg = signbit(secs) && secs != 0;
+    double a = fabs(secs);
+    long long days = (long long)floor(a / 86400.0);
+    double rem = a - (double)days * 86400.0;
+    long long hours = (long long)floor(rem / 3600.0);
+    rem -= (double)hours * 3600.0;
+    long long mins = (long long)floor(rem / 60.0);
+    rem -= (double)mins * 60.0;
+    char sec[48];
+    if (rem == floor(rem))
+        snprintf(sec, sizeof sec, "%lldS", (long long)llround(rem));
+    else
+        snprintf(sec, sizeof sec, "%.17gS", rem);
+    char t[64] = "";
+    if (hours) snprintf(t + strlen(t), sizeof t - strlen(t), "%lldH", hours);
+    if (mins) snprintf(t + strlen(t), sizeof t - strlen(t), "%lldM", mins);
+    if (strcmp(sec, "0S") != 0 || (!hours && !mins && !days))
+        strncat(t, sec, sizeof t - strlen(t) - 1);
+    if (days && !hours && !mins && strcmp(sec, "0S") == 0)
+        snprintf(buf, cap, "%sP%lldD", neg ? "-" : "", days);
+    else if (days)
+        snprintf(buf, cap, "%sP%lldDT%s", neg ? "-" : "", days, t);
+    else
+        snprintf(buf, cap, "%sPT%s", neg ? "-" : "", t);
+}
+
 
 
 extern char* get_node_text(void* node);
@@ -8656,6 +8687,23 @@ grp_cleanup:
                          * the 3.1 map/array-as-function carriers. */
                         m = mc && (xpath_carrier_is_fn(mc) ||
                                    xpath_carrier_is_agg(mc));
+                    } else if (strncmp(base, "function(", 9) == 0) {
+                        /* Typed function test function(T...) as R:
+                         * the carrier is a function item whose arity
+                         * matches the declared parameter count. */
+                        m = mc && xpath_carrier_is_fn(mc);
+                        if (m) {
+                            const char* close = strchr(base + 9, ')');
+                            size_t arity = 0;
+                            if (close && close > base + 9) {
+                                arity = 1;
+                                for (const char* q = base + 9; q < close;
+                                     q++)
+                                    if (*q == ',') arity++;
+                            }
+                            if (xpath_fn_carrier_arity(mc) != arity)
+                                m = 0;
+                        }
                     } else if (strcmp(base, "array(*)") == 0 ||
                                strcmp(base, "map(*)") == 0) {
                         /* XPath 4.0 map(*) / array(*): carrier magic
@@ -9394,6 +9442,27 @@ grp_cleanup:
                         xpath_result_free_ctx(ctx,right);
                         return result;
                     }
+                }
+            }
+            /* op-date family: dateTime/date - dateTime/date -> a
+             * dayTimeDuration (seconds difference of the UTC instants). */
+            if (op == XPATH_OP_MINUS && ls && rs) {
+                double le = 0, re = 0;
+                if (leptris_dt_epoch_seconds(ls, &le) &&
+                    leptris_dt_epoch_seconds(rs, &re)) {
+                    char dbuf[64];
+                    leptris_dur_format_precise(le - re, dbuf,
+                                               sizeof dbuf);
+                    result = xpath_result_new_ctx(ctx,
+                        XPATH_RESULT_STRING);
+                    if (result) {
+                        result->value.string_value =
+                            leptris_strdup(dbuf);
+                        result->atomic_type = "xs:dayTimeDuration";
+                    }
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
+                    return result;
                 }
             }
             if (ld || rd) {
