@@ -12638,13 +12638,44 @@ static struct leptris_xpath_result* fn_resolve_qname(XPathContext* ctx,
 
 static struct leptris_xpath_result* fn_environment_variable(
         XPathContext* ctx, XPathASTNode** args, size_t n) {
-    char* name = re_str_arg(ctx, args, 0);
-    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
-    if (!out) { free(name); return NULL; }
-    const char* v = name ? getenv(name) : NULL;
-    out->value.string_value = leptris_strdup(v ? v : "");
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    int bad = 0;
+    if (r->type == XPATH_RESULT_NODESET) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (!ns || xpath_nodeset_count(ns) != 1) bad = 1;
+    } else if (r->type == XPATH_RESULT_BOOLEAN ||
+               r->type == XPATH_RESULT_NUMBER) {
+        bad = 1;
+    } else if (r->type == XPATH_RESULT_STRING && r->atomic_type) {
+        const char* at = r->atomic_type;
+        if (strcmp(at, "xs:string") != 0 &&
+            strcmp(at, "xs:untypedAtomic") != 0 &&
+            strcmp(at, "xs:anyURI") != 0 &&
+            strcmp(at, "xs:NCName") != 0 && strcmp(at, "xs:Name") != 0 &&
+            strcmp(at, "xs:token") != 0 &&
+            strcmp(at, "xs:normalizedString") != 0)
+            bad = 1;
+    }
+    if (bad) {
+        leptris_xpath_result_free(r);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "environment-variable expects an xs:string");
+        return NULL;
+    }
+    char* name = (r->type == XPATH_RESULT_NODESET)
+                     ? leptris_xpath_result_string(r)
+                     : scalar_str(r);
+    leptris_xpath_result_free(r);
+    if (!name) return NULL;
+    const char* v = getenv(name);
     free(name);
     (void)n;
+    if (!v) return seq_new();
+    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) return NULL;
+    out->value.string_value = leptris_strdup(v);
     return out;
 }
 

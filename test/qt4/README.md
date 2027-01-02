@@ -383,9 +383,17 @@ widening the adopted set.
 | `name` | 36 | 36 | 0 | — |
 | `resolve-QName` | 32 | 32 | 0 | — |
 | `unordered` | 43 | 40 | 0 | 3 (`assert-permutation`) |
-| **total** | **7192** | **6825** | **198** | **169** |
+| `bang` | 19 | 19 | 0 | — |
+| `divide-yearMonthDuration-by-yearMonthDuration` | 25 | 25 | 0 | — |
+| `subtract-yearMonthDuration-from-dateTime` | 23 | 22 | 1 | — |
+| `subtract-dayTimeDuration-from-date` | 24 | 23 | 1 | — |
+| `add-yearMonthDuration-to-date` | 28 | 27 | 1 | — |
+| `UnorderedExpr` | 31 | 16 | 1 | 14 (env `partlist`/dependency) |
+| `environment-variable` | 12 | 10 | 2 | — |
+| `available-environment-variables` | 11 | 11 | 0 | — |
+| **total** | **7365** | **6978** | **204** | **183** |
 
-The 7192 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 7365 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -427,7 +435,16 @@ XPath 4.0 JNodes / `jtree()` map-and-array-as-node path lookup.
 `cbcl-adjust-date-to-timezone-004` is named-excluded (date values with
 different timezones compare lexically rather than by normalized
 instant); the two `fn/implicit-timezone` `assert-type` cases and three
-`fn/unordered` `assert-permutation` cases are other-skipped.
+`fn/unordered` `assert-permutation` cases are other-skipped. Slice 45
+named excludes: `cbcl-subtract-yearMonthDuration-from-dateTime-002`,
+`cbcl-subtract-dayTimeDuration-from-date-002` and
+`cbcl-add-yearMonthDuration-to-date-003` (expanded-year arithmetic
+overflow returns NaN rather than `FODT0001`),
+`orderedunorderedexpr-6` (typeswitch `case as xs:double` matches an
+unlabeled integer literal before `case as xs:integer`), and
+`environment-variable-003`/`-004` (unknown named function references do
+not yet raise `XPST0017`); 12 `UnorderedExpr` cases use the `partlist`
+environment and 2 are dependency-gated (other-skipped).
 
 XPath 4.0 `fn:element-to-map` (F&O 4.0 §14.6) and
 `fn:element-to-map-plan` (§14.6.13) are implemented for untyped input:
@@ -1491,6 +1508,29 @@ node's target and raises `XPDY0002` when the context item is absent
 empty `$qname`, validates the lexical QName (`FOCA0002`) and raises
 `FONS0004` for an unbound prefix; `fn:fold-left`/`fn:fold-right`
 support arity-0 callbacks.
+
+Slice 45 additions (totals 7365 vendored / 6978 adopted / 204
+named-excluded / 183 other-skipped / 0 red; `test_qt4` 204/204):
+**`op/bang`** (19/19), **`op/divide-yearMonthDuration-by-yearMonthDuration`**
+(25/25, XPath 4.0 Unicode `÷` lexer operator and `FOAR0001` on
+division by zero), **`op/subtract-yearMonthDuration-from-dateTime`**
+(22/23 run; `cbcl-…-002` named-excluded),
+**`op/subtract-dayTimeDuration-from-date`** (23/24 run;
+`cbcl-…-002` named-excluded), **`op/add-yearMonthDuration-to-date`**
+(27/28 run; `cbcl-…-003` named-excluded; duration-minus-date raises
+`XPTY0004`), **`prod/UnorderedExpr`** (16 run; `orderedunorderedexpr-6`
+named-excluded; 12 env `partlist` + 2 dependency-gated),
+**`fn/environment-variable`** (10/12 run;
+`environment-variable-003`/`-004` named-excluded; strict `xs:string`
+argument, absent variable returns the empty sequence, harness sets
+`QTTEST`/`QTTEST2`/`QTTESTEMPTY`), and
+**`fn/available-environment-variables`** (11/11). Engine changes:
+Unicode division sign `U+00F7` tokenized as `TOK_DIV`; `yearMonthDuration`
+division by zero raises `FOAR0001`; duration minus date/dateTime raises
+`XPTY0004`; lone absolute-path `/` terminates before `!`
+(`count(/ ! works)`); `fn:environment-variable` validates its string
+argument (`XPTY0004`) and yields the empty sequence for an unset
+variable.
 
 ### P4 (XQuery 4.0) scoping note
 

@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1294,6 +1295,18 @@ bool check(const Assertion& a, LeptrisXPathResult r, LeptrisDocument doc,
  * its context document path (relative to LEPTRIS_QT4_DIR);
  * param_envs maps a ref to (var, select) pairs. expected_adopted is the
  * exact-N gate. */
+static void qt4_setup_env(void) {
+#ifdef _WIN32
+    _putenv_s("QTTEST", "42");
+    _putenv_s("QTTEST2", "other");
+    _putenv_s("QTTESTEMPTY", "");
+#else
+    setenv("QTTEST", "42", 1);
+    setenv("QTTEST2", "other", 1);
+    setenv("QTTESTEMPTY", "", 1);
+#endif
+}
+
 static void run_test_set(
     const char* set_path,
     const std::vector<std::pair<const char*, const char*>>& ctx_envs,
@@ -1304,6 +1317,7 @@ static void run_test_set(
     int expected_adopted,
     const std::vector<const char*>& extra_excludes = {},
     const std::vector<const char*>& excluded_cases = {}) {
+    qt4_setup_env();
     std::string xml = slurp(std::string(LEPTRIS_QT4_DIR) + "/" + set_path);
     ASSERT_FALSE(xml.empty());
     LeptrisStatus st = LEPTRIS_OK;
@@ -3107,4 +3121,54 @@ TEST(Qt4Subset, FnResolveQName) {
 /* Three cases use assert-permutation (skipped). */
 TEST(Qt4Subset, FnUnordered) {
     run_test_set("fn/unordered.xml", kCtxEnvs, kParamEnvs, 40);
+}
+
+/* Date/duration operators, bang/unordered and environment-variable
+ * function sets (slice 45). */
+TEST(Qt4Subset, OpBang) {
+    run_test_set("op/bang.xml", kCtxEnvs, kParamEnvs, 19);
+}
+TEST(Qt4Subset, OpDivideYearMonthDurationByYearMonthDuration) {
+    run_test_set("op/divide-yearMonthDuration-by-yearMonthDuration.xml",
+                 kCtxEnvs, kParamEnvs, 25);
+}
+/* Named exclude: cbcl-subtract-yearMonthDuration-from-dateTime-002 —
+ * expanded-year overflow in date/time arithmetic returns NaN rather
+ * than FODT0001. */
+TEST(Qt4Subset, OpSubtractYearMonthDurationFromDateTime) {
+    run_test_set("op/subtract-yearMonthDuration-from-dateTime.xml",
+                 kCtxEnvs, kParamEnvs, 22, {},
+                 {"cbcl-subtract-yearMonthDuration-from-dateTime-002"});
+}
+/* Named exclude: cbcl-subtract-dayTimeDuration-from-date-002 —
+ * expanded-year overflow returns NaN rather than FODT0001. */
+TEST(Qt4Subset, OpSubtractDayTimeDurationFromDate) {
+    run_test_set("op/subtract-dayTimeDuration-from-date.xml",
+                 kCtxEnvs, kParamEnvs, 23, {},
+                 {"cbcl-subtract-dayTimeDuration-from-date-002"});
+}
+/* Named exclude: cbcl-add-yearMonthDuration-to-date-003 — expanded-year
+ * overflow returns NaN rather than FODT0001. */
+TEST(Qt4Subset, OpAddYearMonthDurationToDate) {
+    run_test_set("op/add-yearMonthDuration-to-date.xml",
+                 kCtxEnvs, kParamEnvs, 27, {},
+                 {"cbcl-add-yearMonthDuration-to-date-003"});
+}
+/* Named exclude: orderedunorderedexpr-6 — typeswitch `case as xs:double`
+ * matches the unlabeled integer literal 123 before `case as xs:integer`.
+ * 12 cases use env `partlist` (skipped) plus 2 dependency-gated. */
+TEST(Qt4Subset, ProdUnorderedExpr) {
+    run_test_set("prod/UnorderedExpr.xml", kCtxEnvs, kParamEnvs, 16, {},
+                 {"orderedunorderedexpr-6"});
+}
+/* Named excludes: environment-variable-003/004 — unknown named function
+ * references (`fn:environment-variables#0/#2`) build an unresolved
+ * function item instead of raising XPST0017. */
+TEST(Qt4Subset, FnEnvironmentVariable) {
+    run_test_set("fn/environment-variable.xml", kCtxEnvs, kParamEnvs, 10,
+                 {}, {"environment-variable-003", "environment-variable-004"});
+}
+TEST(Qt4Subset, FnAvailableEnvironmentVariables) {
+    run_test_set("fn/available-environment-variables.xml", kCtxEnvs,
+                 kParamEnvs, 11);
 }

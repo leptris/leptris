@@ -382,6 +382,18 @@ XPathToken xpath_lexer_next_token(XPathLexer* lexer) {
         return token;
     }
 
+    /* XPath 4.0 Unicode division operator ÷ (U+00F7, UTF-8 C3 B7). */
+    if (lexer->end - lexer->pos >= 2 &&
+        (unsigned char)lexer->pos[0] == 0xC3 &&
+        (unsigned char)lexer->pos[1] == 0xB7) {
+        token.type = TOK_DIV;
+        token.value = lexer->pos;
+        token.value_len = 2;
+        lexer->pos += 2;
+        lexer->column += 2;
+        return token;
+    }
+
     char c = *lexer->pos;
 
     /* Single character tokens */

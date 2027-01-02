@@ -9472,6 +9472,15 @@ grp_cleanup:
                         mres->value.string_value =
                             leptris_strdup(mbuf);
                 } else if (op == XPATH_OP_DIV && lmo_ok && rmo_ok) {
+                    if (rmo == 0) {
+                        xpath_result_free_ctx(ctx,left);
+                        xpath_result_free_ctx(ctx,right);
+                        snprintf(ctx->error_code, sizeof(ctx->error_code),
+                                 "FOAR0001");
+                        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                                 "division by zero");
+                        return NULL;
+                    }
                     mres = xpath_result_new_ctx(ctx, XPATH_RESULT_NUMBER);
                     if (mres)
                         mres->value.number_value = lmo / rmo;
@@ -9493,6 +9502,16 @@ grp_cleanup:
             /* month shift for date/dateTime lexicals */
             if ((op == XPATH_OP_PLUS || op == XPATH_OP_MINUS) &&
                 (lmo_ok != rmo_ok)) {
+                if (op == XPATH_OP_MINUS && lmo_ok) {
+                    /* duration - date/dateTime is XPTY0004 (K-DateAddYMD-3/4) */
+                    xpath_result_free_ctx(ctx,left);
+                    xpath_result_free_ctx(ctx,right);
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "XPTY0004");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "duration subtraction from date is not defined");
+                    return NULL;
+                }
                 const char* ds = lmo_ok ? rs : ls;
                 double mo = lmo_ok ? lmo : rmo;
                 if (ds && ds[0] >= '0' && ds[0] <= '9') {
@@ -9549,6 +9568,15 @@ grp_cleanup:
                 /* op-date family: date/time/dateTime +- duration */
                 if ((op == XPATH_OP_PLUS || op == XPATH_OP_MINUS) &&
                     (ld != rd)) {
+                    if (op == XPATH_OP_MINUS && ld) {
+                        xpath_result_free_ctx(ctx,left);
+                        xpath_result_free_ctx(ctx,right);
+                        snprintf(ctx->error_code, sizeof(ctx->error_code),
+                                 "XPTY0004");
+                        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                                 "duration subtraction from date is not defined");
+                        return NULL;
+                    }
                     const char* ds = ld ? rs : ls;
                     double dsec = ld ? lsec : rsec;
                     if (ds && ds[0] >= '0' && ds[0] <= '9') {
