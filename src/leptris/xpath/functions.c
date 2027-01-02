@@ -1687,9 +1687,21 @@ static int xq_fn_string_class_arg(const struct leptris_xpath_result* r) {
     if (!r) return 0;
     if (r->type == XPATH_RESULT_STRING) {
         if (!r->atomic_type) return 1;
-        return strcmp(r->atomic_type, "xs:string") == 0 ||
-               strcmp(r->atomic_type, "xs:anyURI") == 0 ||
-               strcmp(r->atomic_type, "xs:untypedAtomic") == 0;
+        const char* at = r->atomic_type;
+        if (strcmp(at, "xs:string") == 0 ||
+            strcmp(at, "xs:anyURI") == 0 ||
+            strcmp(at, "xs:untypedAtomic") == 0)
+            return 1;
+        /* xs:string-derived types are in the xs:string function-
+         * conversion family. */
+        static const char* const k_str_derived[] = {
+            "xs:NCName", "xs:Name", "xs:token",
+            "xs:normalizedString", "xs:language", "xs:NMTOKEN",
+            "xs:ID", "xs:IDREF", "xs:ENTITY", NULL
+        };
+        for (int i = 0; k_str_derived[i]; i++)
+            if (strcmp(at, k_str_derived[i]) == 0) return 1;
+        return 0;
     }
     if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
         XPathNodeSet* ns = r->value.nodeset_value;

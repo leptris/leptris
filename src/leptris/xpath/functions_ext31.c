@@ -2998,7 +2998,16 @@ static int fn40_string_arg_ok(XPathContext* ctx, XPathASTNode* arg,
     } else if (r->type == XPATH_RESULT_STRING && r->atomic_type &&
                strcmp(r->atomic_type, "xs:string") != 0 &&
                strcmp(r->atomic_type, "xs:anyURI") != 0 &&
-               strcmp(r->atomic_type, "xs:untypedAtomic") != 0) {
+               strcmp(r->atomic_type, "xs:untypedAtomic") != 0 &&
+               strcmp(r->atomic_type, "xs:NCName") != 0 &&
+               strcmp(r->atomic_type, "xs:Name") != 0 &&
+               strcmp(r->atomic_type, "xs:token") != 0 &&
+               strcmp(r->atomic_type, "xs:normalizedString") != 0 &&
+               strcmp(r->atomic_type, "xs:language") != 0 &&
+               strcmp(r->atomic_type, "xs:NMTOKEN") != 0 &&
+               strcmp(r->atomic_type, "xs:ID") != 0 &&
+               strcmp(r->atomic_type, "xs:IDREF") != 0 &&
+               strcmp(r->atomic_type, "xs:ENTITY") != 0) {
         ok = 0;
     } else if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
         XPathNodeSet* ns = r->value.nodeset_value;
@@ -3059,109 +3068,167 @@ static struct leptris_xpath_result* fn_escape_html_uri(XPathContext* c,
 static LEPTRIS_TLS char last_qname_uri[512];
 static char* xq_qname_canonical(const char* lexical, const char* uri);
 
+static struct leptris_xpath_result* fn_qname_ctor(XPathContext* ctx,
+        XPathASTNode** args, size_t n);
 static struct leptris_xpath_result* fn_qname(XPathContext* ctx,
         XPathASTNode** args, size_t n) {
-    char* uri = re_str_arg(ctx, args, 0);
-    char* qn = re_str_arg(ctx, args, 1);
-    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
-    if (!out) { free(uri); free(qn); return NULL; }
-    out->value.string_value = leptris_strdup(qn ? qn : "");
-    /* fn:QName(uri, lexical) returns an xs:QName: carry the type and
-     * the canonical "{uri}local" expanded-name comparison lexical
-     * (#2612 slice 30 — map keys from QName(...) normalize prefixes
-     * and compare by expanded name). */
-    out->atomic_type = "xs:QName";
-    out->decimal_lex = xq_qname_canonical(qn ? qn : "",
-                                          uri ? uri : "");
-    snprintf(last_qname_uri, sizeof(last_qname_uri), "%s", uri ? uri : "");
-    free(uri); free(qn);
-    (void)n;
-    return out;
+    return fn_qname_ctor(ctx, args, n);
+}
+
+static int fn40_is_ncname(const char* s) {
+    if (!s || !*s) return 0;
+    unsigned char c = (unsigned char)*s;
+    if (!(isalpha(c) || c == '_' || c >= 0x80)) return 0;
+    for (const char* p = s + 1; *p; p++) {
+        unsigned char d = (unsigned char)*p;
+        if (!(isalnum(d) || d == '_' || d == '-' || d == '.' ||
+              d >= 0x80))
+            return 0;
+    }
+    return 1;
+}
+
+static int fn40_qname_lexical_ok(const char* qn, int* prefixed,
+                                 size_t* plen) {
+    *prefixed = 0;
+    *plen = 0;
+    if (!qn || !*qn) return 0;
+    const char* colon = strchr(qn, ':');
+    if (colon) {
+        if (colon == qn || strchr(colon + 1, ':')) return 0;
+        size_t pl = (size_t)(colon - qn);
+        if (pl == 0 || pl > 64) return 0;
+        char pfx[80];
+        memcpy(pfx, qn, pl);
+        pfx[pl] = 0;
+        if (!fn40_is_ncname(pfx)) return 0;
+        *prefixed = 1;
+        *plen = pl;
+        return fn40_is_ncname(colon + 1);
+    }
+    return fn40_is_ncname(qn);
 }
 
 static struct leptris_xpath_result* fn_qname_part(XPathContext* ctx,
         XPathASTNode** args, size_t n, int which) {
-    char* qn = re_str_arg(ctx, args, 0);
-    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
-    if (!out) { free(qn); return NULL; }
-    if (qn && qn[0] == '{') {
-        const char* close = strchr(qn + 1, '}');
-        if (close) {
-            if (which == 1) {
-                out->value.string_value = leptris_strdup(close + 1);
-            } else if (which == 3) {
-                size_t ul = (size_t)(close - (qn + 1));
-                char* u = (char*)malloc(ul + 1);
-                if (u) { memcpy(u, qn + 1, ul); u[ul] = 0; }
-                out->value.string_value = u ? u : leptris_strdup("");
-            } else {
-                out->value.string_value = leptris_strdup("");
-            }
-            free(qn);
-            (void)n;
-            return out;
-        }
-    }
-    const char* colon = qn ? strchr(qn, ':') : NULL;
-    if (which == 1)      /* local */
-        out->value.string_value = leptris_strdup(colon ? colon + 1 : (qn ? qn : ""));
-    else if (which == 2) {  /* prefix */
-        if (colon) {
-            size_t pl = (size_t)(colon - qn);
-            char* p = (char*)malloc(pl + 1);
-            memcpy(p, qn, pl); p[pl] = 0;
-            out->value.string_value = p;
-        } else
-            out->value.string_value = leptris_strdup("");
-    } else {             /* namespace uri */
-        char* uri = NULL;
-        if (colon) {
-            size_t pl = (size_t)(colon - qn);
-            /* Prefixed lexical QName: resolve the prefix in the
-             * static context first (declare namespace mappings,
-             * then the pre-bound prefixes) — the 2-arg constructor
-             * channel is only a fallback (for-each-010:
-             * namespace-uri-from-QName(function-name(xs:int#1))). */
-            for (size_t i = 0; !uri && ctx->namespace_mappings &&
-                            i < ctx->namespace_count; i++) {
-                const char* px = ctx->namespace_mappings[i].prefix;
-                if (strlen(px) == pl &&
-                    strncmp(px, qn, pl) == 0)
-                    uri = leptris_strdup(
-                        ctx->namespace_mappings[i].uri);
-            }
-            static const struct { const char* p; const char* u; }
-                k_pre[] = {
-                    { "fn",
-                      "http://www.w3.org/2005/xpath-functions" },
-                    { "xml",
-                      "http://www.w3.org/XML/1998/namespace" },
-                    { "xs", "http://www.w3.org/2001/XMLSchema" },
-                    { "xsi",
-                      "http://www.w3.org/2001/XMLSchema-instance" },
-                    { "math",
-                      "http://www.w3.org/2005/xpath-functions/math" },
-                    { "map",
-                      "http://www.w3.org/2005/xpath-functions/map" },
-                    { "array",
-                      "http://www.w3.org/2005/xpath-functions/array" },
-                    { "err", "http://www.w3.org/2005/xqt-errors" },
-                    { "local",
-                      "http://www.w3.org/2005/xquery-local-functions" },
-                    { NULL, NULL }
-                };
-            for (int i = 0; !uri && k_pre[i].p; i++)
-                if (strlen(k_pre[i].p) == pl &&
-                    strncmp(k_pre[i].p, qn, pl) == 0)
-                    uri = leptris_strdup(k_pre[i].u);
-        }
-        /* No prefix (QName("uri","local") constructor) or an
-         * unresolvable prefix: the 2-arg form's channel. */
-        if (!uri) uri = leptris_strdup(last_qname_uri);
-        out->value.string_value = uri;
-    }
-    free(qn);
     (void)n;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    char* lexical = NULL;
+    char* canon = NULL;
+    int empty = 0;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count == 0) {
+            empty = 1;
+        } else if (ns->count > 1) {
+            xpath_result_free(r);
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "QName accessor expects a single xs:QName");
+            return NULL;
+        } else {
+            void* nd = ns->nodes[0];
+            if (nd && (int)XPATH_NODE_TYPE(nd) == (int)LEPTRIS_NODE_TEXT) {
+                const char* c = ((XPathTextNode*)nd)->content;
+                if (c && c[0] == '\x03' && c[1] == 'Z') {
+                    const char* body = c + 2;
+                    const char* us = strchr(body, '\x1A');
+                    if (us) {
+                        size_t ll = (size_t)(us - body);
+                        lexical = (char*)malloc(ll + 1);
+                        if (lexical) {
+                            memcpy(lexical, body, ll);
+                            lexical[ll] = 0;
+                        }
+                        if (us[1]) canon = leptris_strdup(us + 1);
+                    } else {
+                        lexical = leptris_strdup(body);
+                    }
+                }
+            }
+        }
+    } else if (r->type == XPATH_RESULT_STRING && r->atomic_type &&
+               strcmp(r->atomic_type, "xs:QName") == 0) {
+        lexical = leptris_strdup(r->value.string_value
+                                     ? r->value.string_value : "");
+        if (r->decimal_lex && r->decimal_lex[0] == '{')
+            canon = leptris_strdup(r->decimal_lex);
+    } else if (r->type == XPATH_RESULT_NODESET &&
+               !r->value.nodeset_value) {
+        empty = 1;
+    }
+    xpath_result_free(r);
+    if (empty) {
+        free(lexical);
+        free(canon);
+        return seq_new();
+    }
+    if (!lexical) {
+        free(canon);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "XPTY0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "QName accessor expects an xs:QName");
+        return NULL;
+    }
+    if (!canon) {
+        /* Unresolved prefix QName: no expanded name available. */
+        free(lexical);
+        snprintf(ctx->error_code, sizeof(ctx->error_code), "FONS0004");
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "QName prefix has not been declared");
+        return NULL;
+    }
+    const char* close = (canon[0] == '{') ? strchr(canon, '}') : NULL;
+    const char* local = canon;
+    char* uri = NULL;
+    if (close) {
+        size_t ul = (size_t)(close - (canon + 1));
+        uri = (char*)malloc(ul + 1);
+        if (uri) {
+            memcpy(uri, canon + 1, ul);
+            uri[ul] = 0;
+        }
+        local = close + 1;
+    } else {
+        uri = leptris_strdup("");
+    }
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) {
+        free(lexical);
+        free(canon);
+        free(uri);
+        return NULL;
+    }
+    if (which == 1) {          /* local-name */
+        out->value.string_value = leptris_strdup(local);
+        out->atomic_type = "xs:NCName";
+    } else if (which == 3) {   /* namespace-uri */
+        out->value.string_value = uri ? uri : leptris_strdup("");
+        uri = NULL;
+        out->atomic_type = "xs:anyURI";
+    } else {                   /* prefix */
+        const char* colon = strchr(lexical, ':');
+        if (!colon) {
+            xpath_result_free(out);
+            free(lexical);
+            free(canon);
+            free(uri);
+            return seq_new();
+        }
+        size_t pl = (size_t)(colon - lexical);
+        char* p = (char*)malloc(pl + 1);
+        if (p) {
+            memcpy(p, lexical, pl);
+            p[pl] = 0;
+        }
+        out->value.string_value = p ? p : leptris_strdup("");
+        out->atomic_type = "xs:NCName";
+    }
+    free(lexical);
+    free(canon);
+    free(uri);
     return out;
 }
 
@@ -3537,11 +3604,43 @@ static struct leptris_xpath_result* fn_qname_ctor(XPathContext* ctx,
      * "{uri}local" expanded name rides decimal_lex — the canonical
      * comparison lexical that sequence carriers and the eq operators
      * read (XSD 1.1 CTA `resolve-QName(@kind,.) = xs:QName('xs:int')`
-     * compares expanded names across prefixes). The URI also rides the
-     * thread-local channel for namespace-uri-from-QName. */
+     * compares expanded names across prefixes). */
+    if (ctx->xpath40) {
+        if (n > 1) {
+            if (!fn40_string_arg_ok(ctx, args[0], "QName") ||
+                !fn40_string_arg_ok(ctx, args[1], "QName"))
+                return NULL;
+            struct leptris_xpath_result* e1 = xpath_evaluate(ctx, args[1]);
+            if (!e1) return NULL;
+            int empty1 = e1->type == XPATH_RESULT_NODESET &&
+                         (!e1->value.nodeset_value ||
+                          e1->value.nodeset_value->count == 0);
+            xpath_result_free(e1);
+            if (empty1) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "QName: lexical argument is required");
+                return NULL;
+            }
+        } else {
+            struct leptris_xpath_result* e0 = xpath_evaluate(ctx, args[0]);
+            if (!e0) return NULL;
+            int empty0 = e0->type == XPATH_RESULT_NODESET &&
+                         (!e0->value.nodeset_value ||
+                          e0->value.nodeset_value->count == 0);
+            xpath_result_free(e0);
+            if (empty0) {
+                snprintf(ctx->error_code, sizeof(ctx->error_code),
+                         "XPTY0004");
+                snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                         "QName: lexical argument is required");
+                return NULL;
+            }
+            if (!fn40_string_arg_ok(ctx, args[0], "QName")) return NULL;
+        }
+    }
     char* in = re_str_arg(ctx, args, n > 1 ? 1 : 0);
-    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
-    if (!out) { free(in); return NULL; }
     const char* uri = NULL;
     char* uri_owned = NULL;
     if (n > 1) {
@@ -3552,6 +3651,22 @@ static struct leptris_xpath_result* fn_qname_ctor(XPathContext* ctx,
         if (colon)
             uri = xq_qname_prefix_uri(ctx, in, (size_t)(colon - in));
     }
+    if (ctx->xpath40) {
+        int prefixed = 0;
+        size_t plen = 0;
+        int bad = !fn40_qname_lexical_ok(in ? in : "", &prefixed, &plen);
+        if (!bad && prefixed && (!uri || !uri[0])) bad = 1;
+        if (bad) {
+            free(in);
+            free(uri_owned);
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "FOCA0002");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "QName: invalid lexical QName or prefix");
+            return NULL;
+        }
+    }
+    struct leptris_xpath_result* out = xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) { free(in); free(uri_owned); return NULL; }
     snprintf(last_qname_uri, sizeof(last_qname_uri), "%s",
              uri && uri[0] ? uri : "");
     /* n>1 always names a namespace (possibly ""); the 1-arg form
@@ -9211,13 +9326,46 @@ static struct leptris_xpath_result* fn_partial_apply(XPathContext* ctx,
 static struct leptris_xpath_result* fn_function_arity(
         XPathContext* ctx, XPathASTNode** args, size_t n) {
     (void)n;
-    char* cc = fn_item_content(ctx, args, 0);
-    if (!cc) return NULL;
+    struct leptris_xpath_result* r = xpath_evaluate(ctx, args[0]);
+    if (!r) return NULL;
+    char* cc = NULL;
+    if (r->type == XPATH_RESULT_NODESET && r->value.nodeset_value) {
+        XPathNodeSet* ns = r->value.nodeset_value;
+        if (ns->count == 1 && ns->nodes[0]) {
+            const char* c = xpath_synth_content(ns->nodes[0]);
+            if (c) cc = leptris_strdup(c);
+        }
+        if (ns->count != 1) {
+            xpath_result_free(r);
+            return fn40_err(ctx, "XPTY0004",
+                            "function-arity: expected a single function item");
+        }
+    }
+    xpath_result_free(r);
+    if (!cc || !(xpath_carrier_is_fn(cc) ||
+                 xpath_carrier_is_agg(cc))) {
+        free(cc);
+        return fn40_err(ctx, "XPTY0004",
+                        "function-arity: expected a function item");
+    }
+    if (strncmp(cc, "\x03" "FR", 3) == 0) {
+        const char* hash = strchr(cc + 3, '#');
+        if (hash && strspn(hash + 1, "0123456789") > 18) {
+            free(cc);
+            return fn40_err(ctx, "FOAR0002",
+                            "function-arity: arity out of range");
+        }
+    }
     double arity = (double)xpath_fn_carrier_arity(cc);
     free(cc);
     struct leptris_xpath_result* out =
         xpath_result_new(XPATH_RESULT_NUMBER);
-    if (out) out->value.number_value = arity;
+    if (out) {
+        out->value.number_value = arity;
+        out->is_int = 1;
+        out->int_value = (long long)arity;
+        out->atomic_type = "xs:integer";
+    }
     return out;
 }
 
@@ -24615,6 +24763,123 @@ static struct leptris_xpath_result* fn_type_of(XPathContext* ctx,
     return res;
 }
 
+/* F&O 4.0 fn:parse-QName($value as xs:string?) as xs:QName?
+ * Parses an NCName, prefix:local (resolved in the static context),
+ * or Q{uri}local lexical QName. */
+static struct leptris_xpath_result* fn_parse_qname(XPathContext* ctx,
+        XPathASTNode** args, size_t n) {
+    (void)n;
+    Fn40Arg a;
+    if (!fn40_arg_eval(ctx, args, 0, &a)) return NULL;
+    if (a.empty) {
+        fn40_arg_free(&a);
+        return seq_new();
+    }
+    const char* ty = a.type ? a.type : "";
+    if (a.many ||
+        (strcmp(ty, "xs:string") != 0 &&
+         strcmp(ty, "xs:untypedAtomic") != 0)) {
+        fn40_arg_free(&a);
+        return fn40_err(ctx, "XPTY0004",
+                        "parse-QName: expected a string");
+    }
+    const char* v = a.value ? a.value : "";
+    while (isspace((unsigned char)*v)) v++;
+    size_t vl = strlen(v);
+    while (vl && isspace((unsigned char)v[vl - 1])) vl--;
+    char* lex = (char*)malloc(vl + 1);
+    if (!lex) {
+        fn40_arg_free(&a);
+        return NULL;
+    }
+    memcpy(lex, v, vl);
+    lex[vl] = 0;
+    fn40_arg_free(&a);
+    char* uri = NULL;
+    char* outlex = NULL;
+    int err = 0;
+    if (lex[0] == 'Q' && lex[1] == '{') {
+        const char* close = strchr(lex + 2, '}');
+        if (!close) {
+            err = 1;
+        } else {
+            for (const char* p = lex + 2; p < close; p++)
+                if (*p == '{') { err = 1; break; }
+            if (!err) {
+                const char* local = close + 1;
+                if (!fn40_is_ncname(local)) {
+                    err = 1;
+                } else {
+                    size_t ul = (size_t)(close - (lex + 2));
+                    uri = (char*)malloc(ul + 1);
+                    if (uri) {
+                        memcpy(uri, lex + 2, ul);
+                        uri[ul] = 0;
+                    }
+                    outlex = leptris_strdup(local);
+                }
+            }
+        }
+    } else {
+        const char* colon = strchr(lex, ':');
+        if (colon) {
+            if (strchr(colon + 1, ':')) {
+                err = 1;
+            } else {
+                size_t pl = (size_t)(colon - lex);
+                char pfx[80];
+                if (pl == 0 || pl >= sizeof pfx) {
+                    err = 1;
+                } else {
+                    memcpy(pfx, lex, pl);
+                    pfx[pl] = 0;
+                    const char* local = colon + 1;
+                    if (!fn40_is_ncname(pfx) ||
+                        !fn40_is_ncname(local)) {
+                        err = 1;
+                    } else {
+                        const char* u =
+                            xq_qname_prefix_uri(ctx, pfx, pl);
+                        if (!u || !u[0]) {
+                            err = 2;
+                        } else {
+                            uri = leptris_strdup(u);
+                            outlex = leptris_strdup(lex);
+                        }
+                    }
+                }
+            }
+        } else if (!fn40_is_ncname(lex)) {
+            err = 1;
+        } else {
+            uri = leptris_strdup("");
+            outlex = leptris_strdup(lex);
+        }
+    }
+    free(lex);
+    if (err) {
+        free(uri);
+        free(outlex);
+        return fn40_err(ctx, err == 2 ? "FONS0004" : "FOCA0002",
+                        "parse-QName: invalid lexical QName");
+    }
+    struct leptris_xpath_result* out =
+        xpath_result_new(XPATH_RESULT_STRING);
+    if (!out) {
+        free(uri);
+        free(outlex);
+        return NULL;
+    }
+    out->value.string_value = outlex;
+    out->atomic_type = "xs:QName";
+    out->decimal_lex = xq_qname_canonical(outlex ? outlex : "",
+                                          uri ? uri : "");
+    snprintf(last_qname_uri, sizeof(last_qname_uri), "%s",
+             uri ? uri : "");
+    free(uri);
+    return out;
+}
+
 void xpath_register_fn31(XPathFunctionRegistry* registry) {
     if (!registry) return;
     xpath_function_registry_register(registry, "exists", fn_exists, 1, 1);
@@ -24729,6 +24994,7 @@ void xpath_register_fn31(XPathFunctionRegistry* registry) {
     xpath_function_registry_register(registry, "duration-to-seconds", fn_duration_to_seconds, 1, 1);
     xpath_function_registry_register(registry, "days-in-month", fn_days_in_month, 1, 1);
     xpath_function_registry_register(registry, "type-of", fn_type_of, 1, 1);
+    xpath_function_registry_register(registry, "parse-QName", fn_parse_qname, 1, 1);
     xpath_function_registry_register(registry, "default-language", fn_default_language, 0, 0);
     xpath_function_registry_register(registry, "string-to-codepoints", fn_string_to_codepoints, 1, 1);
     xpath_function_registry_register(registry, "codepoints-to-string", fn_codepoints_to_string, 1, 1);
