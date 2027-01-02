@@ -37,6 +37,10 @@ void leptris_exslt_register(XPathFunctionRegistry* registry);
 /* XPath 3.1 pack (functions_ext31.c) + helpers shared with the
  * evaluator/xquery TUs. */
 void xpath_register_fn31(XPathFunctionRegistry* registry);
+/* Resolve a QName prefix from the context's namespace mappings or the
+ * built-in fn/xs/xml/xsi/math/map/array/err/local bindings. */
+const char* xpath_qname_prefix_uri(XPathContext* ctx, const char* pfx,
+                                   size_t pl);
 char* ctor_member_markup(void* node);
 char* xpath_seq_carrier_of(struct leptris_xpath_result* vr);
 char* xpath_item_arg_string(struct leptris_xpath_result* vr);

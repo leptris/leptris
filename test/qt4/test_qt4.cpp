@@ -3172,3 +3172,70 @@ TEST(Qt4Subset, FnAvailableEnvironmentVariables) {
     run_test_set("fn/available-environment-variables.xml", kCtxEnvs,
                  kParamEnvs, 11);
 }
+
+/* XPath 4.0 math function family and xs type-kind sets (slice 46).
+ * Every set runs to completion with zero named exclusions: the math
+ * families add sinh/cosh/tanh, math:pow(()) collapses to the empty
+ * sequence, function-lookup resolves the math namespace, and the
+ * XPath 4.0 QName literal (`#math:e`, `#local`, `#Q{uri}local`) is
+ * parsed and evaluated. */
+TEST(Qt4Subset, MathAcos) {
+    run_test_set("math/math-acos.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathAsin) {
+    run_test_set("math/math-asin.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathAtan) {
+    run_test_set("math/math-atan.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathAtan2) {
+    run_test_set("math/math-atan2.xml", kCtxEnvs, kParamEnvs, 10);
+}
+TEST(Qt4Subset, MathCos) {
+    run_test_set("math/math-cos.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathCosh) {
+    run_test_set("math/math-cosh.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathE) {
+    run_test_set("math/math-e.xml", kCtxEnvs, kParamEnvs, 5);
+}
+TEST(Qt4Subset, MathExp) {
+    run_test_set("math/math-exp.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathExp10) {
+    run_test_set("math/math-exp10.xml", kCtxEnvs, kParamEnvs, 8);
+}
+TEST(Qt4Subset, MathLog) {
+    run_test_set("math/math-log.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathLog10) {
+    run_test_set("math/math-log10.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathPi) {
+    run_test_set("math/math-pi.xml", kCtxEnvs, kParamEnvs, 5);
+}
+TEST(Qt4Subset, MathPow) {
+    run_test_set("math/math-pow.xml", kCtxEnvs, kParamEnvs, 34);
+}
+TEST(Qt4Subset, MathSin) {
+    run_test_set("math/math-sin.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathSinh) {
+    run_test_set("math/math-sinh.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathSqrt) {
+    run_test_set("math/math-sqrt.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, MathTan) {
+    run_test_set("math/math-tan.xml", kCtxEnvs, kParamEnvs, 11);
+}
+TEST(Qt4Subset, MathTanh) {
+    run_test_set("math/math-tanh.xml", kCtxEnvs, kParamEnvs, 9);
+}
+TEST(Qt4Subset, XsAnyAtomicType) {
+    run_test_set("xs/anyAtomicType.xml", kCtxEnvs, kParamEnvs, 2);
+}
+TEST(Qt4Subset, XsNotation) {
+    run_test_set("xs/notation.xml", kCtxEnvs, kParamEnvs, 2);
+}

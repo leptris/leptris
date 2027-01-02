@@ -1535,6 +1535,7 @@ static void compile_node(CompilerState* st, XPathASTNode* node) {
                 op == XPATH_OP_ARRAY_CONSTRUCTOR ||
                 op == XPATH_OP_LOOKUP ||
                 op == XPATH_OP_INLINE_FN || op == XPATH_OP_FN_REF ||
+                op == XPATH_OP_QNAME_LITERAL ||
                 op == XPATH_OP_DYN_CALL ||
                 op == XPATH_OP_ELEMENT_CTOR ||
                 op == XPATH_OP_ATTRIBUTE_CTOR ||

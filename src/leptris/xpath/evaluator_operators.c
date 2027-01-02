@@ -4506,6 +4506,61 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         r->value.nodeset_value = out;
         return r;
     }
+    /* XPath 4.0 QName literal `#QName` (zero-child operator; value is
+     * the lexical QName). Forms: `#local`, `#prefix:local` and
+     * `#Q{uri}local`. The result is an xs:QName whose string value
+     * is the lexical form and whose expanded name ({uri}local) rides
+     * decimal_lex, matching the xs:QName()/fn:QName() constructor. */
+    if (op0 == XPATH_OP_QNAME_LITERAL && ast->type == XPATH_AST_OPERATOR) {
+        const char* lex = ast->value ? ast->value : "";
+        const char* uri = "";
+        char* uri_owned = NULL;
+        const char* local = lex;
+        const char* strval = lex;
+        if (lex[0] == 'Q' && lex[1] == '{') {
+            const char* close = strchr(lex + 2, '}');
+            if (!close) return NULL;
+            size_t ul = (size_t)(close - (lex + 2));
+            uri_owned = (char*)malloc(ul + 1);
+            if (!uri_owned) return NULL;
+            memcpy(uri_owned, lex + 2, ul);
+            uri_owned[ul] = 0;
+            uri = uri_owned;
+            local = close + 1;
+            strval = local;
+        } else {
+            const char* colon = strchr(lex, ':');
+            if (colon) {
+                size_t pl = (size_t)(colon - lex);
+                const char* u = xpath_expr_prefix_uri(ctx, lex, pl);
+                if (!u || !u[0]) u = xpath_qname_prefix_uri(ctx, lex, pl);
+                if (!u || !u[0]) {
+                    snprintf(ctx->error_code, sizeof(ctx->error_code),
+                             "XPST0081");
+                    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                             "QName literal prefix not bound: %.*s",
+                             (int)pl, lex);
+                    free(uri_owned);
+                    return NULL;
+                }
+                uri = u;
+                local = colon + 1;
+            }
+        }
+        struct leptris_xpath_result* r =
+            xpath_result_new_ctx(ctx, XPATH_RESULT_STRING);
+        if (!r) { free(uri_owned); return NULL; }
+        r->value.string_value = leptris_strdup(strval);
+        r->atomic_type = "xs:QName";
+        {
+            size_t n = strlen(uri) + strlen(local) + 4;
+            r->decimal_lex = (char*)malloc(n);
+            if (r->decimal_lex)
+                snprintf(r->decimal_lex, n, "{%s}%s", uri, local);
+        }
+        free(uri_owned);
+        return r;
+    }
     /* Legal zero-child forms: SEQUENCE (the `()` literal and the
      * where-desugar's else-arm), EMPTY computed constructors
      * (`element n { }`, `attribute n { }`, `text { }`,

@@ -5392,6 +5392,30 @@ static XPathASTNode* parse_primary_expr(XPathParser* parser) {
         return parse_string_template(parser);
     }
 
+    /* XPath 4.0 QName literal `#QName` (`#local`, `#math:e`,
+     * `#Q{uri}local`): the lexer emits the name as an NCNAME or
+     * QNAME (EQName for the braced form) immediately after '#'.
+     * The evaluator resolves the prefix / braced URI to an
+     * xs:QName. */
+    if (tok->type == TOK_HASH) {
+        XPathToken* nt = peek_token(parser, 1);
+        if (nt && (nt->type == TOK_NCNAME || nt->type == TOK_QNAME)) {
+            XPathASTNode* qn = ast_node_new(XPATH_AST_OPERATOR);
+            if (!qn) return NULL;
+            qn->number_value = (double)XPATH_OP_QNAME_LITERAL;
+            qn->value = LEPTRIS_ALLOC_N(char, nt->value_len + 1);
+            if (!qn->value) {
+                ast_node_free(qn);
+                return NULL;
+            }
+            memcpy(qn->value, nt->value, nt->value_len);
+            qn->value[nt->value_len] = '\0';
+            advance_token(parser); /* # */
+            advance_token(parser); /* name */
+            return parse_postfix_ops(parser, qn);
+        }
+    }
+
     /* Number literal */
     if (tok->type == TOK_NUMBER) {
         XPathASTNode* node = ast_node_new(XPATH_AST_NUMBER);

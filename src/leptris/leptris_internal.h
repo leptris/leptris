@@ -1256,6 +1256,9 @@ typedef enum {
      * children[1..] = args. */
     XPATH_OP_INLINE_FN,
     XPATH_OP_FN_REF,
+    /* XPath 4.0 QName literal `#QName` (value = the lexical QName:
+     * `local`, `prefix:local` or `Q{uri}local`); zero children. */
+    XPATH_OP_QNAME_LITERAL,
     XPATH_OP_DYN_CALL,
     /* XQuery 1.0 constructors (TODO.xslt-full/11; value-level —
      * the result is the serialized XML string). ELEMENT_CTOR:
