@@ -417,9 +417,13 @@ widening the adopted set.
 | `base64Binary-equal` | 53 | 39 | 0 | 14 (dep-spec XP30 XP31 XQ30 XQ31) |
 | `base64Binary-less-than` | 42 | 36 | 0 | 6 (dep-spec XP31/XQ31/XQ10 …) |
 | `base64Binary-greater-than` | 36 | 35 | 0 | 1 (dep-spec XQ10 … XP31) |
-| **total** | **7782** | **7371** | **204** | **207** |
+| `ContextItemExpr` | 45 | 45 | 0 | — |
+| `IfExpr` | 44 | 43 | 1 | — |
+| `OrderingModeDecl` | 29 | 27 | 2 | — |
+| `CurlyArrayConstructor` | 5 | 5 | 0 | — |
+| **total** | **7905** | **7491** | **207** | **207** |
 
-The 7782 total includes 10 cases without `<test>`/`<result>` (3 each in
+The 7905 total includes 10 cases without `<test>`/`<result>` (3 each in
 `node-before`/`node-after`, 4 in `MappingArrow`) which the runner skips
 before counting; the other-skipped column also carries the two
 dependency-gated cases (`precedes-415`, `follows-415`),
@@ -1596,6 +1600,27 @@ binary values by octets; `instance of xs:hexBinary`/`xs:base64Binary`/
 `xs:QName` matches typed scalar results and sequence carriers; the
 harness compares an `xs:hexBinary(...)` expected literal
 case-insensitively against the canonical upper-case string value.
+
+Slice 48 additions (totals 7905 vendored / 7491 adopted / 207
+named-excluded / 207 other-skipped / 0 red; `test_qt4` 234/234):
+**`prod/ContextItemExpr`** (45/45), **`prod/IfExpr`** (43/44 run),
+**`prod/OrderingModeDecl`** (27/29 run), and
+**`prod/CurlyArrayConstructor`** (5/5). Engine changes:
+`xs:boolean()` over a single synthetic typed carrier (boolean `t`/`f`
+or numeric marks) casts by value instead of node existence (predicates
+over boolean sequences); the `if (...) then ... else ...` condition
+raises `FORG0006` for atomic types without an effective boolean value
+(`if(current-time())`); a second `declare ordering` in one prolog is
+rejected as a static error (`XQST0065`, the `declare(::)` spelling is
+an empty XQuery comment); `instance of array(T)` tests the array
+carrier's members through the XQuery 4.0 type matcher (empty arrays
+satisfy any member type vacuously). Named excludes:
+`reject-proposed-ternary-operator` (expects a syntax error for the
+infix `?? !!` form that `prod/TernaryConditionalExpr` exercises as
+valid XPath 4.0 syntax) and `K2-DefaultOrderingProlog-1`/`-2`
+(`ordering eq ordering` expects `XPDY0002` from an absent context item;
+the harness runs environment-less queries over the scratch `<e/>`
+document).
 
 ### P4 (XQuery 4.0) scoping note
 

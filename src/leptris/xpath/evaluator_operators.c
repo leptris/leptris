@@ -4761,6 +4761,21 @@ struct leptris_xpath_result* evaluate_operator(XPathContext* ctx,
         if (ast->child_count < 3) return NULL;
         struct leptris_xpath_result* cond = evaluate_expr(ctx, ast->children[0]);
         if (!cond) return NULL;
+        /* Effective boolean value of an atomic item: only boolean,
+         * numeric, string, anyURI and untypedAtomic have one; any
+         * other atomic type (xs:time, xs:date, xs:duration, xs:QName,
+         * …) raises FORG0006 (K-CondExpr-7: if(current-time())). */
+        if (cond->type == XPATH_RESULT_STRING && cond->atomic_type &&
+            strcmp(cond->atomic_type, "xs:string") != 0 &&
+            strcmp(cond->atomic_type, "xs:anyURI") != 0 &&
+            strcmp(cond->atomic_type, "xs:untypedAtomic") != 0) {
+            snprintf(ctx->error_code, sizeof(ctx->error_code), "FORG0006");
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                     "if condition has no effective boolean value: %s",
+                     cond->atomic_type);
+            xpath_result_free_ctx(ctx, cond);
+            return NULL;
+        }
         int truth = xpath_to_boolean(cond);
         xpath_result_free_ctx(ctx,cond);
         return evaluate_expr(ctx, truth ? ast->children[1]
@@ -8903,6 +8918,17 @@ grp_cleanup:
                          * decides (#2612 slice 17). */
                         m = base[0] == 'a' ? xpath_carrier_is_array(mc)
                                            : xpath_carrier_is_map(mc);
+                    } else if (strncmp(base, "array(", 6) == 0) {
+                        /* typed array(T) member: reuse the member-type
+                         * matcher (empty arrays satisfy any T
+                         * vacuously — CurlyArray-002 / SquareArray-001
+                         * assert array(*), array(empty-sequence()) and
+                         * array(xs:string) on the empty array). */
+                        Xp40Item ait;
+                        memset(&ait, 0, sizeof(ait));
+                        if (mc) xp40_classify_atomic_raw(&ait, mc, 1);
+                        m = mc && xpath_carrier_is_array(mc) &&
+                            xp40_item_matches_type(&ait, base);
                     } else if (is_untyped_ty) {
                         /* untypedAtomic members: the \x03U-marked
                          * atomized assertion root (fn:data in the

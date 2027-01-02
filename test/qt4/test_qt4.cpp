@@ -3277,3 +3277,28 @@ TEST(Qt4Subset, XsAnyAtomicType) {
 TEST(Qt4Subset, XsNotation) {
     run_test_set("xs/notation.xml", kCtxEnvs, kParamEnvs, 2);
 }
+
+/* Context item, conditional, ordering-mode declaration and curly array
+ * constructor sets (slice 48). */
+TEST(Qt4Subset, ProdContextItemExpr) {
+    run_test_set("prod/ContextItemExpr.xml", kCtxEnvs, kParamEnvs, 45);
+}
+/* Named exclude: reject-proposed-ternary-operator — expects a syntax
+ * error for the infix `?? !!` form that prod/TernaryConditionalExpr
+ * (slice 27, 38/38 adopted) exercises as valid XPath 4.0 syntax. */
+TEST(Qt4Subset, ProdIfExpr) {
+    run_test_set("prod/IfExpr.xml", kCtxEnvs, kParamEnvs, 43, {},
+                 {"reject-proposed-ternary-operator"});
+}
+/* Named excludes: K2-DefaultOrderingProlog-1/2 — the cases expect
+ * XPDY0002 (absent context item) for `ordering eq ordering`; the
+ * harness runs environment-less queries over the scratch <e/> context
+ * document. `declare ordering` duplicates raise at parse time
+ * (XQST0065), and the `declare(::)` spelling is an empty comment. */
+TEST(Qt4Subset, ProdOrderingModeDecl) {
+    run_test_set("prod/OrderingModeDecl.xml", kCtxEnvs, kParamEnvs, 27, {},
+                 {"K2-DefaultOrderingProlog-1", "K2-DefaultOrderingProlog-2"});
+}
+TEST(Qt4Subset, ProdCurlyArrayConstructor) {
+    run_test_set("prod/CurlyArrayConstructor.xml", kCtxEnvs, kParamEnvs, 5);
+}
