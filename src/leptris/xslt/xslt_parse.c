@@ -1095,12 +1095,38 @@ static XsltInstr* parse_instruction(SheetParser* sp, LeptrisElement e) {
         return in;
     }
     if (strcmp(local, "result-document") == 0) {
-        /* 2.0/3.0 §11.8: content is serialized to the href FILE
-         * (v1: static href, xml method); the principal result is
+        /* 2.0/3.0 §11.8: content is serialized to the href output.
+         * Every attribute is an AVT (evaluated at execution); the
+         * raw text rides an XsltRdSpec. The principal result is
          * unchanged. */
         XsltInstr* in = instr_new(XSLT_INSTR_RESULT_DOCUMENT);
         if (!in) return NULL;
-        in->name = leptris_strdup(leptris_element_attribute(e, "href"));
+        const char* href = leptris_element_attribute(e, "href");
+        in->name = leptris_strdup(href);
+        XsltRdSpec* rd = (XsltRdSpec*)calloc(1, sizeof(*rd));
+        if (rd) {
+            struct { const char* attr; char** dst; } map[] = {
+                { "href", &rd->href },
+                { "format", &rd->format },
+                { "method", &rd->method },
+                { "version", &rd->version },
+                { "encoding", &rd->encoding },
+                { "omit-xml-declaration", &rd->omit_xml_decl },
+                { "standalone", &rd->standalone },
+                { "doctype-public", &rd->doctype_public },
+                { "doctype-system", &rd->doctype_system },
+                { "cdata-section-elements", &rd->cdata },
+                { "indent", &rd->indent },
+                { "media-type", &rd->media_type },
+                { "use-character-maps", &rd->use_character_maps },
+                { "item-separator", &rd->item_separator },
+            };
+            for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+                const char* v = leptris_element_attribute(e, map[i].attr);
+                if (v) *map[i].dst = leptris_strdup(v);
+            }
+            in->rd = rd;
+        }
         in->child = parse_content(sp, e);
         return in;
     }
@@ -2304,6 +2330,66 @@ static void parse_user_function(SheetParser* sp, LeptrisElement e) {
     *tail = fn;
 }
 
+/* §16.1 named xsl:output declaration: copy each serialization
+ * attribute verbatim (NULL when absent). */
+static void parse_output_decl(LeptrisElement e, XsltOutputDecl* d) {
+    struct { const char* attr; char** dst; } map[] = {
+        { "method", &d->method },
+        { "version", &d->version },
+        { "encoding", &d->encoding },
+        { "omit-xml-declaration", &d->omit_xml_decl },
+        { "standalone", &d->standalone },
+        { "doctype-public", &d->doctype_public },
+        { "doctype-system", &d->doctype_system },
+        { "cdata-section-elements", &d->cdata },
+        { "indent", &d->indent },
+        { "media-type", &d->media_type },
+        { "use-character-maps", &d->use_character_maps },
+        { "item-separator", &d->item_separator },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        const char* v = leptris_element_attribute(e, map[i].attr);
+        if (v) *map[i].dst = leptris_strdup(v);
+    }
+}
+
+static void free_output_decl(XsltOutputDecl* d) {
+    if (!d) return;
+    free(d->name);
+    free(d->method);
+    free(d->version);
+    free(d->encoding);
+    free(d->omit_xml_decl);
+    free(d->standalone);
+    free(d->doctype_public);
+    free(d->doctype_system);
+    free(d->cdata);
+    free(d->indent);
+    free(d->media_type);
+    free(d->use_character_maps);
+    free(d->item_separator);
+    free(d);
+}
+
+static void free_rd_spec(XsltRdSpec* s) {
+    if (!s) return;
+    free(s->href);
+    free(s->format);
+    free(s->method);
+    free(s->version);
+    free(s->encoding);
+    free(s->omit_xml_decl);
+    free(s->standalone);
+    free(s->doctype_public);
+    free(s->doctype_system);
+    free(s->cdata);
+    free(s->indent);
+    free(s->media_type);
+    free(s->use_character_maps);
+    free(s->item_separator);
+    free(s);
+}
+
 static void parse_top_level(SheetParser* sp, LeptrisElement root) {
     /* EXSLT func pre-scan: the function namespaces are excluded from
      * LRE ns-copy (EXSLT: they never reach the result), and the
@@ -2509,6 +2595,29 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
             continue;
         }
         if (node_is_xsl(e, "output")) {
+            /* §16.1 named declaration: selected by @format on
+             * xsl:result-document; does not alter the principal output. */
+            const char* oname = leptris_element_attribute(e, "name");
+            if (oname && *oname) {
+                XsltOutputDecl* d =
+                    (XsltOutputDecl*)calloc(1, sizeof(*d));
+                if (d) {
+                    d->name = leptris_strdup(oname);
+                    if (d->name) {
+                        parse_output_decl(e, d);
+                        if (!sp->sheet->named_outputs) {
+                            sp->sheet->named_outputs = d;
+                        } else {
+                            XsltOutputDecl* tail = sp->sheet->named_outputs;
+                            while (tail->next) tail = tail->next;
+                            tail->next = d;
+                        }
+                    } else {
+                        free(d);
+                    }
+                }
+                continue;
+            }
             const char* m = leptris_element_attribute(e, "method");
             sp->sheet->out_method_text = m && strcmp(m, "text") == 0;
             sp->sheet->out_method_html = m && strcmp(m, "html") == 0;
@@ -2551,6 +2660,11 @@ static void parse_top_level(SheetParser* sp, LeptrisElement root) {
             if (mt && *mt) {
                 free((void*)sp->sheet->out_media_type);
                 sp->sheet->out_media_type = leptris_strdup(mt);
+            }
+            const char* isep = leptris_element_attribute(e, "item-separator");
+            if (isep) {
+                free(sp->sheet->out_item_separator);
+                sp->sheet->out_item_separator = leptris_strdup(isep);
             }
             const char* ds = leptris_element_attribute(e, "doctype-system");
             if (ds) { free((void*)sp->sheet->out_doctype_system);
@@ -2933,6 +3047,7 @@ static void free_instr(XsltInstr* in) {
     free(in->ns_out_pfx);
     free(in->ns_out_uri);
     free(in->ns_out_default);
+    free_rd_spec(in->rd);
     free(in);
 }
 
@@ -3374,6 +3489,12 @@ void xslt_stylesheet_free(XsltStylesheet* sheet) {
         free(na);
     }
     free((void*)sheet->out_media_type);
+    free(sheet->out_item_separator);
+    while (sheet->named_outputs) {
+        XsltOutputDecl* d = sheet->named_outputs;
+        sheet->named_outputs = d->next;
+        free_output_decl(d);
+    }
     /* §16.1 cdata-section-elements list (Linux LSan: the array and
      * its entries had no teardown). */
     for (size_t i = 0; i < sheet->out_cdata_count; i++)

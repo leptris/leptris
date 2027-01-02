@@ -131,6 +131,50 @@ typedef struct xslt_sort {
     struct xslt_sort* next;
 } XsltSort;
 
+/* §16.1 named xsl:output declaration (name="..."). The unnamed
+ * declaration stays on the sheet's out_* fields; named ones are
+ * looked up by xsl:result-document/@format. Each field is a raw
+ * attribute copy (NULL = not specified); the merge order is built-in
+ * defaults -> unnamed xsl:output -> named declaration -> the
+ * instruction's own attributes. */
+typedef struct xslt_output_decl {
+    char* name;
+    char* method;
+    char* version;
+    char* encoding;
+    char* omit_xml_decl;
+    char* standalone;
+    char* doctype_public;
+    char* doctype_system;
+    char* cdata;
+    char* indent;
+    char* media_type;
+    char* use_character_maps;
+    char* item_separator;
+    struct xslt_output_decl* next;
+} XsltOutputDecl;
+
+/* §11.8 xsl:result-document attributes on a compiled instruction.
+ * Every field is the raw attribute text (NULL absent); all are AVTs
+ * evaluated at execution time, so the strings stay unexpanded until
+ * op_result_document runs. */
+typedef struct xslt_rd_spec {
+    char* href;
+    char* format;
+    char* method;
+    char* version;
+    char* encoding;
+    char* omit_xml_decl;
+    char* standalone;
+    char* doctype_public;
+    char* doctype_system;
+    char* cdata;
+    char* indent;
+    char* media_type;
+    char* use_character_maps;
+    char* item_separator;
+} XsltRdSpec;
+
 /* One compiled instruction. POD tree: siblings via next, children
  * via child. Payload union-ish fields by kind (kept flat + explicit
  * rather than a union so the tree stays trivially walkable). */
@@ -247,6 +291,10 @@ typedef struct xslt_instr {
      * ATTRIBUTE, COPY and COPY_OF. */
     unsigned char validation;
     char* type_name;
+    /* §11.8 xsl:result-document: raw @href/@format/serialization
+     * attribute copies (AVTs, evaluated at execution). NULL for every
+     * other instruction kind. */
+    XsltRdSpec* rd;
 } XsltInstr;
 
 /* One literal result-element attribute (name, raw value with
@@ -700,6 +748,11 @@ struct xslt_styles {
      * media-type (advisory). */
     int out_standalone;
     const char* out_media_type;
+    /* §16.1 item-separator of the unnamed xsl:output (NULL absent). */
+    char* out_item_separator;
+    /* §16.1 named xsl:output declarations (name="..."); the unnamed
+     * declaration lives in the out_* fields above. */
+    XsltOutputDecl* named_outputs;
 
     /* Stylesheet base URI from leptris_xslt_parse_ex/_parse_file_ex
      * (NULL when none). Relative redirect:write / result-document
@@ -784,6 +837,20 @@ void xslt_host_output_sinks_free(XsltHostOutputSinkReg* reg);
  * principal output path and xsl:result-document. */
 char* xslt_apply_output_charmaps(const XsltStylesheet* sheet,
                                  const char* s);
+
+/* §16.1 character maps restricted to an explicit name list (the
+ * result-document use-character-maps override); NULL when no active
+ * map matches. */
+char* xslt_apply_charmaps_named(const XsltStylesheet* sheet,
+                                const char* const* names, size_t count,
+                                const char* s);
+
+/* Transcode one serialized UTF-8 result to the requested output
+ * encoding: us-ascii/ascii escape non-ASCII as numeric references,
+ * other non-UTF-8 encodings go through iconv (or the latin-1
+ * fallback without iconv). Returns a fresh string, or NULL when the
+ * encoding is UTF-8 or unconvertible (caller keeps the input). */
+char* xslt_transcode_output(const char* enc, const char* s);
 
 /* ---- Execution state ---- */
 

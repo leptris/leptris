@@ -965,6 +965,62 @@ static char* latin1_from_utf8(const char* enc, const char* s,
 }
 #endif
 
+/* §16.1 output encoding: us-ascii escapes non-ASCII as numeric
+ * character references; single-byte legacy encodings transcode the
+ * UTF-8 result via iconv (libxslt behavior, bugs 159/95). Shared by
+ * the principal output path and xsl:result-document. */
+char* xslt_transcode_output(const char* enc, const char* s) {
+    if (!enc || !*enc || !s) return NULL;
+    if (strcasecmp(enc, "utf-8") == 0 || strcasecmp(enc, "utf8") == 0)
+        return NULL;
+    if (strcasecmp(enc, "us-ascii") == 0 ||
+        strcasecmp(enc, "ascii") == 0) {
+        size_t need = 0;
+        for (const unsigned char* q = (const unsigned char*)s; *q; q++)
+            need += (*q >= 0x80) ? 8 + 1 : 1;
+        char* esc = (char*)malloc(need + 1);
+        if (!esc) return NULL;
+        char* w = esc;
+        const unsigned char* q = (const unsigned char*)s;
+        while (*q) {
+            if (*q < 0x80) {
+                *w++ = (char)*q++;
+            } else {
+                /* Decode one UTF-8 codepoint. */
+                unsigned cp;
+                int n;
+                if ((*q & 0xE0) == 0xC0) {
+                    cp = (*q & 0x1F); n = 1;
+                } else if ((*q & 0xF0) == 0xE0) {
+                    cp = (*q & 0x0F); n = 2;
+                } else {
+                    cp = (*q & 0x07); n = 3;
+                }
+                q++;
+                for (int k = 0; k < n && *q; k++, q++)
+                    cp = cp << 6 | (*q & 0x3F);
+                w += sprintf(w, "&#%u;", cp);
+            }
+        }
+        *w = 0;
+        return esc;
+    }
+    char* conv = NULL;
+    size_t outlen = 0;
+#ifdef LEPTRIS_HAS_ICONV
+    conv = leptris_encoding_convert(
+        "UTF-8", enc, s, strlen(s), &outlen);
+#else
+    conv = latin1_from_utf8(enc, s, &outlen);
+#endif
+    if (conv && outlen) {
+        conv[outlen] = 0;
+        return conv;
+    }
+    free(conv);
+    return NULL;
+}
+
 static char* apply_string_ex(LeptrisXslt xslt, LeptrisDocument source,
                              const char* const* pairs, size_t count) {
     if (!xslt || !source) return NULL;
@@ -1309,56 +1365,10 @@ static char* apply_string_ex(LeptrisXslt xslt, LeptrisDocument source,
      * character references; single-byte legacy encodings transcode
      * the UTF-8 result via iconv (libxslt behavior, bugs 159/95). */
     if (final && ex->sheet->out_encoding && *ex->sheet->out_encoding) {
-        const char* enc = ex->sheet->out_encoding;
-        if (strcasecmp(enc, "us-ascii") == 0 ||
-            strcasecmp(enc, "ascii") == 0) {
-            size_t need = 0;
-            for (const unsigned char* q = (const unsigned char*)final;
-                 *q; q++)
-                need += (*q >= 0x80) ? 8 + 1 : 1;
-            char* esc = (char*)malloc(need + 1);
-            if (esc) {
-                char* w = esc;
-                const unsigned char* q = (const unsigned char*)final;
-                while (*q) {
-                    if (*q < 0x80) {
-                        *w++ = (char)*q++;
-                    } else {
-                        /* Decode one UTF-8 codepoint. */
-                        unsigned cp;
-                        int n;
-                        if ((*q & 0xE0) == 0xC0) {
-                            cp = (*q & 0x1F); n = 1;
-                        } else if ((*q & 0xF0) == 0xE0) {
-                            cp = (*q & 0x0F); n = 2;
-                        } else {
-                            cp = (*q & 0x07); n = 3;
-                        }
-                        q++;
-                        for (int k = 0; k < n && *q; k++, q++)
-                            cp = cp << 6 | (*q & 0x3F);
-                        w += sprintf(w, "&#%u;", cp);
-                    }
-                }
-                *w = 0;
-                free(final);
-                final = esc;
-            }
-        } else if (strcasecmp(enc, "utf-8") != 0 &&
-                   strcasecmp(enc, "utf8") != 0) {
-            char* conv = NULL;
-            size_t outlen = 0;
-#ifdef LEPTRIS_HAS_ICONV
-            conv = leptris_encoding_convert(
-                "UTF-8", enc, final, strlen(final), &outlen);
-#else
-            conv = latin1_from_utf8(enc, final, &outlen);
-#endif
-            if (conv && outlen) {
-                conv[outlen] = 0;
-                free(final);
-                final = conv;
-            }
+        char* conv = xslt_transcode_output(ex->sheet->out_encoding, final);
+        if (conv) {
+            free(final);
+            final = conv;
         }
     }
     free(first_pre);

@@ -470,6 +470,9 @@ leptris_add_test(test_xslt        xpath/test_xslt.cpp)
 # #2686: XSLT-scoped extension function registration.
 leptris_add_test(test_xslt_ext_functions xslt/test_xslt_ext_functions.cpp)
 leptris_add_test(test_xslt_ext_compat xslt/test_xslt_ext_compat.cpp)
+# #2691 / moxml-rs #139: xsl:result-document AVT href, output
+# properties and output-sink virtual capture.
+leptris_add_test(test_xslt_result_document xslt/test_xslt_result_document.cpp)
 # #2703: XSLT 2.0 xsl:function stylesheet-defined functions.
 leptris_add_test(test_xslt_functions_user xslt/test_xslt_functions_user.cpp)
 # XSLT 1.0 variable/param semantics: xsl:number in variable content,
